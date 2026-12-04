@@ -1,0 +1,844 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use arbiter_plugin::{OpenSpecTaskItem, normalize_task_text};
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::SwarmTaskStatus;
+
+/// 工作区编排模式：三档平滑演进
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowMode {
+    #[default]
+    Scratch,
+    Quick,
+    SpecDriven,
+}
+
+impl FlowMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FlowMode::Scratch => "临时任务",
+            FlowMode::Quick => "轻量变更",
+            FlowMode::SpecDriven => "完整规范",
+        }
+    }
+}
+
+/// 推进节奏：默认半自动门禁，可选自动推进
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvanceMode {
+    #[default]
+    Gate,
+    Auto,
+}
+
+impl AdvanceMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AdvanceMode::Gate => "半自动门禁",
+            AdvanceMode::Auto => "自动推进",
+        }
+    }
+}
+
+/// 三角色分工绑定（直接绑定工作区已有 AI 终端，支持多实现并发）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleBindings {
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub implementers: Vec<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+}
+
+fn default_revision() -> u32 {
+    1
+}
+
+fn default_max_auto_review_rounds() -> u32 {
+    2
+}
+
+/// 协同队形预设
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPreset {
+    Solo,
+    #[default]
+    Dual,
+    Triad,
+}
+
+impl TeamPreset {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TeamPreset::Solo => "单兵极速",
+            TeamPreset::Dual => "双核互审",
+            TeamPreset::Triad => "三权并行",
+        }
+    }
+}
+
+/// 需求中途变更修订记录
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpecAmendment {
+    pub revision: u32,
+    pub timestamp: i64,
+    pub actor: String,
+    pub reason: String,
+    #[serde(default)]
+    pub only_proposal: bool,
+    #[serde(default)]
+    pub proposal_version: u32,
+}
+
+/// 需求级共享决策记录（用于跨仓契约/接口对齐广播）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecisionEntry {
+    pub timestamp: i64,
+    pub actor: String,
+    pub content: String,
+}
+
+/// 结构化代码审查问题条目
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewFinding {
+    pub id: String,
+    #[serde(default = "default_finding_severity")]
+    pub severity: String,
+    #[serde(default)]
+    pub repo: String,
+    pub file: String,
+    #[serde(default)]
+    pub line: u32,
+    pub comment: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+fn default_finding_severity() -> String {
+    "major".to_string()
+}
+
+/// 验证清单检查项类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowCheckKind {
+    #[default]
+    Command,
+    WaitGate,
+    Manual,
+}
+
+impl FlowCheckKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FlowCheckKind::Command => "命令检查",
+            FlowCheckKind::WaitGate => "等待门禁",
+            FlowCheckKind::Manual => "人工验收",
+        }
+    }
+}
+
+/// 验证清单检查项状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowCheckStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Stale,
+}
+
+impl FlowCheckStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FlowCheckStatus::Pending => "待执行",
+            FlowCheckStatus::Running => "执行中",
+            FlowCheckStatus::Passed => "已通过",
+            FlowCheckStatus::Failed => "未通过",
+            FlowCheckStatus::Stale => "需重验",
+        }
+    }
+}
+
+/// 需求级验证清单检查项
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowCheckItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: FlowCheckKind,
+    #[serde(default)]
+    pub repo_name: Option<String>,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default = "default_true_bool")]
+    pub required: bool,
+    #[serde(default)]
+    pub status: FlowCheckStatus,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output_tail: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// 工作区级 SpecFlow 配置（持久化于 ~/.arbiter/workspaces/<ws>/spec_flow.json）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceFlowConfig {
+    #[serde(default)]
+    pub mode: FlowMode,
+    #[serde(default)]
+    pub spec_root: Option<PathBuf>,
+    #[serde(default)]
+    pub store_id: Option<String>,
+    #[serde(default)]
+    pub active_change: Option<String>,
+    #[serde(default)]
+    pub advance_mode: AdvanceMode,
+    #[serde(default)]
+    pub role_bindings: RoleBindings,
+    #[serde(default = "default_revision")]
+    pub revision: u32,
+    #[serde(default)]
+    pub amendments: Vec<SpecAmendment>,
+    #[serde(default)]
+    pub change_id: Option<String>,
+    #[serde(default)]
+    pub team_preset: TeamPreset,
+    #[serde(default)]
+    pub design_critic_enabled: bool,
+    #[serde(default = "default_max_auto_review_rounds")]
+    pub max_auto_review_rounds: u32,
+    #[serde(default)]
+    pub decisions: Vec<DecisionEntry>,
+}
+
+impl Default for WorkspaceFlowConfig {
+    fn default() -> Self {
+        Self {
+            mode: FlowMode::default(),
+            spec_root: None,
+            store_id: None,
+            active_change: None,
+            advance_mode: AdvanceMode::default(),
+            role_bindings: RoleBindings::default(),
+            revision: 1,
+            amendments: Vec::new(),
+            change_id: None,
+            team_preset: TeamPreset::default(),
+            design_critic_enabled: false,
+            max_auto_review_rounds: 2,
+            decisions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowTaskEvent {
+    pub timestamp: i64,
+    pub actor: String,
+    pub kind: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlowTask {
+    pub key: String,
+    #[serde(default)]
+    pub group: String,
+    pub title: String,
+    #[serde(default)]
+    pub status: SwarmTaskStatus,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub review_rounds: u32,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub history: Vec<FlowTaskEvent>,
+    #[serde(default)]
+    pub stop_hook_hint: bool,
+    #[serde(default = "default_revision")]
+    pub revision: u32,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub escalated: bool,
+}
+
+/// Proposal 文档基线快照元数据（用于检测外部规范仓与本地内容漂移）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProposalBaseline {
+    pub content_sha256: String,
+    #[serde(default = "default_revision")]
+    pub version: u32,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub recorded_at: i64,
+    #[serde(default)]
+    pub snapshot_rel_path: String,
+}
+
+/// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowRuntimeOverlay {
+    #[serde(default = "default_next_id")]
+    pub next_scratch_id: u32,
+    #[serde(default)]
+    pub tasks: Vec<FlowTask>,
+    #[serde(default)]
+    pub checks: Vec<FlowCheckItem>,
+    #[serde(default = "default_next_id")]
+    pub next_check_id: u32,
+    #[serde(default)]
+    pub proposal_version: u32,
+    #[serde(default)]
+    pub design_synced_version: u32,
+    #[serde(default)]
+    pub proposal_baseline: Option<ProposalBaseline>,
+    #[serde(default)]
+    pub proposal_content_drifted: bool,
+    #[serde(default)]
+    pub design_sync_in_progress: bool,
+    #[serde(default)]
+    pub last_drift_alert_sha256: Option<String>,
+}
+
+fn default_next_id() -> u32 {
+    1
+}
+
+impl Default for FlowRuntimeOverlay {
+    fn default() -> Self {
+        Self {
+            next_scratch_id: 1,
+            tasks: Vec::new(),
+            checks: Vec::new(),
+            next_check_id: 1,
+            proposal_version: 0,
+            design_synced_version: 0,
+            proposal_baseline: None,
+            proposal_content_drifted: false,
+            design_sync_in_progress: false,
+            last_drift_alert_sha256: None,
+        }
+    }
+}
+
+pub fn now_unix_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn overlay_storage_key(change: Option<&str>) -> String {
+    match change.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => slug
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+        None => "_scratch".to_string(),
+    }
+}
+
+/// 将 `tasks.md` 作为事实主干，与本地运行时 Overlay 双向同步
+pub fn merge_openspec_tasks(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+) -> bool {
+    merge_openspec_tasks_with_revision(md_tasks, overlay, default_reviewer, 1)
+}
+
+/// 将 `tasks.md` 作为事实主干，与本地运行时 Overlay 双向同步（新建任务赋予指定修订号）
+pub fn merge_openspec_tasks_with_revision(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+    current_revision: u32,
+) -> bool {
+    let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
+    let mut old_by_norm: HashMap<String, String> = HashMap::new();
+    let mut changed = false;
+    for t in overlay.tasks.drain(..) {
+        if t.key.starts_with("STAGE-") {
+            changed = true;
+            continue;
+        }
+        old_by_norm.insert(normalize_task_text(&t.title), t.key.clone());
+        old_by_key.insert(t.key.clone(), t);
+    }
+
+    let mut next_tasks = Vec::with_capacity(md_tasks.len());
+    let now = now_unix_ts();
+
+    for md in md_tasks {
+        let matched = old_by_key.remove(&md.task_key).or_else(|| {
+            let norm = normalize_task_text(&md.text);
+            old_by_norm.get(&norm).and_then(|k| old_by_key.remove(k))
+        });
+
+        let mut task = if let Some(mut prev) = matched {
+            if prev.key != md.task_key || prev.group != md.group || prev.title != md.text {
+                changed = true;
+            }
+            prev.key = md.task_key.clone();
+            prev.group = md.group.clone();
+            prev.title = md.text.clone();
+            if md.done && prev.status != SwarmTaskStatus::Done {
+                let effective_rev = prev
+                    .reviewer
+                    .as_deref()
+                    .or(default_reviewer)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_independent_rev =
+                    effective_rev.is_some_and(|r| prev.assignee.as_deref() != Some(r));
+                if has_independent_rev
+                    && prev.review_rounds == 0
+                    && prev.status != SwarmTaskStatus::Review
+                {
+                    prev.status = SwarmTaskStatus::Review;
+                    prev.reviewer = effective_rev.map(str::to_string);
+                    prev.history.push(FlowTaskEvent {
+                        timestamp: now,
+                        actor: "tasks.md".to_string(),
+                        kind: "md_checked_pending_review".to_string(),
+                        note: "检测到 tasks.md 已勾选，等待独立审查确认".to_string(),
+                    });
+                } else {
+                    prev.status = SwarmTaskStatus::Done;
+                }
+                prev.stop_hook_hint = false;
+                prev.updated_at = now;
+                changed = true;
+            } else if !md.done && prev.status == SwarmTaskStatus::Done {
+                prev.status = SwarmTaskStatus::Todo;
+                prev.updated_at = now;
+                changed = true;
+            }
+            prev
+        } else {
+            changed = true;
+            FlowTask {
+                key: md.task_key.clone(),
+                group: md.group.clone(),
+                title: md.text.clone(),
+                status: if md.done {
+                    SwarmTaskStatus::Done
+                } else {
+                    SwarmTaskStatus::Todo
+                },
+                assignee: None,
+                reviewer: default_reviewer.map(str::to_string),
+                depends_on: Vec::new(),
+                note: String::new(),
+                review_rounds: 0,
+                updated_at: now,
+                history: Vec::new(),
+                stop_hook_hint: false,
+                revision: current_revision.max(1),
+                stale: false,
+                findings: Vec::new(),
+                escalated: false,
+            }
+        };
+        if task.reviewer.is_none()
+            && let Some(rev) = default_reviewer
+        {
+            task.reviewer = Some(rev.to_string());
+        }
+        next_tasks.push(task);
+    }
+
+    if !old_by_key.is_empty() {
+        changed = true;
+    }
+    overlay.tasks = next_tasks;
+    changed
+}
+
+/// 判断任务是否被未完成的前置依赖阻塞
+pub fn is_task_blocked(task: &FlowTask, tasks: &[FlowTask]) -> bool {
+    if task.depends_on.is_empty() {
+        return false;
+    }
+    task.depends_on.iter().any(|dep_key| {
+        tasks
+            .iter()
+            .find(|t| t.key == *dep_key)
+            .is_some_and(|dep| dep.status != SwarmTaskStatus::Done)
+    })
+}
+
+/// 判断需求版本/内容与已同步技术方案是否发生漂移
+pub fn is_proposal_design_drifted(overlay: &FlowRuntimeOverlay) -> bool {
+    overlay.proposal_content_drifted
+        || (overlay.proposal_version > 0
+            && ((overlay.design_synced_version > 0
+                && overlay.proposal_version > overlay.design_synced_version)
+                || (overlay.design_synced_version == 0 && overlay.proposal_version > 1)))
+}
+
+/// 判断编排状态是否存在标脏任务或需求-方案版本漂移
+pub fn has_stale_or_drifted_state(overlay: &FlowRuntimeOverlay) -> bool {
+    overlay.tasks.iter().any(|t| t.stale) || is_proposal_design_drifted(overlay)
+}
+
+/// 查找下一个未阻塞的 Todo 任务（存在 stale 任务时阻断自动续派，优先匹配同一实现者或未指派的任务）
+pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>) -> Option<String> {
+    if tasks.iter().any(|t| t.stale) {
+        return None;
+    }
+    if let Some(pref) = preferred_assignee
+        && let Some(t) = tasks.iter().find(|t| {
+            !t.stale
+                && t.status == SwarmTaskStatus::Todo
+                && !is_task_blocked(t, tasks)
+                && t.assignee.as_deref() == Some(pref)
+        })
+    {
+        return Some(t.key.clone());
+    }
+    tasks
+        .iter()
+        .find(|t| !t.stale && t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, tasks))
+        .map(|t| t.key.clone())
+}
+
+/// 按分工配置解析当前应承接某角色的存活终端（绑定终端存活优先，否则优雅回退到当前活跃 AI 终端）
+pub fn resolve_effective_role_agent(
+    bindings: &RoleBindings,
+    role: &str,
+    alive_agents: &[(String, String)],
+    active_terminal: Option<&str>,
+) -> Option<String> {
+    let is_alive = |name: &str| alive_agents.iter().any(|(n, _)| n == name);
+
+    let bound = match role {
+        "planner" => bindings
+            .planner
+            .as_deref()
+            .filter(|n| is_alive(n))
+            .map(str::to_string),
+        "implementer" => bindings.implementers.iter().find(|n| is_alive(n)).cloned(),
+        "reviewer" => bindings
+            .reviewer
+            .as_deref()
+            .filter(|n| is_alive(n))
+            .map(str::to_string),
+        _ => None,
+    };
+    if bound.is_some() {
+        return bound;
+    }
+
+    if let Some(act) = active_terminal
+        && alive_agents
+            .iter()
+            .any(|(n, pid)| n == act && pid != "shell")
+    {
+        return Some(act.to_string());
+    }
+
+    alive_agents
+        .iter()
+        .find(|(_, pid)| pid != "shell")
+        .or_else(|| alive_agents.first())
+        .map(|(n, _)| n.clone())
+}
+
+/// 检查任务是否已被其他终端认领或正在执行（防撞单）
+pub fn check_claim_conflict(task: &FlowTask, claimant: &str) -> Option<String> {
+    if task.status == SwarmTaskStatus::Doing
+        && let Some(owner) = task.assignee.as_deref()
+        && owner != claimant
+    {
+        return Some(format!("任务 #{} 正在由 @{owner} 实施中", task.key));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_md(key: &str, text: &str, done: bool) -> OpenSpecTaskItem {
+        OpenSpecTaskItem {
+            task_key: key.to_string(),
+            group: "1. Core".to_string(),
+            text: text.to_string(),
+            done,
+            line_idx: 0,
+        }
+    }
+
+    #[test]
+    fn merge_respects_review_gate_and_dependency_blocking() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md1 = vec![
+            mk_md("1.1", "1.1 设计模型", false),
+            mk_md("1.2", "1.2 实现接口", false),
+        ];
+        assert!(merge_openspec_tasks(&md1, &mut overlay, Some("reviewer-1")));
+        assert_eq!(overlay.tasks.len(), 2);
+
+        overlay.tasks[0].assignee = Some("coder-1".to_string());
+        overlay.tasks[1].depends_on = vec!["1.1".to_string()];
+        assert!(is_task_blocked(&overlay.tasks[1], &overlay.tasks));
+        assert_eq!(
+            unblocked_next_todo(&overlay.tasks, None).as_deref(),
+            Some("1.1")
+        );
+
+        // 外部直接把 1.1 在 tasks.md 勾选：若有独立审查者且未审查，则拦截入 Review 队列
+        let md2 = vec![
+            mk_md("1.1", "1.1 设计模型", true),
+            mk_md("1.2", "1.2 实现接口", false),
+        ];
+        merge_openspec_tasks(&md2, &mut overlay, Some("reviewer-1"));
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
+
+        // 模拟审查通过后置 Done，解锁 1.2
+        overlay.tasks[0].status = SwarmTaskStatus::Done;
+        assert!(!is_task_blocked(&overlay.tasks[1], &overlay.tasks));
+        assert_eq!(
+            unblocked_next_todo(&overlay.tasks, None).as_deref(),
+            Some("1.2")
+        );
+    }
+
+    #[test]
+    fn role_resolution_and_claim_conflict() {
+        let bindings = RoleBindings {
+            planner: Some("agy-1".to_string()),
+            implementers: vec!["codex-1".to_string()],
+            reviewer: Some("dead-term".to_string()),
+        };
+        let alive = vec![
+            ("agy-1".to_string(), "agy".to_string()),
+            ("codex-1".to_string(), "codex".to_string()),
+        ];
+        assert_eq!(
+            resolve_effective_role_agent(&bindings, "planner", &alive, Some("codex-1")).as_deref(),
+            Some("agy-1")
+        );
+        // 绑定的 reviewer 已退出时，优雅回退到当前活跃 AI 终端
+        assert_eq!(
+            resolve_effective_role_agent(&bindings, "reviewer", &alive, Some("codex-1")).as_deref(),
+            Some("codex-1")
+        );
+
+        let doing_task = FlowTask {
+            key: "1.1".to_string(),
+            group: "g".to_string(),
+            title: "t".to_string(),
+            status: SwarmTaskStatus::Doing,
+            assignee: Some("codex-1".to_string()),
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        };
+        assert!(check_claim_conflict(&doing_task, "claude-1").is_some());
+        assert!(check_claim_conflict(&doing_task, "codex-1").is_none());
+    }
+
+    #[test]
+    fn merge_discards_legacy_stage_virtual_tasks() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        overlay.tasks.push(FlowTask {
+            key: "STAGE-proposal".to_string(),
+            group: "方案阶段".to_string(),
+            title: "生成 proposal".to_string(),
+            status: SwarmTaskStatus::Doing,
+            assignee: Some("agy-1".to_string()),
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        });
+        overlay.tasks.push(FlowTask {
+            key: "STAGE-critic".to_string(),
+            group: "方案阶段".to_string(),
+            title: "方案挑刺".to_string(),
+            status: SwarmTaskStatus::Doing,
+            assignee: Some("agy-2".to_string()),
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        });
+
+        let md = vec![mk_md("1.1", "1.1 真实任务", false)];
+        assert!(merge_openspec_tasks(&md, &mut overlay, None));
+        assert_eq!(overlay.tasks.len(), 1);
+        assert_eq!(overlay.tasks[0].key, "1.1");
+
+        // 再次同步无真实变化时 changed 应为 false，且确保无 STAGE-* 残留
+        assert!(!merge_openspec_tasks(&md, &mut overlay, None));
+        assert!(!overlay.tasks.iter().any(|t| t.key.starts_with("STAGE-")));
+
+        // 仅含 STAGE-* 而 md 为空时也应清洗并标记 changed = true
+        overlay.tasks.push(FlowTask {
+            key: "STAGE-plan_bundle".to_string(),
+            group: "方案阶段".to_string(),
+            title: "全套方案".to_string(),
+            status: SwarmTaskStatus::Doing,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        });
+        assert!(merge_openspec_tasks(&[], &mut overlay, None));
+        assert!(overlay.tasks.is_empty());
+    }
+
+    #[test]
+    fn legacy_json_deserializes_with_defaults() {
+        let legacy_overlay = r#"{
+            "next_scratch_id": 4,
+            "tasks": [],
+            "checks": [],
+            "next_check_id": 2
+        }"#;
+        let overlay: FlowRuntimeOverlay = serde_json::from_str(legacy_overlay).unwrap();
+        assert_eq!(overlay.next_scratch_id, 4);
+        assert_eq!(overlay.next_check_id, 2);
+        assert_eq!(overlay.proposal_version, 0);
+        assert_eq!(overlay.design_synced_version, 0);
+        assert!(overlay.proposal_baseline.is_none());
+        assert!(!overlay.proposal_content_drifted);
+        assert!(!overlay.design_sync_in_progress);
+        assert!(overlay.last_drift_alert_sha256.is_none());
+        assert!(!is_proposal_design_drifted(&overlay));
+        assert!(!has_stale_or_drifted_state(&overlay));
+
+        let legacy_amend = r#"{
+            "revision": 2,
+            "timestamp": 1700000000,
+            "actor": "user",
+            "reason": "补充校验"
+        }"#;
+        let amend: SpecAmendment = serde_json::from_str(legacy_amend).unwrap();
+        assert_eq!(amend.revision, 2);
+        assert!(!amend.only_proposal);
+        assert_eq!(amend.proposal_version, 0);
+    }
+
+    #[test]
+    fn merge_with_revision_and_stale_or_drift_blocks_auto_next_todo() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md1 = vec![mk_md("1.1", "1.1 旧任务", false)];
+        assert!(merge_openspec_tasks_with_revision(
+            &md1,
+            &mut overlay,
+            None,
+            1
+        ));
+        assert_eq!(overlay.tasks[0].revision, 1);
+
+        let md2 = vec![
+            mk_md("1.1", "1.1 旧任务", false),
+            mk_md("1.2", "1.2 新增修订任务", false),
+        ];
+        assert!(merge_openspec_tasks_with_revision(
+            &md2,
+            &mut overlay,
+            None,
+            3
+        ));
+        assert_eq!(overlay.tasks[0].revision, 1);
+        assert_eq!(overlay.tasks[1].revision, 3);
+
+        // 存在 stale 任务时，unblocked_next_todo 与 has_stale_or_drifted_state 均阻断
+        overlay.tasks[0].stale = true;
+        assert!(has_stale_or_drifted_state(&overlay));
+        assert_eq!(unblocked_next_todo(&overlay.tasks, None), None);
+
+        // 清除 stale 后恢复，仅版本漂移时 is_proposal_design_drifted 为 true
+        overlay.tasks[0].stale = false;
+        assert_eq!(
+            unblocked_next_todo(&overlay.tasks, None).as_deref(),
+            Some("1.1")
+        );
+        overlay.proposal_version = 2;
+        overlay.design_synced_version = 0;
+        assert!(is_proposal_design_drifted(&overlay));
+        assert!(has_stale_or_drifted_state(&overlay));
+
+        overlay.design_synced_version = 1;
+        assert!(is_proposal_design_drifted(&overlay));
+
+        overlay.design_synced_version = 2;
+        assert!(!is_proposal_design_drifted(&overlay));
+        assert!(!has_stale_or_drifted_state(&overlay));
+
+        // 即使版本号一致，proposal_content_drifted = true 也应触发漂移判定
+        overlay.proposal_content_drifted = true;
+        assert!(is_proposal_design_drifted(&overlay));
+        assert!(has_stale_or_drifted_state(&overlay));
+    }
+}

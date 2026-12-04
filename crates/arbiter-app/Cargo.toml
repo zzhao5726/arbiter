@@ -1,0 +1,25 @@
+[package]
+name = "arbiter-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "arbiter"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arbiter-git.workspace = true
+arbiter-index.workspace = true
+arbiter-plugin.workspace = true
+arbiter-swarm.workspace = true
+arbiter-workspace.workspace = true
+gpui-kit.workspace = true
+lsp-types.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+trash.workspace = true
+uuid.workspace = true
+mermaid-rs-renderer.workspace = true

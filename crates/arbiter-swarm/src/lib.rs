@@ -1,0 +1,26 @@
+//! Arbiter 原生 PTY 终端池、本地 IPC 与跨终端唤醒编排
+
+pub mod flow;
+pub mod hub;
+pub mod ipc_server;
+pub mod protocol;
+pub mod terminal;
+
+pub use flow::{
+    AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
+    FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, ReviewFinding, RoleBindings,
+    SpecAmendment, TeamPreset, WorkspaceFlowConfig, has_stale_or_drifted_state,
+    is_proposal_design_drifted, is_task_blocked, merge_openspec_tasks,
+    merge_openspec_tasks_with_revision, overlay_storage_key, resolve_effective_role_agent,
+    unblocked_next_todo,
+};
+pub use hub::{SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState, WorkspaceSessionRecord};
+pub use ipc_server::{IpcServer, send_ipc_request};
+pub use protocol::{
+    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
+    SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
+};
+pub use terminal::{
+    ManagedTerminal, TerminalCursorShape, TerminalRow, TerminalSnapshot, TerminalSpan,
+    TerminalSpawnConfig,
+};

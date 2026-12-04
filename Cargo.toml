@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arbiter-workspace",
+    "crates/arbiter-git",
+    "crates/arbiter-index",
+    "crates/arbiter-plugin",
+    "crates/arbiter-swarm",
+    "crates/arbiter-ctl",
+    "crates/arbiter-app",
+]
+default-members = ["crates/arbiter-app", "crates/arbiter-ctl"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[workspace.dependencies]
+arbiter-workspace = { path = "crates/arbiter-workspace" }
+arbiter-git = { path = "crates/arbiter-git" }
+arbiter-index = { path = "crates/arbiter-index" }
+arbiter-plugin = { path = "crates/arbiter-plugin" }
+arbiter-swarm = { path = "crates/arbiter-swarm" }
+
+gpui-kit = { version = "0.11.0", features = [
+    "tree-sitter-java",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-python",
+    "tree-sitter-toml",
+    "tree-sitter-lua",
+    "tree-sitter-diff",
+    "tree-sitter-markdown",
+    "tree-sitter-bash",
+] }
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+
+tree-sitter = "0.26.13"
+tree-sitter-java = "0.23.5"
+tree-sitter-rust = "0.24.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-python = "0.23.6"
+
+mlua = { version = "0.12.3", features = ["luau", "serialize", "send"] }
+portable-pty = "0.9.0"
+alacritty_terminal = "0.26.0"
+ignore = "0.4.35"
+similar = { version = "2.7", features = ["inline", "unicode"] }
+sysinfo = "0.40"
+trash = "5"
+
+anyhow = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+ropey = { opt-level = 3 }
+lsp-types = { opt-level = 3 }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

@@ -1,0 +1,787 @@
+use std::io::Read;
+
+use anyhow::{Context, Result, bail};
+use arbiter_swarm::{
+    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, ReviewFinding, SwarmTaskStatus,
+    send_ipc_request,
+};
+use uuid::Uuid;
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("错误: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return Ok(());
+    }
+
+    arbiter_workspace::enforce_startup_version_guard()?;
+
+    if args[0] == "hook" {
+        run_hook(args.get(1).map(String::as_str).unwrap_or(""));
+        return Ok(());
+    }
+
+    let endpoint = std::env::var("ARBITER_IPC_ENDPOINT")
+        .context("未检测到 ARBITER_IPC_ENDPOINT，请在 Arbiter 托管终端内执行")?;
+    let ws_str = std::env::var("ARBITER_WORKSPACE_ID").context("未检测到 ARBITER_WORKSPACE_ID")?;
+    let workspace_id = Uuid::parse_str(&ws_str)
+        .with_context(|| format!("ARBITER_WORKSPACE_ID 格式无效: {ws_str}"))?;
+    let from_agent = std::env::var("ARBITER_AGENT_NAME").unwrap_or_else(|_| "unknown".to_string());
+    let auth_token = std::env::var("ARBITER_IPC_TOKEN").unwrap_or_default();
+
+    let request = match args[0].as_str() {
+        "peers" => IpcRequest::Peers,
+        "board" => IpcRequest::Board,
+        "goal" => {
+            let goal = args[1..].join(" ").trim().to_string();
+            if goal.is_empty() {
+                bail!("用法: arbiter-ctl goal \"协同总目标\"");
+            }
+            IpcRequest::SetGoal { goal }
+        }
+        "task" => parse_task(&args[1..])?,
+        "spec" => parse_spec(&args[1..])?,
+        "discovery" => parse_discovery(&args[1..])?,
+        "send" => parse_send(&args[1..])?,
+        "broadcast" => parse_broadcast(&args[1..])?,
+        "notify-state" => {
+            let state_raw = args
+                .get(1)
+                .context("缺少状态参数: idle | busy | waiting-approval")?;
+            let state = AgentState::from_str_lossy(state_raw)
+                .with_context(|| format!("未知状态: {state_raw}"))?;
+            IpcRequest::NotifyState { state }
+        }
+        "repo" => parse_repo(&args[1..])?,
+        other => bail!("未知子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
+    };
+
+    let resp = send_ipc_request(
+        &endpoint,
+        &IpcRequestEnvelope {
+            workspace_id,
+            from_agent,
+            auth_token,
+            request,
+        },
+    )?;
+
+    if !resp.ok {
+        bail!("{}", resp.message);
+    }
+
+    println!("{}", resp.message);
+    if let Some(data) = resp.data {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    }
+    Ok(())
+}
+
+fn parse_task(args: &[String]) -> Result<IpcRequest> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => Ok(IpcRequest::Board),
+        "add" => {
+            let mut title_parts = Vec::new();
+            let mut assignee = None;
+            let mut reviewer = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--to" => {
+                        assignee = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--reviewer" => {
+                        reviewer = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    _ => {
+                        title_parts.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+            }
+            let title = title_parts.join(" ").trim().to_string();
+            if title.is_empty() {
+                bail!("用法: arbiter-ctl task add \"子任务标题\" [--to @队友] [--reviewer @审查]");
+            }
+            Ok(IpcRequest::TaskAdd {
+                title,
+                assignee,
+                reviewer,
+            })
+        }
+        "update" => {
+            let mut id_opt: Option<u32> = None;
+            let mut status_opt: Option<String> = None;
+            let mut note_parts: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--status" | "-s" => {
+                        if let Some(v) = args.get(i + 1) {
+                            status_opt = Some(v.clone());
+                        }
+                        i += 2;
+                    }
+                    "--note" | "-m" => {
+                        if let Some(v) = args.get(i + 1) {
+                            note_parts.push(v.clone());
+                        }
+                        i += 2;
+                    }
+                    tok => {
+                        if id_opt.is_none()
+                            && let Ok(parsed) = tok.trim_start_matches('#').parse::<u32>()
+                        {
+                            id_opt = Some(parsed);
+                        } else if status_opt.is_none() {
+                            status_opt = Some(tok.to_string());
+                        } else {
+                            note_parts.push(tok.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let id = id_opt.context(
+                "用法: arbiter-ctl task update <id> <todo|doing|review|done> [\"说明\"]",
+            )?;
+            let status_raw = status_opt.context("缺少状态: todo | doing | review | done")?;
+            let status = SwarmTaskStatus::from_str_lossy(&status_raw)
+                .with_context(|| format!("未知任务状态: {status_raw}"))?;
+            let note = if note_parts.is_empty() {
+                None
+            } else {
+                Some(note_parts.join(" "))
+            };
+            Ok(IpcRequest::TaskUpdate { id, status, note })
+        }
+        other => bail!("未知 task 子命令: {other}"),
+    }
+}
+
+fn parse_spec(args: &[String]) -> Result<IpcRequest> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => Ok(IpcRequest::SpecStatus),
+        "validate" => Ok(IpcRequest::SpecValidate),
+        "sync-design" => Ok(IpcRequest::SpecSyncDesign),
+        "promote" | "new" => parse_spec_promote(&args[1..]),
+        "add" => {
+            let mut title_parts = Vec::new();
+            let mut group = None;
+            let mut assignee = None;
+            let mut reviewer = None;
+            let mut depends_on = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--group" | "-g" => {
+                        group = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--to" => {
+                        assignee = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--reviewer" => {
+                        reviewer = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--depends" | "-d" => {
+                        if let Some(raw) = args.get(i + 1) {
+                            depends_on.extend(
+                                raw.split(',')
+                                    .map(|s| s.trim().trim_start_matches('#').to_string())
+                                    .filter(|s| !s.is_empty()),
+                            );
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        title_parts.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+            }
+            let title = title_parts.join(" ").trim().to_string();
+            if title.is_empty() {
+                bail!(
+                    "用法: arbiter-ctl spec add \"任务内容\" [--group \"分组\"] [--to @实现] [--reviewer @审查] [--depends 1.1,1.2]"
+                );
+            }
+            Ok(IpcRequest::SpecAdd {
+                group,
+                title,
+                assignee,
+                reviewer,
+                depends_on,
+            })
+        }
+        "claim" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec claim <task-key>")?;
+            Ok(IpcRequest::SpecClaim { key })
+        }
+        "submit" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec submit <task-key> [\"改动与自测说明\"]")?;
+            let note_raw = args[2..].join(" ").trim().to_string();
+            let note = (!note_raw.is_empty()).then_some(note_raw);
+            Ok(IpcRequest::SpecSubmit { key, note })
+        }
+        "approve" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec approve <task-key> [\"审查通过结论\"]")?;
+            let note_raw = args[2..].join(" ").trim().to_string();
+            let note = (!note_raw.is_empty()).then_some(note_raw);
+            Ok(IpcRequest::SpecApprove { key, note })
+        }
+        "reject" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec reject <task-key> \"具体修改意见\" [--finding file:line:msg]")?;
+            let mut note_parts = Vec::new();
+            let mut findings = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--finding" || args[i] == "-f" {
+                    if let Some(raw) = args.get(i + 1) {
+                        findings.push(parse_cli_finding(raw, findings.len() + 1));
+                    }
+                    i += 2;
+                } else {
+                    note_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let note = note_parts.join(" ").trim().to_string();
+            if note.is_empty() {
+                bail!("用法: arbiter-ctl spec reject <task-key> \"具体修改意见\"（意见不能为空）");
+            }
+            Ok(IpcRequest::SpecReject {
+                key,
+                note,
+                findings,
+            })
+        }
+        "amend" => {
+            let reason = args[1..].join(" ").trim().to_string();
+            if reason.is_empty() {
+                bail!("用法: arbiter-ctl spec amend \"需求变更说明\"");
+            }
+            Ok(IpcRequest::SpecAmend { reason })
+        }
+        "reopen" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec reopen <task-key> [\"重开原因\"]")?;
+            let reason_raw = args[2..].join(" ").trim().to_string();
+            let reason = (!reason_raw.is_empty()).then_some(reason_raw);
+            Ok(IpcRequest::SpecReopen { key, reason })
+        }
+        "decision" => {
+            let content = args[1..].join(" ").trim().to_string();
+            if content.is_empty() {
+                bail!("用法: arbiter-ctl spec decision \"共享决策或契约变更说明\"");
+            }
+            Ok(IpcRequest::SpecDecision { content })
+        }
+        "handoff" => {
+            let key = args
+                .get(1)
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl spec handoff <task-key> --to @agent [\"交接说明\"]")?;
+            let mut target = None;
+            let mut note_parts = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--to" {
+                    target = args.get(i + 1).cloned();
+                    i += 2;
+                } else {
+                    note_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let target = target.context("缺少 --to @agent 参数")?;
+            let note_raw = note_parts.join(" ").trim().to_string();
+            let note = (!note_raw.is_empty()).then_some(note_raw);
+            Ok(IpcRequest::SpecHandoff { key, target, note })
+        }
+        "check" => parse_spec_check(&args[1..]),
+        other => bail!("未知 spec 子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
+    }
+}
+
+fn parse_discovery(args: &[String]) -> Result<IpcRequest> {
+    let sub = args.first().map(String::as_str).unwrap_or("sync");
+    match sub {
+        "sync" => {
+            let mut discovery_id = None;
+            let mut status = None;
+            let mut final_title = None;
+            let mut final_summary = None;
+            let mut suggested_slug = None;
+            let mut result_file = None;
+            let mut promoted_change = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--id" => {
+                        discovery_id = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--status" => {
+                        status = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--title" => {
+                        final_title = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--summary" => {
+                        final_summary = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--slug" => {
+                        suggested_slug = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--result" => {
+                        result_file = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--promoted-change" => {
+                        promoted_change = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    _ => {
+                        if result_file.is_none() && (args[i].ends_with(".md") || args[i].contains('/')) {
+                            result_file = Some(args[i].clone());
+                        } else if final_summary.is_none() {
+                            final_summary = Some(args[i].clone());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            Ok(IpcRequest::DiscoverySync {
+                discovery_id,
+                status,
+                final_title,
+                final_summary,
+                suggested_slug,
+                result_file,
+                promoted_change,
+            })
+        }
+        other => bail!("未知 discovery 子命令: {other}（用法: arbiter-ctl discovery sync [--id <id>] [--status ready] [--title ...] [--summary ...] [--slug ...] [--result result.md]）"),
+    }
+}
+
+fn parse_spec_promote(args: &[String]) -> Result<IpcRequest> {
+    let mut slug: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut discovery_id: Option<String> = None;
+    let mut result_file: Option<String> = None;
+    let mut quick = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slug" => {
+                slug = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--title" => {
+                title = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--summary" => {
+                summary = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--discovery-id" => {
+                discovery_id = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--result" => {
+                result_file = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--quick" => {
+                quick = true;
+                i += 1;
+            }
+            other => {
+                if slug.is_none() {
+                    slug = Some(other.to_string());
+                } else if title.is_none() {
+                    title = Some(other.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    let slug = slug
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context("用法: arbiter-ctl spec promote <slug> [--title \"标题\"] [--summary \"简介\"] [--discovery-id <id>] [--result <path>] [--quick]")?;
+    Ok(IpcRequest::SpecPromote {
+        slug,
+        title,
+        summary,
+        discovery_id,
+        result_file,
+        quick,
+    })
+}
+
+fn parse_cli_finding(raw: &str, idx: usize) -> ReviewFinding {
+    let parts: Vec<&str> = raw.splitn(4, ':').collect();
+    let (repo, file, line, comment) = match parts.as_slice() {
+        [r, f, ln, msg] if ln.trim().parse::<u32>().is_ok() => (
+            r.trim().to_string(),
+            f.trim().to_string(),
+            ln.trim().parse::<u32>().unwrap_or(1),
+            msg.trim().to_string(),
+        ),
+        [f, ln, msg] if ln.trim().parse::<u32>().is_ok() => (
+            String::new(),
+            f.trim().to_string(),
+            ln.trim().parse::<u32>().unwrap_or(1),
+            msg.trim().to_string(),
+        ),
+        [f, msg] => (
+            String::new(),
+            f.trim().to_string(),
+            1,
+            msg.trim().to_string(),
+        ),
+        _ => (String::new(), String::new(), 1, raw.trim().to_string()),
+    };
+    ReviewFinding {
+        id: format!("F-{idx}"),
+        severity: "major".to_string(),
+        repo,
+        file,
+        line,
+        comment,
+        author: std::env::var("ARBITER_AGENT_NAME").unwrap_or_else(|_| "reviewer".to_string()),
+        resolved: false,
+    }
+}
+
+fn parse_spec_check(args: &[String]) -> Result<IpcRequest> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => Ok(IpcRequest::SpecCheckList),
+        "add" => {
+            let mut name_parts = Vec::new();
+            let mut cmd = String::new();
+            let mut repo = None;
+            let mut kind = "command".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cmd" => {
+                        cmd = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--repo" => {
+                        repo = args.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    "--gate" => {
+                        kind = "gate".to_string();
+                        i += 1;
+                    }
+                    "--manual" => {
+                        kind = "manual".to_string();
+                        i += 1;
+                    }
+                    _ => {
+                        name_parts.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+            }
+            let name = name_parts.join(" ").trim().to_string();
+            if name.is_empty() {
+                bail!("用法: arbiter-ctl spec check add \"检查项名称\" [--cmd \"命令\"] [--repo \"仓名\"] [--gate]");
+            }
+            Ok(IpcRequest::SpecCheckAdd {
+                name,
+                kind,
+                repo,
+                command: cmd,
+            })
+        }
+        "pass" | "fail" => {
+            let id = args
+                .get(1)
+                .cloned()
+                .context("用法: arbiter-ctl spec check <pass|fail> <check-id> [\"输出\"]")?;
+            let output_raw = args[2..].join(" ").trim().to_string();
+            let output = (!output_raw.is_empty()).then_some(output_raw);
+            Ok(IpcRequest::SpecCheckPass {
+                id,
+                passed: sub == "pass",
+                output,
+            })
+        }
+        other => bail!("未知 check 子命令: {other}"),
+    }
+}
+
+fn parse_send(args: &[String]) -> Result<IpcRequest> {
+    let target = args
+        .first()
+        .context("用法: arbiter-ctl send @<目标角色> \"消息内容\" | --stdin")?
+        .clone();
+    let use_stdin = args.iter().any(|a| a == "--stdin");
+    let message = if use_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        args[1..]
+            .iter()
+            .filter(|a| *a != "--stdin")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if message.trim().is_empty() {
+        bail!("发送消息内容不能为空");
+    }
+    Ok(IpcRequest::Send { target, message })
+}
+
+fn parse_broadcast(args: &[String]) -> Result<IpcRequest> {
+    let use_stdin = args.iter().any(|a| a == "--stdin");
+    let message = if use_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        args.iter()
+            .filter(|a| *a != "--stdin")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if message.trim().is_empty() {
+        bail!("广播消息内容不能为空");
+    }
+    Ok(IpcRequest::Broadcast { message })
+}
+
+fn parse_repo(args: &[String]) -> Result<IpcRequest> {
+    let sub = args
+        .first()
+        .context("用法: arbiter-ctl repo <list|add|remove> ...")?;
+    match sub.as_str() {
+        "list" => Ok(IpcRequest::RepoList),
+        "add" => {
+            let mut repos = Vec::new();
+            let mut base = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--base" {
+                    base = args.get(i + 1).cloned();
+                    i += 2;
+                } else {
+                    repos.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            if repos.is_empty() {
+                bail!("用法: arbiter-ctl repo add <repo...> [--base <branch>]");
+            }
+            Ok(IpcRequest::RepoAdd { repos, base })
+        }
+        "remove" => {
+            let force = args.iter().any(|a| a == "--force");
+            let repo = args[1..]
+                .iter()
+                .find(|a| *a != "--force")
+                .cloned()
+                .context("用法: arbiter-ctl repo remove <repo> [--force]")?;
+            Ok(IpcRequest::RepoRemove { repo, force })
+        }
+        other => bail!("未知 repo 子命令: {other}"),
+    }
+}
+
+fn run_hook(kind: &str) {
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+
+    let ws_id = std::env::var("ARBITER_WORKSPACE_ID").unwrap_or_default();
+    if ws_id.trim().is_empty() {
+        println!("{{}}");
+        return;
+    }
+
+    match kind {
+        "agy-session-start" => {
+            if let Some(prompt) = load_hook_prompt() {
+                let payload = serde_json::json!({
+                    "injectSteps": [{
+                        "systemMessage": {
+                            "systemMessage": prompt
+                        }
+                    }]
+                });
+                println!("{payload}");
+            } else {
+                println!("{{}}");
+            }
+        }
+        "gemini-session-start" => {
+            if let Some(prompt) = load_hook_prompt() {
+                let payload = serde_json::json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": prompt
+                    }
+                });
+                println!("{payload}");
+            } else {
+                println!("{{}}");
+            }
+        }
+        "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" => {
+            send_hook_state(&ws_id, AgentState::Idle);
+            println!("{{}}");
+        }
+        "agy-notification" | "notification" => {
+            send_hook_state(&ws_id, AgentState::WaitingApproval);
+            println!("{{}}");
+        }
+        _ => println!("{{}}"),
+    }
+}
+
+fn send_hook_state(ws_id_raw: &str, state: AgentState) {
+    let Ok(workspace_id) = Uuid::parse_str(ws_id_raw.trim()) else {
+        return;
+    };
+    let Ok(endpoint) = std::env::var("ARBITER_IPC_ENDPOINT") else {
+        return;
+    };
+    if endpoint.trim().is_empty() {
+        return;
+    }
+    let from_agent = std::env::var("ARBITER_AGENT_NAME").unwrap_or_else(|_| "unknown".to_string());
+    let auth_token = std::env::var("ARBITER_IPC_TOKEN").unwrap_or_default();
+    let _ = send_ipc_request(
+        &endpoint,
+        &IpcRequestEnvelope {
+            workspace_id,
+            from_agent,
+            auth_token,
+            request: IpcRequest::NotifyState { state },
+        },
+    );
+}
+
+fn load_hook_prompt() -> Option<String> {
+    if let Ok(path) = std::env::var("ARBITER_PROMPT_FILE") {
+        let trimmed_path = path.trim();
+        if !trimmed_path.is_empty()
+            && let Ok(content) = std::fs::read_to_string(trimmed_path)
+            && !content.trim().is_empty()
+        {
+            return Some(content);
+        }
+    }
+
+    let agent_name = std::env::var("ARBITER_AGENT_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let role_raw = std::env::var("ARBITER_AGENT_ROLE").unwrap_or_default();
+    let role = AgentRole::from_str_lossy(&role_raw);
+    let project_name = std::env::var("ARBITER_PROJECT_NAME").unwrap_or_default();
+    let workspace_name = std::env::var("ARBITER_WORKSPACE_NAME").unwrap_or_default();
+    let root_dir = std::env::var("ARBITER_ROOT_PROJECT_DIR").unwrap_or_default();
+
+    let mut prompt = format!(
+        "你当前在 Arbiter Multi-Agent 协同工作区运行，你的身份是 @{agent_name}（角色：{}）。\n\
+         {}\n\
+         你可以使用终端命令 `arbiter-ctl` 与其他终端 Agent 协同（`spec status` / `spec add` / `spec claim` / `spec submit` / `spec approve` / `spec reject` / `spec amend` / `spec reopen` / `spec sync-design` / `spec promote` / `discovery sync` / `peers` / `send` / `broadcast`）。",
+        role.label(),
+        role.duty_prompt()
+    );
+    if !project_name.is_empty() || !workspace_name.is_empty() {
+        prompt.push_str(&format!(
+            "\n\n[当前工作区上下文]\n- 所属项目: {project_name}\n- 当前工作区: {workspace_name}"
+        ));
+        if !root_dir.is_empty() {
+            prompt.push_str(&format!("\n- 根项目目录: {root_dir}"));
+        }
+    }
+    Some(prompt)
+}
+
+fn print_help() {
+    println!(
+        r#"arbiter-ctl - Arbiter 多 Agent 协同与 Spec 编排命令行工具
+
+推荐 Spec 协同命令:
+  arbiter-ctl spec status                                查看当前变更、阶段与任务归属
+  arbiter-ctl spec add "任务" [--group "组"] [--to @终端] [--reviewer @审查] [--depends 1.1]
+  arbiter-ctl spec claim <task-key>                      认领任务（防多实现终端撞单）
+  arbiter-ctl spec submit <task-key> ["改动说明"]        提交审查（自动唤醒审查终端）
+  arbiter-ctl spec approve <task-key> ["通过结论"]       审查通过（自动勾选 tasks.md）
+  arbiter-ctl spec reject <task-key> "意见" [--finding file:line:msg]  审查打回并记录结构化意见
+  arbiter-ctl spec amend "需求变更说明"                  发起需求中途变更并唤醒规划增量调整
+  arbiter-ctl spec reopen <task-key> ["重开原因"]        重开已完成任务回待办（同步取消勾选）
+  arbiter-ctl spec decision "契约/决策说明"              记录共享决策并同步在线队友
+  arbiter-ctl spec handoff <task-key> --to @agent        任务热转交接力（自动打包交接上下文）
+  arbiter-ctl spec check <list|add|pass|fail>            查看或更新需求验证清单
+  arbiter-ctl spec validate                              校验当前 OpenSpec 变更规范
+  arbiter-ctl spec sync-design                           同步已更新的技术方案与需求基线（闭合漂移/stale）
+  arbiter-ctl spec promote <slug> [--title ...]          直接创建/转正为正式 OpenSpec 变更并绑定当前工作区
+  arbiter-ctl discovery sync [--id <id>] [--status ready] [--title ...] [--summary ...] [--slug ...] [--result result.md]  同步需求孵化结论回 Arbiter UI
+
+通用终端与仓库命令:
+  arbiter-ctl peers                                      查看当前工作区内所有终端及状态
+  arbiter-ctl send @<目标> "消息" | --stdin              向指定终端发送消息（空闲立即唤醒，忙时入队）
+  arbiter-ctl broadcast "消息" | --stdin                 广播通知当前工作区内其他终端
+  arbiter-ctl notify-state <idle|busy|waiting-approval>  供 CLI Hook 上报当前运行状态
+  arbiter-ctl hook <agy-session-start|gemini-session-start|agy-stop|cursor-stop>
+  arbiter-ctl repo list                                  列出当前 Worktree 已挂载及可挂载子仓库
+  arbiter-ctl repo add <repo...> [--base <branch>]       动态挂载子仓库
+  arbiter-ctl repo remove <repo> [--force]               移除指定子仓库
+
+兼容命令:
+  arbiter-ctl board | goal | task add | task update      兼容旧协同看板（已并入 SpecFlow）"#
+    );
+}

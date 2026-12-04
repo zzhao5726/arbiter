@@ -1,0 +1,531 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use uuid::Uuid;
+
+use crate::arbiter_home;
+use crate::model::{
+    BranchNamingConfig, DEFAULT_WORKSPACE_NAME, RootProject, SpecHubConfig, Workspace,
+    WorkspaceKind, WorkspaceRegistry,
+};
+use crate::scanner::{discover_project, preserve_mounted_repo_metadata, refresh_project};
+
+/// 本地 projects.json 注册表管理器
+pub struct ProjectStore {
+    registry_path: PathBuf,
+    pub registry: WorkspaceRegistry,
+}
+
+impl ProjectStore {
+    pub fn load_default() -> Result<Self> {
+        let home = arbiter_home();
+        Self::load_from_home(&home)
+    }
+
+    pub fn load_from_home(home: &Path) -> Result<Self> {
+        fs::create_dir_all(home)
+            .with_context(|| format!("创建 Arbiter 数据目录失败: {}", home.display()))?;
+        let registry_path = home.join("projects.json");
+        let mut registry = if registry_path.exists() {
+            let raw = fs::read_to_string(&registry_path)
+                .with_context(|| format!("读取注册表失败: {}", registry_path.display()))?;
+            serde_json::from_str::<WorkspaceRegistry>(&raw)
+                .with_context(|| format!("解析注册表 JSON 失败: {}", registry_path.display()))?
+        } else {
+            WorkspaceRegistry::default()
+        };
+
+        let mut cleaned = false;
+        let strip_if_changed = |slot: &mut PathBuf, dirty: &mut bool| {
+            let next = crate::strip_windows_verbatim_prefix(slot.clone());
+            if next != *slot {
+                *slot = next;
+                *dirty = true;
+            }
+        };
+        for p in &mut registry.projects {
+            strip_if_changed(&mut p.root_path, &mut cleaned);
+            for repo in &mut p.discovered_repos {
+                strip_if_changed(&mut repo.abs_path, &mut cleaned);
+            }
+            if let Some(hub) = &mut p.spec_hub {
+                strip_if_changed(&mut hub.path, &mut cleaned);
+            }
+            if crate::is_home_root(&p.root_path) && !p.discovered_repos.is_empty() {
+                p.discovered_repos.clear();
+                cleaned = true;
+            }
+        }
+        for ws in &mut registry.workspaces {
+            if let WorkspaceKind::Physical {
+                path,
+                worktree_spec,
+            } = &mut ws.kind
+            {
+                strip_if_changed(path, &mut cleaned);
+                if let Some(spec) = worktree_spec {
+                    for repo in &mut spec.mounted_repos {
+                        strip_if_changed(&mut repo.origin_repo_path, &mut cleaned);
+                        strip_if_changed(&mut repo.worktree_path, &mut cleaned);
+                    }
+                }
+            }
+        }
+
+        let mut store = Self {
+            registry_path,
+            registry,
+        };
+        if store.ensure_default_workspaces() {
+            cleaned = true;
+        }
+        if cleaned {
+            let _ = store.save();
+        }
+        Ok(store)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.registry_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let raw = serde_json::to_string_pretty(&self.registry)
+            .context("序列化 WorkspaceRegistry 失败")?;
+        fs::write(&self.registry_path, raw)
+            .with_context(|| format!("写入注册表失败: {}", self.registry_path.display()))?;
+        Ok(())
+    }
+
+    /// 注册或同步一个物理根项目，并自动合并其下存量 .worktrees
+    pub fn register_or_refresh_project(&mut self, root_path: &Path) -> Result<Uuid> {
+        let normalized = crate::normalize_user_path(&root_path.to_string_lossy());
+        let canonical = crate::canonicalize_clean(&normalized)
+            .with_context(|| format!("根项目路径无效: {}", normalized.display()))?;
+
+        if let Some(idx) = self
+            .registry
+            .projects
+            .iter()
+            .position(|p| p.root_path == canonical)
+        {
+            let mut project = self.registry.projects[idx].clone();
+            let scanned_wts = refresh_project(&mut project)?;
+            self.registry.projects[idx] = project;
+            let project_id = self.registry.projects[idx].id;
+            self.merge_scanned_worktrees(project_id, scanned_wts);
+            self.ensure_default_workspaces();
+            self.save()?;
+            return Ok(project_id);
+        }
+
+        let (project, scanned_wts) = discover_project(&canonical)?;
+        let project_id = project.id;
+        self.registry.projects.push(project);
+        self.merge_scanned_worktrees(project_id, scanned_wts);
+        self.ensure_default_workspaces();
+
+        self.save()?;
+        Ok(project_id)
+    }
+
+    /// 确保每个项目都拥有唯一的内置「默认」虚拟工作空间，迁移历史「通用」空间且始终置顶第一位
+    pub fn ensure_default_workspaces(&mut self) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let project_ids: Vec<Uuid> = self.registry.projects.iter().map(|p| p.id).collect();
+        let mut changed = false;
+
+        for pid in project_ids {
+            let mut items: Vec<Workspace> = self
+                .registry
+                .workspaces
+                .iter()
+                .filter(|w| w.project_id == pid)
+                .cloned()
+                .collect();
+
+            let mut default_idx: Option<usize> = None;
+            for (i, w) in items.iter_mut().enumerate() {
+                if w.is_default_virtual() {
+                    if default_idx.is_none() {
+                        default_idx = Some(i);
+                    } else {
+                        w.is_default = false;
+                        changed = true;
+                    }
+                } else if w.is_default {
+                    w.is_default = false;
+                    changed = true;
+                }
+            }
+
+            if default_idx.is_none() {
+                default_idx = items.iter().position(|w| {
+                    matches!(w.kind, WorkspaceKind::Virtual) && {
+                        let t = w.name.trim();
+                        t == DEFAULT_WORKSPACE_NAME
+                            || t == "通用"
+                            || t.ends_with(" · 通用")
+                            || t.ends_with(" · 默认")
+                    }
+                });
+                if let Some(idx) = default_idx {
+                    items[idx].is_default = true;
+                    changed = true;
+                }
+            }
+
+            let mut project_rebuilt = false;
+            if let Some(idx) = default_idx {
+                if items[idx].name != DEFAULT_WORKSPACE_NAME {
+                    items[idx].name = DEFAULT_WORKSPACE_NAME.to_string();
+                    changed = true;
+                }
+                if idx != 0 {
+                    let def_ws = items.remove(idx);
+                    items.insert(0, def_ws);
+                    changed = true;
+                    project_rebuilt = true;
+                }
+            } else {
+                items.insert(
+                    0,
+                    Workspace {
+                        id: Uuid::new_v4(),
+                        project_id: pid,
+                        name: DEFAULT_WORKSPACE_NAME.to_string(),
+                        kind: WorkspaceKind::Virtual,
+                        is_default: true,
+                        system_prompt: String::new(),
+                        created_at: now,
+                    },
+                );
+                changed = true;
+                project_rebuilt = true;
+            }
+
+            if changed || project_rebuilt {
+                let mut next = Vec::with_capacity(self.registry.workspaces.len() + 1);
+                let mut inserted = false;
+                for w in self.registry.workspaces.drain(..) {
+                    if w.project_id == pid {
+                        if !inserted {
+                            next.extend(items.drain(..));
+                            inserted = true;
+                        }
+                    } else {
+                        next.push(w);
+                    }
+                }
+                if !inserted {
+                    next.extend(items);
+                }
+                self.registry.workspaces = next;
+            }
+        }
+
+        changed
+    }
+
+    /// 合并磁盘扫描出的 .worktrees（原地保留既有 UUID、展示名称、提示词、创建时间与排序，移除失效项并追加新增项）
+    fn merge_scanned_worktrees(&mut self, project_id: Uuid, scanned: Vec<Workspace>) {
+        let mut by_path: HashMap<PathBuf, Workspace> = HashMap::new();
+        let mut scanned_order: Vec<PathBuf> = Vec::with_capacity(scanned.len());
+        for wt in scanned {
+            if let WorkspaceKind::Physical { path, .. } = &wt.kind {
+                scanned_order.push(path.clone());
+                by_path.insert(path.clone(), wt);
+            }
+        }
+
+        let project_ref = self.get_project(project_id).cloned();
+        let mut next_workspaces: Vec<Workspace> =
+            Vec::with_capacity(self.registry.workspaces.len() + by_path.len());
+        for existing in self.registry.workspaces.drain(..) {
+            if existing.project_id == project_id
+                && let WorkspaceKind::Physical {
+                    path,
+                    worktree_spec: Some(old_spec),
+                } = &existing.kind
+            {
+                if let Some(mut fresh) = by_path.remove(path) {
+                    fresh.id = existing.id;
+                    fresh.name = existing.name;
+                    fresh.created_at = existing.created_at;
+                    fresh.system_prompt = existing.system_prompt;
+                    if let WorkspaceKind::Physical {
+                        worktree_spec: Some(fresh_spec),
+                        ..
+                    } = &mut fresh.kind
+                    {
+                        fresh_spec.change_slug = old_spec.change_slug.clone();
+                        fresh_spec.change_id = old_spec.change_id.clone();
+                        fresh_spec.primary_repo = old_spec.primary_repo.clone();
+                        fresh_spec.ref_repos = old_spec.ref_repos.clone();
+                        if let Some(proj) = &project_ref {
+                            preserve_mounted_repo_metadata(
+                                proj,
+                                &mut fresh_spec.mounted_repos,
+                                &old_spec.mounted_repos,
+                            );
+                        }
+                    }
+                    next_workspaces.push(fresh);
+                }
+            } else {
+                next_workspaces.push(existing);
+            }
+        }
+
+        for p in scanned_order {
+            if let Some(new_wt) = by_path.remove(&p) {
+                next_workspaces.push(new_wt);
+            }
+        }
+        self.registry.workspaces = next_workspaces;
+    }
+
+    /// 拖拽重排根项目顺序并落盘保存
+    pub fn reorder_project(&mut self, dragged_id: Uuid, target_id: Uuid) -> Result<bool> {
+        if dragged_id == target_id {
+            return Ok(false);
+        }
+        let Some(from) = self
+            .registry
+            .projects
+            .iter()
+            .position(|p| p.id == dragged_id)
+        else {
+            return Ok(false);
+        };
+        let Some(to) = self
+            .registry
+            .projects
+            .iter()
+            .position(|p| p.id == target_id)
+        else {
+            return Ok(false);
+        };
+        if from == to {
+            return Ok(false);
+        }
+        let item = self.registry.projects.remove(from);
+        self.registry.projects.insert(to, item);
+        self.save()?;
+        Ok(true)
+    }
+
+    /// 拖拽重排同一根项目下的工作空间顺序并落盘保存（target_id 为 None 时置顶）
+    pub fn reorder_workspace(
+        &mut self,
+        project_id: Uuid,
+        dragged_id: Uuid,
+        target_id: Option<Uuid>,
+    ) -> Result<bool> {
+        if target_id == Some(dragged_id) {
+            return Ok(false);
+        }
+        let slots: Vec<usize> = self
+            .registry
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.project_id == project_id)
+            .map(|(i, _)| i)
+            .collect();
+        let mut items: Vec<Workspace> = slots
+            .iter()
+            .map(|&i| self.registry.workspaces[i].clone())
+            .collect();
+        let Some(from) = items.iter().position(|w| w.id == dragged_id) else {
+            return Ok(false);
+        };
+        if items[from].is_default_virtual() {
+            return Ok(false);
+        }
+        let min_to = usize::from(items.first().is_some_and(Workspace::is_default_virtual));
+        let to = match target_id {
+            Some(tid) => {
+                let Some(idx) = items.iter().position(|w| w.id == tid) else {
+                    return Ok(false);
+                };
+                idx.max(min_to)
+            }
+            None => min_to,
+        };
+        if from == to {
+            return Ok(false);
+        }
+        let moved = items.remove(from);
+        items.insert(to, moved);
+        for (slot, w) in slots.into_iter().zip(items.into_iter()) {
+            self.registry.workspaces[slot] = w;
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn add_workspace(&mut self, ws: Workspace) -> Result<()> {
+        self.registry.workspaces.push(ws);
+        self.save()
+    }
+
+    pub fn update_workspace(&mut self, updated: Workspace) -> Result<()> {
+        if let Some(slot) = self
+            .registry
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == updated.id)
+        {
+            *slot = updated;
+        } else {
+            self.registry.workspaces.push(updated);
+        }
+        self.save()
+    }
+
+    pub fn get_project(&self, id: Uuid) -> Option<&RootProject> {
+        self.registry.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn get_workspace(&self, id: Uuid) -> Option<&Workspace> {
+        self.registry.workspaces.iter().find(|w| w.id == id)
+    }
+
+    /// 从注册表移除根项目及其下工作区记录（不删除用户源码目录）
+    pub fn remove_project(&mut self, project_id: Uuid) -> Result<()> {
+        self.registry.projects.retain(|p| p.id != project_id);
+        self.registry
+            .workspaces
+            .retain(|w| w.project_id != project_id);
+        self.save()
+    }
+
+    /// 从注册表移除工作区记录
+    pub fn remove_workspace_record(&mut self, workspace_id: Uuid) -> Result<()> {
+        if self
+            .registry
+            .workspaces
+            .iter()
+            .any(|w| w.id == workspace_id && w.is_default_virtual())
+        {
+            bail!("内置「默认」虚拟空间禁止删除");
+        }
+        self.registry.workspaces.retain(|w| w.id != workspace_id);
+        self.save()
+    }
+
+    /// 修改根项目展示名称（仅改配置，不改磁盘目录）
+    pub fn rename_project(&mut self, project_id: Uuid, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            bail!("名称不能为空");
+        }
+        let proj = self
+            .registry
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .context("未找到指定项目")?;
+        proj.name = trimmed.to_string();
+        self.save()
+    }
+
+    /// 修改工作区展示名称（仅改配置，不改磁盘目录或分支）
+    pub fn rename_workspace(&mut self, workspace_id: Uuid, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            bail!("名称不能为空");
+        }
+        let ws = self
+            .registry
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .context("未找到指定工作区")?;
+        if ws.is_default_virtual() {
+            bail!("内置「默认」虚拟空间禁止重命名");
+        }
+        ws.name = trimmed.to_string();
+        self.save()
+    }
+
+    /// 修改工作区展示名称与固定系统提示词
+    pub fn update_workspace_meta(
+        &mut self,
+        workspace_id: Uuid,
+        new_name: &str,
+        system_prompt: String,
+    ) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            bail!("名称不能为空");
+        }
+        let ws = self
+            .registry
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .context("未找到指定工作区")?;
+        if ws.is_default_virtual() {
+            ws.name = DEFAULT_WORKSPACE_NAME.to_string();
+        } else {
+            ws.name = trimmed.to_string();
+        }
+        ws.system_prompt = system_prompt.trim().to_string();
+        self.save()
+    }
+
+    /// 设置 Worktree 工作区选定的多子仓主仓名称
+    pub fn set_worktree_primary_repo(
+        &mut self,
+        workspace_id: Uuid,
+        primary_repo: Option<String>,
+    ) -> Result<()> {
+        let ws = self
+            .registry
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .context("未找到指定工作区")?;
+        if let crate::model::WorkspaceKind::Physical {
+            worktree_spec: Some(spec),
+            ..
+        } = &mut ws.kind
+        {
+            spec.primary_repo = primary_repo
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            self.save()
+        } else {
+            bail!("当前工作区不是 Worktree 工作区")
+        }
+    }
+
+    /// 更新根项目的协同与 OpenSpec 规范配置（SpecHub / 分支命名模板 / 提交模板）
+    pub fn update_project_spec_settings(
+        &mut self,
+        project_id: Uuid,
+        spec_hub: Option<SpecHubConfig>,
+        branch_naming: BranchNamingConfig,
+        commit_template: Option<String>,
+    ) -> Result<()> {
+        let proj = self
+            .registry
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .context("未找到指定项目")?;
+        proj.spec_hub = spec_hub;
+        proj.branch_naming = branch_naming;
+        proj.commit_template = commit_template
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.save()
+    }
+}

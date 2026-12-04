@@ -1,0 +1,13 @@
+[package]
+name = "arbiter-git"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arbiter-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+sysinfo.workspace = true
+uuid.workspace = true

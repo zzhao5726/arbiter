@@ -1,0 +1,691 @@
+name: Auto Tag & Release
+
+on:
+  push:
+    branches:
+      - main
+      - beta
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "发布通道：beta（测试版）或 stable（正式版转正/发布）"
+        type: choice
+        default: beta
+        options:
+          - beta
+          - stable
+      bump:
+        description: "正式版递增级别（仅 channel=stable 生效，默认 patch）"
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      from_tag:
+        description: "转正来源测试版 Tag（仅 channel=stable；留空自动取最新稳定版线最大 beta.N，指定时必须等于最大 N）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arbiter-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare-tag:
+    name: Compute Release Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      channel: ${{ steps.plan.outputs.channel }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      make_latest: ${{ steps.plan.outputs.make_latest }}
+      source_ref: ${{ steps.plan.outputs.source_ref }}
+      build_seq: ${{ steps.plan.outputs.build_seq }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      prev_stable: ${{ steps.plan.outputs.prev_stable }}
+      sync_main: ${{ steps.plan.outputs.sync_main }}
+      should_release: ${{ steps.plan.outputs.should_release }}
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Compute release tag, source ref and build_seq
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+          INPUT_FROM_TAG: ${{ github.event.inputs.from_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          BETA_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-beta\.(\d+)$")
+
+
+          def git(*args, check=True):
+              res = subprocess.run(["git", *args], text=True, capture_output=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res
+
+
+          def rev_commit(ref):
+              return git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+
+          def is_ancestor(anc, desc):
+              res = git("merge-base", "--is-ancestor", f"{anc}^{{commit}}", f"{desc}^{{commit}}", check=False)
+              return res.returncode == 0
+
+
+          def tag_exists(tag):
+              return git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", check=False).returncode == 0
+
+
+          def write_outputs(data):
+              out_file = os.environ["GITHUB_OUTPUT"]
+              with open(out_file, "a", encoding="utf-8") as fp:
+                  for k, v in data.items():
+                      fp.write(f"{k}={v}\n")
+              for k, v in data.items():
+                  print(f"{k}={v}")
+
+
+          def abort(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def parse_cargo_core():
+              with open("Cargo.toml", "r", encoding="utf-8") as fp:
+                  for line in fp:
+                      m = re.match(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', line.strip())
+                      if m:
+                          return tuple(int(x) for x in m.groups())
+              abort("无法从 Cargo.toml 解析三段版本号")
+
+
+          def bump_core(core, kind):
+              maj, min_, pat = core
+              if kind == "major":
+                  return (maj + 1, 0, 0)
+              if kind == "minor":
+                  return (maj, min_ + 1, 0)
+              return (maj, min_, pat + 1)
+
+
+          def fmt_core(core):
+              return f"{core[0]}.{core[1]}.{core[2]}"
+
+
+          all_tags = [t.strip() for t in git("tag", "-l").stdout.splitlines() if t.strip()]
+          stable_tags = []
+          beta_tags = []
+          for t in all_tags:
+              ms = STABLE_RE.match(t)
+              if ms:
+                  stable_tags.append((tuple(int(x) for x in ms.groups()), t))
+                  continue
+              mb = BETA_RE.match(t)
+              if mb:
+                  nums = tuple(int(x) for x in mb.groups())
+                  beta_tags.append((nums[:3], nums[3], t))
+
+          stable_tags.sort(key=lambda x: x[0])
+          beta_tags.sort(key=lambda x: (x[0], x[1]))
+
+          def betas_for(core, exclude_tag=None):
+              return [b for b in beta_tags if b[0] == core and b[2] != exclude_tag]
+
+          def skip():
+              write_outputs({
+                  "tag": "",
+                  "channel": "",
+                  "prerelease": "false",
+                  "make_latest": "false",
+                  "source_ref": "",
+                  "build_seq": "0",
+                  "prev_tag": "",
+                  "prev_stable": "",
+                  "sync_main": "false",
+                  "should_release": "false",
+              })
+              sys.exit(0)
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          cargo_core = parse_cargo_core()
+
+          latest_stable = stable_tags[-1] if stable_tags else None
+          prev_stable_tag = latest_stable[1] if latest_stable else ""
+          sync_main = "false"
+
+          if ref_type == "tag":
+              tag = ref_name
+              source_ref = rev_commit("HEAD")
+              mb = BETA_RE.match(tag)
+              ms = STABLE_RE.match(tag)
+              if mb:
+                  nums = tuple(int(x) for x in mb.groups())
+                  core, beta_n = nums[:3], nums[3]
+                  if not latest_stable or core != latest_stable[0]:
+                      expected = latest_stable[1] if latest_stable else "无"
+                      abort(f"禁止创建测试版 {tag}：测试版核心必须等于当前最新稳定版（{expected}）")
+                  if not is_ancestor(latest_stable[1], source_ref):
+                      abort(f"测试版 {tag} 提交必须包含最新稳定版 {latest_stable[1]}")
+                  prior_betas = [b for b in betas_for(core, exclude_tag=tag) if b[1] < beta_n]
+                  if prior_betas and not is_ancestor(prior_betas[-1][2], source_ref):
+                      abort(f"测试版 {tag} 提交必须包含同线前一测试版 {prior_betas[-1][2]}（保持线性）")
+                  channel = "beta"
+                  prerelease = "true"
+                  make_latest = "false"
+              elif ms:
+                  core = tuple(int(x) for x in ms.groups())
+                  other_stables = [s for s in stable_tags if s[1] != tag]
+                  prev_s = other_stables[-1] if other_stables else None
+                  prev_stable_tag = prev_s[1] if prev_s else ""
+                  if prev_s:
+                      if core <= prev_s[0]:
+                          abort(f"稳定版 {tag} 必须高于上一个稳定版 {prev_s[1]}")
+                      if not is_ancestor(prev_s[1], source_ref):
+                          abort(f"稳定版 {tag} 提交必须包含上一个稳定版 {prev_s[1]}")
+                      prior_betas = betas_for(prev_s[0])
+                      if prior_betas and not is_ancestor(prior_betas[-1][2], source_ref):
+                          abort(f"稳定版 {tag} 必须包含 {prev_s[1]} 线最新测试版 {prior_betas[-1][2]}")
+                  channel = "stable"
+                  prerelease = "false"
+                  make_latest = "true"
+              else:
+                  abort(f"非法 Tag 格式: {tag}（仅支持 vX.Y.Z 或 vX.Y.Z-beta.N）")
+
+          elif event_name == "workflow_dispatch":
+              in_channel = (os.environ.get("INPUT_CHANNEL") or "beta").strip()
+              in_bump = (os.environ.get("INPUT_BUMP") or "patch").strip()
+              in_from = (os.environ.get("INPUT_FROM_TAG") or "").strip()
+              if in_from and not in_from.startswith("v"):
+                  in_from = f"v{in_from}"
+
+              if in_channel == "beta":
+                  if not latest_stable:
+                      abort("仓库尚无任何正式版 Tag，请先发布首个正式版（如在 main 分支发布 v0.2.0）")
+                  core, stable_tag = latest_stable
+                  source_ref = rev_commit("HEAD")
+                  if not is_ancestor(stable_tag, source_ref):
+                      abort(f"当前分支提交不包含最新稳定版 {stable_tag}，禁止构建测试版")
+                  betas = betas_for(core)
+                  if betas and not is_ancestor(betas[-1][2], source_ref):
+                      abort(f"当前分支提交不包含同线最新测试版 {betas[-1][2]}，禁止产生分叉测试线")
+                  next_n = (betas[-1][1] + 1) if betas else 1
+                  tag = f"v{fmt_core(core)}-beta.{next_n}"
+                  channel = "beta"
+                  prerelease = "true"
+                  make_latest = "false"
+
+              elif in_channel == "stable":
+                  if not latest_stable:
+                      tag = f"v{fmt_core(cargo_core)}"
+                      if tag_exists(tag):
+                          abort(f"Tag {tag} 已存在")
+                      source_ref = rev_commit("HEAD")
+                      channel = "stable"
+                      prerelease = "false"
+                      make_latest = "true"
+                  else:
+                      core, stable_tag = latest_stable
+                      betas = betas_for(core)
+                      if betas:
+                          max_beta_tag = betas[-1][2]
+                          if in_from and in_from != max_beta_tag:
+                              abort(f"存在更新的测试版 {max_beta_tag}，转正来源必须等于最大测试版（拒绝从 {in_from} 转正）")
+                          source_ref = rev_commit(max_beta_tag)
+                      else:
+                          target_ref = in_from if in_from else "HEAD"
+                          source_ref = rev_commit(target_ref)
+                          if not is_ancestor(stable_tag, source_ref):
+                              abort(f"目标提交 {target_ref} 不包含最新稳定版 {stable_tag}")
+                      next_core = bump_core(core, in_bump)
+                      tag = f"v{fmt_core(next_core)}"
+                      if tag_exists(tag):
+                          abort(f"目标正式版 {tag} 已存在")
+                      channel = "stable"
+                      prerelease = "false"
+                      make_latest = "true"
+                      sync_main = "true"
+              else:
+                  abort(f"未知 channel 参数: {in_channel}")
+
+          else:
+              commit_msg = git("log", "-1", "--pretty=%B").stdout
+              if "[skip release]" in commit_msg:
+                  print("Commit requests [skip release], skipping.")
+                  skip()
+
+              if ref_name == "main":
+                  source_ref = rev_commit("HEAD")
+                  if not latest_stable:
+                      tag = f"v{fmt_core(cargo_core)}"
+                      channel = "stable"
+                      prerelease = "false"
+                      make_latest = "true"
+                  else:
+                      core, stable_tag = latest_stable
+                      if source_ref == rev_commit(stable_tag):
+                          print(f"main HEAD 与最新稳定版 {stable_tag} 为同一提交，跳过重复构建。")
+                          skip()
+                      if not is_ancestor(stable_tag, source_ref):
+                          abort(f"main HEAD 不包含最新稳定版 {stable_tag}")
+                      betas = betas_for(core)
+                      if betas and not is_ancestor(betas[-1][2], source_ref):
+                          abort(f"main HEAD 未包含当前线最新测试版 {betas[-1][2]}，请先合并或同步测试版后再发布正式版")
+                      cand_tag = f"v{fmt_core(cargo_core)}"
+                      if cargo_core > core and not tag_exists(cand_tag):
+                          tag = cand_tag
+                      else:
+                          tag = f"v{fmt_core(bump_core(core, 'patch'))}"
+                      if tag_exists(tag):
+                          abort(f"目标正式版 {tag} 已存在")
+                      channel = "stable"
+                      prerelease = "false"
+                      make_latest = "true"
+
+              elif ref_name == "beta":
+                  if not latest_stable:
+                      abort("仓库尚无任何正式版 Tag，禁止在正式版发布前通过 beta 分支发测试版")
+                  core, stable_tag = latest_stable
+                  source_ref = rev_commit("HEAD")
+                  betas = betas_for(core)
+                  if source_ref == rev_commit(stable_tag):
+                      print(f"beta HEAD 与当前正式版 {stable_tag} 为同一提交，跳过空发。")
+                      skip()
+                  if betas and source_ref == rev_commit(betas[-1][2]):
+                      print(f"beta HEAD 与最新测试版 {betas[-1][2]} 为同一提交，跳过空发。")
+                      skip()
+                  if not is_ancestor(stable_tag, source_ref):
+                      abort(f"beta 分支提交不包含最新稳定版 {stable_tag}，请先合并或变基 main")
+                  if betas and not is_ancestor(betas[-1][2], source_ref):
+                      abort(f"beta 分支提交不包含同线前一测试版 {betas[-1][2]}，禁止分叉测试线")
+                  next_n = (betas[-1][1] + 1) if betas else 1
+                  tag = f"v{fmt_core(core)}-beta.{next_n}"
+                  channel = "beta"
+                  prerelease = "true"
+                  make_latest = "false"
+              else:
+                  abort(f"不支持的触发分支: {ref_name}")
+
+          build_seq = git("rev-list", "--count", source_ref).stdout.strip()
+
+          # 计算上一对照 Tag（供 Compare 链接与无 CHANGELOG 时生成提交清单）
+          sortable_all = []
+          for c, t in stable_tags:
+              sortable_all.append(((c, 1, 0), t))
+          for c, bn, t in beta_tags:
+              sortable_all.append(((c, 0, bn), t))
+          sortable_all.sort(key=lambda x: x[0])
+          cur_mb = BETA_RE.match(tag)
+          cur_ms = STABLE_RE.match(tag)
+          if cur_mb:
+              nums = tuple(int(x) for x in cur_mb.groups())
+              cur_key = (nums[:3], 0, nums[3])
+          else:
+              nums = tuple(int(x) for x in cur_ms.groups())
+              cur_key = (nums, 1, 0)
+          earlier = [t for k, t in sortable_all if t != tag and k < cur_key]
+          prev_tag = earlier[-1] if earlier else ""
+
+          write_outputs({
+              "tag": tag,
+              "channel": channel,
+              "prerelease": prerelease,
+              "make_latest": make_latest,
+              "source_ref": source_ref,
+              "build_seq": build_seq,
+              "prev_tag": prev_tag,
+              "prev_stable": prev_stable_tag,
+              "sync_main": sync_main,
+              "should_release": "true",
+          })
+          PY
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: prepare-tag
+    if: needs.prepare-tag.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            check_target: aarch64-apple-darwin
+            ext: ""
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+            check_target: x86_64-unknown-linux-gnu
+            ext: ""
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            check_target: x86_64-pc-windows-msvc
+            ext: ".exe"
+
+    steps:
+      - name: Checkout release source commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare-tag.outputs.source_ref }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libasound2-dev
+
+      - name: Install Windows NSIS bundler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $findMakensis = {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd -and (Test-Path $cmd.Source)) {
+              return $cmd.Source
+            }
+            foreach ($dir in @(
+              "C:\Program Files (x86)\NSIS",
+              "C:\Program Files\NSIS",
+              "C:\ProgramData\chocolatey\lib"
+            )) {
+              if (Test-Path $dir) {
+                $hit = Get-ChildItem -Path $dir -Filter "makensis.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hit) {
+                  return $hit.FullName
+                }
+              }
+            }
+            return $null
+          }
+
+          $exe = & $findMakensis
+          if (-not $exe) {
+            choco install nsis.portable -y --no-progress
+            $exe = & $findMakensis
+          }
+          if (-not $exe) {
+            Write-Error "makensis.exe not found after installing nsis.portable"
+            exit 1
+          }
+
+          & $exe /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $binDir = Split-Path -Parent $exe
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MAKENSIS_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare-tag.outputs.tag }}
+          BUILD_SEQ: ${{ needs.prepare-tag.outputs.build_seq }}
+        run: |
+          export ARBITER_BUILD_VERSION="${RELEASE_TAG#v}"
+          export ARBITER_BUILD_SEQ="${BUILD_SEQ}"
+          if [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+            REAL_CC="$(xcrun --find clang)"
+            REAL_CXX="$(xcrun --find clang++)"
+            WRAP_DIR="${RUNNER_TEMP}/arbiter.xctoolchain/usr/bin"
+            mkdir -p "${WRAP_DIR}"
+            for pair in "clang:${REAL_CC}" "clang++:${REAL_CXX}"; do
+              name="${pair%%:*}"
+              real="${pair#*:}"
+              {
+                echo '#!/usr/bin/env bash'
+                echo 'unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH'
+                echo 'args=()'
+                echo 'while [[ $# -gt 0 ]]; do'
+                if [[ "${SDK_PATH}" != /Library/Developer/CommandLineTools/* ]]; then
+                  echo '  if [[ ( "$1" == "-isystem" || "$1" == "-I" ) && $# -ge 2 && "$2" == /Library/Developer/CommandLineTools/* ]]; then shift 2; continue; fi'
+                  echo '  if [[ "$1" == -isystem/Library/Developer/CommandLineTools/* || "$1" == -I/Library/Developer/CommandLineTools/* ]]; then shift; continue; fi'
+                fi
+                echo '  args+=("$1")'
+                echo '  shift'
+                echo 'done'
+                printf 'exec %q ${args[@]+"${args[@]}"}\n' "${real}"
+              } > "${WRAP_DIR}/${name}"
+              chmod +x "${WRAP_DIR}/${name}"
+            done
+            export SDKROOT="${SDK_PATH}"
+            export CC="${WRAP_DIR}/clang"
+            export CXX="${WRAP_DIR}/clang++"
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+          fi
+          IFS=',' read -ra TARGET_LIST <<< "${{ matrix.targets }}"
+          for tgt in "${TARGET_LIST[@]}"; do
+            echo "=== Building target: ${tgt} (version=${ARBITER_BUILD_VERSION}, seq=${ARBITER_BUILD_SEQ}) ==="
+            cargo build --release --locked --workspace --target "${tgt}"
+          done
+
+      - name: Run self-check smoke test
+        shell: bash
+        env:
+          ARBITER_HOME: ${{ runner.temp }}/release-self-check
+        run: |
+          rm -rf "$ARBITER_HOME"
+          ./target/${{ matrix.check_target }}/release/arbiter-ctl${{ matrix.ext }} --help
+          ./target/${{ matrix.check_target }}/release/arbiter${{ matrix.ext }} --self-check .
+          rm -rf "$ARBITER_HOME"
+
+      - name: Package desktop application bundles & SHA256
+        shell: bash
+        run: |
+          if [[ "${{ matrix.name }}" == "macos" ]]; then
+            bash scripts/package-app.sh "macos-arm64" "aarch64-apple-darwin" "${{ needs.prepare-tag.outputs.tag }}"
+            bash scripts/package-app.sh "macos-x86_64" "x86_64-apple-darwin" "${{ needs.prepare-tag.outputs.tag }}"
+          else
+            bash scripts/package-app.sh "${{ matrix.name }}" "${{ matrix.check_target }}" "${{ needs.prepare-tag.outputs.tag }}"
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare-tag, build]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository for tagging
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Create and push release tag
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-tag.outputs.tag }}
+          SOURCE_REF: ${{ needs.prepare-tag.outputs.source_ref }}
+          SYNC_MAIN: ${{ needs.prepare-tag.outputs.sync_main }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag -a "$TAG" "$SOURCE_REF" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+          if [ "$SYNC_MAIN" = "true" ]; then
+            git fetch origin main --quiet || true
+          fi
+          if [ "$SYNC_MAIN" = "true" ] && git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null; then
+            if [ "$(git rev-parse refs/remotes/origin/main^{commit})" != "$SOURCE_REF" ] \
+              && git merge-base --is-ancestor "refs/remotes/origin/main^{commit}" "$SOURCE_REF"; then
+              git push origin "${SOURCE_REF}:refs/heads/main"
+            fi
+          fi
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare-tag.outputs.tag }}
+          CHANNEL: ${{ needs.prepare-tag.outputs.channel }}
+          PREV_TAG: ${{ needs.prepare-tag.outputs.prev_tag }}
+          PREV_STABLE: ${{ needs.prepare-tag.outputs.prev_stable }}
+          SOURCE_REF: ${{ needs.prepare-tag.outputs.source_ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          tag = os.environ["TAG"]
+          channel = os.environ.get("CHANNEL", "stable").strip()
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+          prev_stable = os.environ.get("PREV_STABLE", "").strip()
+          source_ref = os.environ.get("SOURCE_REF", "HEAD").strip() or "HEAD"
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          changelog = ""
+          res = subprocess.run(
+              ["git", "show", f"{source_ref}:CHANGELOG.md"],
+              text=True,
+              capture_output=True,
+          )
+          if res.returncode == 0:
+              changelog = res.stdout
+
+          body = ""
+          if changelog:
+              m = re.search(rf'^##\s+\[?{re.escape(tag)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)', changelog, re.M | re.S)
+              if m:
+                  body = m.group(1).strip()
+              elif channel == "stable" and prev_stable:
+                  beta_matches = re.findall(
+                      rf'^(##\s+\[?{re.escape(prev_stable)}-beta\.\d+\]?[^\n]*\n.*?)(?=^##\s+|\Z)',
+                      changelog,
+                      re.M | re.S,
+                  )
+                  if beta_matches:
+                      body = "### 聚合测试版更新日志（转正自 " + prev_stable + " 测试线）\n\n" + "\n\n".join(
+                          s.strip() for s in beta_matches
+                      )
+
+          if not body:
+              rng = f"{prev_tag}..{source_ref}" if prev_tag else source_ref
+              log_out = subprocess.check_output(
+                  ["git", "log", rng, "--no-merges", "--pretty=format:- %s (%h)"],
+                  text=True,
+              ).strip()
+              body = "### 变更清单\n" + (log_out or "- 例行构建与维护更新")
+
+          channel_badge = "🧪 测试版（Prerelease）" if channel == "beta" else "🚀 正式版"
+          lines = [
+              f"## Arbiter {tag} 发布说明（{channel_badge}）",
+              "",
+              body,
+              "",
+              "### 📦 安装包说明",
+              "| 平台 / 架构 | 安装包 | 压缩包 | 说明 |",
+              "| :--- | :--- | :--- | :--- |",
+              f"| macOS (Apple Silicon / M 系列) | `arbiter-{tag}-macos-arm64.dmg` | `arbiter-{tag}-macos-arm64.tar.gz` | DMG 拖拽安装镜像 / `.app` 压缩包 |",
+              f"| macOS (Intel x86_64) | `arbiter-{tag}-macos-x86_64.dmg` | `arbiter-{tag}-macos-x86_64.tar.gz` | DMG 拖拽安装镜像 / `.app` 压缩包 |",
+              f"| Windows (x86_64) | `arbiter-{tag}-windows-x86_64-setup.exe` | `arbiter-{tag}-windows-x86_64.zip` | NSIS 安装向导 / 绿色免安装压缩包 |",
+              f"| Linux (x86_64 Debian / Ubuntu) | `arbiter-{tag}-linux-x86_64.deb` | `arbiter-{tag}-linux-x86_64.tar.gz` | DEB 系统安装包 / 二进制压缩包 |",
+              "",
+              "- 各平台安装包 SHA256 校验值见附件 `SHA256SUMS.txt`。",
+          ]
+          if prev_tag and repo:
+              lines.extend(["", f"**完整提交对比**: https://github.com/{repo}/compare/{prev_tag}...{tag}"])
+
+          with open("RELEASE_NOTES.md", "w", encoding="utf-8") as fp:
+              fp.write("\n".join(lines) + "\n")
+          print(open("RELEASE_NOTES.md", "r", encoding="utf-8").read())
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare-tag.outputs.tag }}
+          name: "Arbiter ${{ needs.prepare-tag.outputs.tag }}"
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ needs.prepare-tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare-tag.outputs.make_latest }}
+          generate_release_notes: false
+          files: |
+            release-assets/*.dmg
+            release-assets/*.deb
+            release-assets/*-setup.exe
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

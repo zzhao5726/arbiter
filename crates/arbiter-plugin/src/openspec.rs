@@ -1,0 +1,6893 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use similar::{ChangeTag, TextDiff};
+
+use crate::provider::{
+    collect_search_paths, extract_clean_version, is_remote_version_newer, resolve_executable_in_env,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenSpecArtifactStatus {
+    Done,
+    Ready,
+    Blocked,
+}
+
+impl OpenSpecArtifactStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            OpenSpecArtifactStatus::Done => "已完成",
+            OpenSpecArtifactStatus::Ready => "待生成",
+            OpenSpecArtifactStatus::Blocked => "等待前置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSpecArtifactFileMeta {
+    pub path: PathBuf,
+    pub repo_name: Option<String>,
+    pub rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSpecArtifactItem {
+    pub id: String,
+    pub label: String,
+    pub output_path: String,
+    pub resolved_path: Option<PathBuf>,
+    pub all_files: Vec<PathBuf>,
+    pub file_metas: Vec<OpenSpecArtifactFileMeta>,
+    pub preview_text: Option<String>,
+    pub status: OpenSpecArtifactStatus,
+    pub exists: bool,
+    pub requires: Vec<String>,
+    pub skipped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSpecTaskItem {
+    pub task_key: String,
+    pub group: String,
+    pub text: String,
+    pub done: bool,
+    pub line_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSpecStoreEntry {
+    pub id: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSpecChangeSummary {
+    pub name: String,
+    pub title: Option<String>,
+    pub spec_root: PathBuf,
+    pub schema_name: String,
+    pub skip_specs: bool,
+    pub done_tasks: usize,
+    pub total_tasks: usize,
+    pub planning_complete: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenSpecWorkspaceSnapshot {
+    pub spec_root: Option<PathBuf>,
+    pub available_roots: Vec<PathBuf>,
+    pub cli_available: bool,
+    pub changes: Vec<String>,
+    pub branch_changes: Vec<PendingHubChange>,
+    pub selected_change: Option<String>,
+    pub schema_name: String,
+    pub skip_specs: bool,
+    pub is_planning_complete: bool,
+    pub artifacts: Vec<OpenSpecArtifactItem>,
+    pub tasks_path: Option<PathBuf>,
+    pub tasks: Vec<OpenSpecTaskItem>,
+    pub done_tasks: usize,
+    pub total_tasks: usize,
+}
+
+/// 并行执行任务描述（用于生成纯主 Agent 内置 Subagent 一键并行编排上下文）
+#[derive(Debug, Clone)]
+pub struct ParallelApplyTask {
+    pub key: String,
+    pub group: String,
+    pub title: String,
+    pub repo_name: Option<String>,
+    pub depends_on: Vec<String>,
+    pub ready: bool,
+}
+
+fn has_openspec_dir(dir: &Path) -> bool {
+    let os_dir = dir.join("openspec");
+    os_dir.is_dir()
+        && (os_dir.join("changes").is_dir()
+            || os_dir.join("config.yaml").is_file()
+            || os_dir.join("specs").is_dir())
+}
+
+/// 检查目录是否包含有效的 `openspec/` 规范结构
+pub fn dir_has_openspec(dir: &Path) -> bool {
+    has_openspec_dir(dir)
+}
+
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 在业务子仓内查找已存在的变更目录（兼容 `<slug>-<change_id>` 与 `<slug>` 命名）
+pub fn find_subrepo_change_dir(
+    repo_path: &Path,
+    change_slug: &str,
+    change_id: Option<&str>,
+) -> Option<PathBuf> {
+    let slug = change_slug.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    let changes_dir = repo_path.join("openspec").join("changes");
+    if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty())
+        && !slug.ends_with(&format!("-{cid}"))
+    {
+        let with_id = changes_dir.join(format!("{slug}-{cid}"));
+        if with_id.is_dir() {
+            return Some(with_id);
+        }
+    }
+    let exact = changes_dir.join(slug);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let prefix = format!("{slug}-");
+    let entries = fs::read_dir(&changes_dir).ok()?;
+    let mut matched: Option<PathBuf> = None;
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "archive" || name.starts_with('.') {
+            continue;
+        }
+        if name.starts_with(&prefix) {
+            matched = Some(p);
+            break;
+        }
+    }
+    matched
+}
+
+/// 解析业务子仓内用于落盘/查找的变更目录路径（优先命中已存在目录，否则按规范拼接）
+pub fn resolve_subrepo_change_dir(
+    repo_path: &Path,
+    change_slug: &str,
+    change_id: Option<&str>,
+) -> PathBuf {
+    if let Some(existing) = find_subrepo_change_dir(repo_path, change_slug, change_id) {
+        return existing;
+    }
+    let slug = change_slug.trim();
+    let changes_dir = repo_path.join("openspec").join("changes");
+    if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty())
+        && !slug.ends_with(&format!("-{cid}"))
+    {
+        changes_dir.join(format!("{slug}-{cid}"))
+    } else {
+        changes_dir.join(slug)
+    }
+}
+
+/// 在当前工作区目录、挂载子仓与显式 SpecHub 中探测 OpenSpec 根目录（不按仓库名硬编码猜测）
+pub fn discover_openspec_roots_ex(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    spec_hub: Option<&Path>,
+    is_worktree: bool,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && has_openspec_dir(&p) && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    if let Some(hub_path) = spec_hub {
+        let hub_canon = fs::canonicalize(hub_path).ok();
+        let hub_name = hub_path.file_name();
+        // 若 Worktree 内已挂载该 SpecHub 的副本，优先指向 Worktree 副本避免写脏主干
+        for m in mounted_repos {
+            let m_canon = fs::canonicalize(m).ok();
+            let same_by_name = hub_name.is_some() && m.file_name() == hub_name;
+            let same_by_path = hub_canon.is_some() && m_canon == hub_canon;
+            if same_by_name || same_by_path {
+                push_unique(m.clone());
+            }
+        }
+        push_unique(hub_path.to_path_buf());
+    }
+
+    push_unique(ws_cwd.to_path_buf());
+    for m in mounted_repos {
+        push_unique(m.clone());
+    }
+
+    // 仅非 Worktree 工作区允许回退扫描根项目与主干一级子目录，严禁 Worktree 越界串扫主干子仓
+    if !is_worktree {
+        push_unique(root_dir.to_path_buf());
+        if let Ok(entries) = fs::read_dir(root_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    push_unique(p);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// 在当前工作区目录、挂载子仓与根项目中探测 OpenSpec 根目录（兼容旧签名）
+pub fn discover_openspec_roots(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+) -> Vec<PathBuf> {
+    discover_openspec_roots_ex(ws_cwd, mounted_repos, root_dir, None, false)
+}
+
+fn run_openspec_cmd(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let bin = resolve_executable_in_env("openspec")
+        .context("未检测到 openspec 命令（请先安装或刷新环境探测）")?;
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cwd).args(args);
+    if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
+        cmd.env("PATH", joined);
+    }
+    cmd.output().context("执行 openspec 命令失败")
+}
+
+/// 加载当前工作区的 OpenSpec 规范与变更快照（支持显式 SpecHub 与 Worktree 隔离）
+#[allow(clippy::too_many_arguments)]
+pub fn load_openspec_workspace_ex(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    spec_hub: Option<&Path>,
+    is_worktree: bool,
+    preferred_root: Option<&Path>,
+    preferred_change: Option<&str>,
+    ws_name: &str,
+) -> OpenSpecWorkspaceSnapshot {
+    load_openspec_workspace_with_primary(
+        ws_cwd,
+        mounted_repos,
+        root_dir,
+        spec_hub,
+        None,
+        is_worktree,
+        preferred_root,
+        preferred_change,
+        ws_name,
+    )
+}
+
+/// 加载当前工作区的 OpenSpec 规范与变更快照（含选定主仓路径以精准定位全局方案 overall-design.md）
+#[allow(clippy::too_many_arguments)]
+pub fn load_openspec_workspace_with_primary(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    spec_hub: Option<&Path>,
+    primary_repo_path: Option<&Path>,
+    is_worktree: bool,
+    preferred_root: Option<&Path>,
+    preferred_change: Option<&str>,
+    ws_name: &str,
+) -> OpenSpecWorkspaceSnapshot {
+    load_openspec_workspace_with_change_id(
+        ws_cwd,
+        mounted_repos,
+        root_dir,
+        spec_hub,
+        primary_repo_path,
+        is_worktree,
+        preferred_root,
+        preferred_change,
+        ws_name,
+        None,
+    )
+}
+
+/// 加载当前工作区的 OpenSpec 规范与变更快照（支持显式传入 `change_id` 精确匹配子仓变更目录）
+#[allow(clippy::too_many_arguments)]
+pub fn load_openspec_workspace_with_change_id(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    spec_hub: Option<&Path>,
+    primary_repo_path: Option<&Path>,
+    is_worktree: bool,
+    preferred_root: Option<&Path>,
+    preferred_change: Option<&str>,
+    ws_name: &str,
+    change_id: Option<&str>,
+) -> OpenSpecWorkspaceSnapshot {
+    let available_roots =
+        discover_openspec_roots_ex(ws_cwd, mounted_repos, root_dir, spec_hub, is_worktree);
+    let cli_available = resolve_executable_in_env("openspec").is_some();
+
+    let spec_root = preferred_root
+        .filter(|p| available_roots.iter().any(|r| r == *p))
+        .map(Path::to_path_buf)
+        .or_else(|| available_roots.first().cloned());
+
+    let Some(root) = spec_root.clone() else {
+        return OpenSpecWorkspaceSnapshot {
+            available_roots,
+            cli_available,
+            ..Default::default()
+        };
+    };
+
+    let all_biz_repos: Vec<PathBuf> = mounted_repos
+        .iter()
+        .filter(|m| spec_hub.is_none_or(|hub| !same_dir_path(m, hub)))
+        .cloned()
+        .collect();
+    let scan_biz_repos: Vec<PathBuf> = all_biz_repos
+        .iter()
+        .filter(|m| !same_dir_path(m, &root))
+        .cloned()
+        .collect();
+    let is_multi_repo = all_biz_repos.len() >= 2;
+
+    load_openspec_snapshot_for_root(
+        root,
+        available_roots,
+        cli_available,
+        preferred_change,
+        ws_name,
+        &all_biz_repos,
+        &scan_biz_repos,
+        primary_repo_path,
+        is_multi_repo,
+        change_id,
+    )
+}
+
+/// 加载当前工作区的 OpenSpec 规范与变更快照（兼容旧签名）
+pub fn load_openspec_workspace(
+    ws_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    preferred_root: Option<&Path>,
+    preferred_change: Option<&str>,
+    ws_name: &str,
+) -> OpenSpecWorkspaceSnapshot {
+    load_openspec_workspace_ex(
+        ws_cwd,
+        mounted_repos,
+        root_dir,
+        None,
+        false,
+        preferred_root,
+        preferred_change,
+        ws_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_openspec_snapshot_for_root(
+    root: PathBuf,
+    available_roots: Vec<PathBuf>,
+    cli_available: bool,
+    preferred_change: Option<&str>,
+    ws_name: &str,
+    all_biz_repos: &[PathBuf],
+    business_repos: &[PathBuf],
+    primary_repo_path: Option<&Path>,
+    is_multi_repo: bool,
+    change_id: Option<&str>,
+) -> OpenSpecWorkspaceSnapshot {
+
+    let changes = scan_active_changes(&root);
+    let ws_slug = ws_name.trim().to_ascii_lowercase();
+    let selected_change = preferred_change
+        .filter(|c| changes.iter().any(|x| x == *c))
+        .map(str::to_string)
+        .or_else(|| {
+            if ws_slug.is_empty() {
+                None
+            } else {
+                changes
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(&ws_slug))
+                    .cloned()
+            }
+        });
+
+    let mut snap = OpenSpecWorkspaceSnapshot {
+        spec_root: Some(root.clone()),
+        available_roots,
+        cli_available,
+        changes,
+        branch_changes: Vec::new(),
+        selected_change: selected_change.clone(),
+        schema_name: "spec-driven".to_string(),
+        skip_specs: false,
+        is_planning_complete: false,
+        artifacts: Vec::new(),
+        tasks_path: None,
+        tasks: Vec::new(),
+        done_tasks: 0,
+        total_tasks: 0,
+    };
+
+    let Some(change_name) = selected_change else {
+        return snap;
+    };
+
+    let change_dir_meta = root.join("openspec").join("changes").join(&change_name);
+    let mut skip_specs = has_skip_specs_flag(&change_dir_meta);
+    snap.skip_specs = skip_specs;
+
+    let mut loaded_from_cli = false;
+    if cli_available
+        && let Ok(out) = run_openspec_cmd(&root, &["status", "--change", &change_name, "--json"])
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+    {
+        if let Some(schema) = val.get("schemaName").and_then(|v| v.as_str()) {
+            snap.schema_name = schema.to_string();
+        }
+        snap.is_planning_complete = val
+            .get("isPlanningComplete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let paths_map = val.get("artifactPaths").and_then(|v| v.as_object());
+
+        if let Some(arr) = val.get("artifacts").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let out_path = item
+                    .get("outputPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let raw_status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let skipped = raw_status == "skipped"
+                    || item
+                        .get("skipped")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    || (skip_specs && id == "specs");
+                if skipped && id == "specs" {
+                    skip_specs = true;
+                }
+                let status = if skipped {
+                    OpenSpecArtifactStatus::Done
+                } else {
+                    match raw_status {
+                        "done" => OpenSpecArtifactStatus::Done,
+                        "ready" => OpenSpecArtifactStatus::Ready,
+                        _ => OpenSpecArtifactStatus::Blocked,
+                    }
+                };
+                let requires = item
+                    .get("requires")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| default_artifact_requires(&id));
+                let resolved_path = paths_map
+                    .and_then(|m| m.get(&id))
+                    .and_then(|entry| {
+                        entry
+                            .get("existingOutputPaths")
+                            .and_then(|a| a.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .or_else(|| entry.get("resolvedOutputPath").and_then(|v| v.as_str()))
+                    })
+                    .filter(|s| !s.contains('*'))
+                    .map(PathBuf::from)
+                    .or_else(|| fallback_artifact_path(&root, &change_name, &id));
+                let all_files =
+                    collect_artifact_files(&root, &change_name, &id, resolved_path.as_ref());
+                let exists =
+                    !all_files.is_empty() || resolved_path.as_ref().is_some_and(|p| p.is_file());
+                let first_existing = all_files
+                    .first()
+                    .cloned()
+                    .or_else(|| resolved_path.as_ref().filter(|p| p.is_file()).cloned());
+                let preview_text = first_existing.as_deref().and_then(read_preview_excerpt);
+                snap.artifacts.push(OpenSpecArtifactItem {
+                    label: artifact_zh_label(&id).to_string(),
+                    id,
+                    output_path: out_path,
+                    resolved_path: first_existing.or(resolved_path),
+                    all_files,
+                    file_metas: Vec::new(),
+                    preview_text,
+                    status,
+                    exists,
+                    requires,
+                    skipped,
+                });
+            }
+            snap.skip_specs = skip_specs;
+            loaded_from_cli = !snap.artifacts.is_empty();
+        }
+    }
+
+    if !loaded_from_cli {
+        let change_dir = root.join("openspec").join("changes").join(&change_name);
+        let prop_path = change_dir.join("proposal.md");
+        let has_prop = prop_path.is_file();
+        let specs_files = collect_all_markdown_in(&change_dir.join("specs"));
+        let specs_file = specs_files.first().cloned();
+        let has_specs = !specs_files.is_empty();
+        let design_path = change_dir.join("design.md");
+        let has_design = design_path.is_file();
+        let tasks_path = change_dir.join("tasks.md");
+        let has_tasks = tasks_path.is_file();
+        snap.skip_specs = skip_specs;
+        snap.is_planning_complete = if skip_specs {
+            has_prop && has_tasks
+        } else {
+            has_prop && has_specs && has_design && has_tasks
+        };
+
+        snap.artifacts = vec![
+            OpenSpecArtifactItem {
+                id: "proposal".to_string(),
+                label: artifact_zh_label("proposal").to_string(),
+                output_path: "proposal.md".to_string(),
+                resolved_path: Some(prop_path.clone()),
+                all_files: if has_prop {
+                    vec![prop_path.clone()]
+                } else {
+                    Vec::new()
+                },
+                file_metas: Vec::new(),
+                preview_text: has_prop.then(|| read_preview_excerpt(&prop_path)).flatten(),
+                status: if has_prop {
+                    OpenSpecArtifactStatus::Done
+                } else {
+                    OpenSpecArtifactStatus::Ready
+                },
+                exists: has_prop,
+                requires: Vec::new(),
+                skipped: false,
+            },
+            OpenSpecArtifactItem {
+                id: "specs".to_string(),
+                label: artifact_zh_label("specs").to_string(),
+                output_path: "specs/**/*.md".to_string(),
+                resolved_path: specs_file.clone(),
+                all_files: specs_files,
+                file_metas: Vec::new(),
+                preview_text: specs_file.as_deref().and_then(read_preview_excerpt),
+                status: if skip_specs || has_specs {
+                    OpenSpecArtifactStatus::Done
+                } else if has_prop {
+                    OpenSpecArtifactStatus::Ready
+                } else {
+                    OpenSpecArtifactStatus::Blocked
+                },
+                exists: has_specs,
+                requires: vec!["proposal".to_string()],
+                skipped: skip_specs,
+            },
+            OpenSpecArtifactItem {
+                id: "design".to_string(),
+                label: artifact_zh_label("design").to_string(),
+                output_path: "design.md".to_string(),
+                resolved_path: Some(design_path.clone()),
+                all_files: if has_design {
+                    vec![design_path.clone()]
+                } else {
+                    Vec::new()
+                },
+                file_metas: Vec::new(),
+                preview_text: has_design
+                    .then(|| read_preview_excerpt(&design_path))
+                    .flatten(),
+                status: if has_design {
+                    OpenSpecArtifactStatus::Done
+                } else if has_prop {
+                    OpenSpecArtifactStatus::Ready
+                } else {
+                    OpenSpecArtifactStatus::Blocked
+                },
+                exists: has_design,
+                requires: vec!["proposal".to_string()],
+                skipped: false,
+            },
+            OpenSpecArtifactItem {
+                id: "tasks".to_string(),
+                label: artifact_zh_label("tasks").to_string(),
+                output_path: "tasks.md".to_string(),
+                resolved_path: Some(tasks_path.clone()),
+                all_files: if has_tasks {
+                    vec![tasks_path.clone()]
+                } else {
+                    Vec::new()
+                },
+                file_metas: Vec::new(),
+                preview_text: has_tasks
+                    .then(|| read_preview_excerpt(&tasks_path))
+                    .flatten(),
+                status: if has_tasks {
+                    OpenSpecArtifactStatus::Done
+                } else if (has_specs && has_design) || (skip_specs && has_prop) {
+                    OpenSpecArtifactStatus::Ready
+                } else {
+                    OpenSpecArtifactStatus::Blocked
+                },
+                exists: has_tasks,
+                requires: if skip_specs {
+                    vec!["proposal".to_string()]
+                } else {
+                    vec!["specs".to_string(), "design".to_string()]
+                },
+                skipped: false,
+            },
+        ];
+    }
+
+    let change_root_dir = root.join("openspec").join("changes").join(&change_name);
+    let tasks_file = change_root_dir.join("tasks.md");
+    let has_proposal = snap
+        .artifacts
+        .iter()
+        .find(|a| a.id == "proposal")
+        .is_some_and(|a| a.status == OpenSpecArtifactStatus::Done);
+
+    // 多仓 Worktree 模式下聚合业务子仓的 design / specs / tasks（业务子仓文件优先于总仓）
+    if !business_repos.is_empty() {
+        let mut sub_design_files: Vec<PathBuf> = Vec::new();
+        let mut sub_specs_files: Vec<PathBuf> = Vec::new();
+        let mut sub_tasks_files: Vec<(String, PathBuf)> = Vec::new();
+        for repo in business_repos {
+            let Some(sub_dir) = find_subrepo_change_dir(repo, &change_name, change_id) else {
+                continue;
+            };
+            let dp = sub_dir.join("design.md");
+            if dp.is_file() {
+                sub_design_files.push(dp);
+            }
+            sub_specs_files.extend(collect_all_markdown_in(&sub_dir.join("specs")));
+            let tp = sub_dir.join("tasks.md");
+            if tp.is_file() {
+                let repo_name = repo
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subrepo")
+                    .to_string();
+                sub_tasks_files.push((repo_name, tp));
+            }
+        }
+
+        let merge_sub_files = |art: &mut OpenSpecArtifactItem, sub_files: Vec<PathBuf>| {
+            if sub_files.is_empty() {
+                return;
+            }
+            let mut merged = Vec::new();
+            for p in sub_files {
+                if !merged.contains(&p) {
+                    merged.push(p);
+                }
+            }
+            for p in std::mem::take(&mut art.all_files) {
+                if !merged.contains(&p) {
+                    merged.push(p);
+                }
+            }
+            art.resolved_path = merged.first().cloned();
+            art.preview_text = art
+                .resolved_path
+                .as_deref()
+                .and_then(read_preview_excerpt);
+            art.all_files = merged;
+            art.exists = true;
+            art.status = OpenSpecArtifactStatus::Done;
+        };
+
+        let sub_task_paths: Vec<PathBuf> = sub_tasks_files.iter().map(|(_, p)| p.clone()).collect();
+        for art in &mut snap.artifacts {
+            match art.id.as_str() {
+                "design" => merge_sub_files(art, sub_design_files.clone()),
+                "specs" => merge_sub_files(art, sub_specs_files.clone()),
+                "tasks" => merge_sub_files(art, sub_task_paths.clone()),
+                _ => {}
+            }
+        }
+
+        if is_multi_repo {
+            let mut overall_files: Vec<PathBuf> = Vec::new();
+            let ordered_repos: Vec<&PathBuf> = {
+                let mut v = Vec::new();
+                if let Some(pp) = primary_repo_path
+                    && let Some(matched) = all_biz_repos.iter().find(|r| same_dir_path(r, pp))
+                {
+                    v.push(matched);
+                }
+                for r in all_biz_repos {
+                    if !v.iter().any(|x| same_dir_path(x, r)) {
+                        v.push(r);
+                    }
+                }
+                v
+            };
+            for r in &ordered_repos {
+                if let Some(sub_dir) = find_subrepo_change_dir(r, &change_name, change_id) {
+                    let op = sub_dir.join("overall-design.md");
+                    if op.is_file() && !overall_files.contains(&op) {
+                        overall_files.push(op);
+                    }
+                }
+            }
+            let default_overall_path = ordered_repos
+                .first()
+                .map(|r| resolve_subrepo_change_dir(r, &change_name, change_id).join("overall-design.md"));
+            let has_overall = !overall_files.is_empty();
+            let resolved_overall = overall_files.first().cloned().or(default_overall_path);
+            let overall_art = OpenSpecArtifactItem {
+                id: "overall-design".to_string(),
+                label: artifact_zh_label("overall-design").to_string(),
+                output_path: "overall-design.md".to_string(),
+                preview_text: overall_files
+                    .first()
+                    .and_then(|p| read_preview_excerpt(p)),
+                resolved_path: resolved_overall,
+                all_files: overall_files,
+                file_metas: Vec::new(),
+                status: if has_overall {
+                    OpenSpecArtifactStatus::Done
+                } else if has_proposal {
+                    OpenSpecArtifactStatus::Ready
+                } else {
+                    OpenSpecArtifactStatus::Blocked
+                },
+                exists: has_overall,
+                requires: vec!["proposal".to_string()],
+                skipped: false,
+            };
+            let insert_idx = snap
+                .artifacts
+                .iter()
+                .position(|a| a.id == "proposal")
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            snap.artifacts.insert(insert_idx, overall_art);
+        }
+
+        let mut test_plan_files: Vec<PathBuf> = Vec::new();
+        for repo in all_biz_repos {
+            let Some(sub_dir) = find_subrepo_change_dir(repo, &change_name, change_id) else {
+                continue;
+            };
+            for cand in ["test-plan.md", "self-test.md"] {
+                let tp = sub_dir.join(cand);
+                if tp.is_file() && !test_plan_files.contains(&tp) {
+                    test_plan_files.push(tp);
+                }
+            }
+        }
+        for cand in ["test-plan.md", "self-test.md"] {
+            let tp = change_root_dir.join(cand);
+            if tp.is_file() && !test_plan_files.contains(&tp) {
+                test_plan_files.push(tp);
+            }
+        }
+        let default_tp_path = all_biz_repos
+            .first()
+            .map(|r| resolve_subrepo_change_dir(r, &change_name, change_id).join("test-plan.md"))
+            .unwrap_or_else(|| change_root_dir.join("test-plan.md"));
+        let has_tp = !test_plan_files.is_empty();
+        snap.artifacts.push(OpenSpecArtifactItem {
+            id: "test-plan".to_string(),
+            label: artifact_zh_label("test-plan").to_string(),
+            output_path: "test-plan.md".to_string(),
+            preview_text: test_plan_files
+                .first()
+                .and_then(|p| read_preview_excerpt(p)),
+            resolved_path: test_plan_files.first().cloned().or(Some(default_tp_path)),
+            all_files: test_plan_files,
+            file_metas: Vec::new(),
+            status: if has_tp {
+                OpenSpecArtifactStatus::Done
+            } else if has_proposal {
+                OpenSpecArtifactStatus::Ready
+            } else {
+                OpenSpecArtifactStatus::Blocked
+            },
+            exists: has_tp,
+            requires: vec!["proposal".to_string()],
+            skipped: false,
+        });
+
+        if !snap.artifacts.is_empty() {
+            snap.is_planning_complete = snap
+                .artifacts
+                .iter()
+                .filter(|a| !a.skipped)
+                .all(|a| a.status == OpenSpecArtifactStatus::Done);
+        }
+
+        let extra_dirs: Vec<PathBuf> = all_biz_repos
+            .iter()
+            .filter_map(|r| find_subrepo_change_dir(r, &change_name, change_id))
+            .chain(std::iter::once(change_root_dir.clone()))
+            .collect();
+        append_existing_optional_artifacts(&mut snap, &extra_dirs);
+
+        if sub_tasks_files.len() == 1 {
+            let tp = sub_tasks_files[0].1.clone();
+            let parsed = parse_tasks_markdown(&tp);
+            snap.done_tasks = parsed.iter().filter(|t| t.done).count();
+            snap.total_tasks = parsed.len();
+            snap.tasks = parsed;
+            snap.tasks_path = Some(tp);
+        } else if sub_tasks_files.len() > 1 {
+            let mut agg = Vec::new();
+            for (rname, tp) in &sub_tasks_files {
+                for mut item in parse_tasks_markdown(tp) {
+                    item.task_key = format!("{rname}:{}", item.task_key);
+                    item.group = if item.group.is_empty() {
+                        format!("[{rname}]")
+                    } else {
+                        format!("[{rname}] {}", item.group)
+                    };
+                    agg.push(item);
+                }
+            }
+            snap.done_tasks = agg.iter().filter(|t| t.done).count();
+            snap.total_tasks = agg.len();
+            snap.tasks = agg;
+            snap.tasks_path = Some(sub_tasks_files[0].1.clone());
+        } else if tasks_file.is_file() {
+            let parsed = parse_tasks_markdown(&tasks_file);
+            snap.done_tasks = parsed.iter().filter(|t| t.done).count();
+            snap.total_tasks = parsed.len();
+            snap.tasks = parsed;
+            snap.tasks_path = Some(tasks_file);
+        }
+    } else {
+        // 单仓模式：补充 test-plan.md 自测计划工件（不生成 overall-design.md）
+        let mut test_plan_files: Vec<PathBuf> = Vec::new();
+        for cand in ["test-plan.md", "self-test.md"] {
+            let tp = change_root_dir.join(cand);
+            if tp.is_file() {
+                test_plan_files.push(tp);
+            }
+        }
+        let has_tp = !test_plan_files.is_empty();
+        snap.artifacts.push(OpenSpecArtifactItem {
+            id: "test-plan".to_string(),
+            label: artifact_zh_label("test-plan").to_string(),
+            output_path: "test-plan.md".to_string(),
+            preview_text: test_plan_files
+                .first()
+                .and_then(|p| read_preview_excerpt(p)),
+            resolved_path: test_plan_files
+                .first()
+                .cloned()
+                .or_else(|| Some(change_root_dir.join("test-plan.md"))),
+            all_files: test_plan_files,
+            file_metas: Vec::new(),
+            status: if has_tp {
+                OpenSpecArtifactStatus::Done
+            } else if has_proposal {
+                OpenSpecArtifactStatus::Ready
+            } else {
+                OpenSpecArtifactStatus::Blocked
+            },
+            exists: has_tp,
+            requires: vec!["proposal".to_string()],
+            skipped: false,
+        });
+        if !snap.artifacts.is_empty() {
+            snap.is_planning_complete = snap
+                .artifacts
+                .iter()
+                .filter(|a| !a.skipped)
+                .all(|a| a.status == OpenSpecArtifactStatus::Done);
+        }
+        append_existing_optional_artifacts(&mut snap, &[change_root_dir.clone()]);
+
+        if tasks_file.is_file() {
+            let parsed = parse_tasks_markdown(&tasks_file);
+            snap.done_tasks = parsed.iter().filter(|t| t.done).count();
+            snap.total_tasks = parsed.len();
+            snap.tasks = parsed;
+            snap.tasks_path = Some(tasks_file);
+        }
+    }
+
+    populate_snapshot_artifact_file_metas(&mut snap, &root, all_biz_repos, is_multi_repo);
+    snap
+}
+
+fn scan_active_changes(spec_root: &Path) -> Vec<String> {
+    let changes_dir = spec_root.join("openspec").join("changes");
+    let Ok(entries) = fs::read_dir(&changes_dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(u64, String)> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == "archive" || name.starts_with('.') {
+            continue;
+        }
+        let mtime = fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        items.push((mtime, name));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, n)| n).collect()
+}
+
+fn fallback_artifact_path(spec_root: &Path, change: &str, id: &str) -> Option<PathBuf> {
+    let base = spec_root.join("openspec").join("changes").join(change);
+    match id {
+        "proposal" => Some(base.join("proposal.md")),
+        "overall-design" => Some(base.join("overall-design.md")),
+        "design-constraints" => Some(base.join("design-constraints.md")),
+        "design" => Some(base.join("design.md")),
+        "tasks" => Some(base.join("tasks.md")),
+        "test-plan" => Some(base.join("test-plan.md")),
+        "changes-sql" => Some(base.join("changes.sql")),
+        "config-changes" => Some(base.join("config-changes.properties")),
+        "specs" => first_markdown_in(&base.join("specs")),
+        _ => None,
+    }
+}
+
+fn first_markdown_in(dir: &Path) -> Option<PathBuf> {
+    collect_all_markdown_in(dir).into_iter().next()
+}
+
+fn collect_all_markdown_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_markdown_recursive(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_markdown_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_markdown_recursive(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("md") {
+            out.push(p);
+        }
+    }
+}
+
+fn collect_artifact_files(
+    spec_root: &Path,
+    change: &str,
+    id: &str,
+    resolved: Option<&PathBuf>,
+) -> Vec<PathBuf> {
+    let base = spec_root.join("openspec").join("changes").join(change);
+    if id == "specs" {
+        let list = collect_all_markdown_in(&base.join("specs"));
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Some(p) = resolved
+        && p.is_file()
+    {
+        return vec![p.clone()];
+    }
+    Vec::new()
+}
+
+fn read_preview_excerpt(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .skip_while(|l| l.trim().is_empty())
+        .take(18)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&lines.join("\n"), 800))
+}
+
+fn append_existing_optional_artifacts(
+    snap: &mut OpenSpecWorkspaceSnapshot,
+    search_dirs: &[PathBuf],
+) {
+    let optional_specs: &[(&str, &str, &[&str])] = &[
+        ("design-constraints", "design-constraints.md", &["design-constraints.md"]),
+        ("changes-sql", "changes.sql", &["changes.sql"]),
+        (
+            "config-changes",
+            "config-changes.*",
+            &[
+                "config-changes.properties",
+                "config-changes.yaml",
+                "config-changes.yml",
+                "config-changes.json",
+            ],
+        ),
+    ];
+    for (id, output_path, candidates) in optional_specs {
+        let mut files = Vec::new();
+        for dir in search_dirs {
+            for cand in *candidates {
+                let p = dir.join(cand);
+                if p.is_file() && !files.contains(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        if !files.is_empty() {
+            let first = files.first().cloned();
+            snap.artifacts.push(OpenSpecArtifactItem {
+                id: (*id).to_string(),
+                label: artifact_zh_label(id).to_string(),
+                output_path: (*output_path).to_string(),
+                preview_text: first.as_deref().and_then(read_preview_excerpt),
+                resolved_path: first,
+                all_files: files,
+                file_metas: Vec::new(),
+                status: OpenSpecArtifactStatus::Done,
+                exists: true,
+                requires: Vec::new(),
+                skipped: false,
+            });
+        }
+    }
+}
+
+fn path_starts_with_compat(path: &Path, base: &Path) -> bool {
+    if path.starts_with(base) {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(base)) {
+        (Ok(cp), Ok(cb)) => cp.starts_with(cb),
+        _ => false,
+    }
+}
+
+fn strip_prefix_compat(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    let cp = fs::canonicalize(path).ok()?;
+    let cb = fs::canonicalize(base).ok()?;
+    cp.strip_prefix(cb).ok().map(Path::to_path_buf)
+}
+
+fn match_longest_repo_prefix<'a>(file_path: &Path, repos: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    repos
+        .iter()
+        .filter(|repo| path_starts_with_compat(file_path, repo))
+        .max_by_key(|repo| (repo.components().count(), repo.as_os_str().len()))
+}
+
+fn join_normal_components_after_openspec_changes(path: &Path) -> Option<String> {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => os.to_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    for i in 0..comps.len() {
+        if comps.get(i).map(String::as_str) == Some("openspec")
+            && comps.get(i + 1).map(String::as_str) == Some("changes")
+            && i + 3 < comps.len()
+        {
+            return Some(comps[i + 3..].join("/"));
+        }
+    }
+    None
+}
+
+fn extract_change_rel_path(file_path: &Path, base_dir: Option<&Path>) -> String {
+    if let Some(base) = base_dir
+        && let Some(under_base) = strip_prefix_compat(file_path, base)
+    {
+        if let Some(rel) = join_normal_components_after_openspec_changes(&under_base) {
+            return rel;
+        }
+        let fallback_under_base: Vec<String> = under_base
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(os) => os.to_str().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if !fallback_under_base.is_empty() {
+            return fallback_under_base.join("/");
+        }
+    }
+    if let Some(rel) = join_normal_components_after_openspec_changes(file_path) {
+        return rel;
+    }
+    file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn build_artifact_file_meta(
+    file_path: &Path,
+    spec_root: &Path,
+    all_biz_repos: &[PathBuf],
+    mark_spec_root: bool,
+) -> OpenSpecArtifactFileMeta {
+    if let Some(matched_repo) = match_longest_repo_prefix(file_path, all_biz_repos) {
+        let repo_name = matched_repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let rel_path = extract_change_rel_path(file_path, Some(matched_repo.as_path()));
+        return OpenSpecArtifactFileMeta {
+            path: file_path.to_path_buf(),
+            repo_name,
+            rel_path,
+        };
+    }
+
+    let in_spec_root = path_starts_with_compat(file_path, spec_root);
+    let repo_name = if mark_spec_root && in_spec_root {
+        spec_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let rel_path = extract_change_rel_path(file_path, in_spec_root.then_some(spec_root));
+    OpenSpecArtifactFileMeta {
+        path: file_path.to_path_buf(),
+        repo_name,
+        rel_path,
+    }
+}
+
+fn populate_snapshot_artifact_file_metas(
+    snap: &mut OpenSpecWorkspaceSnapshot,
+    spec_root: &Path,
+    all_biz_repos: &[PathBuf],
+    is_multi_repo: bool,
+) {
+    let is_external_spec_root = !all_biz_repos.is_empty()
+        && !all_biz_repos.iter().any(|r| same_dir_path(r, spec_root));
+    let mark_spec_root = is_multi_repo || is_external_spec_root;
+    for art in &mut snap.artifacts {
+        art.file_metas = art
+            .all_files
+            .iter()
+            .map(|p| build_artifact_file_meta(p, spec_root, all_biz_repos, mark_spec_root))
+            .collect();
+    }
+}
+
+fn artifact_zh_label(id: &str) -> &'static str {
+    match id {
+        "proposal" => "需求提案 (proposal)",
+        "overall-design" => "全局技术方案 (overall-design)",
+        "design-constraints" => "跨仓约束 (design-constraints)",
+        "specs" => "规格与协议 (specs)",
+        "design" => "技术方案 (design)",
+        "tasks" => "实施清单 (tasks)",
+        "test-plan" => "自测计划 (test-plan)",
+        "changes-sql" => "数据库变更 (changes.sql)",
+        "config-changes" => "配置变更 (config-changes)",
+        _ => "文档工件",
+    }
+}
+
+fn has_skip_specs_flag(change_dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(change_dir.join(".openspec.yaml")) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "skip_specs: true" || trimmed == "skip_specs:true"
+    })
+}
+
+fn default_artifact_requires(id: &str) -> Vec<String> {
+    match id {
+        "specs" | "design" => vec!["proposal".to_string()],
+        "tasks" => vec!["specs".to_string(), "design".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// 列出本机注册的 OpenSpec Stores
+pub fn list_openspec_stores() -> Vec<OpenSpecStoreEntry> {
+    if resolve_executable_in_env("openspec").is_none() {
+        return Vec::new();
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Ok(out) = run_openspec_cmd(&cwd, &["store", "list", "--json"]) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("stores").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(|v| v.as_str())?.trim().to_string();
+            let path_str = item.get("path").and_then(|v| v.as_str())?.trim();
+            let path = PathBuf::from(path_str);
+            if id.is_empty() || !path.is_dir() {
+                None
+            } else {
+                Some(OpenSpecStoreEntry { id, path })
+            }
+        })
+        .collect()
+}
+
+/// 汇总指定 OpenSpec 根目录下所有活跃 Change 的概览状态
+pub fn list_openspec_change_summaries(spec_root: &Path) -> Vec<OpenSpecChangeSummary> {
+    let changes = scan_active_changes(spec_root);
+    let mut out = Vec::with_capacity(changes.len());
+    for name in changes {
+        let dir = spec_root.join("openspec").join("changes").join(&name);
+        let skip_specs = has_skip_specs_flag(&dir);
+        let tasks = parse_tasks_markdown(&dir.join("tasks.md"));
+        let done_tasks = tasks.iter().filter(|t| t.done).count();
+        let total_tasks = tasks.len();
+        let title = extract_proposal_title_from_file(&dir.join("proposal.md"));
+        let has_prop = dir.join("proposal.md").is_file();
+        let has_design = dir.join("design.md").is_file();
+        let has_specs = !collect_all_markdown_in(&dir.join("specs")).is_empty();
+        let has_tasks = dir.join("tasks.md").is_file();
+        let planning_complete = if skip_specs {
+            has_prop && has_tasks
+        } else {
+            has_prop && has_specs && has_design && has_tasks
+        };
+        let updated_at = fs::metadata(&dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        out.push(OpenSpecChangeSummary {
+            name,
+            title,
+            spec_root: spec_root.to_path_buf(),
+            schema_name: "spec-driven".to_string(),
+            skip_specs,
+            done_tasks,
+            total_tasks,
+            planning_complete,
+            updated_at,
+        });
+    }
+    out
+}
+
+/// 归一化任务文本（去首尾空白、折叠连续空白、转小写）
+pub fn normalize_task_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// 从 Markdown 任务文本提取稳定锚点 Key（优先数字编号如 `1.1`，否则截取归一化文本前 48 字符）
+pub fn extract_task_key(text: &str) -> String {
+    let trimmed = text.trim();
+    let candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map(|(inner, _)| inner.trim())
+        .unwrap_or_else(|| {
+            trimmed
+                .split(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ')' | '、'))
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.')
+        });
+    if !candidate.is_empty()
+        && candidate.chars().any(|c| c.is_ascii_digit())
+        && candidate.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return candidate.to_string();
+    }
+    let norm = normalize_task_text(trimmed);
+    norm.chars().take(48).collect()
+}
+
+fn parse_task_line(line: &str) -> Option<(String, String, bool, String)> {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let indent = line[..indent_len].to_string();
+    for (prefix, done) in [
+        ("- [ ] ", false),
+        ("* [ ] ", false),
+        ("- [x] ", true),
+        ("- [X] ", true),
+        ("* [x] ", true),
+        ("* [X] ", true),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let text = rest.trim().to_string();
+            if !text.is_empty() {
+                let bullet = prefix.chars().next().unwrap_or('-').to_string();
+                return Some((indent, bullet, done, text));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_tasks_markdown(path: &Path) -> Vec<OpenSpecTaskItem> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_tasks_markdown_str(&raw)
+}
+
+fn parse_tasks_markdown_str(raw: &str) -> Vec<OpenSpecTaskItem> {
+    let mut current_group = "默认分组".to_string();
+    let mut items = Vec::new();
+    let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let g = h.trim();
+            if !g.is_empty() {
+                current_group = g.to_string();
+            }
+            continue;
+        }
+        if let Some((_, _, done, text)) = parse_task_line(line) {
+            let base_key = extract_task_key(&text);
+            let count = seen_keys.entry(base_key.clone()).or_insert(0);
+            *count += 1;
+            let task_key = if *count == 1 {
+                base_key
+            } else {
+                format!("{base_key}~{}", *count)
+            };
+            items.push(OpenSpecTaskItem {
+                task_key,
+                group: current_group.clone(),
+                text,
+                done,
+                line_idx: idx,
+            });
+        }
+    }
+    items
+}
+
+fn find_task_line_index(lines: &[String], task_key: &str, fallback_text: &str) -> Option<usize> {
+    let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut norm_match: Option<usize> = None;
+    let target_norm = normalize_task_text(fallback_text);
+    for (idx, line) in lines.iter().enumerate() {
+        let Some((_, _, _, text)) = parse_task_line(line) else {
+            continue;
+        };
+        let base_key = extract_task_key(&text);
+        let count = seen_keys.entry(base_key.clone()).or_insert(0);
+        *count += 1;
+        let unique_key = if *count == 1 {
+            base_key
+        } else {
+            format!("{base_key}~{}", *count)
+        };
+        if unique_key == task_key {
+            return Some(idx);
+        }
+        if !target_norm.is_empty()
+            && norm_match.is_none()
+            && normalize_task_text(&text) == target_norm
+        {
+            norm_match = Some(idx);
+        }
+    }
+    norm_match
+}
+
+/// 按稳定 task_key（或归一化文本兜底）设置 tasks.md 中对应任务的完成状态
+pub fn set_openspec_task_done_by_key(
+    tasks_path: &Path,
+    task_key: &str,
+    fallback_text: &str,
+    done: bool,
+) -> Result<bool> {
+    let raw = fs::read_to_string(tasks_path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let idx = find_task_line_index(&lines, task_key, fallback_text)
+        .with_context(|| format!("未在 tasks.md 中定位到任务: {task_key}"))?;
+    let (indent, bullet, _, text) =
+        parse_task_line(&lines[idx]).context("目标行不是标准 Markdown 任务项")?;
+    let mark = if done { "x" } else { " " };
+    lines[idx] = format!("{indent}{bullet} [{mark}] {text}");
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') || raw.is_empty() {
+        out.push('\n');
+    }
+    fs::write(tasks_path, out)?;
+    Ok(done)
+}
+
+/// 向 tasks.md 追加一条任务（存在对应分组则插在组尾，否则追加新分组），返回新任务条目
+pub fn append_openspec_task(
+    tasks_path: &Path,
+    group: &str,
+    text: &str,
+) -> Result<OpenSpecTaskItem> {
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        bail!("任务内容不能为空");
+    }
+    let clean_group = if group.trim().is_empty() {
+        "待办任务".to_string()
+    } else {
+        group.trim().to_string()
+    };
+    if let Some(parent) = tasks_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let raw = if tasks_path.is_file() {
+        fs::read_to_string(tasks_path)?
+    } else {
+        "# Tasks\n\n".to_string()
+    };
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+
+    // 查找匹配的分组标题（## <group> 或 ### <group>）
+    let mut target_header_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if let Some(h) = t
+            .strip_prefix("### ")
+            .or_else(|| t.strip_prefix("## "))
+            .or_else(|| t.strip_prefix("# "))
+            && h.trim().eq_ignore_ascii_case(&clean_group)
+        {
+            target_header_idx = Some(idx);
+            break;
+        }
+    }
+
+    let bullet_line = format!("- [ ] {clean_text}");
+    if let Some(h_idx) = target_header_idx {
+        let mut section_end = lines.len();
+        for (idx, line) in lines.iter().enumerate().skip(h_idx + 1) {
+            let t = line.trim();
+            if t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") {
+                section_end = idx;
+                break;
+            }
+        }
+        let mut insert_at = section_end;
+        while insert_at > h_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, bullet_line);
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(format!("## {clean_group}"));
+        lines.push(String::new());
+        lines.push(bullet_line);
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(tasks_path, out)?;
+
+    let parsed = parse_tasks_markdown(tasks_path);
+    let target_norm = normalize_task_text(clean_text);
+    parsed
+        .into_iter()
+        .rev()
+        .find(|t| normalize_task_text(&t.text) == target_norm)
+        .context("写入任务后解析失败")
+}
+
+/// 原地更新 tasks.md 中指定任务文案（保留完成状态与缩进）
+pub fn edit_openspec_task_by_key(
+    tasks_path: &Path,
+    task_key: &str,
+    fallback_text: &str,
+    new_text: &str,
+) -> Result<()> {
+    let clean = new_text.trim();
+    if clean.is_empty() {
+        bail!("任务内容不能为空");
+    }
+    let raw = fs::read_to_string(tasks_path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let idx = find_task_line_index(&lines, task_key, fallback_text)
+        .with_context(|| format!("未在 tasks.md 中定位到任务: {task_key}"))?;
+    let (indent, bullet, done, _) =
+        parse_task_line(&lines[idx]).context("目标行不是标准 Markdown 任务项")?;
+    let mark = if done { "x" } else { " " };
+    lines[idx] = format!("{indent}{bullet} [{mark}] {clean}");
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') || raw.is_empty() {
+        out.push('\n');
+    }
+    fs::write(tasks_path, out)?;
+    Ok(())
+}
+
+/// 从 tasks.md 删除指定任务行
+pub fn delete_openspec_task_by_key(
+    tasks_path: &Path,
+    task_key: &str,
+    fallback_text: &str,
+) -> Result<()> {
+    let raw = fs::read_to_string(tasks_path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let idx = find_task_line_index(&lines, task_key, fallback_text)
+        .with_context(|| format!("未在 tasks.md 中定位到任务: {task_key}"))?;
+    lines.remove(idx);
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    fs::write(tasks_path, out)?;
+    Ok(())
+}
+
+/// 切换 tasks.md 中指定行号的复选框状态（[ ] <-> [x]）
+pub fn toggle_openspec_task_in_file(tasks_path: &Path, line_idx: usize) -> Result<bool> {
+    let raw = fs::read_to_string(tasks_path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let line = lines
+        .get_mut(line_idx)
+        .context("目标任务行号已失效，请刷新 OpenSpec 面板")?;
+    let now_done = if line.contains("- [ ] ") {
+        *line = line.replacen("- [ ] ", "- [x] ", 1);
+        true
+    } else if line.contains("* [ ] ") {
+        *line = line.replacen("* [ ] ", "* [x] ", 1);
+        true
+    } else if line.contains("- [x] ") {
+        *line = line.replacen("- [x] ", "- [ ] ", 1);
+        false
+    } else if line.contains("- [X] ") {
+        *line = line.replacen("- [X] ", "- [ ] ", 1);
+        false
+    } else {
+        bail!("该行不是标准 Markdown 任务项");
+    };
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') {
+        out.push('\n');
+    }
+    fs::write(tasks_path, out)?;
+    Ok(now_done)
+}
+
+/// 构造单条 OpenSpec Task 的精准 AI 派发提示词
+pub fn build_openspec_single_task_prompt(
+    spec_root: &Path,
+    change: &str,
+    group: &str,
+    task_text: &str,
+) -> String {
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let group_part = if group.trim().is_empty() {
+        String::new()
+    } else {
+        format!("（所属分组: {group}）")
+    };
+    format!(
+        "[OpenSpec 单项实施 · Change: {change}]\n\
+         规范目录: `{}`（参考其中的 proposal.md、specs/**/*.md、design.md 与 tasks.md）\n\n\
+         请完成以下实施任务{group_part}：\n\
+         - [ ] {task_text}\n\n\
+         要求：\n\
+         1. 严格遵循设计规范与代码风格完成实现并执行相应验证；\n\
+         2. 完成后请在 `tasks.md` 中将此项勾选为 `- [x]`，并汇报改动与验证结果。",
+        change_dir.display()
+    )
+}
+
+/// 获取指定工件或阶段（apply / archive）的 OpenSpec 协同提示词指令
+pub fn fetch_openspec_instructions(
+    spec_root: &Path,
+    change: &str,
+    phase_or_artifact: &str,
+) -> String {
+    if resolve_executable_in_env("openspec").is_some()
+        && let Ok(out) = run_openspec_cmd(
+            spec_root,
+            &[
+                "instructions",
+                phase_or_artifact,
+                "--change",
+                change,
+                "--no-color",
+            ],
+        )
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !stdout.is_empty() {
+            return format!(
+                "[OpenSpec 协同工作流 · Change: {change} · Stage: {phase_or_artifact}]\n\
+                 OpenSpec 仓库路径: {}\n\n{}",
+                spec_root.display(),
+                truncate_chars(&stdout, 3800)
+            );
+        }
+    }
+
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let config_hint = fs::read_to_string(spec_root.join("openspec").join("config.yaml"))
+        .ok()
+        .map(|s| {
+            format!(
+                "\n\n[团队 OpenSpec config.yaml 规范]\n{}",
+                truncate_chars(s.trim(), 1200)
+            )
+        })
+        .unwrap_or_default();
+
+    if phase_or_artifact == "apply" {
+        format!(
+            "[OpenSpec 规范实施 · Change: {change}]\n\
+             请严格阅读并遵循变更目录下的 `proposal.md`、`specs/**/*.md`、`design.md` 与 `tasks.md`（位于 `{}`）：\n\
+             1. 逐项完成 `tasks.md` 中未勾选 `- [ ]` 的开发任务并自测；\n\
+             2. 每完成一项立即将该项更新为 `- [x]`；\n\
+             3. 完成后汇报改动与验证结果。{config_hint}",
+            change_dir.display()
+        )
+    } else {
+        format!(
+            "[OpenSpec 工件编写 · Change: {change} · Artifact: {phase_or_artifact}]\n\
+             请在 `{}` 下生成或完善 `{phase_or_artifact}` 工件，务必遵循团队规范。{config_hint}",
+            change_dir.display()
+        )
+    }
+}
+
+/// 将 `openspec instructions <stage> --json` 完整上下文落盘为文件，并构造不刷屏的短派发指令
+pub fn prepare_openspec_stage_dispatch(
+    spec_root: &Path,
+    change: &str,
+    stage: &str,
+    prompt_dir: &Path,
+    user_brief: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    prepare_openspec_stage_dispatch_ex(spec_root, change, stage, prompt_dir, user_brief, &[], None)
+}
+
+fn openspec_chinese_doc_constraints_section() -> &'static str {
+    "\n## 文档中文化与结构锚点规范（必须遵守）\n\
+     - **强制保留英文**：Change 目录 `slug`、Git 分支名，以及 `openspec validate` 硬性要求的英文结构锚点（`## Why`、`## What Changes`、`## Purpose`、`## ADDED|MODIFIED|REMOVED|RENAMED Requirements`、`### Requirement:`、`#### Scenario:`、`WHEN`、`THEN`）；\n\
+     - **强制使用中文**：所有文档 H1 标题、`design.md`/`overall-design.md`/`tasks.md`/`test-plan.md` 章节标题，以及 `spec.md` 内的 Requirement 名称与 Scenario 名称（如 `### Requirement: <中文能力名>`、`#### Scenario: <中文场景名>`）。"
+}
+
+/// 支持多仓 + SpecHub 分层约束的 OpenSpec 阶段指令生成
+pub fn prepare_openspec_stage_dispatch_ex(
+    spec_root: &Path,
+    change: &str,
+    stage: &str,
+    prompt_dir: &Path,
+    user_brief: Option<&str>,
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(prompt_dir)?;
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let prompt_path = prompt_dir.join(format!("step-{change}-{stage}.md"));
+
+    let mut md_sections = vec![format!("# OpenSpec 阶段指令 · {change} / {stage}\n")];
+    md_sections.push(format!("- 规范根目录 (SpecHub): `{}`", spec_root.display()));
+    md_sections.push(format!("- 总仓变更目录: `{}`", change_dir.display()));
+    if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty()) {
+        md_sections.push(format!("- 需求单号: `{cid}`"));
+    }
+    if let Some(brief) = user_brief.map(str::trim).filter(|s| !s.is_empty()) {
+        md_sections.push(format!("\n## 用户需求描述\n\n{brief}"));
+    }
+
+    let mut json_loaded = false;
+    if resolve_executable_in_env("openspec").is_some()
+        && let Ok(out) = run_openspec_cmd(
+            spec_root,
+            &["instructions", stage, "--change", change, "--json"],
+        )
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+    {
+        json_loaded = true;
+        if let Some(out_path) = val.get("outputPath").and_then(|v| v.as_str()) {
+            md_sections.push(format!("\n## 默认模板输出文件名\n\n`{out_path}`"));
+        }
+        if let Some(deps) = val.get("dependencies").and_then(|v| v.as_array())
+            && !deps.is_empty()
+        {
+            md_sections.push("\n## 前置依赖工件".to_string());
+            for d in deps {
+                let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let skipped = d.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
+                let path = d.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if skipped {
+                    md_sections.push(format!("- `{id}`: 已跳过 (skip_specs)"));
+                } else {
+                    md_sections.push(format!("- `{id}`: `{}`", change_dir.join(path).display()));
+                }
+            }
+        }
+        if let Some(ctx) = val.get("context").and_then(|v| v.as_str())
+            && !ctx.trim().is_empty()
+        {
+            md_sections.push(format!("\n## 项目上下文 (config.yaml)\n\n{}", ctx.trim()));
+        }
+        if let Some(rules) = val.get("rules").and_then(|v| v.as_array())
+            && !rules.is_empty()
+        {
+            md_sections.push("\n## 规则约束".to_string());
+            for r in rules {
+                if let Some(s) = r.as_str() {
+                    md_sections.push(format!("- {s}"));
+                }
+            }
+        }
+        if let Some(inst) = val.get("instruction").and_then(|v| v.as_str())
+            && !inst.trim().is_empty()
+        {
+            md_sections.push(format!("\n## OpenSpec 官方指令\n\n{}", inst.trim()));
+        }
+        if let Some(tpl) = val.get("template").and_then(|v| v.as_str())
+            && !tpl.trim().is_empty()
+        {
+            md_sections.push(format!("\n## 模板\n\n```markdown\n{}\n```", tpl.trim()));
+        }
+    }
+
+    if !json_loaded {
+        md_sections.push(format!(
+            "\n## 阶段说明\n\n{}",
+            fetch_openspec_instructions(spec_root, change, stage)
+        ));
+    }
+
+    let is_subrepo_stage = !business_repos.is_empty()
+        && matches!(
+            stage,
+            "overall-design" | "design" | "tasks" | "specs" | "test-plan"
+        );
+    let mut sub_target_hints = Vec::new();
+    if is_subrepo_stage {
+        md_sections.push("\n## 多仓 OpenSpec 分层约束（必须遵守）".to_string());
+        md_sections.push(format!(
+            "- **需求总仓（`{}`）仅用于存放总需求提案 `proposal.md`**；",
+            change_dir.display()
+        ));
+        md_sections.push(
+            "- **严禁将各业务子仓的 `overall-design.md`、`design.md`、`specs/`、`tasks.md` 或 `test-plan.md` 写入需求总仓！**"
+                .to_string(),
+        );
+        if stage == "overall-design" {
+            if let Some((pname, ppath)) = business_repos.first() {
+                let target = resolve_subrepo_change_dir(ppath, change, change_id)
+                    .join("overall-design.md")
+                    .display()
+                    .to_string();
+                md_sections.push(format!(
+                    "- 请在选定主仓 `{pname}` 产出真正的跨仓端到端全局技术方案（非简单拼凑各子仓内容）：`{target}`"
+                ));
+                sub_target_hints.push(format!("- `{pname}` [主仓]: `{target}`"));
+            }
+        } else {
+            md_sections.push("- 请根据实际改动范围，在各自涉及的业务子仓变更目录下产出对应文件（若目录不存在请先创建 `openspec/changes/<sub-slug>/`）：".to_string());
+            for (repo_name, repo_path) in business_repos {
+                let sub_dir = resolve_subrepo_change_dir(repo_path, change, change_id);
+                let target = match stage {
+                    "design" => sub_dir.join("design.md").display().to_string(),
+                    "tasks" => sub_dir.join("tasks.md").display().to_string(),
+                    "test-plan" => sub_dir.join("test-plan.md").display().to_string(),
+                    "specs" => format!("{}/", sub_dir.join("specs").display()),
+                    _ => sub_dir.display().to_string(),
+                };
+                md_sections.push(format!("  - `{repo_name}` → `{target}`"));
+                sub_target_hints.push(format!("- `{repo_name}`: `{target}`"));
+            }
+        }
+    } else if !business_repos.is_empty() && stage == "proposal" {
+        md_sections.push("\n## 多仓分工提示".to_string());
+        md_sections.push("- 本阶段仅在需求总仓撰写总需求提案 `proposal.md`；后续多仓全局方案 `overall-design.md` 放在选定主仓（单仓不生成），各子仓 `design.md`、`tasks.md`、`test-plan.md` 与涉及仓的协议 `specs/` 均落在各自业务子仓目录下。".to_string());
+    }
+
+    md_sections.push(openspec_chinese_doc_constraints_section().to_string());
+
+    fs::write(&prompt_path, md_sections.join("\n"))?;
+
+    let short_msg = if is_subrepo_stage {
+        format!(
+            "[Spec 阶段任务 · Change: {change} · Stage: {stage}]\n\
+             请阅读完整阶段指令 `{}`，在**各自涉及的业务子仓目录**下产出 `{stage}` 工件（严禁写入需求总仓 `{}`）：\n{}\n\
+             完成后请汇报摘要并执行 `arbiter-ctl spec status` 确认看板同步。",
+            prompt_path.display(),
+            change_dir.display(),
+            sub_target_hints.join("\n")
+        )
+    } else {
+        format!(
+            "[Spec 阶段任务 · Change: {change} · Stage: {stage}]\n\
+             请阅读完整阶段指令 `{}` 并在 `{}` 下产出或完善 `{stage}` 工件。\n\
+             完成后请执行 `arbiter-ctl spec validate` 自检并汇报摘要。",
+            prompt_path.display(),
+            change_dir.display()
+        )
+    };
+    Ok((prompt_path, short_msg))
+}
+
+/// 落盘单条任务的完整上下文，并构造不刷屏的短终端指令
+pub fn prepare_openspec_task_dispatch(
+    spec_root: Option<&Path>,
+    change: Option<&str>,
+    task_key: &str,
+    group: &str,
+    task_text: &str,
+    reviewer: Option<&str>,
+    prompt_dir: &Path,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(prompt_dir)?;
+    let safe_key: String = task_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let prompt_path = prompt_dir.join(format!("task-{safe_key}.md"));
+
+    let mut md = format!("# 任务实施指南 · #{task_key}\n\n");
+    if !group.trim().is_empty() {
+        md.push_str(&format!("- 所属分组: {group}\n"));
+    }
+    md.push_str(&format!("- 任务内容: {task_text}\n"));
+    if let (Some(root), Some(chg)) = (spec_root, change) {
+        let change_dir = root.join("openspec").join("changes").join(chg);
+        md.push_str(&format!("- OpenSpec Change: `{chg}`\n"));
+        md.push_str(&format!("- 规范目录: `{}`\n", change_dir.display()));
+        md.push_str("  请先阅读 `proposal.md`、`specs/**/*.md`、`design.md` 与 `tasks.md`。\n");
+    }
+    if let Some(rev) = reviewer.filter(|r| !r.is_empty()) {
+        md.push_str(&format!("- 审查责任人: @{rev}\n"));
+    }
+    md.push_str(&format!(
+        "\n## 完成后回传\n执行：`arbiter-ctl spec submit {task_key} \"改动与验证摘要\"`\n"
+    ));
+    fs::write(&prompt_path, md)?;
+
+    let spec_hint = match (spec_root, change) {
+        (Some(root), Some(chg)) => format!(
+            "\n参考规范目录: `{}`",
+            root.join("openspec").join("changes").join(chg).display()
+        ),
+        _ => String::new(),
+    };
+    let rev_hint = reviewer
+        .filter(|r| !r.is_empty())
+        .map(|r| format!("（完成后移交 @{r} 审查）"))
+        .unwrap_or_default();
+    let short_msg = format!(
+        "[任务 #{task_key}]{rev_hint} {task_text}{spec_hint}\n\
+         上下文文件: `{}`\n\
+         完成后请自测并执行：`arbiter-ctl spec submit {task_key} \"一句话改动与验证摘要\"`",
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 一次性协同产出「技术方案 + 涉及协议(specs) + 任务清单 + 自测计划」完整指令落盘（支持单仓、多仓主仓全局方案与只读参考仓）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_plan_bundle_dispatch(
+    spec_root: &Path,
+    change: &str,
+    prompt_dir: &Path,
+    user_brief: Option<&str>,
+    business_repos: &[(String, PathBuf)],
+    ref_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(prompt_dir)?;
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let prompt_path = prompt_dir.join(format!("plan-bundle-{change}.md"));
+    let is_multi_repo = business_repos.len() >= 2;
+
+    let mut md = vec![format!(
+        "# OpenSpec 一体化规划指令（探索对齐 · 方案 · 协议 · 任务 · 自测）· {change}\n"
+    )];
+    md.push(format!("- 规范根目录: `{}`", spec_root.display()));
+    md.push(format!("- 总需求提案目录: `{}`", change_dir.display()));
+    if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty()) {
+        md.push(format!("- 需求单号: `{cid}`"));
+    }
+    if let Some(brief) = user_brief.map(str::trim).filter(|s| !s.is_empty()) {
+        md.push(format!("\n## 补充需求描述\n\n{brief}"));
+    }
+    if let Ok(cfg_raw) = fs::read_to_string(spec_root.join("openspec").join("config.yaml"))
+        && !cfg_raw.trim().is_empty()
+    {
+        md.push(format!(
+            "\n## 项目规范上下文 (openspec/config.yaml)\n\n{}",
+            truncate_chars(cfg_raw.trim(), 1200)
+        ));
+    }
+
+    if !ref_repos.is_empty() {
+        md.push(
+            "\n## 只读参考仓库（仅查阅复用既有实现模式，严禁建分支/改代码/生成方案文档）"
+                .to_string(),
+        );
+        for (rname, rpath) in ref_repos {
+            md.push(format!("- `{rname}`: `{}`", rpath.display()));
+        }
+    }
+
+    md.push(
+        "\n## 两段式规划流程与一体化要求（本次一次出齐，禁止分步等待或漏项）\n\
+         1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓，如有）的关键代码、既有业务规则文档与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
+         2. **Phase 2 并行产出全套规划工件**：基于统一对齐后的结论，在**本次执行中一次性同步生成**：\n\
+            - **技术方案（`design.md`）**：模块设计、核心数据结构、状态流转、调用链、存量兼容与降级策略；\n\
+            - **协议与增量规范（`specs/<capability>/spec.md`）**：涉及 HTTP API、RPC/Thrift/Proto、MQ 事件、配置 Schema 或 DB DDL 等协议变更时，一并定义完整接口契约与 delta spec 场景，并放在**涉及该协议的业务子仓目录下（不要全部堆在单一仓库）**；\n\
+            - **实施任务清单（`tasks.md`）**：按依赖分层分组，**组间串行、组内可并行**；DDL 变更与跨仓协议/契约变更放最前分组阻塞后续；每条 `- [ ]` 写清「动词 + 目标对象 + 涉及文件路径/模块 + 可观察结果」，并区分**本仓代码开发任务**与**外部联调/人工验收任务**，方便后续主 Agent 拉起 Subagent 并发编码；\n\
+            - **自测计划（`test-plan.md`）**：覆盖主流程、异常边界、幂等并发、存量回归用例及可直接执行的编译/单测/自测命令；\n\
+            - **按需提取交付辅助文件（无变更则跳过）**：若 `design.md` 涉及建表或 DDL 变更，同步提取至 `changes.sql`；若涉及配置变更（无论使用何种配置中心或本地配置），同步提取至 `config-changes.properties`（或按项目配置格式用 `config-changes.yaml`，**文件名统一为 `config-changes.*`，不要加 `apollo-` / `nacos-` 等配置中心前缀**）。"
+            .to_string(),
+    );
+    md.push(openspec_chinese_doc_constraints_section().to_string());
+
+    if is_multi_repo {
+        let primary_entry = primary_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| business_repos.iter().find(|(n, _)| n == name))
+            .or_else(|| business_repos.first());
+        let (p_name, p_path) = primary_entry.expect("business_repos len >= 2");
+        let primary_sub_dir = resolve_subrepo_change_dir(p_path, change, change_id);
+        let overall_path = primary_sub_dir.join("overall-design.md");
+
+        md.push(format!(
+            "\n## 多子仓协同规则与选定主仓（{p_name}）\n\
+             - **选定主仓**: `{p_name}`\n\
+             - **需求总仓 (SpecHub `{}`) 铁律**: 总仓**仅保留总需求提案 `proposal.md`**；严禁将 `overall-design.md`、`design-constraints.md`、`design.md`、`specs/`、`tasks.md`、`test-plan.md`、`changes.sql`、`config-changes.*` 写入需求总仓！\n\
+             - **全局技术方案（必须放在选定主仓）**: `{}`\n\
+               - **禁止简单拼凑各子仓方案！** 请以端到端全局视角撰写：\n\
+                 1) 系统边界与各子仓职责划分矩阵；\n\
+                 2) 跨仓调用时序图（Mermaid `sequenceDiagram`）与完整数据流；\n\
+                 3) 跨仓协议对齐索引（列出每个涉及仓 `specs/` 契约链接）；\n\
+                 4) 分布式事务/最终一致性、状态机对齐、错误码与降级兜底策略；\n\
+                 5) 跨仓上线依赖顺序（发布先后/兼容窗口）与灰度回滚方案。\n\
+             - **协议存放原则**: 凡涉及接口/MQ/Schema/DDL 的契约规范，必须同步生成在**实际涉及改造的业务子仓**的 `specs/<capability>/spec.md` 中，不可全塞在一个仓库。",
+            change_dir.display(),
+            overall_path.display()
+        ));
+
+        md.push("\n## 各业务子仓精确落盘路径（含主仓）".to_string());
+        for (repo_name, repo_path) in business_repos {
+            let sub_dir = resolve_subrepo_change_dir(repo_path, change, change_id);
+            let is_primary = repo_name == p_name;
+            let tag = if is_primary { " [主仓]" } else { "" };
+            md.push(format!("\n### `{repo_name}`{tag}"));
+            if is_primary {
+                md.push(format!(
+                    "- 全局方案: `{}`",
+                    sub_dir.join("overall-design.md").display()
+                ));
+                md.push(format!(
+                    "- 跨仓对齐约束（多仓收敛时按需落盘）: `{}`",
+                    sub_dir.join("design-constraints.md").display()
+                ));
+            }
+            md.push(format!("- 本仓方案: `{}`", sub_dir.join("design.md").display()));
+            md.push(format!(
+                "- 协议与规范（按需生成）: `{}/<capability>/spec.md`",
+                sub_dir.join("specs").display()
+            ));
+            md.push(format!("- 实施清单: `{}`", sub_dir.join("tasks.md").display()));
+            md.push(format!("- 自测计划: `{}`", sub_dir.join("test-plan.md").display()));
+            md.push(format!(
+                "- 按需辅助交付（无变更跳过）: `{}`、`config-changes.properties`（或 `.yaml`）",
+                sub_dir.join("changes.sql").display()
+            ));
+        }
+
+        md.push(
+            "\n## 完成后自检\n\
+             执行 `openspec validate`（如有格式/引用问题直接修正）及 `arbiter-ctl spec status` 确认各仓方案、协议、任务与自测计划均已正确识别；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并向用户汇报全局方案结论、待确认事项（如有）与各仓产出文件清单。"
+                .to_string(),
+        );
+        fs::write(&prompt_path, md.join("\n"))?;
+
+        let short_msg = format!(
+            "[OpenSpec 多仓一体化规划 · Change: {change} · 主仓: {p_name}]\n\
+             请先并行探索各业务子仓（及参考仓）关键代码并对齐跨仓约束，然后一次性产出：**主仓全局方案 (`overall-design.md`) + 各子仓 `design.md` / `tasks.md` / `test-plan.md` + 各涉及仓协议 (`specs/`) + 按需 `changes.sql` / `config-changes.*`**（需求总仓仅保留 `proposal.md`）。\n\
+             完整路径清单与约束见：`{}`\n\
+             完成后请执行 `openspec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
+            prompt_path.display()
+        );
+        Ok((prompt_path, short_msg))
+    } else {
+        let target_dir = if let Some((_, repo_path)) = business_repos.first() {
+            resolve_subrepo_change_dir(repo_path, change, change_id)
+        } else {
+            change_dir.clone()
+        };
+        let has_spechub_split = business_repos.len() == 1 && !same_dir_path(&target_dir, &change_dir);
+        md.push("\n## 单仓库规划规范".to_string());
+        md.push(
+            "- **当前为单子仓库模式：不要生成 `overall-design.md`（无需冗余全局方案文件）**。"
+                .to_string(),
+        );
+        if has_spechub_split {
+            md.push(format!(
+                "- 需求总仓 `{}` 仅保留 `proposal.md`；本仓所有设计、协议、任务与自测计划全部落在本子仓变更目录 `{}`：",
+                change_dir.display(),
+                target_dir.display()
+            ));
+        } else {
+            md.push(format!("- 目标变更目录: `{}`", target_dir.display()));
+        }
+        md.push(format!(
+            "- 技术方案: `{}`",
+            target_dir.join("design.md").display()
+        ));
+        md.push(format!(
+            "- 协议与增量规范（涉及接口/数据结构时必须同步生成）: `{}/<capability>/spec.md`",
+            target_dir.join("specs").display()
+        ));
+        md.push(format!(
+            "- 实施清单: `{}`",
+            target_dir.join("tasks.md").display()
+        ));
+        md.push(format!(
+            "- 自测计划: `{}`",
+            target_dir.join("test-plan.md").display()
+        ));
+        md.push(format!(
+            "- 按需辅助交付（无变更跳过）: `{}`、`config-changes.properties`（或 `.yaml`）",
+            target_dir.join("changes.sql").display()
+        ));
+        md.push(
+            "\n## 完成后自检\n\
+             执行 `openspec validate`（如有格式/引用问题直接修正）及 `arbiter-ctl spec status` 确认方案、协议、任务与自测计划已完整同步；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并汇报摘要。"
+                .to_string(),
+        );
+        fs::write(&prompt_path, md.join("\n"))?;
+
+        let short_msg = format!(
+            "[OpenSpec 一体化规划 · Change: {change}]\n\
+             请先探索关键代码再一次性产出：**技术方案 (`design.md`) + 涉及协议 (`specs/`) + 实施清单 (`tasks.md`) + 自测计划 (`test-plan.md`) + 按需 `changes.sql` / `config-changes.*`**（单仓勿生成 `overall-design.md`）。\n\
+             完整指令与落盘路径见：`{}`\n\
+             完成后请执行 `openspec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
+            prompt_path.display()
+        );
+        Ok((prompt_path, short_msg))
+    }
+}
+
+/// 生成「纯主 Agent 内置 Subagent 一键并行开发」编排上下文与短派发指令（支持是否有外部 Reviewer 闭环模式）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_parallel_apply_dispatch_ex(
+    spec_root: &Path,
+    change: &str,
+    prompt_dir: &Path,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    tasks: &[ParallelApplyTask],
+    has_external_reviewer: bool,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir_all(prompt_dir)?;
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let prompt_path = prompt_dir.join(format!("parallel-apply-{change}.md"));
+    let is_multi_repo = business_repos.len() >= 2;
+    let ready_cnt = tasks.iter().filter(|t| t.ready).count();
+
+    let mut md = vec![format!(
+        "# OpenSpec 一键并行开发指令（主 Agent + 内置 Subagent 并发与质量闭环）· {change}\n"
+    )];
+    md.push(
+        "## 执行模型与强制并发要求\n\
+         - **你当前是唯一主 Agent（Orchestrator）**，严禁逐条串行亲自写完所有任务！\n\
+         - **保护既有现场与严格边界**：进入实现前先识别工作区已有的未提交改动，仅关注和修改本次需求相关文件；严禁执行 `git stash`、`git commit`、`git push`、`git merge` 或 `openspec archive`。\n\
+         - 请根据下方子仓与任务波次，**调用你自身的 Subagent 工具并行分派编码任务**，你在主会话统筹：对齐接口契约、划清并发 Subagent 的文件写边界避免覆盖冲突、统筹验证与独立审查闭环。"
+            .to_string(),
+    );
+
+    if is_multi_repo {
+        let primary_name = primary_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|name| business_repos.iter().any(|(n, _)| n == name))
+            .or_else(|| business_repos.first().map(|(n, _)| n.as_str()))
+            .unwrap_or("primary");
+        md.push(format!(
+            "\n## 多子仓两级并发战略（选定主仓: `{primary_name}`）\n\
+             1. **先读全局与协议对齐**：先快速阅读主仓 `overall-design.md` 与各涉事子仓 `specs/` 协议文件，确保跨仓 DTO/API/MQ 契约口径完全一致；\n\
+             2. **一级并发（跨子仓并行）**：同时为多个业务子仓派发 Subagent 并发开发，不要等一个子仓写完再启动下一个子仓；\n\
+             3. **二级并发（子仓内多任务并行）**：在每个子仓内部，只要多个任务无前置依赖且修改文件不重叠，也并行拉起多个 Subagent 同时开发（共享文件先切好接口或按波次串联）。"
+        ));
+    } else {
+        md.push(
+            "\n## 单仓并发实施战略\n\
+             1. 先阅读 `design.md`、`specs/` 与 `test-plan.md`；\n\
+             2. 对下方「Wave 1（当前就绪）」任务按文件/模块边界切分给多个内置 Subagent **并发执行**；\n\
+             3. 后续波次依赖解锁后继续并发拉起 Subagent；相同文件修改必须合并到同一个 Subagent 或分波次执行防冲突。"
+                .to_string(),
+        );
+    }
+
+    md.push("\n## 规范与工作目录映射".to_string());
+    md.push(format!("- 总需求提案目录: `{}`", change_dir.display()));
+    if !business_repos.is_empty() {
+        let primary_name = primary_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| business_repos[0].0.as_str());
+        for (rname, rpath) in business_repos {
+            let sub_dir = resolve_subrepo_change_dir(rpath, change, change_id);
+            let role_tag = if is_multi_repo && rname == primary_name {
+                " [主仓 · 含 overall-design.md]"
+            } else {
+                ""
+            };
+            md.push(format!(
+                "- `{rname}`{role_tag}: 代码目录 `{}` · OpenSpec 目录 `{}`",
+                rpath.display(),
+                sub_dir.display()
+            ));
+        }
+    }
+
+    let wave1: Vec<&ParallelApplyTask> = tasks.iter().filter(|t| t.ready).collect();
+    let later: Vec<&ParallelApplyTask> = tasks.iter().filter(|t| !t.ready).collect();
+
+    md.push(format!(
+        "\n## Wave 1 · 立即并发任务（共 {} 项）",
+        wave1.len()
+    ));
+    if wave1.is_empty() {
+        md.push("- （当前无直接未阻塞待办，请检查下方带依赖任务或现有任务状态）".to_string());
+    } else {
+        let mut by_repo: Vec<(String, Vec<&ParallelApplyTask>)> = Vec::new();
+        for t in wave1 {
+            let rkey = t
+                .repo_name
+                .clone()
+                .unwrap_or_else(|| "默认工作区".to_string());
+            if let Some((_, list)) = by_repo.iter_mut().find(|(k, _)| k == &rkey) {
+                list.push(t);
+            } else {
+                by_repo.push((rkey, vec![t]));
+            }
+        }
+        for (rkey, list) in by_repo {
+            md.push(format!("\n### 子仓 / 域: `{rkey}`"));
+            for t in list {
+                let grp = if t.group.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", t.group.trim())
+                };
+                md.push(format!("- `{}`{grp}: {}", t.key, t.title));
+            }
+        }
+    }
+
+    if !later.is_empty() {
+        md.push(format!(
+            "\n## 后续波次 · 带前置依赖任务（共 {} 项，前置完成后并发）",
+            later.len()
+        ));
+        for t in later {
+            let rtag = t
+                .repo_name
+                .as_deref()
+                .map(|r| format!("[{r}] "))
+                .unwrap_or_default();
+            let deps = if t.depends_on.is_empty() {
+                String::new()
+            } else {
+                format!("（依赖: {}）", t.depends_on.join(", "))
+            };
+            md.push(format!("- {rtag}`{}`: {}{deps}", t.key, t.title));
+        }
+    }
+
+    let review_and_close_clause = if has_external_reviewer {
+        "3. **有外部 Reviewer · 逐项提交审查与实测闭环**：单任务完成轻量自检并由主 Agent 单点顺序勾选 `- [x]` 后，逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；全部实现完成后，主 Agent 对照各子仓 `test-plan.md` 跑通构建/测试验证，若被外部 Reviewer 退回/重开则批量修复并重新提交审查；"
+    } else {
+        "3. **无外部 Reviewer · 独立只读审查与重开返工闭环**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，主 Agent 对照各子仓 `test-plan.md` 跑通构建/测试验证，并拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接，以及并发状态/SQL/缓存/异步消息/定时任务等实际风险点，只阻塞真实缺陷与漏实现，纯风格优化建议仅作说明不阻塞）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，批量修复并经独立只读 Reviewer 与实测验证复核通过后再重勾 `- [x]`；"
+    };
+
+    md.push(format!(
+        "\n## 质量闭环、独立审查与收尾要求\n\
+         1. **单任务完成即由主 Agent 单点顺序勾选**：每个实现 Subagent 完成后执行必要的编译/静态/单测自检并向主 Agent 汇报；由**主 Agent 单点顺序勾选**对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`**）；\n\
+         2. **后续波次依赖解锁推进**：后续波次依赖解锁后，主 Agent 先执行 `arbiter-ctl spec claim <task-key>` 将任务推入 `Doing` 再并发派发 Subagent；\n\
+         {review_and_close_clause}\n\
+         4. **收尾清爽**：全部通过后清理临时过程文件，执行 `arbiter-ctl spec status` 确认最终进度，向用户汇报改动文件清单、实测结果与剩余人工/联调项。"
+    ));
+
+    fs::write(&prompt_path, md.join("\n"))?;
+
+    let scope_desc = if is_multi_repo {
+        format!("{} 个子仓两级并发（多仓并行 + 单仓多任务并行）", business_repos.len())
+    } else {
+        "单仓多任务并发".to_string()
+    };
+    let short_mode_hint = if has_external_reviewer {
+        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`），随后逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发。"
+    } else {
+        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后统一跑通测试并拉起独立只读 Reviewer Subagent 全量复核，发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并修复重勾。"
+    };
+    let short_msg = format!(
+        "[OpenSpec 一键并行开发 · Change: {change} · {scope_desc}]\n\
+         请作为**主 Agent** 拉起内置 **Subagent** 并发开发（Wave 1 就绪 {ready_cnt} 项 / 共 {} 项，禁止串行逐条写）：\n\
+         - 详细并发分派清单、工作目录映射与审查收尾要求见：`{}`\n\
+         - {short_mode_hint}",
+        tasks.len(),
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 生成「纯主 Agent 内置 Subagent 一键并行开发」编排上下文与短派发指令（兼容旧签名，默认无外部 Reviewer）
+pub fn prepare_openspec_parallel_apply_dispatch(
+    spec_root: &Path,
+    change: &str,
+    prompt_dir: &Path,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    tasks: &[ParallelApplyTask],
+) -> Result<(PathBuf, String)> {
+    prepare_openspec_parallel_apply_dispatch_ex(
+        spec_root,
+        change,
+        prompt_dir,
+        business_repos,
+        primary_repo,
+        change_id,
+        tasks,
+        false,
+    )
+}
+
+fn local_arbiter_home() -> PathBuf {
+    if let Some(custom) = std::env::var_os("ARBITER_HOME")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("arbiter");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join(".arbiter");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".arbiter");
+    }
+    std::env::temp_dir().join(".arbiter")
+}
+
+fn resolve_dispatch_prompt_dir(spec_root: Option<&Path>) -> PathBuf {
+    if let Some(p) = spec_root
+        && p.file_name().is_some_and(|n| n == "prompts")
+        && !has_openspec_dir(p)
+    {
+        return p.to_path_buf();
+    }
+    local_arbiter_home().join("prompts")
+}
+
+fn resolve_effective_spec_root(spec_root: Option<&Path>) -> Option<&Path> {
+    spec_root.filter(|p| has_openspec_dir(p) || !p.file_name().is_some_and(|n| n == "prompts"))
+}
+
+/// 孵化拍板后生成「纯需求文档 (`proposal.md`)」派发指令（严禁越权生成技术方案与任务）
+pub fn prepare_openspec_proposal_finalize_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    discussion_context: &str,
+    target_spec_root: &Path,
+    next_version: u32,
+    summary: &str,
+    date_str: &str,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    fs::create_dir_all(&prompt_dir)?;
+    let prompt_path = prompt_dir.join(format!("finalize-proposal-{change}.md"));
+    let proposal_path = target_spec_root
+        .join("openspec")
+        .join("changes")
+        .join(change)
+        .join("proposal.md");
+
+    let clean_summary = summary.trim();
+    let clean_date = date_str.trim();
+    let version_entry = if clean_date.is_empty() {
+        clean_summary.to_string()
+    } else {
+        format!("{clean_summary}（{clean_date}）")
+    };
+
+    let mut md = vec![format!("# OpenSpec 拍板生成完整需求文档 · {change}\n")];
+    md.push(format!("- 选定规范根目录: `{}`", target_spec_root.display()));
+    md.push(format!("- 目标需求文件: `{}`", proposal_path.display()));
+    if let Some(sr) = resolve_effective_spec_root(spec_root)
+        && !same_dir_path(sr, target_spec_root)
+    {
+        md.push(format!("- 关联规范上下文根目录: `{}`", sr.display()));
+    }
+    md.push(format!("- 目标版本: `v{next_version}`"));
+    if !version_entry.is_empty() {
+        md.push(format!("- 本轮变更简述: {version_entry}"));
+    }
+
+    if !discussion_context.trim().is_empty() {
+        md.push(format!(
+            "\n## 孵化探讨上下文与拍板结论\n\n{}",
+            discussion_context.trim()
+        ));
+    }
+
+    md.push(format!(
+        "\n## 必须遵守的版本头格式（写入 `{}` 顶部）\n\n\
+         ```markdown\n\
+         <!-- arbiter:proposal-version: v{next_version} -->\n\
+         ## 版本与变更记录\n\
+         - **当前版本**: `v{next_version}`\n\
+         - **变更简述**:\n\
+           - `v{next_version}`: {version_entry}\n\
+         ```\n\n\
+         > 若 `{}` 已存在历史 `- `vK`: ...` 记录，请完整保留历史条目并追加/更新 `v{next_version}` 条目。",
+        proposal_path.display(),
+        proposal_path.display()
+    ));
+
+    let suggested_title = extract_chinese_proposal_title(discussion_context, change);
+    md.push(format!(
+        "\n## 执行范围与严格禁令\n\
+         1. 仅在 `{}` 生成或更新完整的产品需求文档 `proposal.md`（H1 须为简洁中文标题，可参考 `# {suggested_title}`；覆盖背景与目标 `## Why`、需求变更范围 `## What Changes`、核心业务规则与边界场景、Non-Goals 与验收标准）。\n\
+         2. **严禁生成或修改 `design.md`、`overall-design.md`、`specs/`、`tasks.md`、`test-plan.md` 或任何业务代码！**\n\
+         3. 完成后请执行 `arbiter-ctl spec status` 确认状态并汇报摘要。",
+        proposal_path.display()
+    ));
+    md.push(openspec_chinese_doc_constraints_section().to_string());
+
+    fs::write(&prompt_path, md.join("\n"))?;
+
+    let short_msg = format!(
+        "[OpenSpec 拍板生成纯需求 · Change: {change} · v{next_version}]\n\
+         请阅读完整指令 `{}`，仅在 `{}` 生成或更新带版本头的完整需求文档 `proposal.md`（严禁生成或修改 `design.md`、`specs/`、`tasks.md`、`test-plan.md`）。\n\
+         完成后请汇报摘要并执行 `arbiter-ctl spec status`。",
+        prompt_path.display(),
+        proposal_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 两段式需求变更阶段一：生成只读影响探索指令（严禁改业务代码或直接改写 design/tasks）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_amend_explore_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    revision: u32,
+    amend_reason: &str,
+    proposal_content: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    external_diff: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    fs::create_dir_all(&prompt_dir)?;
+    let prompt_path = prompt_dir.join(format!("amend-explore-{change}-rev{revision}.md"));
+
+    let mut md = vec![format!(
+        "# OpenSpec 两段式需求变更 · 阶段一：只读影响探索 · {change} (rev {revision})\n"
+    )];
+    if let Some(sr) = resolve_effective_spec_root(spec_root) {
+        let change_dir = sr.join("openspec").join("changes").join(change);
+        md.push(format!("- 规范根目录: `{}`", sr.display()));
+        md.push(format!("- 变更目录: `{}`", change_dir.display()));
+    }
+    md.push(format!(
+        "\n## 需求变更说明\n\n{}",
+        if amend_reason.trim().is_empty() {
+            "（未提供变更说明）"
+        } else {
+            amend_reason.trim()
+        }
+    ));
+    md.push(format!(
+        "\n## 当前 proposal.md\n\n```markdown\n{}\n```",
+        if proposal_content.trim().is_empty() {
+            "（当前暂无 proposal.md 内容）"
+        } else {
+            proposal_content.trim()
+        }
+    ));
+    md.push(format!(
+        "\n## 现网 Git 已改动摘要\n\n{}",
+        if git_diff_stat.trim().is_empty() {
+            "（当前无未提交 Git 改动）"
+        } else {
+            git_diff_stat.trim()
+        }
+    ));
+    md.push(format!(
+        "\n## 当前 tasks.md 完成状态\n\n{}",
+        if tasks_status_summary.trim().is_empty() {
+            "（暂无任务状态摘要）"
+        } else {
+            tasks_status_summary.trim()
+        }
+    ));
+    if let Some(ext) = external_diff.map(str::trim).filter(|s| !s.is_empty()) {
+        md.push(format!("\n## 外部变更基线 Diff\n\n```diff\n{ext}\n```"));
+    }
+
+    md.push(
+        "\n## 只读探索要求与严格禁令\n\
+         1. **严格只读探索**：结合现有业务代码、已完成/进行中任务及既有规范，梳理本次变更的受影响范围、受波及的 `[x]`/`Doing`/`Review` 任务与建议修订项；\n\
+         2. **明确输出结构**：按「需求文档建议修订点」「受影响代码/接口/任务清单」「待拍板确认问题」结构化汇报，供人工拍板后再修订 `proposal.md`；\n\
+         3. **严禁修改业务代码！**\n\
+         4. **严禁直接改写 `design.md`、`overall-design.md`、`specs/`、`tasks.md` 或 `test-plan.md`！**"
+            .to_string(),
+    );
+
+    fs::write(&prompt_path, md.join("\n"))?;
+
+    let short_msg = format!(
+        "[OpenSpec 需求变更只读探索 · Change: {change} · rev{revision}]\n\
+         请阅读完整探索指令 `{}`，保持只读梳理受影响范围与建议修订项（严禁修改业务代码，严禁改写 `design.md` / `tasks.md`）。\n\
+         完成后请输出受影响范围与建议修订清单等待拍板。",
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 需求变更后阶段二：基于版本 Diff、现网 Git 改动与 tasks 状态生成增量重算方案与任务指令
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_incremental_recompute_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    old_version: u32,
+    new_version: u32,
+    diff_unified: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    fs::create_dir_all(&prompt_dir)?;
+    let prompt_path =
+        prompt_dir.join(format!("incremental-recompute-{change}-v{new_version}.md"));
+
+    let mut md = vec![format!(
+        "# OpenSpec 需求变更增量重算指令（v{old_version} → v{new_version}）· {change}\n"
+    )];
+    if let Some(sr) = resolve_effective_spec_root(spec_root) {
+        let change_dir = sr.join("openspec").join("changes").join(change);
+        md.push(format!("- 规范根目录: `{}`", sr.display()));
+        md.push(format!("- 总需求提案目录: `{}`", change_dir.display()));
+    }
+    if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty()) {
+        md.push(format!("- 需求单号: `{cid}`"));
+    }
+    md.push(format!(
+        "- 需求版本变更: `v{old_version}` → `v{new_version}`"
+    ));
+
+    md.push(format!(
+        "\n## 需求精确变更 Diff（v{old_version} → v{new_version}）\n\n```diff\n{}\n```",
+        if diff_unified.trim().is_empty() {
+            "（无行级 Diff 差异）"
+        } else {
+            diff_unified.trim()
+        }
+    ));
+    md.push(format!(
+        "\n## 现网 Git 已改动摘要\n\n{}",
+        if git_diff_stat.trim().is_empty() {
+            "（当前无未提交 Git 改动）"
+        } else {
+            git_diff_stat.trim()
+        }
+    ));
+    md.push(format!(
+        "\n## 当前 tasks.md 实时状态\n\n{}",
+        if tasks_status_summary.trim().is_empty() {
+            "（暂无任务状态摘要）"
+        } else {
+            tasks_status_summary.trim()
+        }
+    ));
+
+    if !business_repos.is_empty() {
+        let is_multi_repo = business_repos.len() >= 2;
+        let primary_name = primary_repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|name| business_repos.iter().any(|(n, _)| n == name))
+            .or_else(|| business_repos.first().map(|(n, _)| n.as_str()));
+        md.push("\n## 目标业务仓与 OpenSpec 变更目录".to_string());
+        for (repo_name, repo_path) in business_repos {
+            let sub_dir = resolve_subrepo_change_dir(repo_path, change, change_id);
+            let tag = if is_multi_repo && primary_name == Some(repo_name.as_str()) {
+                " [主仓 · 含 overall-design.md]"
+            } else {
+                ""
+            };
+            md.push(format!(
+                "- `{repo_name}`{tag}: 代码目录 `{}` · 变更目录 `{}`",
+                repo_path.display(),
+                sub_dir.display()
+            ));
+        }
+        md.push("- **注意**：需求总仓仅保留 `proposal.md`；技术方案、协议、`tasks.md` 与 `test-plan.md` 请在各自涉及的业务子仓变更目录增量更新。".to_string());
+    }
+
+    md.push(
+        "\n## 增量重算防坑守卫要求（必须严格遵守）\n\
+         1. **严禁覆盖式重写 `tasks.md`**：未受本次需求变更影响的 `[x]` 已完成任务必须原样保留 `[x]`，禁止抹除已有完成进度；\n\
+         2. **并发写防护守卫（开发与规划并行推进期间）**：新增任务优先通过 `arbiter-ctl spec add` 原子追加；若需直接编辑 `tasks.md`，写前必须二次读取磁盘最新 `tasks.md` 并**仅在文件末尾追加**新分组/新条目，严禁基于旧快照整文件覆写冲掉并行开发刚勾选的 `[x]`；\n\
+         3. **受影响已完成任务显式重开**：确实因需求变更需要返工的 `[x]` 任务，必须执行 `arbiter-ctl spec reopen <task-key> \"变更原因\"` 将其重开回待办并保留原因链；\n\
+         4. **谨慎处理进行中/待审任务**：结合现网已改动代码评估受波及任务，避免按旧需求继续推进或漏改；\n\
+         5. **新任务按新编号向后追加**：新增实施任务必须追加在已有最大编号之后或新建分组中，禁止复用或顶替原有任务编号；\n\
+         6. **同步增量更新关联工件**：同步修订受影响的 `design.md`（多仓含主仓 `overall-design.md`）、`specs/` 协议、`test-plan.md` 及按需 `changes.sql` / `config-changes.*`；\n\
+         7. **完成后必须校验并闭合同步**：更新完 `design.md`、`specs/`、`tasks.md` 与 `test-plan.md` 后，依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec status`；校验通过后**必须执行 `arbiter-ctl spec sync-design`** 闭合方案同步状态、刷新需求基线并解除受影响任务的陈旧标记。"
+            .to_string(),
+    );
+    md.push(openspec_chinese_doc_constraints_section().to_string());
+
+    fs::write(&prompt_path, md.join("\n"))?;
+
+    let short_msg = format!(
+        "[OpenSpec 增量重算方案与任务 · Change: {change} · v{old_version}→v{new_version}]\n\
+         请阅读完整增量指令 `{}`，基于 `v{old_version}→v{new_version}` Diff 增量更新技术方案、协议与任务清单（保留无关 `[x]`、受影响 `[x]` 执行 `arbiter-ctl spec reopen`、新任务向后追加编号）。\n\
+         完成后请依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design` 闭合方案同步状态并汇报摘要。",
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 根据用户输入（含中文需求描述）生成语义化的 OpenSpec Change slug
+pub fn suggest_change_slug(input: &str) -> String {
+    let first_line = input
+        .lines()
+        .map(str::trim)
+        .map(|l| l.trim_start_matches(['#', '-', '*', '>', ' ']).trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let sample: String = first_line.chars().take(160).collect();
+
+    const ZH_GLOSSARY: &[(&str, &str)] = &[
+        ("智能运营", "smart-ops"),
+        ("工作空间", "workspace"),
+        ("白名单", "allowlist"),
+        ("黑名单", "blocklist"),
+        ("机器人", "robot"),
+        ("外呼", "outbound"),
+        ("电销", "telemarketing"),
+        ("催收", "collection"),
+        ("质检", "qc"),
+        ("坐席", "seat"),
+        ("工单", "ticket"),
+        ("案件", "case"),
+        ("名单", "list"),
+        ("客户", "customer"),
+        ("回款", "repay"),
+        ("还款", "repay"),
+        ("减免", "reduction"),
+        ("委外", "outsource"),
+        ("诉讼", "litigation"),
+        ("保险", "insurance"),
+        ("营销", "marketing"),
+        ("短信", "sms"),
+        ("录音", "recording"),
+        ("语音", "voice"),
+        ("告警", "alarm"),
+        ("队列", "queue"),
+        ("分单", "dispatch"),
+        ("策略", "strategy"),
+        ("规则", "rule"),
+        ("批次", "batch"),
+        ("标签", "tag"),
+        ("审批", "approval"),
+        ("看板", "dashboard"),
+        ("报表", "report"),
+        ("统计", "stats"),
+        ("预测", "predict"),
+        ("并发", "concurrency"),
+        ("幂等", "idempotent"),
+        ("回调", "callback"),
+        ("网关", "gateway"),
+        ("权限", "auth"),
+        ("菜单", "menu"),
+        ("登录", "login"),
+        ("存储", "storage"),
+        ("工作区", "workspace"),
+        ("终端", "terminal"),
+        ("离线", "offline"),
+        ("在线", "online"),
+        ("文件", "file"),
+        ("空行", "empty"),
+        ("为空", "empty"),
+        ("空白", "empty"),
+        ("跳过", "skip"),
+        ("忽略", "ignore"),
+        ("过滤", "filter"),
+        ("导出", "export"),
+        ("导入", "import"),
+        ("下载", "download"),
+        ("上传", "upload"),
+        ("同步", "sync"),
+        ("重试", "retry"),
+        ("超时", "timeout"),
+        ("任务", "task"),
+        ("字段", "field"),
+        ("配置", "config"),
+        ("模板", "template"),
+        ("弹窗", "modal"),
+        ("预览", "preview"),
+        ("搜索", "search"),
+        ("查询", "query"),
+        ("分页", "pagination"),
+        ("缓存", "cache"),
+        ("加密", "encrypt"),
+        ("校验", "validate"),
+        ("审核", "review"),
+        ("归档", "archive"),
+        ("清理", "clean"),
+        ("迁移", "migrate"),
+        ("重构", "refactor"),
+        ("优化", "optimize"),
+        ("修复", "fix"),
+        ("新增", "add"),
+        ("增加", "add"),
+        ("添加", "add"),
+        ("支持", "support"),
+        ("删除", "delete"),
+        ("移除", "remove"),
+        ("更新", "update"),
+        ("升级", "upgrade"),
+        ("修改", "update"),
+        ("详情", "detail"),
+        ("列表", "list"),
+        ("记录", "record"),
+        ("状态", "status"),
+        ("日志", "log"),
+        ("历史", "history"),
+        ("消息", "msg"),
+        ("通知", "notify"),
+        ("接口", "api"),
+        ("自动", "auto"),
+        ("批量", "batch"),
+        ("开关", "toggle"),
+        ("限流", "ratelimit"),
+        ("去重", "dedup"),
+        ("排序", "sort"),
+        ("拆分", "split"),
+        ("合并", "merge"),
+        ("展示", "display"),
+        ("显示", "display"),
+        ("隐藏", "hide"),
+        ("切换", "switch"),
+        ("创建", "create"),
+        ("新建", "create"),
+        ("生成", "generate"),
+        ("粘贴", "paste"),
+        ("拖拽", "drag"),
+        ("图片", "image"),
+        ("附件", "attachment"),
+        ("空", "empty"),
+    ];
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < sample.len() {
+        let rest = &sample[idx..];
+        let mut matched_zh = false;
+        for (zh, en) in ZH_GLOSSARY {
+            if rest.starts_with(zh) {
+                for part in en.split('-') {
+                    if !part.is_empty() && !tokens.iter().any(|t| t == part) {
+                        tokens.push(part.to_string());
+                    }
+                }
+                idx += zh.len();
+                matched_zh = true;
+                break;
+            }
+        }
+        if matched_zh {
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        if ch.is_ascii_alphanumeric() {
+            let mut end = idx + ch.len_utf8();
+            while end < sample.len() {
+                let nc = sample[end..].chars().next().unwrap();
+                if nc.is_ascii_alphanumeric() {
+                    end += nc.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = sample[idx..end].to_ascii_lowercase();
+            if word.len() >= 2
+                && !matches!(word.as_str(), "http" | "https" | "www" | "com" | "cn")
+                && !tokens.iter().any(|t| t == &word)
+            {
+                tokens.push(word);
+            }
+            idx = end;
+        } else {
+            idx += ch.len_utf8();
+        }
+    }
+
+    if !tokens.is_empty() {
+        let mut out = String::new();
+        for tok in tokens.into_iter().take(6) {
+            let sep_len = usize::from(!out.is_empty());
+            if out.len() + sep_len + tok.len() > 48 {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push_str(&tok);
+        }
+        let trimmed = out.trim_matches('-').to_string();
+        if trimmed.len() >= 3 {
+            return trimmed;
+        }
+    }
+
+    let secs = system_time_now_secs();
+    let (mm, dd, hh, min) = unix_to_mmdd_hhmm(secs);
+    format!("change-{mm:02}{dd:02}-{hh:02}{min:02}")
+}
+
+fn system_time_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unix_to_mmdd_hhmm(secs: i64) -> (u32, u32, u32, u32) {
+    let local = secs + 8 * 3600;
+    let days = local.div_euclid(86_400);
+    let rem = local.rem_euclid(86_400);
+    let hh = (rem / 3600) as u32;
+    let min = ((rem % 3600) / 60) as u32;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mm = if mp < 10 { mp + 3 } else { mp - 9 };
+    (mm, dd, hh, min)
+}
+
+/// 新建 OpenSpec Change（支持 skip_specs 轻量模式）
+pub fn create_openspec_change_ex(spec_root: &Path, slug: &str, skip_specs: bool) -> Result<String> {
+    let created = create_openspec_change(spec_root, slug)?;
+    if skip_specs {
+        let change_dir = spec_root.join("openspec").join("changes").join(&created);
+        fs::create_dir_all(&change_dir)?;
+        let meta_path = change_dir.join(".openspec.yaml");
+        fs::write(&meta_path, "schema: spec-driven\nskip_specs: true\n")?;
+    }
+    Ok(created)
+}
+
+/// 新建 OpenSpec Change
+pub fn create_openspec_change(spec_root: &Path, slug: &str) -> Result<String> {
+    let clean = slug.trim();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("Change 标识仅允许字母、数字、'-' 与 '_'");
+    }
+    if resolve_executable_in_env("openspec").is_some()
+        && let Ok(out) = run_openspec_cmd(spec_root, &["new", "change", clean, "--no-color"])
+    {
+        if out.status.success() {
+            return Ok(clean.to_string());
+        }
+    }
+    let dir = spec_root.join("openspec").join("changes").join(clean);
+    fs::create_dir_all(&dir)?;
+    Ok(clean.to_string())
+}
+
+/// 在目标目录初始化 OpenSpec
+pub fn init_openspec_repo(target_dir: &Path) -> Result<String> {
+    if resolve_executable_in_env("openspec").is_some() {
+        let out = run_openspec_cmd(target_dir, &["init", "--tools", "none", "--no-color"])?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() {
+            return Ok(if text.is_empty() {
+                "OpenSpec 初始化成功".to_string()
+            } else {
+                text
+            });
+        }
+    }
+    let os_dir = target_dir.join("openspec");
+    fs::create_dir_all(os_dir.join("changes"))?;
+    fs::create_dir_all(os_dir.join("specs"))?;
+    let cfg_path = os_dir.join("config.yaml");
+    if !cfg_path.exists() {
+        fs::write(
+            &cfg_path,
+            "schema: spec-driven\n\ncontext: |\n  所有 artifact 请使用中文撰写。\n",
+        )?;
+    }
+    Ok(format!("已初始化 OpenSpec 目录: {}", os_dir.display()))
+}
+
+/// 校验 OpenSpec Change 规范合规性
+pub fn validate_openspec_change(spec_root: &Path, change: &str) -> Result<(bool, String)> {
+    let out = run_openspec_cmd(spec_root, &["validate", change, "--no-color"])?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => {
+            if out.status.success() {
+                format!("{change} 校验通过")
+            } else {
+                format!("{change} 校验未通过")
+            }
+        }
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+    Ok((out.status.success(), combined))
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoArchiveTarget {
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    /// 通过 find_subrepo_change_dir(repo_path, slug, change_id) 解析出的真实目录名
+    pub change_dir_name: String,
+    pub is_spec_hub: bool,
+    pub skip_specs: bool,
+}
+
+/// 单仓带分支归档、知识沉淀与自动 MR 的执行输入
+#[derive(Debug, Clone)]
+pub struct RepoArchiveBranchInput {
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    /// 本仓实际变更目录名；若为 None 则仅基于本仓实现与主仓提案做知识沉淀
+    pub change_dir_name: Option<String>,
+    pub change_slug: String,
+    /// 总仓 `proposal.md` 路径（子仓无本地 proposal.md 时提供需求背景）
+    pub hub_proposal_path: Option<PathBuf>,
+    pub is_spec_hub: bool,
+    pub skip_specs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoArchiveResult {
+    pub repo_name: String,
+    pub change_dir_name: String,
+    pub is_spec_hub: bool,
+    pub ok: bool,
+    pub message: String,
+    pub source_branch: Option<String>,
+    pub archive_branch: Option<String>,
+    pub knowledge_path: Option<String>,
+    pub mr_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceArchiveReport {
+    pub all_ok: bool,
+    /// 按「全部业务子仓 -> 总仓 SpecHub」顺序执行的结果列表
+    pub results: Vec<RepoArchiveResult>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceValidateReport {
+    pub all_ok: bool,
+    /// 按仓汇总的校验结果：(repo_name, ok, raw_report)
+    pub repo_reports: Vec<(String, bool, String)>,
+    pub merged_report: String,
+}
+
+/// 聚合校验总仓与所有业务子仓 OpenSpec 变更合规性
+pub fn validate_openspec_workspace(
+    roots: &[(String, PathBuf, String)],
+) -> WorkspaceValidateReport {
+    if roots.is_empty() {
+        return WorkspaceValidateReport {
+            all_ok: false,
+            repo_reports: Vec::new(),
+            merged_report: "未找到可校验的 OpenSpec 变更目录".to_string(),
+        };
+    }
+    let mut all_ok = true;
+    let mut repo_reports = Vec::with_capacity(roots.len());
+    for (repo_name, repo_path, change_dir_name) in roots {
+        match validate_openspec_change(repo_path, change_dir_name) {
+            Ok((ok, raw_report)) => {
+                if !ok {
+                    all_ok = false;
+                }
+                repo_reports.push((repo_name.clone(), ok, raw_report));
+            }
+            Err(err) => {
+                all_ok = false;
+                repo_reports.push((repo_name.clone(), false, err.to_string()));
+            }
+        }
+    }
+    let merged_report = if repo_reports.len() == 1 {
+        repo_reports[0].2.clone()
+    } else {
+        repo_reports
+            .iter()
+            .map(|(name, ok, report)| {
+                let tag = if *ok { "通过" } else { "未通过" };
+                format!("[{name}] ({tag})\n{report}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    WorkspaceValidateReport {
+        all_ok,
+        repo_reports,
+        merged_report,
+    }
+}
+
+/// 归档已完成的 OpenSpec Change（支持 `--skip-specs` 与 `--no-validate`）
+pub fn archive_openspec_change_ex(
+    spec_root: &Path,
+    change: &str,
+    skip_specs: bool,
+    no_validate: bool,
+) -> Result<String> {
+    let mut args = vec!["archive", change, "-y", "--no-color"];
+    if skip_specs {
+        args.push("--skip-specs");
+    }
+    if no_validate {
+        args.push("--no-validate");
+    }
+    let out = run_openspec_cmd(spec_root, &args)?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        bail!(
+            "归档失败: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        );
+    }
+    Ok(if stdout.is_empty() {
+        format!("已归档 {change}")
+    } else {
+        stdout
+    })
+}
+
+/// 归档已完成的 OpenSpec Change
+pub fn archive_openspec_change(spec_root: &Path, change: &str) -> Result<String> {
+    archive_openspec_change_ex(spec_root, change, false, false)
+}
+
+fn archive_openspec_workspace_plan_with<F>(
+    targets: &[RepoArchiveTarget],
+    mut runner: F,
+) -> WorkspaceArchiveReport
+where
+    F: FnMut(&RepoArchiveTarget, bool) -> Result<String>,
+{
+    if targets.is_empty() {
+        return WorkspaceArchiveReport {
+            all_ok: false,
+            results: Vec::new(),
+        };
+    }
+
+    let ordered: Vec<&RepoArchiveTarget> = targets
+        .iter()
+        .filter(|t| !t.is_spec_hub)
+        .chain(targets.iter().filter(|t| t.is_spec_hub))
+        .collect();
+
+    let mut results = Vec::with_capacity(ordered.len());
+    let mut all_ok = true;
+
+    for target in ordered {
+        let skip_specs = if target.skip_specs {
+            true
+        } else if target.is_spec_hub {
+            let specs_dir = target
+                .repo_path
+                .join("openspec")
+                .join("changes")
+                .join(&target.change_dir_name)
+                .join("specs");
+            !specs_dir.is_dir()
+        } else {
+            false
+        };
+
+        match runner(target, skip_specs) {
+            Ok(message) => results.push(RepoArchiveResult {
+                repo_name: target.repo_name.clone(),
+                change_dir_name: target.change_dir_name.clone(),
+                is_spec_hub: target.is_spec_hub,
+                ok: true,
+                message,
+                source_branch: None,
+                archive_branch: None,
+                knowledge_path: None,
+                mr_url: None,
+            }),
+            Err(err) => {
+                all_ok = false;
+                results.push(RepoArchiveResult {
+                    repo_name: target.repo_name.clone(),
+                    change_dir_name: target.change_dir_name.clone(),
+                    is_spec_hub: target.is_spec_hub,
+                    ok: false,
+                    message: err.to_string(),
+                    source_branch: None,
+                    archive_branch: None,
+                    knowledge_path: None,
+                    mr_url: None,
+                });
+                break;
+            }
+        }
+    }
+
+    WorkspaceArchiveReport { all_ok, results }
+}
+
+/// 按「全部业务子仓 -> 需求总仓 (SpecHub)」顺序串行归档；任一子仓失败立即中断并保护总仓
+pub fn archive_openspec_workspace_plan(targets: &[RepoArchiveTarget]) -> WorkspaceArchiveReport {
+    archive_openspec_workspace_plan_with(targets, |t, skip_specs| {
+        archive_openspec_change_ex(&t.repo_path, &t.change_dir_name, skip_specs, false)
+    })
+}
+
+/// 判断仓库当前 HEAD 是否领先于默认主分支（用于识别未独立建立变更目录但参与编码的子仓）
+pub fn repo_has_commits_ahead_of_default(repo_path: &Path) -> bool {
+    if !repo_path.join(".git").exists() {
+        return false;
+    }
+    let base_ref = resolve_git_main_base_ref(repo_path);
+    if base_ref == "HEAD" {
+        return false;
+    }
+    let range = format!("{base_ref}..HEAD");
+    git_stdout_lines(repo_path, &["rev-list", "--count", &range])
+        .first()
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|cnt| cnt > 0)
+}
+
+/// 按「全部业务子仓 -> 需求总仓 (SpecHub)」顺序创建归档分支、沉淀规范知识、推送并自动创建 MR；
+/// 任一仓失败立即中止并保护总仓
+pub fn archive_openspec_workspace_with_branches(
+    inputs: &[RepoArchiveBranchInput],
+) -> WorkspaceArchiveReport {
+    if inputs.is_empty() {
+        return WorkspaceArchiveReport {
+            all_ok: false,
+            results: Vec::new(),
+        };
+    }
+
+    let ordered: Vec<&RepoArchiveBranchInput> = inputs
+        .iter()
+        .filter(|i| !i.is_spec_hub)
+        .chain(inputs.iter().filter(|i| i.is_spec_hub))
+        .collect();
+
+    let mut results = Vec::with_capacity(ordered.len());
+    let mut all_ok = true;
+
+    for input in ordered {
+        match archive_openspec_repo_with_branch_and_mr(input) {
+            Ok(res) => results.push(res),
+            Err(err) => {
+                all_ok = false;
+                results.push(RepoArchiveResult {
+                    repo_name: input.repo_name.clone(),
+                    change_dir_name: input
+                        .change_dir_name
+                        .clone()
+                        .unwrap_or_else(|| input.change_slug.clone()),
+                    is_spec_hub: input.is_spec_hub,
+                    ok: false,
+                    message: format!("{err:#}"),
+                    source_branch: None,
+                    archive_branch: None,
+                    knowledge_path: None,
+                    mr_url: None,
+                });
+                break;
+            }
+        }
+    }
+
+    WorkspaceArchiveReport { all_ok, results }
+}
+
+/// 单仓完整归档流程：
+/// 校验工作区干净 -> 拉取主分支与当前分支 -> 合并主分支到当前分支 ->
+/// 创建 `openspec-archive/<原分支>` -> OpenSpec 归档与知识沉淀 -> 提交推送并创建 MR -> 切回原分支
+pub fn archive_openspec_repo_with_branch_and_mr(
+    input: &RepoArchiveBranchInput,
+) -> Result<RepoArchiveResult> {
+    let change_key = input
+        .change_dir_name
+        .as_deref()
+        .unwrap_or(&input.change_slug)
+        .to_string();
+
+    if !input.repo_path.join(".git").exists() {
+        let mut msg_parts = Vec::new();
+        let mut archived_dir_rel = None;
+        let ctx = collect_archive_knowledge_context(input, None, "local", "local");
+        if let Some(dir_name) = input.change_dir_name.as_deref()
+            && input
+                .repo_path
+                .join("openspec")
+                .join("changes")
+                .join(dir_name)
+                .is_dir()
+        {
+            let eff_skip = input.skip_specs
+                || !input
+                    .repo_path
+                    .join("openspec")
+                    .join("changes")
+                    .join(dir_name)
+                    .join("specs")
+                    .is_dir();
+            let arch_msg = archive_openspec_change_ex(&input.repo_path, dir_name, eff_skip, false)?;
+            msg_parts.push(arch_msg);
+            archived_dir_rel = find_latest_archived_change_rel(&input.repo_path, dir_name);
+            fill_archived_spec_tbd_purpose(
+                &input.repo_path,
+                &ctx.touched_caps,
+                &ctx.title,
+                &ctx.why_summary,
+            );
+        }
+        let knowledge_rel =
+            write_repo_knowledge_files(&input.repo_path, &ctx, archived_dir_rel.as_deref())?;
+        msg_parts.push(format!("已写入本仓知识沉淀: {knowledge_rel}（非 Git 目录，已跳过分支与 MR）"));
+        return Ok(RepoArchiveResult {
+            repo_name: input.repo_name.clone(),
+            change_dir_name: change_key,
+            is_spec_hub: input.is_spec_hub,
+            ok: true,
+            message: msg_parts.join("\n"),
+            source_branch: None,
+            archive_branch: None,
+            knowledge_path: Some(knowledge_rel),
+            mr_url: None,
+        });
+    }
+
+    // 1. 检查工作区必须干净，防止未提交改动混入归档分支
+    let dirty = git_stdout_lines(&input.repo_path, &["status", "--porcelain"]);
+    if !dirty.is_empty() {
+        bail!(
+            "仓库 {} 存在 {} 项未提交改动，请先提交或暂存后再执行归档",
+            input.repo_name,
+            dirty.len()
+        );
+    }
+
+    let cur_branch = git_stdout_lines(&input.repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .with_context(|| format!("仓库 {} 当前处于游离 HEAD 状态，无法创建归档分支", input.repo_name))?;
+
+    let orig_branch = cur_branch
+        .strip_prefix("openspec-archive/")
+        .unwrap_or(&cur_branch)
+        .to_string();
+    if cur_branch != orig_branch {
+        let local_orig_ref = format!("refs/heads/{orig_branch}");
+        if git_ref_exists(&input.repo_path, &local_orig_ref) {
+            run_git_raw_with_output(&input.repo_path, &["checkout", &orig_branch])?;
+        } else {
+            bail!(
+                "仓库 {} 当前已在归档分支 {} 且本地原分支 {} 不存在，请先切回业务分支",
+                input.repo_name,
+                cur_branch,
+                orig_branch
+            );
+        }
+    }
+
+    let base_ref = resolve_git_main_base_ref(&input.repo_path);
+    let default_short = base_ref
+        .strip_prefix("origin/")
+        .unwrap_or(&base_ref)
+        .to_string();
+    let origin_url = git_stdout_lines(&input.repo_path, &["remote", "get-url", "origin"])
+        .into_iter()
+        .next();
+
+    // 2. 拉取主分支与当前分支，并将远端更新及主分支合并到当前分支防冲突
+    if origin_url.is_some() {
+        run_git_raw_with_output(&input.repo_path, &["fetch", "origin", &default_short])
+            .with_context(|| format!("拉取主分支 {default_short} 失败"))?;
+
+        let fetch_cur = Command::new("git")
+            .arg("-C")
+            .arg(&input.repo_path)
+            .args(["fetch", "origin", &orig_branch])
+            .output();
+        if let Ok(out) = fetch_cur
+            && out.status.success()
+        {
+            let remote_cur = format!("refs/remotes/origin/{orig_branch}");
+            if git_ref_exists(&input.repo_path, &remote_cur) {
+                let merge_cur = Command::new("git")
+                    .arg("-C")
+                    .arg(&input.repo_path)
+                    .args(["merge", "--no-edit", &format!("origin/{orig_branch}")])
+                    .output()
+                    .context("执行 git merge 当前远端分支失败")?;
+                if !merge_cur.status.success() {
+                    let raw = combine_cmd_output(&merge_cur);
+                    let _ = Command::new("git")
+                        .arg("-C")
+                        .arg(&input.repo_path)
+                        .args(["merge", "--abort"])
+                        .output();
+                    bail!(
+                        "同步当前远端分支 origin/{orig_branch} 失败或发生冲突，已自动中止合并:\n{raw}"
+                    );
+                }
+            }
+        }
+    }
+
+    let main_ref = {
+        let remote_main = format!("refs/remotes/origin/{default_short}");
+        if git_ref_exists(&input.repo_path, &remote_main) {
+            format!("origin/{default_short}")
+        } else {
+            default_short.clone()
+        }
+    };
+    if orig_branch != default_short && git_ref_exists(&input.repo_path, &main_ref) {
+        let merge_main = Command::new("git")
+            .arg("-C")
+            .arg(&input.repo_path)
+            .args(["merge", "--no-edit", &main_ref])
+            .output()
+            .context("执行 git merge 主分支失败")?;
+        if !merge_main.status.success() {
+            let raw = combine_cmd_output(&merge_main);
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&input.repo_path)
+                .args(["merge", "--abort"])
+                .output();
+            bail!(
+                "合并主分支 {main_ref} 到当前分支 {orig_branch} 失败或发生冲突，已自动中止合并:\n{raw}"
+            );
+        }
+    }
+
+    // 3. 基于合并后的当前分支创建归档分支 openspec-archive/<原分支>
+    let archive_branch = if orig_branch == default_short {
+        format!("openspec-archive/{}", input.change_slug)
+    } else {
+        format!("openspec-archive/{orig_branch}")
+    };
+    run_git_raw_with_output(
+        &input.repo_path,
+        &["checkout", "-B", &archive_branch, &orig_branch],
+    )?;
+
+    // 4. 在归档分支完成归档、知识沉淀、提交推送与创建 MR；若异常则回滚并切回原分支
+    let work_res = archive_and_push_on_branch(
+        input,
+        &orig_branch,
+        &archive_branch,
+        &default_short,
+        &main_ref,
+        origin_url.as_deref(),
+    );
+
+    match work_res {
+        Ok((knowledge_rel, mr_url, message)) => {
+            if let Err(err) = run_git_raw_with_output(&input.repo_path, &["checkout", &orig_branch])
+            {
+                bail!("归档分支已处理，但切回原分支 {orig_branch} 失败: {err:#}");
+            }
+            Ok(RepoArchiveResult {
+                repo_name: input.repo_name.clone(),
+                change_dir_name: change_key,
+                is_spec_hub: input.is_spec_hub,
+                ok: true,
+                message,
+                source_branch: Some(orig_branch),
+                archive_branch: Some(archive_branch),
+                knowledge_path: knowledge_rel,
+                mr_url,
+            })
+        }
+        Err(err) => {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&input.repo_path)
+                .args(["reset", "--hard", "HEAD"])
+                .output();
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&input.repo_path)
+                .args(["clean", "-fd", "--", "openspec/"])
+                .output();
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&input.repo_path)
+                .args(["checkout", &orig_branch])
+                .output();
+            Err(err)
+        }
+    }
+}
+
+struct ArchiveKnowledgeContext {
+    change_key: String,
+    repo_name: String,
+    source_branch: String,
+    archive_branch: String,
+    date_ymd: String,
+    title: String,
+    why_summary: String,
+    design_highlights: String,
+    done_tasks: Vec<String>,
+    total_tasks_cnt: usize,
+    done_tasks_cnt: usize,
+    commits: Vec<String>,
+    diff_stat: String,
+    diff_files: Vec<String>,
+    touched_caps: Vec<String>,
+    has_sql: bool,
+    has_config: bool,
+}
+
+fn combine_cmd_output(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
+fn run_git_raw_with_output(repo_dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("执行 git {} 失败", args.join(" ")))?;
+    let combined = combine_cmd_output(&out);
+    if !out.status.success() {
+        bail!(
+            "git {} 执行失败 (exit {:?}): {}",
+            args.join(" "),
+            out.status.code(),
+            combined
+        );
+    }
+    Ok(combined)
+}
+
+fn today_ymd_openspec() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = secs + 8 * 3600;
+    let days = local.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mm = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yyyy = (yoe as i64) + era * 400 + if mm <= 2 { 1 } else { 0 };
+    format!("{yyyy:04}-{mm:02}-{dd:02}")
+}
+
+fn extract_markdown_section_or_lead(
+    raw: &str,
+    heading_keywords: &[&str],
+    max_chars: usize,
+) -> String {
+    let mut lines = raw.lines().peekable();
+    // 跳过 YAML frontmatter
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for l in lines.by_ref() {
+            if l.trim() == "---" {
+                break;
+            }
+        }
+    }
+    let collected: Vec<&str> = lines.collect();
+    if !heading_keywords.is_empty() {
+        let mut capture = false;
+        let mut out = Vec::new();
+        for line in &collected {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+                let heading_lower = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+                if capture {
+                    break;
+                }
+                if heading_keywords
+                    .iter()
+                    .any(|kw| heading_lower.contains(&kw.to_ascii_lowercase()))
+                {
+                    capture = true;
+                    continue;
+                }
+            } else if capture {
+                out.push(*line);
+            }
+        }
+        let sec = out.join("\n").trim().to_string();
+        if !sec.is_empty() {
+            return truncate_chars(&sec, max_chars);
+        }
+    }
+    let fallback: Vec<&str> = collected
+        .into_iter()
+        .filter(|l| !l.trim_start().starts_with('#') && !l.trim().starts_with('|'))
+        .take(24)
+        .collect();
+    truncate_chars(fallback.join("\n").trim(), max_chars)
+}
+
+fn collect_archive_knowledge_context(
+    input: &RepoArchiveBranchInput,
+    main_ref: Option<&str>,
+    orig_branch: &str,
+    archive_branch: &str,
+) -> ArchiveKnowledgeContext {
+    let change_key = input
+        .change_dir_name
+        .as_deref()
+        .unwrap_or(&input.change_slug)
+        .to_string();
+    let change_dir = input
+        .change_dir_name
+        .as_deref()
+        .map(|d| input.repo_path.join("openspec").join("changes").join(d));
+
+    let local_prop = change_dir
+        .as_ref()
+        .map(|d| d.join("proposal.md"))
+        .filter(|p| p.is_file());
+    let prop_path = local_prop.or_else(|| input.hub_proposal_path.clone().filter(|p| p.is_file()));
+    let prop_raw = prop_path
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let title = {
+        let hint = extract_proposal_summary_from_str(&prop_raw);
+        if hint.trim().is_empty() {
+            change_key.clone()
+        } else {
+            hint
+        }
+    };
+    let why_summary = extract_markdown_section_or_lead(
+        &prop_raw,
+        &["why", "背景", "目标", "变更说明", "需求概述"],
+        1200,
+    );
+
+    let mut design_blocks = Vec::new();
+    for (fname, label) in [
+        ("overall-design.md", "全局架构方案"),
+        ("design.md", "本仓技术方案"),
+        ("design-constraints.md", "跨仓约束"),
+    ] {
+        if let Some(d) = &change_dir {
+            let p = d.join(fname);
+            if p.is_file()
+                && let Ok(raw) = fs::read_to_string(&p)
+            {
+                let sec = extract_markdown_section_or_lead(
+                    &raw,
+                    &["decisions", "方案", "接口", "数据库", "边界条件", "核心"],
+                    900,
+                );
+                if !sec.is_empty() {
+                    design_blocks.push(format!("### {label} (`{fname}`)\n{sec}"));
+                }
+            }
+        }
+    }
+    let design_highlights = design_blocks.join("\n\n");
+
+    let (done_tasks, done_tasks_cnt, total_tasks_cnt) = change_dir
+        .as_ref()
+        .map(|d| d.join("tasks.md"))
+        .filter(|p| p.is_file())
+        .map(|tp| {
+            let items = parse_tasks_markdown(&tp);
+            let total = items.len();
+            let done_list: Vec<String> = items
+                .iter()
+                .filter(|t| t.done)
+                .take(25)
+                .map(|t| format!("- [x] {}", t.text))
+                .collect();
+            let done_cnt = items.iter().filter(|t| t.done).count();
+            (done_list, done_cnt, total)
+        })
+        .unwrap_or_default();
+
+    let mut touched_caps = Vec::new();
+    if let Some(d) = &change_dir {
+        let specs_dir = d.join("specs");
+        if let Ok(entries) = fs::read_dir(&specs_dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    let cap = e.file_name().to_string_lossy().to_string();
+                    if !cap.starts_with('.') {
+                        touched_caps.push(cap);
+                    }
+                }
+            }
+        }
+        touched_caps.sort();
+    }
+
+    let (commits, diff_stat, diff_files) = if let Some(mref) = main_ref {
+        let log_range = format!("{mref}..HEAD");
+        let commits = git_stdout_lines(
+            &input.repo_path,
+            &[
+                "log",
+                "--no-merges",
+                "-n",
+                "30",
+                "--pretty=format:- %h %s",
+                &log_range,
+            ],
+        );
+        let diff_range = format!("{mref}...HEAD");
+        let stat_lines = git_stdout_lines(
+            &input.repo_path,
+            &["diff", "--stat", &diff_range, "--", ".", ":(exclude)openspec"],
+        );
+        let diff_stat = stat_lines.join("\n");
+        let mut files = git_stdout_lines(
+            &input.repo_path,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-status",
+                &diff_range,
+                "--",
+                ".",
+                ":(exclude)openspec",
+            ],
+        );
+        files.truncate(60);
+        (commits, diff_stat, files)
+    } else {
+        (Vec::new(), String::new(), Vec::new())
+    };
+
+    ArchiveKnowledgeContext {
+        change_key,
+        repo_name: input.repo_name.clone(),
+        source_branch: orig_branch.to_string(),
+        archive_branch: archive_branch.to_string(),
+        date_ymd: today_ymd_openspec(),
+        title,
+        why_summary,
+        design_highlights,
+        done_tasks,
+        total_tasks_cnt,
+        done_tasks_cnt,
+        commits,
+        diff_stat,
+        diff_files,
+        touched_caps,
+        has_sql: change_dir.as_ref().is_some_and(|d| d.join("changes.sql").is_file()),
+        has_config: change_dir
+            .as_ref()
+            .is_some_and(|d| d.join("config-changes.properties").is_file()),
+    }
+}
+
+fn find_latest_archived_change_rel(repo_path: &Path, dir_name: &str) -> Option<String> {
+    let arch_root = repo_path.join("openspec").join("changes").join("archive");
+    let suffix = format!("-{dir_name}");
+    let mut matched: Vec<String> = fs::read_dir(&arch_root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name == dir_name || name.ends_with(&suffix))
+        .collect();
+    matched.sort();
+    matched
+        .pop()
+        .map(|name| format!("openspec/changes/archive/{name}"))
+}
+
+fn fill_archived_spec_tbd_purpose(
+    repo_path: &Path,
+    touched_caps: &[String],
+    title: &str,
+    why_summary: &str,
+) {
+    let purpose_text = if !title.trim().is_empty() {
+        let brief = why_summary
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if brief.is_empty() {
+            title.trim().to_string()
+        } else {
+            format!("{}：{}", title.trim(), truncate_chars(brief, 120))
+        }
+    } else {
+        return;
+    };
+    for cap in touched_caps {
+        let spec_path = repo_path
+            .join("openspec")
+            .join("specs")
+            .join(cap)
+            .join("spec.md");
+        if !spec_path.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&spec_path) else {
+            continue;
+        };
+        if !content.contains("TBD - created by archiving change") {
+            continue;
+        }
+        let updated: Vec<String> = content
+            .lines()
+            .map(|line| {
+                if line.contains("TBD - created by archiving change") {
+                    purpose_text.clone()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        let _ = fs::write(&spec_path, format!("{}\n", updated.join("\n")));
+    }
+}
+
+fn write_repo_knowledge_files(
+    repo_path: &Path,
+    ctx: &ArchiveKnowledgeContext,
+    archived_dir_rel: Option<&str>,
+) -> Result<String> {
+    let knowledge_dir = repo_path.join("openspec").join("knowledge");
+    fs::create_dir_all(&knowledge_dir)
+        .with_context(|| format!("创建知识沉淀目录失败: {}", knowledge_dir.display()))?;
+
+    let doc_rel = format!("openspec/knowledge/{}.md", ctx.change_key);
+    let doc_abs = repo_path.join(&doc_rel);
+    let caps_text = if ctx.touched_caps.is_empty() {
+        "无增量 capability".to_string()
+    } else {
+        ctx.touched_caps
+            .iter()
+            .map(|c| format!("`openspec/specs/{c}/spec.md`"))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+
+    let mut md = String::new();
+    let _ = writeln!(md, "# {} 知识沉淀", ctx.title);
+    let _ = writeln!(md);
+    let _ = writeln!(md, "| 属性 | 内容 |");
+    let _ = writeln!(md, "|------|------|");
+    let _ = writeln!(md, "| 仓库 | `{}` |", ctx.repo_name);
+    let _ = writeln!(md, "| 变更标识 | `{}` |", ctx.change_key);
+    let _ = writeln!(md, "| 来源分支 | `{}` |", ctx.source_branch);
+    let _ = writeln!(md, "| 归档分支 | `{}` |", ctx.archive_branch);
+    let _ = writeln!(md, "| 归档日期 | {} |", ctx.date_ymd);
+    if let Some(arch) = archived_dir_rel {
+        let _ = writeln!(md, "| 归档变更目录 | `{arch}` |");
+    }
+    let _ = writeln!(md, "| 关联主规范 | {caps_text} |");
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## 1. 需求背景与目标");
+    if ctx.why_summary.trim().is_empty() {
+        let _ = writeln!(md, "本仓库参与需求 `{}` 实现，详见来源分支提交与主仓提案。", ctx.change_key);
+    } else {
+        let _ = writeln!(md, "{}", ctx.why_summary.trim());
+    }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## 2. 本仓实际实现变更");
+    if !ctx.commits.is_empty() {
+        let _ = writeln!(md, "### 提交记录");
+        for c in &ctx.commits {
+            let _ = writeln!(md, "{c}");
+        }
+        let _ = writeln!(md);
+    }
+    if !ctx.diff_files.is_empty() {
+        let _ = writeln!(md, "### 核心改动文件清单");
+        let _ = writeln!(md, "```text");
+        for f in &ctx.diff_files {
+            let _ = writeln!(md, "{f}");
+        }
+        let _ = writeln!(md, "```");
+        if !ctx.diff_stat.trim().is_empty() {
+            let _ = writeln!(md, "\n<details><summary>变更统计</summary>\n\n```text\n{}\n```\n</details>", ctx.diff_stat.trim());
+        }
+    } else if ctx.commits.is_empty() {
+        let _ = writeln!(md, "本次归档相对主分支无额外业务代码提交（纯规范或文档沉淀）。");
+    }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## 3. 技术方案与架构要点");
+    if !ctx.design_highlights.trim().is_empty() {
+        let _ = writeln!(md, "{}", ctx.design_highlights.trim());
+    } else {
+        let _ = writeln!(md, "以本仓实际提交代码与 `openspec/specs/` 为准。");
+    }
+    if ctx.has_sql || ctx.has_config {
+        let mut extras = Vec::new();
+        if ctx.has_sql {
+            extras.push("`changes.sql`");
+        }
+        if ctx.has_config {
+            extras.push("`config-changes.properties`");
+        }
+        let _ = writeln!(md, "\n- 附带变更配置/脚本：{}", extras.join("、"));
+    }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "## 4. 任务与验收沉淀");
+    let _ = writeln!(
+        md,
+        "- 任务完成度：{}/{}",
+        ctx.done_tasks_cnt, ctx.total_tasks_cnt
+    );
+    if !ctx.done_tasks.is_empty() {
+        for t in &ctx.done_tasks {
+            let _ = writeln!(md, "{t}");
+        }
+    }
+    fs::write(&doc_abs, md)
+        .with_context(|| format!("写入知识沉淀文档失败: {}", doc_abs.display()))?;
+
+    // 更新 openspec/knowledge/INDEX.md
+    let index_path = knowledge_dir.join("INDEX.md");
+    let mut rows: Vec<String> = Vec::new();
+    let needle = format!("`{}`", ctx.change_key);
+    if index_path.is_file()
+        && let Ok(existing) = fs::read_to_string(&index_path)
+    {
+        for line in existing.lines() {
+            let t = line.trim();
+            if t.starts_with('|')
+                && !t.starts_with("| 归档日期")
+                && !t.starts_with("|---")
+                && !t.contains(&needle)
+            {
+                rows.push(t.to_string());
+            }
+        }
+    }
+    let safe_title = ctx.title.replace(['|', '\n', '\r'], " ");
+    let new_row = format!(
+        "| {} | `{}` | {} | `{}` | [查看](./{}.md) |",
+        ctx.date_ymd, ctx.change_key, safe_title, ctx.archive_branch, ctx.change_key
+    );
+    rows.insert(0, new_row);
+
+    let mut idx_buf = String::from(
+        "# OpenSpec 知识沉淀索引\n\n\
+         > 本目录随每次变更归档自动沉淀各仓库需求背景、代码实现映射与主规范索引（独立于 `openspec/specs/`）。\n\n\
+         | 归档日期 | 变更标识 | 需求摘要 | 归档分支 | 知识文档 |\n\
+         |---|---|---|---|---|\n",
+    );
+    for r in rows {
+        idx_buf.push_str(&r);
+        idx_buf.push('\n');
+    }
+    fs::write(&index_path, idx_buf)
+        .with_context(|| format!("更新知识索引失败: {}", index_path.display()))?;
+
+    Ok(doc_rel)
+}
+
+fn archive_and_push_on_branch(
+    input: &RepoArchiveBranchInput,
+    orig_branch: &str,
+    archive_branch: &str,
+    default_short: &str,
+    main_ref: &str,
+    origin_url: Option<&str>,
+) -> Result<(Option<String>, Option<String>, String)> {
+    let ctx = collect_archive_knowledge_context(input, Some(main_ref), orig_branch, archive_branch);
+    let mut msg_parts = Vec::new();
+    let mut archived_dir_rel = None;
+
+    if let Some(dir_name) = input.change_dir_name.as_deref()
+        && input
+            .repo_path
+            .join("openspec")
+            .join("changes")
+            .join(dir_name)
+            .is_dir()
+    {
+        let eff_skip = input.skip_specs
+            || !input
+                .repo_path
+                .join("openspec")
+                .join("changes")
+                .join(dir_name)
+                .join("specs")
+                .is_dir();
+        let arch_msg = archive_openspec_change_ex(&input.repo_path, dir_name, eff_skip, false)?;
+        msg_parts.push(arch_msg);
+        archived_dir_rel = find_latest_archived_change_rel(&input.repo_path, dir_name);
+        fill_archived_spec_tbd_purpose(
+            &input.repo_path,
+            &ctx.touched_caps,
+            &ctx.title,
+            &ctx.why_summary,
+        );
+    }
+
+    let knowledge_rel =
+        write_repo_knowledge_files(&input.repo_path, &ctx, archived_dir_rel.as_deref())?;
+    msg_parts.push(format!("知识沉淀: {knowledge_rel}"));
+
+    // 仅提交 openspec/ 目录改动，严禁污染业务代码
+    run_git_raw_with_output(&input.repo_path, &["add", "--", "openspec/"])?;
+    let has_staged = Command::new("git")
+        .arg("-C")
+        .arg(&input.repo_path)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+        .is_ok_and(|s| !s.success());
+    if has_staged {
+        let commit_title = format!("chore(openspec): archive {}", ctx.change_key);
+        let commit_body = format!(
+            "Source-Branch: {orig_branch}\nArchive-Branch: {archive_branch}\nKnowledge: {knowledge_rel}"
+        );
+        run_git_raw_with_output(
+            &input.repo_path,
+            &["commit", "-m", &commit_title, "-m", &commit_body],
+        )?;
+    }
+
+    let mut mr_url = None;
+    if let Some(url) = origin_url {
+        let (mr, push_note) = push_and_create_mr(
+            &input.repo_path,
+            url,
+            orig_branch,
+            archive_branch,
+            default_short,
+            &ctx.change_key,
+            &knowledge_rel,
+        )?;
+        mr_url = mr;
+        if !push_note.is_empty() {
+            msg_parts.push(push_note);
+        }
+    } else {
+        msg_parts.push(format!(
+            "未配置 origin 远端，已创建本地归档分支 {archive_branch}"
+        ));
+    }
+
+    Ok((Some(knowledge_rel), mr_url, msg_parts.join("\n")))
+}
+
+fn push_and_create_mr(
+    repo_path: &Path,
+    origin_url: &str,
+    orig_branch: &str,
+    archive_branch: &str,
+    default_short: &str,
+    change_key: &str,
+    knowledge_rel: &str,
+) -> Result<(Option<String>, String)> {
+    let clean_one_line = |s: &str| {
+        s.replace(['\r', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mr_title = clean_one_line(&format!("chore(openspec): 归档 {change_key}"));
+    let mr_desc = clean_one_line(&format!(
+        "OpenSpec 自动归档与知识沉淀（来源分支: {orig_branch}，沉淀文档: {knowledge_rel}），请开发确认后合并至 {default_short}。"
+    ));
+
+    if !origin_url.to_ascii_lowercase().contains("github.com") {
+        let o_target = format!("merge_request.target={default_short}");
+        let o_title = format!("merge_request.title={mr_title}");
+        let o_desc = format!("merge_request.description={mr_desc}");
+        let push_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args([
+                "push",
+                "-u",
+                "origin",
+                archive_branch,
+                "-o",
+                "merge_request.create",
+                "-o",
+                &o_target,
+                "-o",
+                &o_title,
+                "-o",
+                &o_desc,
+            ])
+            .output()
+            .context("执行 git push 创建 MR 失败")?;
+        let combined = combine_cmd_output(&push_out);
+        if push_out.status.success() {
+            let url = extract_mr_url_from_output(&combined);
+            let note = match &url {
+                Some(u) => format!("已推送归档分支 {archive_branch} 并创建 MR: {u}"),
+                None => format!("已推送归档分支 {archive_branch} 并触发 MR 创建"),
+            };
+            return Ok((url, note));
+        }
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("push option")
+            || lower.contains("not supported")
+            || lower.contains("unrecognized")
+            || lower.contains("does not support")
+        {
+            run_git_raw_with_output(repo_path, &["push", "-u", "origin", archive_branch])?;
+            return Ok((
+                None,
+                format!(
+                    "已推送归档分支 {archive_branch}（远端不支持 Git Push Options 自动创建 MR，请手动提单）"
+                ),
+            ));
+        }
+        bail!("推送归档分支 {archive_branch} 并创建 MR 失败:\n{combined}");
+    }
+
+    run_git_raw_with_output(repo_path, &["push", "-u", "origin", archive_branch])?;
+    if let Some(gh_bin) = resolve_executable_in_env("gh")
+        && let Ok(pr_out) = Command::new(gh_bin)
+            .current_dir(repo_path)
+            .args([
+                "pr",
+                "create",
+                "--base",
+                default_short,
+                "--head",
+                archive_branch,
+                "--title",
+                &mr_title,
+                "--body",
+                &mr_desc,
+            ])
+            .output()
+        && pr_out.status.success()
+    {
+        let out_txt = combine_cmd_output(&pr_out);
+        let url = extract_mr_url_from_output(&out_txt);
+        return Ok((
+            url,
+            format!("已推送归档分支 {archive_branch} 并创建 PR"),
+        ));
+    }
+
+    let compare_url = parse_github_compare_url(origin_url, default_short, archive_branch);
+    Ok((
+        compare_url,
+        format!("已推送归档分支 {archive_branch}（可点击链接创建 Pull Request）"),
+    ))
+}
+
+fn extract_mr_url_from_output(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | ',' | ';'));
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && (cleaned.contains("merge_requests")
+                || cleaned.contains("/pull/")
+                || cleaned.contains("/compare/"))
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn parse_github_compare_url(
+    origin_url: &str,
+    default_short: &str,
+    archive_branch: &str,
+) -> Option<String> {
+    let trimmed = origin_url.trim().trim_end_matches(".git");
+    let slug = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(pos) = trimmed.find("github.com/") {
+        &trimmed[pos + "github.com/".len()..]
+    } else {
+        return None;
+    };
+    if slug.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://github.com/{slug}/compare/{default_short}...{archive_branch}?expand=1"
+    ))
+}
+
+fn collect_fingerprint_dir_files(change_dir: &Path, files: &mut Vec<PathBuf>) {
+    if !change_dir.is_dir() {
+        return;
+    }
+    files.push(change_dir.join(".openspec.yaml"));
+    files.push(change_dir.join("proposal.md"));
+    files.push(change_dir.join("overall-design.md"));
+    files.push(change_dir.join("design.md"));
+    files.push(change_dir.join("design-constraints.md"));
+    files.push(change_dir.join("tasks.md"));
+    files.push(change_dir.join("test-plan.md"));
+    files.push(change_dir.join("changes.sql"));
+    files.push(change_dir.join("config-changes.properties"));
+    files.push(change_dir.join("config-changes.yaml"));
+    files.extend(collect_all_markdown_in(&change_dir.join("specs")));
+}
+
+/// 计算指定 OpenSpec Change 及业务子仓变更目录的轻量级文件指纹（用于后台 1.5s 轮询自动感知变更）
+pub fn compute_change_dir_fingerprint_multi(
+    spec_root: &Path,
+    change: &str,
+    extra_change_dirs: &[PathBuf],
+) -> u64 {
+    let change_dir = spec_root.join("openspec").join("changes").join(change);
+    let has_any_dir = change_dir.is_dir() || extra_change_dirs.iter().any(|d| d.is_dir());
+    if !has_any_dir {
+        return 0;
+    }
+    let mut files = Vec::new();
+    collect_fingerprint_dir_files(&change_dir, &mut files);
+    for extra in extra_change_dirs {
+        collect_fingerprint_dir_files(extra, &mut files);
+    }
+    files.sort();
+    files.dedup();
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for p in files {
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        mix(p.to_string_lossy().as_bytes());
+        let len = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        mix(&len.to_le_bytes());
+        mix(&mtime_ms.to_le_bytes());
+    }
+    hash
+}
+
+/// 计算指定 OpenSpec Change 目录的轻量级文件指纹（单目录兼容入口）
+pub fn compute_change_dir_fingerprint(spec_root: &Path, change: &str) -> u64 {
+    compute_change_dir_fingerprint_multi(spec_root, change, &[])
+}
+
+/// Worktree 内单仓 OpenSpec 规范单元进度
+#[derive(Debug, Clone)]
+pub struct RepoSpecUnit {
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    pub branch: String,
+    pub is_spec_hub: bool,
+    pub has_openspec: bool,
+    pub change_slug: Option<String>,
+    pub done_tasks: usize,
+    pub total_tasks: usize,
+    pub has_proposal: bool,
+    pub has_design: bool,
+    pub has_overall_design: bool,
+}
+
+/// SpecHub / 主干中尚未建立 Worktree 的待启动需求变更
+#[derive(Debug, Clone)]
+pub struct PendingHubChange {
+    pub slug: String,
+    pub spec_root: PathBuf,
+    pub source_label: String,
+    pub source_branch: Option<String>,
+    pub has_proposal: bool,
+    pub done_tasks: usize,
+    pub total_tasks: usize,
+    pub summary_hint: String,
+}
+
+/// 扫描 Worktree 内各个已挂载子仓的 OpenSpec 变更进度（兼容旧签名）
+pub fn scan_worktree_spec_units(
+    mounted_repos: &[(String, PathBuf, String, bool, Option<String>)],
+    default_slug: Option<&str>,
+) -> Vec<RepoSpecUnit> {
+    scan_worktree_spec_units_ex(mounted_repos, default_slug, None)
+}
+
+/// 扫描 Worktree 内各个已挂载子仓的 OpenSpec 变更进度（支持传入 `change_id` 精确匹配 `<slug>-<change_id>`）
+pub fn scan_worktree_spec_units_ex(
+    mounted_repos: &[(String, PathBuf, String, bool, Option<String>)],
+    default_slug: Option<&str>,
+    change_id: Option<&str>,
+) -> Vec<RepoSpecUnit> {
+    let mut out = Vec::with_capacity(mounted_repos.len());
+    for (repo_name, repo_path, branch, is_spec_hub, override_slug) in mounted_repos {
+        let has_openspec = has_openspec_dir(repo_path);
+        let slug = override_slug
+            .as_deref()
+            .or(default_slug)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut done_tasks = 0usize;
+        let mut total_tasks = 0usize;
+        let mut has_proposal = false;
+        let mut has_design = false;
+        let mut has_overall_design = false;
+
+        if has_openspec && let Some(s) = slug.as_deref() {
+            let change_dir_opt = if *is_spec_hub {
+                let direct = repo_path.join("openspec").join("changes").join(s);
+                direct.is_dir().then_some(direct)
+            } else {
+                find_subrepo_change_dir(repo_path, s, change_id)
+            };
+            if let Some(change_dir) = change_dir_opt {
+                has_proposal = change_dir.join("proposal.md").is_file();
+                has_design = change_dir.join("design.md").is_file();
+                has_overall_design = change_dir.join("overall-design.md").is_file();
+                let tasks_p = change_dir.join("tasks.md");
+                if tasks_p.is_file() {
+                    let parsed = parse_tasks_markdown(&tasks_p);
+                    total_tasks = parsed.len();
+                    done_tasks = parsed.iter().filter(|t| t.done).count();
+                }
+            }
+        }
+
+        out.push(RepoSpecUnit {
+            repo_name: repo_name.clone(),
+            repo_path: repo_path.clone(),
+            branch: branch.clone(),
+            is_spec_hub: *is_spec_hub,
+            has_openspec,
+            change_slug: slug,
+            done_tasks,
+            total_tasks,
+            has_proposal,
+            has_design,
+            has_overall_design,
+        });
+    }
+    out
+}
+
+/// 扫描 SpecHub / 主干中尚未建立 Worktree 的待启动需求变更（按 slug 去重聚合）
+pub fn scan_pending_hub_changes(
+    spec_roots: &[(String, PathBuf)],
+    existing_slugs: &HashSet<String>,
+) -> Vec<PendingHubChange> {
+    scan_pending_hub_changes_ex(spec_roots, existing_slugs, false)
+}
+
+/// 扫描 SpecHub / 主干及未合并分支中的待启动需求变更（可选先 `git fetch --prune origin`）
+pub fn scan_pending_hub_changes_ex(
+    spec_roots: &[(String, PathBuf)],
+    existing_slugs: &HashSet<String>,
+    fetch_remote: bool,
+) -> Vec<PendingHubChange> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (label, root) in spec_roots {
+        let is_git_repo = root.join(".git").exists();
+        let mut base_ref = "HEAD".to_string();
+        let mut non_main_cur_branch: Option<String> = None;
+        let mut base_slugs: Option<HashSet<String>> = None;
+
+        if is_git_repo {
+            if fetch_remote {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(["fetch", "--prune", "origin"])
+                    .output();
+            }
+            base_ref = resolve_git_main_base_ref(root);
+            let base_short = base_ref.strip_prefix("origin/").unwrap_or(&base_ref);
+            let cur_branch = git_stdout_lines(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .into_iter()
+                .next()
+                .filter(|b| b != "HEAD");
+            if let Some(cur) = cur_branch
+                && cur != base_short
+                && cur != base_ref
+            {
+                base_slugs = Some(git_branch_change_slugs(root, &base_ref));
+                non_main_cur_branch = Some(cur);
+            }
+        }
+
+        if has_openspec_dir(root) {
+            for slug in scan_active_changes(root) {
+                if existing_slugs.contains(&slug) || !seen.insert(slug.clone()) {
+                    continue;
+                }
+                let change_dir = root.join("openspec").join("changes").join(&slug);
+                let proposal_path = change_dir.join("proposal.md");
+                let has_proposal = proposal_path.is_file();
+                let summary_hint = if has_proposal {
+                    extract_proposal_summary_hint(&proposal_path)
+                } else {
+                    String::new()
+                };
+                let tasks_path = change_dir.join("tasks.md");
+                let (done_tasks, total_tasks) = if tasks_path.is_file() {
+                    let items = parse_tasks_markdown(&tasks_path);
+                    let done = items.iter().filter(|t| t.done).count();
+                    (done, items.len())
+                } else {
+                    (0, 0)
+                };
+                let source_branch = match (&non_main_cur_branch, &base_slugs) {
+                    (Some(cur), Some(b_slugs)) if !b_slugs.contains(&slug) => Some(cur.clone()),
+                    _ => None,
+                };
+                out.push(PendingHubChange {
+                    slug,
+                    spec_root: root.clone(),
+                    source_label: label.clone(),
+                    source_branch,
+                    has_proposal,
+                    done_tasks,
+                    total_tasks,
+                    summary_hint,
+                });
+            }
+        }
+
+        if is_git_repo {
+            if base_ref != "HEAD" {
+                let b_slugs = base_slugs
+                    .take()
+                    .unwrap_or_else(|| git_branch_change_slugs(root, &base_ref));
+                let mut sorted_base: Vec<String> = b_slugs.into_iter().collect();
+                sorted_base.sort();
+                for slug in sorted_base {
+                    if existing_slugs.contains(&slug) || !seen.insert(slug.clone()) {
+                        continue;
+                    }
+                    out.push(build_git_pending_change(
+                        label, root, &base_ref, &slug, None,
+                    ));
+                }
+            }
+            scan_unmerged_git_pending_changes(
+                label,
+                root,
+                &base_ref,
+                existing_slugs,
+                &mut seen,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// 扫描指定规范根目录中所有尚未合并到主干的本地/远端分支 OpenSpec 变更（自动排除当前工作树已存在的变更）
+pub fn scan_unmerged_branch_changes_for_root(
+    root: &Path,
+    existing_disk_changes: &[String],
+    fetch_remote: bool,
+) -> Vec<PendingHubChange> {
+    if !root.join(".git").exists() {
+        return Vec::new();
+    }
+    if fetch_remote {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["fetch", "--prune", "origin"])
+            .output();
+    }
+    let base_ref = resolve_git_main_base_ref(root);
+    let mut seen: HashSet<String> = existing_disk_changes.iter().cloned().collect();
+    let empty_existing: HashSet<String> = HashSet::new();
+    let label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("spec-root");
+    let mut out = Vec::new();
+    scan_unmerged_git_pending_changes(
+        label,
+        root,
+        &base_ref,
+        &empty_existing,
+        &mut seen,
+        &mut out,
+    );
+    out
+}
+
+fn git_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--verify", "--quiet", git_ref])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn resolve_git_main_base_ref(repo_dir: &Path) -> String {
+    if let Some(origin_head) =
+        git_stdout_lines(repo_dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+            .into_iter()
+            .next()
+        && git_ref_exists(repo_dir, &origin_head)
+    {
+        return origin_head;
+    }
+    for cand in ["origin/master", "origin/main", "master", "main"] {
+        if git_ref_exists(repo_dir, cand) {
+            return cand.to_string();
+        }
+    }
+    "HEAD".to_string()
+}
+
+fn git_branch_change_slugs(repo_dir: &Path, git_ref: &str) -> HashSet<String> {
+    git_stdout_lines(
+        repo_dir,
+        &["ls-tree", "--name-only", "-d", git_ref, "openspec/changes/"],
+    )
+    .into_iter()
+    .filter_map(|entry| {
+        let slug = entry.rsplit('/').next().unwrap_or(entry.as_str()).trim();
+        if slug.is_empty()
+            || slug == "changes"
+            || slug == "archive"
+            || slug.starts_with('.')
+        {
+            None
+        } else {
+            Some(slug.to_string())
+        }
+    })
+    .collect()
+}
+
+fn git_stdout_lines(repo_dir: &Path, args: &[&str]) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn git_show_file(repo_dir: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
+    let spec = format!("{git_ref}:{rel_path}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn build_git_pending_change(
+    label: &str,
+    root: &Path,
+    git_ref: &str,
+    slug: &str,
+    source_branch: Option<String>,
+) -> PendingHubChange {
+    let prop_raw = git_show_file(
+        root,
+        git_ref,
+        &format!("openspec/changes/{slug}/proposal.md"),
+    );
+    let has_proposal = prop_raw.is_some();
+    let summary_hint = prop_raw
+        .as_deref()
+        .map(extract_proposal_summary_from_str)
+        .unwrap_or_default();
+    let (done_tasks, total_tasks) = git_show_file(
+        root,
+        git_ref,
+        &format!("openspec/changes/{slug}/tasks.md"),
+    )
+    .map(|raw| {
+        let items = parse_tasks_markdown_str(&raw);
+        let done = items.iter().filter(|t| t.done).count();
+        (done, items.len())
+    })
+    .unwrap_or((0, 0));
+
+    PendingHubChange {
+        slug: slug.to_string(),
+        spec_root: root.to_path_buf(),
+        source_label: label.to_string(),
+        source_branch,
+        has_proposal,
+        done_tasks,
+        total_tasks,
+        summary_hint,
+    }
+}
+
+fn scan_unmerged_git_pending_changes(
+    label: &str,
+    root: &Path,
+    base_ref: &str,
+    existing_slugs: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PendingHubChange>,
+) {
+    let no_merged_arg = format!("--no-merged={base_ref}");
+    let base_short = base_ref.strip_prefix("origin/").unwrap_or(base_ref);
+    let raw_refs = git_stdout_lines(
+        root,
+        &[
+            "for-each-ref",
+            &no_merged_arg,
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+    );
+    let mut local_names: HashSet<String> = HashSet::new();
+    let mut locals = Vec::new();
+    let mut remotes = Vec::new();
+    for r in raw_refs {
+        if r == "HEAD"
+            || r == "origin/HEAD"
+            || r.ends_with("/HEAD")
+            || r == base_ref
+            || r == base_short
+        {
+            continue;
+        }
+        if let Some(short) = r.strip_prefix("origin/") {
+            remotes.push((r.clone(), short.to_string()));
+        } else {
+            local_names.insert(r.clone());
+            locals.push(r);
+        }
+    }
+    let mut branches = locals;
+    for (full, short) in remotes {
+        if !local_names.contains(&short) {
+            branches.push(full);
+        }
+    }
+    branches.truncate(150);
+
+    for branch in branches {
+        let range = format!("{base_ref}...{branch}");
+        let changed_files = git_stdout_lines(
+            root,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                "--diff-filter=AMCR",
+                &range,
+                "--",
+                "openspec/changes/",
+            ],
+        );
+        let mut branch_slugs: Vec<String> = Vec::new();
+        for path in changed_files {
+            let Some(rest) = path.strip_prefix("openspec/changes/") else {
+                continue;
+            };
+            let Some((slug, _)) = rest.split_once('/') else {
+                continue;
+            };
+            let slug = slug.trim();
+            if slug.is_empty()
+                || slug == "changes"
+                || slug == "archive"
+                || slug.starts_with('.')
+            {
+                continue;
+            }
+            if !branch_slugs.iter().any(|s| s == slug) {
+                branch_slugs.push(slug.to_string());
+            }
+        }
+        for slug in branch_slugs {
+            if existing_slugs.contains(&slug) || !seen.insert(slug.clone()) {
+                continue;
+            }
+            out.push(build_git_pending_change(
+                label,
+                root,
+                &branch,
+                &slug,
+                Some(branch.clone()),
+            ));
+        }
+    }
+}
+
+/// 从 `proposal.md` 文件提取需求标题（调用摘要提取逻辑，非空返回 `Some`）
+pub fn extract_proposal_title_from_file(proposal_path: &Path) -> Option<String> {
+    let hint = extract_proposal_summary_hint(proposal_path);
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn strip_inline_markdown_markers(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open_bracket) = rest.find('[') {
+        text.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        if let Some(close_bracket) = after_open.find(']') {
+            let label = &after_open[..close_bracket];
+            let after_close = &after_open[close_bracket + 1..];
+            if let Some(after_paren) = after_close.strip_prefix('(')
+                && let Some(close_paren) = after_paren.find(')')
+            {
+                text.push_str(label);
+                rest = &after_paren[close_paren + 1..];
+                continue;
+            }
+        }
+        text.push('[');
+        rest = after_open;
+    }
+    text.push_str(rest);
+    text.replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "")
+}
+
+/// 从需求文本/讨论上下文提取简洁中文首行作为 `proposal.md` H1（为空回退 `需求提案：<slug>`）
+pub fn extract_chinese_proposal_title(input: &str, fallback_slug: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 60;
+    let mut lines = input.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+
+    let mut in_code_fence = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with("<!--")
+            || trimmed == "---"
+            || trimmed == "***"
+            || trimmed == "___"
+            || trimmed.starts_with('|')
+        {
+            continue;
+        }
+        let mut s = trimmed.trim_start_matches(['#', '-', '*', '>', ' ']).trim();
+        for _ in 0..2 {
+            for prefix in ["[ ]", "[x]", "[X]"] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    s = rest.trim_start();
+                }
+            }
+            let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digit_len > 0 {
+                let after_digits = &s[digit_len..];
+                if let Some(rest) = after_digits
+                    .strip_prefix(". ")
+                    .or_else(|| after_digits.strip_prefix(") "))
+                    .or_else(|| after_digits.strip_prefix('、'))
+                {
+                    s = rest.trim_start();
+                }
+            }
+        }
+        let cleaned = strip_inline_markdown_markers(s);
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut title = collapsed.trim();
+        for suffix in ["产品需求文档", "PRD"] {
+            if let Some(stripped) = title.strip_suffix(suffix) {
+                title = stripped.trim_end_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '-' | '—' | '·' | ':' | '：' | '|')
+                });
+            }
+        }
+        let lower = title.to_ascii_lowercase();
+        if title.is_empty()
+            || matches!(
+                lower.as_str(),
+                "proposal"
+                    | "why"
+                    | "what changes"
+                    | "overview"
+                    | "summary"
+                    | "background"
+                    | "change proposal"
+                    | "版本与变更记录"
+                    | "变更简述"
+            )
+        {
+            continue;
+        }
+        return if title.chars().count() > MAX_TITLE_CHARS {
+            let head: String = title.chars().take(MAX_TITLE_CHARS).collect();
+            format!("{head}…")
+        } else {
+            title.to_string()
+        };
+    }
+
+    format!("需求提案：{fallback_slug}")
+}
+
+fn extract_proposal_summary_hint(proposal_path: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(proposal_path) else {
+        return String::new();
+    };
+    extract_proposal_summary_from_str(&raw)
+}
+
+fn extract_proposal_summary_from_str(raw: &str) -> String {
+    let body = strip_proposal_version_header(raw);
+    let mut lines = body.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+        }
+    }
+
+    let mut in_code_fence = false;
+    let mut first_body: Option<String> = None;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence
+            || trimmed.is_empty()
+            || trimmed.starts_with("<!--")
+            || trimmed == "---"
+            || trimmed == "***"
+            || trimmed == "___"
+            || trimmed.starts_with('|')
+        {
+            continue;
+        }
+        if let Some(h1_raw) = trimmed.strip_prefix("# ") {
+            let mut title = h1_raw.trim();
+            for suffix in ["产品需求文档", "PRD"] {
+                if let Some(stripped) = title.strip_suffix(suffix) {
+                    title = stripped.trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '-' | '—' | '·' | ':' | '：' | '|')
+                    });
+                }
+            }
+            let lower = title.to_ascii_lowercase();
+            if !title.is_empty()
+                && !matches!(
+                    lower.as_str(),
+                    "proposal"
+                        | "why"
+                        | "overview"
+                        | "summary"
+                        | "background"
+                        | "change proposal"
+                )
+            {
+                return truncate_chars(title, 72);
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if first_body.is_none() {
+            let cleaned = trimmed
+                .trim_start_matches('>')
+                .trim()
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .trim();
+            if cleaned.is_empty() || cleaned.starts_with('#') || cleaned.starts_with('|') {
+                continue;
+            }
+            first_body = Some(truncate_chars(cleaned, 72));
+        }
+    }
+
+    first_body.unwrap_or_default()
+}
+
+/// OpenSpec CLI 生命周期管理自定义配置（持久化于 ~/.arbiter/openspec-cli.json）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenSpecCliConfig {
+    #[serde(default)]
+    pub install_cmd: Option<String>,
+    #[serde(default)]
+    pub upgrade_cmd: Option<String>,
+    #[serde(default)]
+    pub uninstall_cmd: Option<String>,
+    #[serde(default)]
+    pub npm_registry: Option<String>,
+}
+
+/// OpenSpec CLI 本地状态与环境探测快照
+#[derive(Debug, Clone, Default)]
+pub struct OpenSpecCliStatus {
+    pub installed: bool,
+    pub bin_path: Option<PathBuf>,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub install_source: String,
+    pub node_path: Option<PathBuf>,
+    pub node_version: Option<String>,
+    pub pkg_manager: Option<String>,
+}
+
+fn openspec_cli_config_path(arbiter_home: &Path) -> PathBuf {
+    arbiter_home.join("openspec-cli.json")
+}
+
+pub fn load_openspec_cli_config(arbiter_home: &Path) -> OpenSpecCliConfig {
+    let path = openspec_cli_config_path(arbiter_home);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_openspec_cli_config(arbiter_home: &Path, cfg: &OpenSpecCliConfig) -> Result<()> {
+    fs::create_dir_all(arbiter_home)?;
+    let raw = serde_json::to_string_pretty(cfg)?;
+    fs::write(openspec_cli_config_path(arbiter_home), raw)?;
+    Ok(())
+}
+
+fn run_capture_with_timeout(bin: &Path, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
+        cmd.env("PATH", joined);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_millis(timeout_ms) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn detect_openspec_install_source(bin_path: &Path) -> String {
+    let canon = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+    let combined = format!(
+        "{} {}",
+        bin_path.to_string_lossy().to_ascii_lowercase(),
+        canon.to_string_lossy().to_ascii_lowercase()
+    );
+    if combined.contains("pnpm") {
+        "pnpm".to_string()
+    } else if combined.contains(".bun") || combined.contains("/bun/") {
+        "bun".to_string()
+    } else if combined.contains("node_modules") || combined.contains("npm") {
+        "npm".to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn detect_node_pkg_manager(preferred: Option<&str>) -> Option<(String, PathBuf)> {
+    let mut order: Vec<&str> = Vec::new();
+    if let Some(pref) = preferred
+        && matches!(pref, "npm" | "pnpm" | "bun")
+    {
+        order.push(pref);
+    }
+    for cand in ["npm", "pnpm", "bun"] {
+        if !order.contains(&cand) {
+            order.push(cand);
+        }
+    }
+    for name in order {
+        if let Some(p) = resolve_executable_in_env(name) {
+            return Some((name.to_string(), p));
+        }
+    }
+    None
+}
+
+/// 探测本机 OpenSpec CLI 安装状态、安装源、Node 环境与可选远端最新版本
+pub fn probe_openspec_cli_status(check_remote: bool) -> OpenSpecCliStatus {
+    let bin_path = resolve_executable_in_env("openspec");
+    let installed = bin_path.is_some();
+    let install_source = bin_path
+        .as_deref()
+        .map(detect_openspec_install_source)
+        .unwrap_or_else(|| "unknown".to_string());
+    let current_version = bin_path
+        .as_deref()
+        .and_then(|b| run_capture_with_timeout(b, &["--version"], 3000))
+        .and_then(|raw| extract_clean_version(&raw).or(Some(raw)));
+
+    let node_path = resolve_executable_in_env("node");
+    let node_version = node_path
+        .as_deref()
+        .and_then(|b| run_capture_with_timeout(b, &["-v"], 2000))
+        .and_then(|raw| extract_clean_version(&raw).or(Some(raw)));
+
+    let preferred_mgr = (install_source != "unknown").then_some(install_source.as_str());
+    let pkg_mgr_info = detect_node_pkg_manager(preferred_mgr);
+    let pkg_manager = pkg_mgr_info
+        .as_ref()
+        .map(|(_, p)| p.to_string_lossy().to_string());
+
+    let latest_version = if check_remote {
+        let npm_bin = resolve_executable_in_env("npm");
+        npm_bin
+            .as_deref()
+            .and_then(|b| {
+                run_capture_with_timeout(b, &["view", "@fission-ai/openspec", "version"], 5000)
+            })
+            .and_then(|raw| extract_clean_version(&raw))
+    } else {
+        None
+    };
+
+    let update_available = match (&current_version, &latest_version) {
+        (Some(cur), Some(lat)) => is_remote_version_newer(cur, lat),
+        _ => false,
+    };
+
+    OpenSpecCliStatus {
+        installed,
+        bin_path,
+        current_version,
+        latest_version,
+        update_available,
+        install_source,
+        node_path,
+        node_version,
+        pkg_manager,
+    }
+}
+
+fn quote_shell_arg(s: &str) -> String {
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s.to_string()
+    }
+}
+
+fn build_registry_flag(cfg: &OpenSpecCliConfig) -> String {
+    cfg.npm_registry
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" --registry={}", quote_shell_arg(r)))
+        .unwrap_or_default()
+}
+
+pub fn resolve_openspec_install_cmd(
+    cfg: &OpenSpecCliConfig,
+    status: &OpenSpecCliStatus,
+) -> Result<String> {
+    if let Some(custom) = cfg
+        .install_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(custom.to_string());
+    }
+    let mgr_path = status
+        .pkg_manager
+        .clone()
+        .or_else(|| {
+            detect_node_pkg_manager(None).map(|(_, p)| p.to_string_lossy().to_string())
+        })
+        .context("未检测到 Node 包管理器 (npm / pnpm / bun)，请先安装 Node.js")?;
+    let mgr_name = Path::new(&mgr_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("npm")
+        .to_ascii_lowercase();
+    let reg = build_registry_flag(cfg);
+    let mgr_quoted = quote_shell_arg(&mgr_path);
+    Ok(match mgr_name.as_str() {
+        "pnpm" => format!("{mgr_quoted} add -g @fission-ai/openspec@latest{reg}"),
+        "bun" => format!("{mgr_quoted} add -g @fission-ai/openspec@latest{reg}"),
+        _ => format!("{mgr_quoted} install -g @fission-ai/openspec@latest{reg}"),
+    })
+}
+
+pub fn resolve_openspec_upgrade_cmd(
+    cfg: &OpenSpecCliConfig,
+    status: &OpenSpecCliStatus,
+) -> Result<String> {
+    if let Some(custom) = cfg
+        .upgrade_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(custom.to_string());
+    }
+    let pref = (status.install_source != "unknown").then_some(status.install_source.as_str());
+    let mgr_path = detect_node_pkg_manager(pref)
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .or_else(|| status.pkg_manager.clone())
+        .context("未检测到 Node 包管理器 (npm / pnpm / bun)")?;
+    let mgr_name = Path::new(&mgr_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("npm")
+        .to_ascii_lowercase();
+    let reg = build_registry_flag(cfg);
+    let mgr_quoted = quote_shell_arg(&mgr_path);
+    Ok(match mgr_name.as_str() {
+        "pnpm" => format!("{mgr_quoted} add -g @fission-ai/openspec@latest{reg}"),
+        "bun" => format!("{mgr_quoted} add -g @fission-ai/openspec@latest{reg}"),
+        _ => format!("{mgr_quoted} install -g @fission-ai/openspec@latest{reg}"),
+    })
+}
+
+pub fn resolve_openspec_uninstall_cmd(
+    cfg: &OpenSpecCliConfig,
+    status: &OpenSpecCliStatus,
+) -> Result<String> {
+    if let Some(custom) = cfg
+        .uninstall_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(custom.to_string());
+    }
+    let pref = (status.install_source != "unknown").then_some(status.install_source.as_str());
+    let mgr_path = detect_node_pkg_manager(pref)
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .or_else(|| status.pkg_manager.clone())
+        .context("未检测到 Node 包管理器 (npm / pnpm / bun)")?;
+    let mgr_name = Path::new(&mgr_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("npm")
+        .to_ascii_lowercase();
+    let mgr_quoted = quote_shell_arg(&mgr_path);
+    Ok(match mgr_name.as_str() {
+        "pnpm" => format!("{mgr_quoted} remove -g @fission-ai/openspec"),
+        "bun" => format!("{mgr_quoted} remove -g @fission-ai/openspec"),
+        _ => format!("{mgr_quoted} uninstall -g @fission-ai/openspec"),
+    })
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max).collect();
+        format!("{head}\n…(已截断)")
+    }
+}
+
+/// `proposal.md` 标准化版本头解析结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalVersionInfo {
+    pub version: u32,
+    pub has_header: bool,
+    pub history: Vec<(u32, String)>,
+}
+
+fn parse_proposal_version_comment(line: &str) -> Option<u32> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
+    let val = inner.strip_prefix("arbiter:proposal-version:")?.trim();
+    let digits = val
+        .strip_prefix('v')
+        .or_else(|| val.strip_prefix('V'))?
+        .trim();
+    digits.parse::<u32>().ok()
+}
+
+fn parse_version_history_item(line: &str) -> Option<(u32, String)> {
+    let trimmed = line.trim();
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))?
+        .trim_start();
+    let rest = after_bullet
+        .strip_prefix("`v")
+        .or_else(|| after_bullet.strip_prefix("`V"))?;
+    let tick_end = rest.find('`')?;
+    let ver = rest[..tick_end].trim().parse::<u32>().ok()?;
+    let after_tick = rest[tick_end + 1..].trim_start();
+    let desc = after_tick
+        .strip_prefix(':')
+        .or_else(|| after_tick.strip_prefix('：'))?
+        .trim()
+        .to_string();
+    Some((ver, desc))
+}
+
+fn is_version_block_metadata_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let after_bullet = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .map(str::trim_start);
+    if let Some(b) = after_bullet
+        && (b.starts_with("**当前版本**") || b.starts_with("**变更简述**"))
+    {
+        return true;
+    }
+    parse_version_history_item(trimmed).is_some()
+}
+
+/// 解析 `proposal.md` 顶部标准化版本头与 `## 版本与变更记录` 历史条目
+pub fn parse_proposal_version_header(content: &str) -> ProposalVersionInfo {
+    let mut lines = content.lines().peekable();
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let Some(first_line) = lines.next() else {
+        return ProposalVersionInfo {
+            version: 1,
+            has_header: false,
+            history: Vec::new(),
+        };
+    };
+    let Some(version) = parse_proposal_version_comment(first_line) else {
+        return ProposalVersionInfo {
+            version: 1,
+            has_header: false,
+            history: Vec::new(),
+        };
+    };
+
+    while let Some(line) = lines.peek() {
+        if line.trim().is_empty() {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+
+    let mut history = Vec::new();
+    if lines.peek().is_some_and(|l| l.trim() == "## 版本与变更记录") {
+        lines.next();
+        for line in lines {
+            if !is_version_block_metadata_line(line) {
+                break;
+            }
+            if let Some(item) = parse_version_history_item(line) {
+                history.push(item);
+            }
+        }
+    }
+
+    ProposalVersionInfo {
+        version,
+        has_header: true,
+        history,
+    }
+}
+
+fn strip_proposal_version_header(content: &str) -> &str {
+    let mut offset = 0usize;
+    let mut saw_comment = false;
+    let mut in_history_block = false;
+    let mut after_comment_past_blank = false;
+    let mut body_start = None;
+
+    for raw_line in content.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if !saw_comment {
+            if trimmed.is_empty() {
+                offset += raw_line.len();
+                continue;
+            }
+            if parse_proposal_version_comment(trimmed).is_some() {
+                saw_comment = true;
+                offset += raw_line.len();
+                continue;
+            }
+            body_start = Some(offset);
+            break;
+        }
+
+        if !in_history_block {
+            if !after_comment_past_blank && trimmed.is_empty() {
+                offset += raw_line.len();
+                continue;
+            }
+            after_comment_past_blank = true;
+            if trimmed == "## 版本与变更记录" {
+                in_history_block = true;
+                offset += raw_line.len();
+                continue;
+            }
+            body_start = Some(offset);
+            break;
+        }
+
+        if is_version_block_metadata_line(trimmed) {
+            offset += raw_line.len();
+            continue;
+        }
+        body_start = Some(offset);
+        break;
+    }
+
+    let start = body_start.unwrap_or(if saw_comment { content.len() } else { 0 });
+    content[start..].trim_start_matches(['\r', '\n'])
+}
+
+/// 幂等插入或更新 `proposal.md` 顶部版本头与 `## 版本与变更记录`，完整保留正文
+pub fn upsert_proposal_version_header(
+    content: &str,
+    next_version: u32,
+    summary: &str,
+    date_str: &str,
+) -> String {
+    let info = parse_proposal_version_header(content);
+    let mut history = info.history;
+    let clean_summary = summary.trim();
+    let clean_date = date_str.trim();
+    let entry_text = if clean_date.is_empty() {
+        clean_summary.to_string()
+    } else {
+        format!("{clean_summary}（{clean_date}）")
+    };
+    if let Some(existing) = history.iter_mut().find(|(v, _)| *v == next_version) {
+        existing.1 = entry_text;
+    } else {
+        history.push((next_version, entry_text));
+    }
+
+    let body = if info.has_header {
+        strip_proposal_version_header(content)
+    } else {
+        content.trim_start_matches(['\r', '\n'])
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "<!-- arbiter:proposal-version: v{next_version} -->");
+    out.push_str("## 版本与变更记录\n");
+    let _ = writeln!(out, "- **当前版本**: `v{next_version}`");
+    out.push_str("- **变更简述**:\n");
+    for (ver, desc) in &history {
+        let _ = writeln!(out, "  - `v{ver}`: {desc}");
+    }
+    if !body.is_empty() {
+        out.push('\n');
+        out.push_str(body);
+    }
+    out
+}
+
+/// 计算文本内容的 SHA-256 小写十六进制摘要
+pub fn compute_sha256_hex(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// `proposal.md` 行级 Diff 结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalLineDiff {
+    pub unified: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// 基于 `similar` 计算两份 `proposal.md` 文本的行级增删数与 Unified Diff
+pub fn compute_proposal_line_diff(old: &str, new: &str) -> ProposalLineDiff {
+    let diff = TextDiff::from_lines(old, new);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => added += 1,
+            ChangeTag::Delete => removed += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    let unified = diff
+        .unified_diff()
+        .context_radius(3)
+        .header("baseline/proposal.md", "current/proposal.md")
+        .to_string();
+    ProposalLineDiff {
+        unified,
+        added,
+        removed,
+    }
+}
+
+/// Git 规范仓远端 `proposal.md` 只读探测结果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitRemoteProbeResult {
+    pub is_git_repo: bool,
+    pub has_upstream: bool,
+    pub behind_count: usize,
+    pub dirty_worktree: bool,
+    pub local_commit: Option<String>,
+    pub remote_commits: Vec<String>,
+    pub error: Option<String>,
+    pub default_branch_ref: Option<String>,
+    pub default_branch_behind_count: usize,
+    pub default_branch_commits: Vec<String>,
+    pub default_branch_proposal_diff: String,
+}
+
+fn run_git_spec_cmd(spec_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(spec_root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+}
+
+fn spec_repo_fetch_throttle() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static FETCH_TIMES: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    FETCH_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolve_repo_relative_proposal_path(spec_root: &Path, slug: &str) -> (String, String) {
+    let proposal_rel = format!("openspec/changes/{slug}/proposal.md");
+    let prefix = run_git_spec_cmd(spec_root, &["rev-parse", "--show-prefix"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let repo_rel = if prefix.is_empty() {
+        proposal_rel.clone()
+    } else {
+        format!("{prefix}{proposal_rel}")
+    };
+    (proposal_rel, repo_rel)
+}
+
+fn resolve_default_branch_ref(spec_root: &Path) -> Option<String> {
+    if let Ok(out) = run_git_spec_cmd(
+        spec_root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) && out.status.success()
+    {
+        let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sym.is_empty()
+            && run_git_spec_cmd(
+                spec_root,
+                &["rev-parse", "--verify", "--quiet", &format!("{sym}^{{commit}}")],
+            )
+            .ok()
+            .is_some_and(|o| o.status.success())
+        {
+            return Some(sym);
+        }
+    }
+    for candidate in ["origin/main", "origin/master"] {
+        if run_git_spec_cmd(
+            spec_root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/{candidate}^{{commit}}"),
+            ],
+        )
+        .ok()
+        .is_some_and(|o| o.status.success())
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn git_show_text(spec_root: &Path, git_ref: &str, repo_rel: &str) -> Option<String> {
+    let out = run_git_spec_cmd(spec_root, &["show", &format!("{git_ref}:{repo_rel}")]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn probe_range_proposal_commits(
+    spec_root: &Path,
+    range: &str,
+    proposal_rel: &str,
+    error: &mut Option<String>,
+) -> (usize, Vec<String>) {
+    let count = match run_git_spec_cmd(
+        spec_root,
+        &["rev-list", "--count", range, "--", proposal_rel],
+    ) {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0),
+        Ok(out) => {
+            if error.is_none() {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !msg.is_empty() {
+                    *error = Some(msg);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            if error.is_none() {
+                *error = Some(format!("统计远端提交失败: {e}"));
+            }
+            0
+        }
+    };
+
+    let commits = if count > 0 {
+        run_git_spec_cmd(
+            spec_root,
+            &["log", "--oneline", "-n", "10", range, "--", proposal_rel],
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    (count, commits)
+}
+
+/// 只读探测 OpenSpec Git 规范仓远端是否有新的 `proposal.md` 提交（非 Git 目录自动降级）
+pub fn probe_spec_repo_remote_proposal(
+    spec_root: &Path,
+    slug: &str,
+    force_fetch: bool,
+) -> GitRemoteProbeResult {
+    if !spec_root.is_dir() {
+        return GitRemoteProbeResult::default();
+    }
+    let Ok(inside_out) = run_git_spec_cmd(spec_root, &["rev-parse", "--is-inside-work-tree"])
+    else {
+        return GitRemoteProbeResult::default();
+    };
+    if !inside_out.status.success()
+        || String::from_utf8_lossy(&inside_out.stdout).trim() != "true"
+    {
+        return GitRemoteProbeResult::default();
+    }
+
+    let local_commit = run_git_spec_cmd(spec_root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let dirty_worktree = run_git_spec_cmd(spec_root, &["status", "--porcelain"])
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+
+    let upstream_ref = run_git_spec_cmd(
+        spec_root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
+    let has_upstream = upstream_ref.is_some();
+
+    let has_origin = run_git_spec_cmd(spec_root, &["remote", "get-url", "origin"])
+        .ok()
+        .is_some_and(|o| o.status.success());
+
+    if !has_upstream && !has_origin {
+        return GitRemoteProbeResult {
+            is_git_repo: true,
+            dirty_worktree,
+            local_commit,
+            ..Default::default()
+        };
+    }
+
+    let mut error: Option<String> = None;
+    let cache_key = fs::canonicalize(spec_root).unwrap_or_else(|_| spec_root.to_path_buf());
+    let should_fetch = {
+        let mut guard = spec_repo_fetch_throttle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let due = force_fetch
+            || guard
+                .get(&cache_key)
+                .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_secs(30));
+        if due {
+            guard.insert(cache_key, now);
+        }
+        due
+    };
+    if should_fetch {
+        let fetch_args: &[&str] = if has_upstream {
+            &["fetch", "--quiet"]
+        } else {
+            &["fetch", "origin", "--quiet"]
+        };
+        match run_git_spec_cmd(spec_root, fetch_args) {
+            Ok(out) if !out.status.success() => {
+                let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                error = Some(if !err_txt.is_empty() {
+                    err_txt
+                } else {
+                    "git fetch 失败".to_string()
+                });
+            }
+            Err(e) => {
+                error = Some(format!("执行 git fetch 失败: {e}"));
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let (proposal_rel, repo_rel) = resolve_repo_relative_proposal_path(spec_root, slug);
+    let (behind_count, remote_commits) = if has_upstream {
+        probe_range_proposal_commits(spec_root, "HEAD..@{u}", &proposal_rel, &mut error)
+    } else {
+        (0, Vec::new())
+    };
+
+    let mut default_branch_ref = None;
+    let mut default_branch_behind_count = 0usize;
+    let mut default_branch_commits = Vec::new();
+    let mut default_branch_proposal_diff = String::new();
+
+    if let Some(def_ref) = resolve_default_branch_ref(spec_root)
+        && upstream_ref.as_deref() != Some(def_ref.as_str())
+    {
+        let range = format!("HEAD..{def_ref}");
+        let (def_count, def_commits) =
+            probe_range_proposal_commits(spec_root, &range, &proposal_rel, &mut error);
+        let remote_text = git_show_text(spec_root, &def_ref, &repo_rel);
+        if remote_text.is_some() || def_count > 0 {
+            let local_text = fs::read_to_string(spec_root.join(&proposal_rel))
+                .ok()
+                .or_else(|| git_show_text(spec_root, "HEAD", &repo_rel))
+                .unwrap_or_default();
+            let remote_is_none = remote_text.is_none();
+            let remote_body = remote_text.unwrap_or_default();
+            let diff_unified = if local_text == remote_body {
+                String::new()
+            } else {
+                TextDiff::from_lines(&local_text, &remote_body)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header("local/proposal.md", &format!("{def_ref}/proposal.md"))
+                    .to_string()
+            };
+            if !diff_unified.is_empty() || (remote_is_none && def_count > 0) {
+                default_branch_ref = Some(def_ref);
+                default_branch_behind_count = def_count;
+                default_branch_commits = def_commits;
+                default_branch_proposal_diff = diff_unified;
+            }
+        }
+    }
+
+    GitRemoteProbeResult {
+        is_git_repo: true,
+        has_upstream,
+        behind_count,
+        dirty_worktree,
+        local_commit,
+        remote_commits,
+        error,
+        default_branch_ref,
+        default_branch_behind_count,
+        default_branch_commits,
+        default_branch_proposal_diff,
+    }
+}
+
+/// 在工作树干净时从指定 Git 引用（如 `origin/main`）安全检出单个 `proposal.md` 覆盖本地文件
+pub fn sync_proposal_from_git_ref(spec_root: &Path, slug: &str, git_ref: &str) -> Result<String> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty()
+        || clean_slug == "."
+        || clean_slug.contains("..")
+        || clean_slug.contains('/')
+        || clean_slug.contains('\\')
+    {
+        bail!("非法的 OpenSpec Change 标识: {slug:?}");
+    }
+    let clean_ref = git_ref.trim();
+    if clean_ref.is_empty()
+        || clean_ref.starts_with('-')
+        || clean_ref.contains(':')
+        || clean_ref.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("非法的 Git 引用名称: {git_ref:?}");
+    }
+
+    let status_out =
+        run_git_spec_cmd(spec_root, &["status", "--porcelain"]).context("检查 Git 工作区状态失败")?;
+    if !status_out.status.success() {
+        let stderr = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+        bail!("检查 Git 工作区状态失败: {stderr}");
+    }
+    if !String::from_utf8_lossy(&status_out.stdout)
+        .trim()
+        .is_empty()
+    {
+        bail!("本地规范仓库存在未提交改动，已禁止从 {clean_ref} 覆盖 proposal.md");
+    }
+
+    let ref_check = run_git_spec_cmd(
+        spec_root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{clean_ref}^{{commit}}"),
+        ],
+    )
+    .context("校验 Git 引用失败")?;
+    if !ref_check.status.success() {
+        bail!("未找到有效的 Git 引用: {clean_ref}");
+    }
+
+    let (proposal_rel, repo_rel) = resolve_repo_relative_proposal_path(spec_root, clean_slug);
+    let show_spec = format!("{clean_ref}:{repo_rel}");
+    let show_out = run_git_spec_cmd(spec_root, &["show", &show_spec])
+        .with_context(|| format!("读取 {show_spec} 失败"))?;
+    if !show_out.status.success() {
+        let stderr = String::from_utf8_lossy(&show_out.stderr).trim().to_string();
+        bail!("从 {clean_ref} 读取 {proposal_rel} 失败: {stderr}");
+    }
+    let content = String::from_utf8(show_out.stdout)
+        .with_context(|| format!("{show_spec} 不是有效的 UTF-8 文本"))?;
+
+    let target_path = spec_root.join(&proposal_rel);
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建变更目录失败: {}", parent.display()))?;
+    }
+    fs::write(&target_path, &content)
+        .with_context(|| format!("写入本地 proposal.md 失败: {}", target_path.display()))?;
+    Ok(content)
+}
+
+/// 在工作树干净时安全执行 `git pull --ff-only`，存在未提交改动时直接拒绝
+pub fn safe_ff_pull_spec_repo(spec_root: &Path) -> Result<String> {
+    let status_out =
+        run_git_spec_cmd(spec_root, &["status", "--porcelain"]).context("检查 Git 工作区状态失败")?;
+    if !status_out.status.success() {
+        let stderr = String::from_utf8_lossy(&status_out.stderr).trim().to_string();
+        bail!("检查 Git 工作区状态失败: {stderr}");
+    }
+    if !String::from_utf8_lossy(&status_out.stdout)
+        .trim()
+        .is_empty()
+    {
+        bail!("本地规范仓库存在未提交改动，已禁止自动 pull 覆盖");
+    }
+
+    let pull_out =
+        run_git_spec_cmd(spec_root, &["pull", "--ff-only"]).context("执行 git pull --ff-only 失败")?;
+    if !pull_out.status.success() {
+        let stderr = String::from_utf8_lossy(&pull_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&pull_out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("git pull --ff-only 失败: {detail}");
+    }
+    Ok(String::from_utf8_lossy(&pull_out.stdout).trim().to_string())
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// 将选定规范路径下最新 `proposal.md` 按需同步复制到各目标业务仓变更目录（同路径自动跳过）
+pub fn sync_proposal_to_target_repos(
+    spec_root: &Path,
+    slug: &str,
+    target_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    let src_dir = spec_root.join("openspec").join("changes").join(slug);
+    let src_file = src_dir.join("proposal.md");
+    if !src_file.is_file() {
+        bail!("未找到源需求文档: {}", src_file.display());
+    }
+    let content = fs::read_to_string(&src_file)
+        .with_context(|| format!("读取源需求文档失败: {}", src_file.display()))?;
+    let src_canon = fs::canonicalize(&src_dir).unwrap_or(src_dir);
+
+    let mut written = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for (_repo_name, repo_path) in target_repos {
+        let dst_dir = resolve_subrepo_change_dir(repo_path, slug, change_id);
+        let dst_canon = normalize_path_for_compare(&dst_dir);
+        if dst_canon == src_canon || !seen_dirs.insert(dst_canon) {
+            continue;
+        }
+        fs::create_dir_all(&dst_dir)
+            .with_context(|| format!("创建目标变更目录失败: {}", dst_dir.display()))?;
+        let dst_file = dst_dir.join("proposal.md");
+        fs::write(&dst_file, &content)
+            .with_context(|| format!("写入目标需求文档失败: {}", dst_file.display()))?;
+        written.push(dst_file);
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_key_and_crud_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("arbiter-os-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tasks_path = dir.join("tasks.md");
+
+        let t1 = append_openspec_task(&tasks_path, "1. 后端", "1.1 实现登录接口").unwrap();
+        assert_eq!(t1.task_key, "1.1");
+        let t2 = append_openspec_task(&tasks_path, "1. 后端", "1.2 添加单测").unwrap();
+        assert_eq!(t2.task_key, "1.2");
+        let t3 = append_openspec_task(&tasks_path, "2. 前端", "完善错误提示").unwrap();
+        assert!(!t3.task_key.is_empty());
+
+        set_openspec_task_done_by_key(&tasks_path, "1.1", "", true).unwrap();
+        edit_openspec_task_by_key(&tasks_path, "1.2", "", "1.2 添加登录与边界单测").unwrap();
+        delete_openspec_task_by_key(&tasks_path, &t3.task_key, "完善错误提示").unwrap();
+
+        let parsed = parse_tasks_markdown(&tasks_path);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].done);
+        assert_eq!(parsed[1].text, "1.2 添加登录与边界单测");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slug_and_fingerprint_work() {
+        assert_eq!(suggest_change_slug("Fix Pay Timeout!"), "fix-pay-timeout");
+        let zh_slug = suggest_change_slug("给外呼任务加超时重试");
+        assert!(!zh_slug.is_empty());
+        assert!(
+            zh_slug
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        );
+        assert!(!zh_slug.starts_with('-') && !zh_slug.ends_with('-'));
+        assert!(zh_slug.contains("timeout") || zh_slug.contains("retry"));
+
+        let dir = std::env::temp_dir().join(format!("arbiter-fp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let chg = create_openspec_change_ex(&dir, "quick-fix", true).unwrap();
+        assert_eq!(chg, "quick-fix");
+        assert!(has_skip_specs_flag(&dir.join("openspec/changes/quick-fix")));
+        let fp1 = compute_change_dir_fingerprint(&dir, "quick-fix");
+        fs::write(
+            dir.join("openspec/changes/quick-fix/proposal.md"),
+            "# Why\n",
+        )
+        .unwrap();
+        let fp2 = compute_change_dir_fingerprint(&dir, "quick-fix");
+        assert_ne!(fp1, fp2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_pending_hub_changes_detects_unmerged_branch_changes() {
+        let dir = std::env::temp_dir().join(format!("arbiter-unmerged-hub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "master"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(dir.join("README.md"), "init\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        git(&["checkout", "-b", "feat-from-pm"]);
+        fs::create_dir_all(dir.join("openspec/changes/pm-draft-req")).unwrap();
+        fs::write(
+            dir.join("openspec/changes/pm-draft-req/proposal.md"),
+            "| 字段 | 内容 |\n|---|---|\n\n## Why\n\n支持跨分支自动识别未合入需求\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "add pm draft"]);
+        git(&["checkout", "master"]);
+
+        let pending = scan_pending_hub_changes_ex(
+            &[("cs-openspec".to_string(), dir.clone())],
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].slug, "pm-draft-req");
+        assert_eq!(pending[0].source_branch.as_deref(), Some("feat-from-pm"));
+        assert_eq!(pending[0].summary_hint, "支持跨分支自动识别未合入需求");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_subrepo_change_dir_prefers_exact_change_id_match() {
+        let dir = std::env::temp_dir().join(format!("arbiter-subrepo-cid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_1001 = dir.join("openspec/changes/pay-retry-1001");
+        let dir_1002 = dir.join("openspec/changes/pay-retry-1002");
+        fs::create_dir_all(&dir_1001).unwrap();
+        fs::create_dir_all(&dir_1002).unwrap();
+
+        let matched = find_subrepo_change_dir(&dir, "pay-retry", Some("1002")).unwrap();
+        assert_eq!(matched, dir_1002);
+
+        let matched_1001 = find_subrepo_change_dir(&dir, "pay-retry", Some("1001")).unwrap();
+        assert_eq!(matched_1001, dir_1001);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_archive_plan_orders_subrepos_before_hub_and_aborts_on_failure() {
+        let base = std::env::temp_dir().join(format!("arbiter-arch-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub_path = base.join("hub");
+        let sub1_path = base.join("sub1");
+        let sub2_path = base.join("sub2");
+        fs::create_dir_all(hub_path.join("openspec/changes/feat-x")).unwrap();
+        fs::create_dir_all(sub1_path.join("openspec/changes/feat-x-101/specs")).unwrap();
+        fs::create_dir_all(sub2_path.join("openspec/changes/feat-x-101/specs")).unwrap();
+
+        // 故意将总仓放在入参首位，验证编排强制先子仓后总仓，且总仓无 specs/ 自动传 skip_specs = true
+        let targets = vec![
+            RepoArchiveTarget {
+                repo_name: "spec-hub".to_string(),
+                repo_path: hub_path.clone(),
+                change_dir_name: "feat-x".to_string(),
+                is_spec_hub: true,
+                skip_specs: false,
+            },
+            RepoArchiveTarget {
+                repo_name: "sub1".to_string(),
+                repo_path: sub1_path.clone(),
+                change_dir_name: "feat-x-101".to_string(),
+                is_spec_hub: false,
+                skip_specs: false,
+            },
+            RepoArchiveTarget {
+                repo_name: "sub2".to_string(),
+                repo_path: sub2_path.clone(),
+                change_dir_name: "feat-x-101".to_string(),
+                is_spec_hub: false,
+                skip_specs: false,
+            },
+        ];
+
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        let report_ok = archive_openspec_workspace_plan_with(&targets, |t, skip| {
+            seen.push((t.repo_name.clone(), skip));
+            Ok(format!("archived {}", t.repo_name))
+        });
+        assert!(report_ok.all_ok);
+        assert_eq!(
+            seen,
+            vec![
+                ("sub1".to_string(), false),
+                ("sub2".to_string(), false),
+                ("spec-hub".to_string(), true),
+            ]
+        );
+        assert_eq!(report_ok.results.len(), 3);
+
+        // 子仓 sub1 失败时立即中断，跳过 sub2 与 spec-hub
+        let mut seen_fail: Vec<String> = Vec::new();
+        let report_fail = archive_openspec_workspace_plan_with(&targets, |t, _skip| {
+            seen_fail.push(t.repo_name.clone());
+            if t.repo_name == "sub1" {
+                bail!("归档失败: sub1 validation error");
+            }
+            Ok("ok".to_string())
+        });
+        assert!(!report_fail.all_ok);
+        assert_eq!(seen_fail, vec!["sub1".to_string()]);
+        assert_eq!(report_fail.results.len(), 1);
+        assert!(!report_fail.results[0].ok);
+        assert_eq!(report_fail.results[0].message, "归档失败: sub1 validation error");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_multi_detects_subrepo_changes() {
+        let base = std::env::temp_dir().join(format!("arbiter-fp-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let sub_dir = base.join("sub/openspec/changes/feat-y-200");
+        fs::create_dir_all(hub.join("openspec/changes/feat-y")).unwrap();
+        fs::create_dir_all(sub_dir.join("specs/core")).unwrap();
+        fs::write(hub.join("openspec/changes/feat-y/proposal.md"), "# Why\n").unwrap();
+        fs::write(sub_dir.join("design.md"), "# Design v1\n").unwrap();
+        fs::write(sub_dir.join("test-plan.md"), "# Test v1\n").unwrap();
+        fs::write(sub_dir.join("specs/core/spec.md"), "# Spec v1\n").unwrap();
+
+        let extra = vec![sub_dir.clone()];
+        let fp1 = compute_change_dir_fingerprint_multi(&hub, "feat-y", &extra);
+        assert_ne!(fp1, 0);
+
+        fs::write(sub_dir.join("design.md"), "# Design v2 updated\n").unwrap();
+        let fp2 = compute_change_dir_fingerprint_multi(&hub, "feat-y", &extra);
+        assert_ne!(fp1, fp2);
+
+        fs::write(sub_dir.join("specs/core/spec.md"), "# Spec v2 updated\n").unwrap();
+        let fp3 = compute_change_dir_fingerprint_multi(&hub, "feat-y", &extra);
+        assert_ne!(fp2, fp3);
+
+        fs::write(sub_dir.join("test-plan.md"), "# Test v2 updated\n").unwrap();
+        let fp4 = compute_change_dir_fingerprint_multi(&hub, "feat-y", &extra);
+        assert_ne!(fp3, fp4);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proposal_version_header_parse_and_upsert_idempotent() {
+        let legacy = "# Proposal\n\n## Why\nLegacy requirement body.\n";
+        let legacy_info = parse_proposal_version_header(legacy);
+        assert_eq!(
+            legacy_info,
+            ProposalVersionInfo {
+                version: 1,
+                has_header: false,
+                history: Vec::new(),
+            }
+        );
+
+        let v1_doc = upsert_proposal_version_header(legacy, 1, "初始需求定型", "2026-12-03");
+        let v1_info = parse_proposal_version_header(&v1_doc);
+        assert_eq!(
+            v1_info,
+            ProposalVersionInfo {
+                version: 1,
+                has_header: true,
+                history: vec![(1, "初始需求定型（2026-12-03）".to_string())],
+            }
+        );
+        assert!(v1_doc.ends_with(legacy));
+
+        // 幂等重复写入不产生重复头或重复历史
+        let v1_idempotent =
+            upsert_proposal_version_header(&v1_doc, 1, "初始需求定型", "2026-12-03");
+        assert_eq!(v1_idempotent, v1_doc);
+
+        // 前导空行 + 递增版本保留历史与完整正文
+        let with_leading_blank = format!("\n\n  \n{v1_doc}");
+        let v2_doc =
+            upsert_proposal_version_header(&with_leading_blank, 2, "补充两段式变更", "2026-12-04");
+        let v2_info = parse_proposal_version_header(&v2_doc);
+        assert_eq!(
+            v2_info,
+            ProposalVersionInfo {
+                version: 2,
+                has_header: true,
+                history: vec![
+                    (1, "初始需求定型（2026-12-03）".to_string()),
+                    (2, "补充两段式变更（2026-12-04）".to_string()),
+                ],
+            }
+        );
+        assert!(v2_doc.contains("## Why\nLegacy requirement body.\n"));
+        assert!(!v2_doc.contains("<!-- arbiter:proposal-version: v1 -->"));
+    }
+
+    #[test]
+    fn sha256_and_proposal_line_diff_work() {
+        let h1 = compute_sha256_hex("hello\n");
+        let h2 = compute_sha256_hex("hello\n");
+        let h3 = compute_sha256_hex("hello world\n");
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let old = "line1\nline2\nline3\n";
+        let new = "line1\nline2-updated\nline3\nline4\n";
+        let diff = compute_proposal_line_diff(old, new);
+        assert_eq!(diff.removed, 1);
+        assert_eq!(diff.added, 2);
+        assert!(diff.unified.contains("--- baseline/proposal.md"));
+        assert!(diff.unified.contains("+++ current/proposal.md"));
+        assert!(diff.unified.contains("-line2"));
+        assert!(diff.unified.contains("+line2-updated"));
+        assert!(diff.unified.contains("+line4"));
+    }
+
+    #[test]
+    fn sync_proposal_to_target_repos_skips_same_path_and_copies_others() {
+        let base = std::env::temp_dir().join(format!("arbiter-sync-prop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let sub_a = base.join("sub-a");
+        let sub_b = base.join("sub-b");
+        fs::create_dir_all(hub.join("openspec/changes/demo-feat")).unwrap();
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+
+        let prop_content = upsert_proposal_version_header("# Why\nSync test\n", 1, "init", "2026-12-03");
+        fs::write(
+            hub.join("openspec/changes/demo-feat/proposal.md"),
+            &prop_content,
+        )
+        .unwrap();
+
+        let targets = vec![
+            ("hub".to_string(), hub.clone()),
+            ("sub-a".to_string(), sub_a.clone()),
+            ("sub-b".to_string(), sub_b.clone()),
+        ];
+        let written = sync_proposal_to_target_repos(&hub, "demo-feat", &targets, Some("1001")).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(written.iter().any(|p| p.starts_with(&sub_a)));
+        assert!(written.iter().any(|p| p.starts_with(&sub_b)));
+        let copied_a = fs::read_to_string(
+            sub_a.join("openspec/changes/demo-feat-1001/proposal.md"),
+        )
+        .unwrap();
+        assert_eq!(copied_a, prop_content);
+
+        let sub_c = base.join("sub-c");
+        fs::create_dir_all(&sub_c).unwrap();
+        let same_only = vec![("hub".to_string(), hub.clone()), ("sub-c".to_string(), sub_c.clone())];
+        let written_no_cid =
+            sync_proposal_to_target_repos(&hub, "demo-feat", &same_only, None).unwrap();
+        assert_eq!(written_no_cid.len(), 1);
+        assert_eq!(
+            written_no_cid[0],
+            sub_c.join("openspec/changes/demo-feat/proposal.md")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_detects_optional_constraint_sql_and_config_files() {
+        let base = std::env::temp_dir().join(format!("arbiter-fp-opt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let change_dir = hub.join("openspec/changes/opt-watch");
+        fs::create_dir_all(&change_dir).unwrap();
+        fs::write(change_dir.join("proposal.md"), "# Why\n").unwrap();
+
+        let fp0 = compute_change_dir_fingerprint_multi(&hub, "opt-watch", &[]);
+        for (idx, fname) in [
+            "design-constraints.md",
+            "changes.sql",
+            "config-changes.properties",
+            "config-changes.yaml",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fs::write(change_dir.join(fname), format!("v{idx}\n")).unwrap();
+            let fp_next = compute_change_dir_fingerprint_multi(&hub, "opt-watch", &[]);
+            assert_ne!(fp0, fp_next, "expected fingerprint change for {fname}");
+            // 进一步修改内容验证 mtime/size 变化也可触发
+            fs::write(change_dir.join(fname), format!("v{idx}-modified-content\n")).unwrap();
+            let fp_mod = compute_change_dir_fingerprint_multi(&hub, "opt-watch", &[]);
+            assert_ne!(fp_next, fp_mod, "expected fingerprint update on edit for {fname}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_dispatch_and_new_prompts_omit_user_text_from_short_msg() {
+        let base = std::env::temp_dir().join(format!("arbiter-dispatch-msg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let sub = base.join("sub");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/concise-test")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        let secret_brief = "机密用户输入描述XYZ_SHOULD_NOT_APPEAR_IN_SHORT_MSG";
+        let (p1, msg1) = prepare_openspec_stage_dispatch_ex(
+            &hub,
+            "concise-test",
+            "proposal",
+            &prompt_dir,
+            Some(secret_brief),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!msg1.contains(secret_brief));
+        assert!(msg1.contains(&p1.display().to_string()));
+        assert!(fs::read_to_string(&p1).unwrap().contains(secret_brief));
+
+        let (p2, msg2) = prepare_openspec_stage_dispatch_ex(
+            &hub,
+            "concise-test",
+            "design",
+            &prompt_dir,
+            Some(secret_brief),
+            &[("sub".to_string(), sub.clone())],
+            None,
+        )
+        .unwrap();
+        assert!(!msg2.contains(secret_brief));
+        assert!(msg2.contains(&p2.display().to_string()));
+        assert!(fs::read_to_string(&p2).unwrap().contains(secret_brief));
+
+        let (pf, msg_f) = prepare_openspec_proposal_finalize_dispatch(
+            Some(&prompt_dir),
+            "concise-test",
+            "讨论上下文秘密片段",
+            &hub,
+            1,
+            "初始需求定型",
+            "2026-12-03",
+        )
+        .unwrap();
+        assert_eq!(pf, prompt_dir.join("finalize-proposal-concise-test.md"));
+        assert!(!msg_f.contains("讨论上下文秘密片段"));
+        assert!(msg_f.contains(&pf.display().to_string()));
+        let pf_body = fs::read_to_string(&pf).unwrap();
+        assert!(pf_body.contains("<!-- arbiter:proposal-version: v1 -->"));
+        assert!(pf_body.contains("严禁生成或修改 `design.md`"));
+
+        let (pe, msg_e) = prepare_openspec_amend_explore_dispatch(
+            Some(&prompt_dir),
+            "concise-test",
+            2,
+            "新增只读探索原因ABC",
+            "# Proposal body",
+            "M src/lib.rs",
+            "1.1 [x] done",
+            Some("+extra diff"),
+        )
+        .unwrap();
+        assert_eq!(pe, prompt_dir.join("amend-explore-concise-test-rev2.md"));
+        assert!(!msg_e.contains("新增只读探索原因ABC"));
+        assert!(msg_e.contains(&pe.display().to_string()));
+        let pe_body = fs::read_to_string(&pe).unwrap();
+        assert!(pe_body.contains("新增只读探索原因ABC"));
+        assert!(pe_body.contains("严禁修改业务代码"));
+
+        let (pb, msg_b) = prepare_openspec_plan_bundle_dispatch(
+            &hub,
+            "concise-test",
+            &prompt_dir,
+            Some(secret_brief),
+            &[("sub".to_string(), sub.clone())],
+            &[],
+            Some("sub"),
+            Some("42"),
+        )
+        .unwrap();
+        assert!(!msg_b.contains(secret_brief));
+        assert!(msg_b.contains(&pb.display().to_string()));
+        assert!(msg_b.contains("arbiter-ctl spec sync-design"));
+        assert!(fs::read_to_string(&pb).unwrap().contains("arbiter-ctl spec sync-design"));
+
+        let (pi, msg_i) = prepare_openspec_incremental_recompute_dispatch(
+            Some(&prompt_dir),
+            "concise-test",
+            1,
+            2,
+            "-old\n+new",
+            "M src/main.rs",
+            "1.1 [x] kept\n1.2 [x] impacted",
+            &[("sub".to_string(), sub)],
+            Some("sub"),
+            Some("42"),
+        )
+        .unwrap();
+        assert_eq!(
+            pi,
+            prompt_dir.join("incremental-recompute-concise-test-v2.md")
+        );
+        assert!(!msg_i.contains("-old\n+new"));
+        assert!(msg_i.contains(&pi.display().to_string()));
+        let pi_body = fs::read_to_string(&pi).unwrap();
+        assert!(pi_body.contains("arbiter-ctl spec reopen"));
+        assert!(pi_body.contains("arbiter-ctl spec validate"));
+        assert!(pi_body.contains("arbiter-ctl spec sync-design"));
+        assert!(msg_i.contains("arbiter-ctl spec sync-design"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_probe_degrades_for_non_git_and_safe_pull_rejects_dirty_worktree() {
+        let base = std::env::temp_dir().join(format!("arbiter-git-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let non_git = base.join("plain-dir");
+        fs::create_dir_all(&non_git).unwrap();
+
+        let degraded = probe_spec_repo_remote_proposal(&non_git, "demo", false);
+        assert!(!degraded.is_git_repo);
+        assert!(!degraded.has_upstream);
+        assert_eq!(degraded.behind_count, 0);
+        assert!(!degraded.dirty_worktree);
+        assert!(degraded.error.is_none());
+
+        // 初始化本地裸仓 + 克隆仓，验证远端新提交探测与脏工作树拒绝自动 pull
+        let remote = base.join("remote.git");
+        let writer = base.join("writer");
+        let local = base.join("local");
+        let run_git = |cwd: Option<&Path>, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            if let Some(d) = cwd {
+                cmd.arg("-C").arg(d);
+            }
+            let out = cmd
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(None, &["init", "--bare", remote.to_str().unwrap()]);
+        run_git(None, &["clone", remote.to_str().unwrap(), writer.to_str().unwrap()]);
+        run_git(Some(&writer), &["config", "user.email", "test@example.com"]);
+        run_git(Some(&writer), &["config", "user.name", "Test"]);
+        fs::create_dir_all(writer.join("openspec/changes/ext-sync")).unwrap();
+        fs::write(
+            writer.join("openspec/changes/ext-sync/proposal.md"),
+            "# Why\nv1\n",
+        )
+        .unwrap();
+        run_git(Some(&writer), &["add", "."]);
+        run_git(Some(&writer), &["commit", "-m", "init proposal"]);
+        run_git(Some(&writer), &["push", "origin", "HEAD"]);
+
+        run_git(None, &["clone", remote.to_str().unwrap(), local.to_str().unwrap()]);
+        run_git(Some(&local), &["config", "user.email", "test@example.com"]);
+        run_git(Some(&local), &["config", "user.name", "Test"]);
+
+        // 远端推送新提交
+        fs::write(
+            writer.join("openspec/changes/ext-sync/proposal.md"),
+            "# Why\nv2 from pm\n",
+        )
+        .unwrap();
+        run_git(Some(&writer), &["add", "."]);
+        run_git(Some(&writer), &["commit", "-m", "pm update proposal"]);
+        run_git(Some(&writer), &["push", "origin", "HEAD"]);
+
+        let probe_behind = probe_spec_repo_remote_proposal(&local, "ext-sync", true);
+        assert!(probe_behind.is_git_repo);
+        assert!(probe_behind.has_upstream);
+        assert_eq!(probe_behind.behind_count, 1);
+        assert!(!probe_behind.dirty_worktree);
+        assert!(probe_behind.local_commit.is_some());
+        assert_eq!(probe_behind.remote_commits.len(), 1);
+        assert!(probe_behind.remote_commits[0].contains("pm update proposal"));
+
+        // 制造未提交本地改动 -> safe_ff_pull_spec_repo 必须拒绝覆盖
+        fs::write(local.join("untracked.txt"), "dirty\n").unwrap();
+        let dirty_probe = probe_spec_repo_remote_proposal(&local, "ext-sync", false);
+        assert!(dirty_probe.dirty_worktree);
+        let err = safe_ff_pull_spec_repo(&local).unwrap_err();
+        assert!(err.to_string().contains("禁止自动 pull 覆盖"));
+
+        // 清理脏文件后安全 ff-only pull 成功
+        fs::remove_file(local.join("untracked.txt")).unwrap();
+        safe_ff_pull_spec_repo(&local).unwrap();
+        let pulled = fs::read_to_string(local.join("openspec/changes/ext-sync/proposal.md")).unwrap();
+        assert!(pulled.contains("v2 from pm"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_probe_detects_default_branch_without_upstream_and_sync_from_git_ref_guards_dirty() {
+        let base =
+            std::env::temp_dir().join(format!("arbiter-git-default-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let remote = base.join("remote.git");
+        let writer = base.join("writer");
+        let local = base.join("local");
+        let run_git = |cwd: Option<&Path>, args: &[&str]| {
+            let mut cmd = Command::new("git");
+            if let Some(d) = cwd {
+                cmd.arg("-C").arg(d);
+            }
+            let out = cmd
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(None, &["init", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+        run_git(None, &["clone", remote.to_str().unwrap(), writer.to_str().unwrap()]);
+        run_git(Some(&writer), &["config", "user.email", "test@example.com"]);
+        run_git(Some(&writer), &["config", "user.name", "Test"]);
+        run_git(Some(&writer), &["checkout", "-B", "main"]);
+        fs::create_dir_all(writer.join("openspec/changes/def-sync")).unwrap();
+        fs::write(
+            writer.join("openspec/changes/def-sync/proposal.md"),
+            "# Why\nv1\n",
+        )
+        .unwrap();
+        run_git(Some(&writer), &["add", "."]);
+        run_git(Some(&writer), &["commit", "-m", "init main proposal"]);
+        run_git(Some(&writer), &["push", "-u", "origin", "main"]);
+
+        run_git(None, &["clone", remote.to_str().unwrap(), local.to_str().unwrap()]);
+        run_git(Some(&local), &["config", "user.email", "test@example.com"]);
+        run_git(Some(&local), &["config", "user.name", "Test"]);
+        // 切到无 @{u} 的本地特性分支
+        run_git(Some(&local), &["checkout", "-b", "feat/no-upstream"]);
+
+        // 远端 main 新增提交更新 proposal.md
+        fs::write(
+            writer.join("openspec/changes/def-sync/proposal.md"),
+            "# Why\nv2 from origin main\n",
+        )
+        .unwrap();
+        run_git(Some(&writer), &["add", "."]);
+        run_git(Some(&writer), &["commit", "-m", "pm update on main"]);
+        run_git(Some(&writer), &["push", "origin", "main"]);
+
+        let probe = probe_spec_repo_remote_proposal(&local, "def-sync", true);
+        assert!(probe.is_git_repo);
+        assert!(!probe.has_upstream);
+        assert_eq!(probe.behind_count, 0);
+        assert_eq!(probe.default_branch_ref.as_deref(), Some("origin/main"));
+        assert_eq!(probe.default_branch_behind_count, 1);
+        assert_eq!(probe.default_branch_commits.len(), 1);
+        assert!(probe.default_branch_commits[0].contains("pm update on main"));
+        assert!(probe.default_branch_proposal_diff.contains("-v1"));
+        assert!(probe.default_branch_proposal_diff.contains("+v2 from origin main"));
+
+        // 脏工作树必须拒绝单文件同步
+        fs::write(local.join("dirty.txt"), "local wip\n").unwrap();
+        let dirty_err = sync_proposal_from_git_ref(&local, "def-sync", "origin/main").unwrap_err();
+        assert!(dirty_err.to_string().contains("未提交改动"));
+
+        // 非法 slug / ref 注入拒绝
+        fs::remove_file(local.join("dirty.txt")).unwrap();
+        assert!(sync_proposal_from_git_ref(&local, ".", "origin/main").is_err());
+        assert!(sync_proposal_from_git_ref(&local, "def-sync", "--upload-pack=evil").is_err());
+
+        // 干净工作树同步成功，仅更新 proposal.md
+        let synced = sync_proposal_from_git_ref(&local, "def-sync", "origin/main").unwrap();
+        assert!(synced.contains("v2 from origin main"));
+        let disk = fs::read_to_string(local.join("openspec/changes/def-sync/proposal.md")).unwrap();
+        assert_eq!(disk, synced);
+
+        // 本地工作树已与 origin/main 一致时，不再继续误报默认分支漂移
+        let post_sync_probe = probe_spec_repo_remote_proposal(&local, "def-sync", false);
+        assert!(post_sync_probe.default_branch_ref.is_none());
+        assert_eq!(post_sync_probe.default_branch_behind_count, 0);
+        assert!(post_sync_probe.default_branch_commits.is_empty());
+        assert!(post_sync_probe.default_branch_proposal_diff.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chinese_proposal_title_and_change_summary_title_work() {
+        assert_eq!(
+            extract_chinese_proposal_title("# **工作空间文件操作与发现体验优化**\n\n## Why\n细节", "ws-ux"),
+            "工作空间文件操作与发现体验优化"
+        );
+        assert_eq!(
+            extract_chinese_proposal_title(
+                "---\ntitle: ignored\n---\n<!-- comment -->\n## Why\n> - 1. [ ] 支持 `config-changes.*` [点击查看](https://example.com) 同步",
+                "ws-ux"
+            ),
+            "支持 config-changes.* 点击查看 同步"
+        );
+        assert_eq!(
+            extract_chinese_proposal_title("  \n# \n- \n> \n", "fallback-slug"),
+            "需求提案：fallback-slug"
+        );
+        let long_input = "这是一个非常长的中文需求标题用于验证截断逻辑是否能够保持单行输出并且在六十个字符处优雅截断不再继续向下换行并且继续追加更多测试字符以确保超过六十个字符上限";
+        let truncated = extract_chinese_proposal_title(long_input, "long");
+        assert!(!truncated.contains('\n'));
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 61);
+
+        let base = std::env::temp_dir().join(format!("arbiter-summary-title-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let c1 = base.join("openspec/changes/alpha-ux");
+        let c2 = base.join("openspec/changes/beta-empty");
+        fs::create_dir_all(&c1).unwrap();
+        fs::create_dir_all(&c2).unwrap();
+        fs::write(c1.join("proposal.md"), "# 看板导航与交互流优化\n\n## Why\n背景\n").unwrap();
+
+        assert_eq!(
+            extract_proposal_title_from_file(&c1.join("proposal.md")).as_deref(),
+            Some("看板导航与交互流优化")
+        );
+        assert_eq!(extract_proposal_title_from_file(&c2.join("proposal.md")), None);
+
+        let summaries = list_openspec_change_summaries(&base);
+        let s1 = summaries.iter().find(|s| s.name == "alpha-ux").unwrap();
+        let s2 = summaries.iter().find(|s| s.name == "beta-empty").unwrap();
+        assert_eq!(s1.title.as_deref(), Some("看板导航与交互流优化"));
+        assert_eq!(s2.title, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_apply_dispatch_ex_handles_reviewer_modes() {
+        let base = std::env::temp_dir().join(format!("arbiter-parallel-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("openspec");
+        let repo_a = base.join("repo-a");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/demo-par")).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        let tasks = vec![
+            ParallelApplyTask {
+                key: "1.1".to_string(),
+                group: "1. 核心实现".to_string(),
+                title: "完成模块 A".to_string(),
+                repo_name: Some("repo-a".to_string()),
+                depends_on: Vec::new(),
+                ready: true,
+            },
+            ParallelApplyTask {
+                key: "2.1".to_string(),
+                group: "2. 联调".to_string(),
+                title: "完成联调 B".to_string(),
+                repo_name: Some("repo-a".to_string()),
+                depends_on: vec!["1.1".to_string()],
+                ready: false,
+            },
+        ];
+
+        // 默认 compat 与 has_external_reviewer == false 一致
+        let (p_no_rev, msg_no_rev) = prepare_openspec_parallel_apply_dispatch(
+            &hub,
+            "demo-par",
+            &prompt_dir,
+            &[("repo-a".to_string(), repo_a.clone())],
+            Some("repo-a"),
+            None,
+            &tasks,
+        )
+        .unwrap();
+        let body_no_rev = fs::read_to_string(&p_no_rev).unwrap();
+        assert!(!body_no_rev.contains("延迟勾选"));
+        assert!(!body_no_rev.contains("先不逐条勾选"));
+        assert!(body_no_rev.contains("主 Agent 单点顺序勾选"));
+        assert!(body_no_rev.contains("严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`"));
+        assert!(body_no_rev.contains("arbiter-ctl spec claim <task-key>"));
+        assert!(body_no_rev.contains("不再调用 `arbiter-ctl spec submit`"));
+        assert!(body_no_rev.contains("arbiter-ctl spec approve"));
+        assert!(body_no_rev.contains("arbiter-ctl spec reopen <task-key>"));
+        assert!(msg_no_rev.contains("不再调用 `arbiter-ctl spec submit`"));
+        assert!(msg_no_rev.contains("arbiter-ctl spec claim <task-key>"));
+
+        // has_external_reviewer == true
+        let (p_ext_rev, msg_ext_rev) = prepare_openspec_parallel_apply_dispatch_ex(
+            &hub,
+            "demo-par",
+            &prompt_dir,
+            &[("repo-a".to_string(), repo_a)],
+            Some("repo-a"),
+            None,
+            &tasks,
+            true,
+        )
+        .unwrap();
+        let body_ext_rev = fs::read_to_string(&p_ext_rev).unwrap();
+        assert!(body_ext_rev.contains("主 Agent 单点顺序勾选"));
+        assert!(body_ext_rev.contains("arbiter-ctl spec claim <task-key>"));
+        assert!(body_ext_rev.contains("arbiter-ctl spec submit <task-key>"));
+        assert!(!body_ext_rev.contains("不再调用 `arbiter-ctl spec submit`"));
+        assert!(msg_ext_rev.contains("arbiter-ctl spec submit <task-key>"));
+        assert!(msg_ext_rev.contains("外部 Reviewer"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_recompute_and_stage_dispatches_include_guards_and_chinese_constraints() {
+        let base = std::env::temp_dir().join(format!("arbiter-zh-guards-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("openspec");
+        let sub = base.join("sub");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/zh-check")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        let (p_stage, _) = prepare_openspec_stage_dispatch_ex(
+            &hub,
+            "zh-check",
+            "design",
+            &prompt_dir,
+            None,
+            &[("sub".to_string(), sub.clone())],
+            None,
+        )
+        .unwrap();
+        let (p_bundle, _) = prepare_openspec_plan_bundle_dispatch(
+            &hub,
+            "zh-check",
+            &prompt_dir,
+            None,
+            &[("sub".to_string(), sub.clone())],
+            &[],
+            Some("sub"),
+            None,
+        )
+        .unwrap();
+        let (p_final, _) = prepare_openspec_proposal_finalize_dispatch(
+            Some(&prompt_dir),
+            "zh-check",
+            "# 工作空间体验优化\n详情",
+            &hub,
+            1,
+            "定型",
+            "2026-12-04",
+        )
+        .unwrap();
+        let (p_inc, _) = prepare_openspec_incremental_recompute_dispatch(
+            Some(&prompt_dir),
+            "zh-check",
+            1,
+            2,
+            "-a\n+b",
+            "",
+            "1.1 [x] ok",
+            &[("sub".to_string(), sub)],
+            Some("sub"),
+            None,
+        )
+        .unwrap();
+
+        for path in [&p_stage, &p_bundle, &p_final, &p_inc] {
+            let body = fs::read_to_string(path).unwrap();
+            assert!(body.contains("## Why"), "missing ## Why in {}", path.display());
+            assert!(body.contains("## What Changes"), "missing ## What Changes in {}", path.display());
+            assert!(body.contains("### Requirement:"), "missing ### Requirement: in {}", path.display());
+            assert!(body.contains("#### Scenario:"), "missing #### Scenario: in {}", path.display());
+            assert!(body.contains("`WHEN`"), "missing WHEN in {}", path.display());
+            assert!(body.contains("`THEN`"), "missing THEN in {}", path.display());
+            assert!(body.contains("强制使用中文"), "missing 强制使用中文 in {}", path.display());
+        }
+
+        let final_body = fs::read_to_string(&p_final).unwrap();
+        assert!(final_body.contains("# 工作空间体验优化"));
+
+        let inc_body = fs::read_to_string(&p_inc).unwrap();
+        assert!(inc_body.contains("arbiter-ctl spec add"));
+        assert!(inc_body.contains("二次读取磁盘最新 `tasks.md`"));
+        assert!(inc_body.contains("仅在文件末尾追加"));
+        assert!(inc_body.contains("严禁基于旧快照整文件覆写"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_openspec_workspace_populates_multi_repo_artifact_file_metas() {
+        let base = std::env::temp_dir().join(format!("arbiter-file-metas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("openspec");
+        let repo_a = base.join("repo-a");
+        let repo_nested = repo_a.join("nested-sub");
+
+        let hub_chg = hub.join("openspec/changes/multi-meta");
+        let a_chg = repo_a.join("openspec/changes/multi-meta-99");
+        let nested_chg = repo_nested.join("openspec/changes/multi-meta-99");
+
+        fs::create_dir_all(&hub_chg).unwrap();
+        fs::create_dir_all(a_chg.join("specs/board-navigation-and-flow")).unwrap();
+        fs::create_dir_all(nested_chg.join("specs/nested-cap")).unwrap();
+
+        fs::write(hub_chg.join("proposal.md"), "# 多仓元数据提案\n").unwrap();
+        fs::write(a_chg.join("overall-design.md"), "# 全局方案\n").unwrap();
+        fs::write(a_chg.join("design-constraints.md"), "# 跨仓约束\n").unwrap();
+        fs::write(a_chg.join("design.md"), "# A 仓方案\n").unwrap();
+        fs::write(
+            a_chg.join("specs/board-navigation-and-flow/spec.md"),
+            "## Purpose\n导航规范\n",
+        )
+        .unwrap();
+        fs::write(a_chg.join("tasks.md"), "- [ ] 1.1 任务 A\n").unwrap();
+        fs::write(a_chg.join("test-plan.md"), "# A 仓自测\n").unwrap();
+        fs::write(a_chg.join("changes.sql"), "SELECT 1;\n").unwrap();
+        fs::write(a_chg.join("config-changes.properties"), "k=v\n").unwrap();
+
+        fs::write(nested_chg.join("design.md"), "# Nested 方案\n").unwrap();
+        fs::write(
+            nested_chg.join("specs/nested-cap/spec.md"),
+            "## Purpose\n子仓规范\n",
+        )
+        .unwrap();
+        fs::write(nested_chg.join("tasks.md"), "- [x] 2.1 任务 Nested\n").unwrap();
+
+        let snap = load_openspec_workspace_with_change_id(
+            &base,
+            &[repo_a.clone(), repo_nested.clone()],
+            &base,
+            Some(&hub),
+            Some(&repo_a),
+            true,
+            Some(&hub),
+            Some("multi-meta"),
+            "multi-meta",
+            Some("99"),
+        );
+
+        let meta_for = |id: &str| -> &Vec<OpenSpecArtifactFileMeta> {
+            &snap
+                .artifacts
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing artifact {id}"))
+                .file_metas
+        };
+
+        let prop_metas = meta_for("proposal");
+        assert_eq!(prop_metas.len(), 1);
+        assert_eq!(prop_metas[0].repo_name.as_deref(), Some("openspec"));
+        assert_eq!(prop_metas[0].rel_path, "proposal.md");
+
+        let overall_metas = meta_for("overall-design");
+        assert_eq!(overall_metas.len(), 1);
+        assert_eq!(overall_metas[0].repo_name.as_deref(), Some("repo-a"));
+        assert_eq!(overall_metas[0].rel_path, "overall-design.md");
+
+        let design_metas = meta_for("design");
+        assert_eq!(design_metas.len(), 2);
+        assert!(design_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("repo-a") && m.rel_path == "design.md"
+        }));
+        // 最长前缀匹配确保 nested-sub 不会被外层 repo-a 误吞
+        assert!(design_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("nested-sub") && m.rel_path == "design.md"
+        }));
+
+        let specs_metas = meta_for("specs");
+        assert!(specs_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("repo-a")
+                && m.rel_path == "specs/board-navigation-and-flow/spec.md"
+        }));
+        assert!(specs_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("nested-sub")
+                && m.rel_path == "specs/nested-cap/spec.md"
+        }));
+
+        let tasks_metas = meta_for("tasks");
+        assert_eq!(tasks_metas.len(), 2);
+        assert!(tasks_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("repo-a") && m.rel_path == "tasks.md"
+        }));
+        assert!(tasks_metas.iter().any(|m| {
+            m.repo_name.as_deref() == Some("nested-sub") && m.rel_path == "tasks.md"
+        }));
+
+        assert_eq!(meta_for("test-plan")[0].repo_name.as_deref(), Some("repo-a"));
+        assert_eq!(meta_for("test-plan")[0].rel_path, "test-plan.md");
+        assert_eq!(
+            meta_for("design-constraints")[0].repo_name.as_deref(),
+            Some("repo-a")
+        );
+        assert_eq!(meta_for("design-constraints")[0].rel_path, "design-constraints.md");
+        assert_eq!(meta_for("changes-sql")[0].repo_name.as_deref(), Some("repo-a"));
+        assert_eq!(meta_for("changes-sql")[0].rel_path, "changes.sql");
+        assert_eq!(
+            meta_for("config-changes")[0].repo_name.as_deref(),
+            Some("repo-a")
+        );
+        assert_eq!(
+            meta_for("config-changes")[0].rel_path,
+            "config-changes.properties"
+        );
+
+        // 单仓无外部 SpecHub 且无 mounted_repos 时，repo_name 为 None 且 rel_path 保持简洁
+        let single = base.join("single-repo");
+        fs::create_dir_all(single.join("openspec/changes/solo")).unwrap();
+        fs::write(single.join("openspec/changes/solo/proposal.md"), "# 单仓提案\n").unwrap();
+        let single_snap = load_openspec_workspace_ex(
+            &single,
+            &[],
+            &single,
+            None,
+            false,
+            Some(&single),
+            Some("solo"),
+            "solo",
+        );
+        let solo_prop = single_snap
+            .artifacts
+            .iter()
+            .find(|a| a.id == "proposal")
+            .unwrap();
+        assert_eq!(solo_prop.file_metas.len(), 1);
+        assert_eq!(solo_prop.file_metas[0].repo_name, None);
+        assert_eq!(solo_prop.file_metas[0].rel_path, "proposal.md");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

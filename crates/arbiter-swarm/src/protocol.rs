@@ -1,0 +1,371 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Starting,
+    Idle,
+    Busy,
+    WaitingApproval,
+    Exited,
+}
+
+impl AgentState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AgentState::Starting => "starting",
+            AgentState::Idle => "idle",
+            AgentState::Busy => "busy",
+            AgentState::WaitingApproval => "waiting-approval",
+            AgentState::Exited => "exited",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "starting" => Some(Self::Starting),
+            "idle" => Some(Self::Idle),
+            "busy" => Some(Self::Busy),
+            "waiting_approval" | "waiting-approval" => Some(Self::WaitingApproval),
+            "exited" => Some(Self::Exited),
+            _ => None,
+        }
+    }
+}
+
+/// Multi-Agent 分工角色（决定终端系统指令、自动交接流转及 UI 标识）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Lead,
+    #[default]
+    Coder,
+    Reviewer,
+    Worker,
+}
+
+impl AgentRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentRole::Lead => "lead",
+            AgentRole::Coder => "coder",
+            AgentRole::Reviewer => "reviewer",
+            AgentRole::Worker => "worker",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AgentRole::Lead => "主控",
+            AgentRole::Coder => "编码",
+            AgentRole::Reviewer => "审查",
+            AgentRole::Worker => "协作",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lead" | "master" | "architect" | "orchestrator" => Self::Lead,
+            "reviewer" | "review" | "qa" => Self::Reviewer,
+            "worker" | "helper" => Self::Worker,
+            _ => Self::Coder,
+        }
+    }
+
+    pub fn duty_prompt(&self) -> &'static str {
+        match self {
+            AgentRole::Lead => {
+                "你担任【主控架构师 (lead)】：负责拆解需求与方案设计，使用 `arbiter-ctl spec add \"任务\" [--group \"分组\"] [--to @实现] [--reviewer @审查]` 派单，并用 `arbiter-ctl spec status` 协调验收与需求变更（`arbiter-ctl spec amend`）。"
+            }
+            AgentRole::Coder => {
+                "你担任【编码实现 (coder)】：负责认领并落实任务（`arbiter-ctl spec claim <task-key>`）；完成后自测并通过 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 提交审查，或根据打回/重开意见修改。"
+            }
+            AgentRole::Reviewer => {
+                "你担任【独立审查员 (reviewer)】：负责严格审核队友提交的改动（重点查逻辑漏洞、边界异常与跨仓回归），通过执行 `arbiter-ctl spec approve <task-key> \"通过结论\"`，打回执行 `arbiter-ctl spec reject <task-key> \"具体修改意见\"`。"
+            }
+            AgentRole::Worker => {
+                "你担任【通用协作 (worker)】：与工作区内队友协同完成分配任务，用 `arbiter-ctl spec status` 查看需求与任务状态，按分工认领/提交/审查或通过 `arbiter-ctl send` 沟通。"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmTaskStatus {
+    #[default]
+    Todo,
+    Doing,
+    Review,
+    Done,
+}
+
+impl SwarmTaskStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SwarmTaskStatus::Todo => "待办",
+            SwarmTaskStatus::Doing => "进行中",
+            SwarmTaskStatus::Review => "待审查",
+            SwarmTaskStatus::Done => "已完成",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "todo" | "open" | "pending" => Some(Self::Todo),
+            "doing" | "in_progress" | "wip" => Some(Self::Doing),
+            "review" | "in_review" => Some(Self::Review),
+            "done" | "completed" | "closed" => Some(Self::Done),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmTask {
+    pub id: u32,
+    pub title: String,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
+    pub creator: String,
+    #[serde(default)]
+    pub status: SwarmTaskStatus,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceBoard {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default = "default_true")]
+    pub auto_review_handoff: bool,
+    #[serde(default)]
+    pub next_task_id: u32,
+    #[serde(default)]
+    pub tasks: Vec<SwarmTask>,
+}
+
+impl Default for WorkspaceBoard {
+    fn default() -> Self {
+        Self {
+            goal: String::new(),
+            auto_review_handoff: true,
+            next_task_id: 1,
+            tasks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub agent_name: String,
+    #[serde(default)]
+    pub display_title: String,
+    #[serde(default)]
+    pub role: String,
+    pub provider_id: String,
+    pub state: AgentState,
+    pub queued_messages: usize,
+    pub waiting_user_cooldown: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcRequestEnvelope {
+    pub workspace_id: Uuid,
+    pub from_agent: String,
+    #[serde(default)]
+    pub auth_token: String,
+    pub request: IpcRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Peers,
+    Board,
+    SetGoal {
+        goal: String,
+    },
+    TaskAdd {
+        title: String,
+        #[serde(default)]
+        assignee: Option<String>,
+        #[serde(default)]
+        reviewer: Option<String>,
+    },
+    TaskUpdate {
+        id: u32,
+        status: SwarmTaskStatus,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Send {
+        target: String,
+        message: String,
+    },
+    Broadcast {
+        message: String,
+    },
+    NotifyState {
+        state: AgentState,
+    },
+    RepoList,
+    RepoAdd {
+        repos: Vec<String>,
+        base: Option<String>,
+    },
+    RepoRemove {
+        repo: String,
+        #[serde(default)]
+        force: bool,
+    },
+    SpecStatus,
+    SpecAdd {
+        #[serde(default)]
+        group: Option<String>,
+        title: String,
+        #[serde(default)]
+        assignee: Option<String>,
+        #[serde(default)]
+        reviewer: Option<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
+    },
+    SpecClaim {
+        key: String,
+    },
+    SpecSubmit {
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SpecApprove {
+        key: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SpecReject {
+        key: String,
+        note: String,
+        #[serde(default)]
+        findings: Vec<crate::flow::ReviewFinding>,
+    },
+    SpecAmend {
+        reason: String,
+    },
+    SpecReopen {
+        key: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    SpecDecision {
+        content: String,
+    },
+    SpecHandoff {
+        key: String,
+        target: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SpecCheckList,
+    SpecCheckAdd {
+        name: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default)]
+        command: String,
+    },
+    SpecCheckPass {
+        id: String,
+        passed: bool,
+        #[serde(default)]
+        output: Option<String>,
+    },
+    SpecValidate,
+    SpecSyncDesign,
+    DiscoverySync {
+        #[serde(default)]
+        discovery_id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        final_title: Option<String>,
+        #[serde(default)]
+        final_summary: Option<String>,
+        #[serde(default)]
+        suggested_slug: Option<String>,
+        #[serde(default)]
+        result_file: Option<String>,
+        #[serde(default)]
+        promoted_change: Option<String>,
+    },
+    SpecPromote {
+        slug: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        discovery_id: Option<String>,
+        #[serde(default)]
+        result_file: Option<String>,
+        #[serde(default)]
+        quick: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+impl IpcResponse {
+    pub fn ok_msg(msg: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: msg.into(),
+            data: None,
+        }
+    }
+
+    pub fn ok_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: msg.into(),
+            data: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEvent {
+    pub timestamp: i64,
+    pub workspace_id: Uuid,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub summary: String,
+}
