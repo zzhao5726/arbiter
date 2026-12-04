@@ -1,9 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arbiter_index::{
-    HierarchyMarkKind, MatchConfidence, NavAction, RefKind,
-};
+use arbiter_index::{HierarchyMarkKind, NavAction};
 use arbiter_workspace::{WorkspaceId, WorkspaceKind};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -20,7 +18,7 @@ use gpui_kit::*;
 use crate::diff_view::{render_changes_subview, render_history_subview};
 use crate::state::{
     ArbiterApp, CodeSubMode, CodeTerminalMode, DocPreviewKind, DocViewMode, InlineCreateState,
-    MainTab, OpenFileKind, PeekCategoryFilter, RenameTarget, doc_preview_kind,
+    MainTab, OpenFileKind, RenameTarget, doc_preview_kind,
 };
 use crate::ui_tokens;
 use crate::updater::format_bytes_human;
@@ -572,32 +570,6 @@ pub fn render_code_view(
                             .iter()
                             .find(|m| m.line.abs_diff(cur_row1) <= 1)
                             .cloned();
-                        let lsp_active = app.lsp.active_info();
-                        let lsp_label = if app.lsp_attaching {
-                            "LSP: 启动中".to_string()
-                        } else if let Some((_, srv)) = &lsp_active {
-                            format!("LSP: {srv}")
-                        } else {
-                            "LSP: 关".to_string()
-                        };
-                        let lsp_tip = if let Some((root, srv)) = &lsp_active {
-                            format!(
-                                "已挂载按需 LSP `{srv}` ({}) · 点击释放内存",
-                                root.display()
-                            )
-                        } else {
-                            "当前默认使用超低内存多语言 AST 引擎 · 点击按需挂载外部 LSP".to_string()
-                        };
-                        let mut lsp_btn = Button::new("code-lsp-toggle")
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Cpu)
-                            .label(lsp_label)
-                            .tooltip(lsp_tip);
-                        if lsp_active.is_some() {
-                            lsp_btn = lsp_btn.secondary();
-                        } else {
-                            lsp_btn = lsp_btn.ghost();
-                        }
 
                         let is_java_or_pom = app.current_file.as_deref().is_some_and(|p| {
                             p.extension()
@@ -666,9 +638,7 @@ pub fn render_code_view(
                                         this.trigger_code_navigation(NavAction::Super, window, cx);
                                     })),
                             )
-                            .child(lsp_btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_active_repo_lsp(cx);
-                            })))
+                            .child(crate::lsp_ui::render_lsp_toolbar_badge(app, &theme, cx))
                             .when(is_java_or_pom, |el_j| {
                                 el_j.child(
                                     Button::new("code-lsp-settings")
@@ -2403,6 +2373,10 @@ pub(crate) fn render_code_editor_workspace(
     if !app.open_files.is_empty() {
         right = right.child(render_open_files_bar(app, theme, cx));
     }
+    if let Some(breadcrumbs_bar) = crate::symbol_nav::render_symbol_breadcrumbs_bar(app, theme, cx)
+    {
+        right = right.child(breadcrumbs_bar);
+    }
 
     if show_inline_bar && let Some(cur_path) = app.current_file.clone() {
         let is_text_file = app.current_file_kind == OpenFileKind::Text;
@@ -2696,10 +2670,11 @@ pub(crate) fn render_code_editor_workspace(
         },
     };
 
+    let peek_collapsed = app.inline_peek.as_ref().is_some_and(|p| p.collapsed);
     let peek_opt = app
-        .peek_references
+        .inline_peek
         .as_ref()
-        .map(|peek| render_peek_references_panel(app, peek, theme, cx));
+        .map(|peek| crate::inline_peek::render_inline_peek_panel(app, peek, theme, cx));
 
     right = right.child(
         v_resizable("code-editor-peek-split")
@@ -2710,8 +2685,16 @@ pub(crate) fn render_code_editor_workspace(
             )
             .child(
                 resizable_panel()
-                    .size(px(230.))
-                    .size_range(px(110.)..px(520.))
+                    .size(if peek_collapsed {
+                        px(28.)
+                    } else {
+                        px(260.)
+                    })
+                    .size_range(if peek_collapsed {
+                        px(28.)..px(28.)
+                    } else {
+                        px(140.)..px(540.)
+                    })
                     .visible(peek_opt.is_some())
                     .child(
                         div()
@@ -3437,427 +3420,6 @@ fn render_dir_nodes(
     parent
 }
 
-struct PeekHitItem {
-    is_def: bool,
-    badge_label: String,
-    badge_color: Hsla,
-    conf_label: Option<&'static str>,
-    file: PathBuf,
-    repo_id: String,
-    line: u32,
-    col: u32,
-    preview: String,
-}
-
-fn render_peek_references_panel(
-    app: &ArbiterApp,
-    peek: &arbiter_index::ReferenceQueryResult,
-    theme: &gpui_kit::component::Theme,
-    cx: &mut Context<ArbiterApp>,
-) -> Div {
-    let tokens = ui_tokens::UiTokens::from_theme(theme);
-    let is_indexing = app
-        .active_project_id
-        .is_some_and(|pid| app.indexing_projects.contains(&pid));
-
-    let precise_def_limit = if peek.scoped_definitions_count > 0 {
-        peek.scoped_definitions_count
-    } else {
-        peek.definitions.len()
-    };
-    let precise_defs_count = precise_def_limit.min(peek.definitions.len());
-    let precise_refs_count = peek
-        .references
-        .iter()
-        .filter(|r| r.confidence != MatchConfidence::Low)
-        .count();
-    let precise_total = precise_defs_count + precise_refs_count;
-    let all_total = peek.definitions.len() + peek.references.len();
-
-    let include_all = app.peek_include_candidates;
-    let visible_defs = if include_all {
-        &peek.definitions[..]
-    } else {
-        &peek.definitions[..precise_defs_count]
-    };
-    let visible_refs: Vec<&arbiter_index::SymbolRef> = peek
-        .references
-        .iter()
-        .filter(|r| include_all || r.confidence != MatchConfidence::Low)
-        .collect();
-
-    let defs_cnt = visible_defs.len();
-    let refs_cnt = visible_refs.len();
-
-    let mut items: Vec<PeekHitItem> = Vec::new();
-    if matches!(
-        app.peek_category_filter,
-        PeekCategoryFilter::All | PeekCategoryFilter::Definitions
-    ) {
-        for (idx, d) in visible_defs.iter().take(60).enumerate() {
-            let is_scoped = peek.scoped_definitions_count == 0 || idx < peek.scoped_definitions_count;
-            let badge = if peek.scoped_definitions_count > 0 && idx > 0 && is_scoped {
-                "同族定义"
-            } else {
-                d.kind.badge_label()
-            };
-            items.push(PeekHitItem {
-                is_def: true,
-                badge_label: badge.to_string(),
-                badge_color: tokens.success.fg,
-                conf_label: (!is_scoped).then_some("同名候选"),
-                file: d.file.clone(),
-                repo_id: d.repo_id.clone(),
-                line: d.line,
-                col: d.col,
-                preview: d
-                    .signature
-                    .clone()
-                    .unwrap_or_else(|| d.qualified_name.clone()),
-            });
-        }
-    }
-
-    if matches!(
-        app.peek_category_filter,
-        PeekCategoryFilter::All | PeekCategoryFilter::References
-    ) {
-        for r in visible_refs.iter().take(160) {
-            let (badge_label, badge_color): (&'static str, Hsla) = match r.ref_kind {
-                RefKind::Implementation | RefKind::Definition => ("实现", tokens.success.fg),
-                RefKind::Usage => ("引用", tokens.info.fg),
-                RefKind::Inheritance => ("继承", tokens.warning.fg),
-                RefKind::Call => ("调用", tokens.info.fg),
-                RefKind::TypeRef => ("类型", tokens.info.fg),
-                RefKind::Import => ("导入", theme.muted_foreground),
-            };
-            let conf_label = match r.confidence {
-                MatchConfidence::Exact => Some("精确"),
-                MatchConfidence::Low => Some("同名候选"),
-                MatchConfidence::High | MatchConfidence::Medium => None,
-            };
-            items.push(PeekHitItem {
-                is_def: false,
-                badge_label: badge_label.to_string(),
-                badge_color,
-                conf_label,
-                file: r.file.clone(),
-                repo_id: r.repo_id.clone(),
-                line: r.line,
-                col: r.col,
-                preview: r.line_preview.clone(),
-            });
-        }
-    }
-
-    // Group items by file in order of first appearance (IDEA Usages style)
-    let mut group_order: Vec<PathBuf> = Vec::new();
-    let mut groups: std::collections::HashMap<PathBuf, Vec<PeekHitItem>> =
-        std::collections::HashMap::new();
-    for item in items {
-        if !groups.contains_key(&item.file) {
-            group_order.push(item.file.clone());
-        }
-        groups.entry(item.file.clone()).or_default().push(item);
-    }
-
-    let mut header_meta = match peek.target_qualified_name.as_deref() {
-        Some(qn) if !qn.is_empty() => format!("引用 · `{qn}`"),
-        _ => format!("引用 · `{}`", peek.symbol),
-    };
-    if app.usages_loading {
-        header_meta.push_str(" · 扫描中...");
-    } else if is_indexing {
-        header_meta.push_str(" · 索引中");
-    }
-
-    let scope_bar = ui_tokens::segmented_bar(theme)
-        .child(
-            ui_tokens::segmented_item(
-                "peek-scope-precise",
-                format!("精准 ({precise_total})"),
-                !include_all,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.peek_include_candidates = false;
-                cx.notify();
-            })),
-        )
-        .child(
-            ui_tokens::segmented_item(
-                "peek-scope-all",
-                format!("全部同名 ({all_total})"),
-                include_all,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.peek_include_candidates = true;
-                cx.notify();
-            })),
-        );
-
-    let cat_bar = ui_tokens::segmented_bar(theme)
-        .child(
-            ui_tokens::segmented_item(
-                "peek-cat-all",
-                format!("全部 ({})", defs_cnt + refs_cnt),
-                app.peek_category_filter == PeekCategoryFilter::All,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.peek_category_filter = PeekCategoryFilter::All;
-                cx.notify();
-            })),
-        )
-        .child(
-            ui_tokens::segmented_item(
-                "peek-cat-defs",
-                format!("定义实现 ({defs_cnt})"),
-                app.peek_category_filter == PeekCategoryFilter::Definitions,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.peek_category_filter = PeekCategoryFilter::Definitions;
-                cx.notify();
-            })),
-        )
-        .child(
-            ui_tokens::segmented_item(
-                "peek-cat-refs",
-                format!("调用引用 ({refs_cnt})"),
-                app.peek_category_filter == PeekCategoryFilter::References,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.peek_category_filter = PeekCategoryFilter::References;
-                cx.notify();
-            })),
-        );
-
-    let mut list = v_flex()
-        .id("peek-unified-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .p_1p5()
-        .gap_1()
-        .rounded_sm()
-        .bg(theme.background)
-        .border_1()
-        .border_color(theme.border);
-
-    if group_order.is_empty() {
-        list = list.child(
-            div()
-                .p_3()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("当前筛选下暂无命中（可切换「全部同名」查看全仓候选）"),
-        );
-    } else {
-        for (g_idx, path) in group_order.into_iter().enumerate() {
-            let Some(hits) = groups.remove(&path) else {
-                continue;
-            };
-            let repo_id = hits.first().map(|h| h.repo_id.as_str()).unwrap_or("");
-            let file_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            let (_, rel_path) = app.workspace_relative_path(&path);
-            let mut group_box = v_flex().gap_0p5().child(
-                h_flex()
-                    .px_1p5()
-                    .py_0p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(theme.muted.opacity(0.45))
-                    .child(
-                        Icon::new(LucideIcon::FileCode)
-                            .size(px(12.))
-                            .text_color(theme.primary),
-                    )
-                    .when(!repo_id.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .child(format!("[{repo_id}]")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(file_name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(rel_path),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .rounded(px(4.))
-                            .bg(theme.background)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{}", hits.len())),
-                    ),
-            );
-
-            for (h_idx, hit) in hits.into_iter().enumerate() {
-                let p_click = hit.file.clone();
-                let line0 = hit.line.saturating_sub(1);
-                let col0 = hit.col.saturating_sub(1);
-                let row_tip = format!("{}:{} · {}", hit.file.display(), hit.line, hit.preview);
-                group_box = group_box.child(
-                    h_flex()
-                        .id(("peek-hit", g_idx * 1000 + h_idx))
-                        .pl_4()
-                        .pr_2()
-                        .py_0p5()
-                        .gap_2()
-                        .items_center()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.accent.opacity(0.6)))
-                        .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.record_live_nav_entry(cx);
-                            this.jump_to_file_location(&p_click, line0, col0, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(44.))
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("L{}", hit.line)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .rounded(px(4.))
-                                .bg(hit.badge_color.opacity(0.14))
-                                .text_xs()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hit.badge_color)
-                                .child(hit.badge_label),
-                        )
-                        .when_some(hit.conf_label, |el, cl| {
-                            let is_cand = cl == "同名候选";
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .whitespace_nowrap()
-                                    .text_color(if is_cand {
-                                        theme.muted_foreground
-                                    } else {
-                                        theme.primary
-                                    })
-                                    .child(cl),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(if hit.is_def {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .truncate()
-                                .whitespace_nowrap()
-                                .child(hit.preview),
-                        ),
-                );
-            }
-            list = list.child(group_box);
-        }
-    }
-
-    v_flex()
-        .size_full()
-        .overflow_hidden()
-        .border_t_1()
-        .border_color(theme.border)
-        .bg(theme.sidebar)
-        .p_2()
-        .gap_1p5()
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_2()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .whitespace_nowrap()
-                                .child(header_meta),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .whitespace_nowrap()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("已扫 {} 文件", peek.total_files_scanned)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1p5()
-                        .items_center()
-                        .child(scope_bar)
-                        .child(cat_bar)
-                        .child(
-                            Button::new("peek-close")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.peek_references = None;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .child(list)
-}
-
 fn max_consecutive_backticks(source: &str) -> usize {
     let mut max_run = 0;
     let mut cur_run = 0;
@@ -4041,7 +3603,8 @@ fn render_open_files_bar(
         .gap_1();
 
     for (idx, tab) in app.open_files.iter().enumerate() {
-        let active = app.current_file.as_ref() == Some(&tab.path);
+        let active = app.current_file.as_ref() == Some(&tab.path)
+            && app.current_virtual_uri == tab.virtual_uri;
         let fname = tab
             .path
             .file_name()
@@ -4049,12 +3612,21 @@ fn render_open_files_bar(
             .unwrap_or("未命名")
             .to_string();
         let (repo_name, rel_path) = app.workspace_relative_path(&tab.path);
-        let label = if name_counts.get(&fname).copied().unwrap_or(0) > 1 {
+        let label = if let Some(vuri) = tab.virtual_uri.as_deref() {
+            let tag = if vuri.starts_with("jdt://") {
+                "[jdt]"
+            } else {
+                "[jar]"
+            };
+            format!("{tag} {fname}")
+        } else if name_counts.get(&fname).copied().unwrap_or(0) > 1 {
             format!("{repo_name}/{fname}")
         } else {
             fname
         };
-        let base_tip = if repo_name == "workspace" {
+        let base_tip = if let Some(vuri) = tab.virtual_uri.as_deref() {
+            vuri.to_string()
+        } else if repo_name == "workspace" {
             tab.path.display().to_string()
         } else {
             format!("{repo_name}/{rel_path}")
@@ -4089,8 +3661,11 @@ fn render_open_files_bar(
         };
 
         let p_click = tab.path.clone();
+        let v_click = tab.virtual_uri.clone();
         let p_mid = tab.path.clone();
+        let v_mid = tab.virtual_uri.clone();
         let p_close = tab.path.clone();
+        let v_close = tab.virtual_uri.clone();
 
         let tokens = ui_tokens::UiTokens::from_theme(theme);
         let file_icon_col = if active {
@@ -4124,11 +3699,11 @@ fn render_open_files_bar(
                     MouseButton::Middle,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close_open_file_tab(p_mid.clone(), window, cx);
+                        this.close_open_tab(p_mid.clone(), v_mid.clone(), window, cx);
                     }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate_open_file_tab(p_click.clone(), window, cx);
+                    this.activate_open_tab(p_click.clone(), v_click.clone(), window, cx);
                 }))
                 .when(active, |el| {
                     el.child(
@@ -4185,7 +3760,7 @@ fn render_open_files_bar(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_open_file_tab(p_close.clone(), window, cx);
+                            this.close_open_tab(p_close.clone(), v_close.clone(), window, cx);
                         }))
                         .child(Icon::new(LucideIcon::X).size(px(11.))),
                 ),
@@ -4207,6 +3782,7 @@ fn render_open_files_bar(
     if app.open_files.len() > 1 {
         let app_weak = cx.weak_entity();
         let cur_keep = app.current_file.clone();
+        let cur_keep_vuri = app.current_virtual_uri.clone();
         bar = bar.child(
             div().pr_1p5().flex_shrink_0().child(
                 Button::new("code-file-tabs-more")
@@ -4216,11 +3792,17 @@ fn render_open_files_bar(
                     .dropdown_menu(move |mut menu, _, _| {
                         if let Some(keep) = cur_keep.clone() {
                             let w_other = app_weak.clone();
+                            let keep_vuri = cur_keep_vuri.clone();
                             menu = menu.item(PopupMenuItem::new("关闭其他标签").on_click(
                                 move |_, window, cx| {
                                     if let Some(ent) = w_other.upgrade() {
                                         ent.update(cx, |this, cx| {
-                                            this.close_other_file_tabs(keep.clone(), window, cx);
+                                            this.close_other_tabs(
+                                                keep.clone(),
+                                                keep_vuri.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         });
                                     }
                                 },

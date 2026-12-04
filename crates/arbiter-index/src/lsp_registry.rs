@@ -1,0 +1,1748 @@
+use crate::lsp_bridge::{
+    JavaLspConfig, load_java_lsp_config, probe_java_lsp_env, save_java_lsp_config,
+};
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::cmp::Ordering as CmpOrdering;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+const MIN_ACTIVE_SERVERS: usize = 1;
+const MAX_ACTIVE_SERVERS: usize = 8;
+const DEFAULT_INIT_TIMEOUT_MS: u64 = 6_000;
+const JDTLS_INIT_TIMEOUT_MS: u64 = 20_000;
+
+/// 支持外部 LSP 接入的编程语言标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LspLangId {
+    Java,
+    Go,
+    Cpp,
+    Php,
+    #[serde(rename = "typescript", alias = "type_script")]
+    TypeScript,
+    Vue,
+    Python,
+    Rust,
+}
+
+const ALL_LSP_LANGS: [LspLangId; 8] = [
+    LspLangId::Java,
+    LspLangId::Go,
+    LspLangId::Cpp,
+    LspLangId::Php,
+    LspLangId::TypeScript,
+    LspLangId::Vue,
+    LspLangId::Python,
+    LspLangId::Rust,
+];
+
+impl LspLangId {
+    /// 返回全部受支持语言的有序切片。
+    pub fn all() -> &'static [LspLangId] {
+        &ALL_LSP_LANGS
+    }
+
+    /// 返回配置与序列化使用的稳定语言标识。
+    pub fn id_str(self) -> &'static str {
+        match self {
+            Self::Java => "java",
+            Self::Go => "go",
+            Self::Cpp => "cpp",
+            Self::Php => "php",
+            Self::TypeScript => "typescript",
+            Self::Vue => "vue",
+            Self::Python => "python",
+            Self::Rust => "rust",
+        }
+    }
+
+    /// 返回界面展示用的语言名称。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Java => "Java",
+            Self::Go => "Go",
+            Self::Cpp => "C/C++",
+            Self::Php => "PHP",
+            Self::TypeScript => "TypeScript / JS",
+            Self::Vue => "Vue",
+            Self::Python => "Python",
+            Self::Rust => "Rust",
+        }
+    }
+
+    /// 根据文件路径后缀推断对应的 `LspLangId`。
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        match ext.as_str() {
+            "java" => Some(Self::Java),
+            "go" => Some(Self::Go),
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => Some(Self::Cpp),
+            "php" | "phtml" => Some(Self::Php),
+            "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(Self::TypeScript),
+            "vue" => Some(Self::Vue),
+            "py" | "pyi" => Some(Self::Python),
+            "rs" => Some(Self::Rust),
+            _ => None,
+        }
+    }
+
+    /// 返回 LSP `textDocument/didOpen` 协议所需的 `languageId`。
+    pub fn language_id_for_file(path: &Path) -> &'static str {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "java" => "java",
+            "go" => "go",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
+            "php" | "phtml" => "php",
+            "ts" | "mts" | "cts" => "typescript",
+            "tsx" => "typescriptreact",
+            "js" | "mjs" | "cjs" => "javascript",
+            "jsx" => "javascriptreact",
+            "vue" => "vue",
+            "py" | "pyi" => "python",
+            "rs" => "rust",
+            _ => "plaintext",
+        }
+    }
+}
+
+/// 根据文件路径推断 LSP `languageId`。
+pub fn detect_lsp_language_id(path: &Path) -> &'static str {
+    LspLangId::language_id_for_file(path)
+}
+
+/// Java 可插拔 LSP 后端类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaBackendKind {
+    #[default]
+    Jdtls,
+    JavaAnalyzer,
+    IntellijServer,
+    Custom,
+}
+
+const ALL_JAVA_BACKENDS: [JavaBackendKind; 4] = [
+    JavaBackendKind::Jdtls,
+    JavaBackendKind::JavaAnalyzer,
+    JavaBackendKind::IntellijServer,
+    JavaBackendKind::Custom,
+];
+
+impl JavaBackendKind {
+    /// 返回全部可选 Java 后端预设。
+    pub fn all() -> &'static [JavaBackendKind] {
+        &ALL_JAVA_BACKENDS
+    }
+
+    /// 返回界面展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jdtls => "Eclipse jdtls",
+            Self::JavaAnalyzer => "java-analyzer / lathe",
+            Self::IntellijServer => "IntelliJ Server",
+            Self::Custom => "自定义 (Custom)",
+        }
+    }
+
+    /// 返回配置文件中的后端标识符。
+    pub fn id_str(self) -> &'static str {
+        match self {
+            Self::Jdtls => "jdtls",
+            Self::JavaAnalyzer => "java_analyzer",
+            Self::IntellijServer => "intellij_server",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_active_servers() -> usize {
+    2
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    600
+}
+
+fn default_light_index_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_java_root_markers() -> Vec<String> {
+    vec![
+        "pom.xml".to_string(),
+        "settings.gradle".to_string(),
+        "settings.gradle.kts".to_string(),
+        "build.gradle".to_string(),
+        "build.gradle.kts".to_string(),
+        ".git".to_string(),
+    ]
+}
+
+fn default_markers_for_lang(lang: LspLangId) -> Vec<String> {
+    let raw: &[&str] = match lang {
+        LspLangId::Java => &[
+            "pom.xml",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "build.gradle",
+            "build.gradle.kts",
+            ".git",
+        ],
+        LspLangId::Go => &["go.work", "go.mod", ".git"],
+        LspLangId::Cpp => &["compile_commands.json", "CMakeLists.txt", "meson.build", ".git"],
+        LspLangId::Php => &["composer.json", ".git"],
+        LspLangId::TypeScript => &["tsconfig.json", "jsconfig.json", "package.json", ".git"],
+        LspLangId::Vue => &[
+            "vite.config.ts",
+            "nuxt.config.ts",
+            "tsconfig.json",
+            "package.json",
+            ".git",
+        ],
+        LspLangId::Python => &[
+            "pyproject.toml",
+            "pyrightconfig.json",
+            "setup.py",
+            "requirements.txt",
+            ".git",
+        ],
+        LspLangId::Rust => &["Cargo.toml", ".git"],
+    };
+    raw.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn static_default_markers_for_lang(lang: LspLangId) -> &'static [String] {
+    static JAVA_M: OnceLock<Vec<String>> = OnceLock::new();
+    static GO_M: OnceLock<Vec<String>> = OnceLock::new();
+    static CPP_M: OnceLock<Vec<String>> = OnceLock::new();
+    static PHP_M: OnceLock<Vec<String>> = OnceLock::new();
+    static TS_M: OnceLock<Vec<String>> = OnceLock::new();
+    static VUE_M: OnceLock<Vec<String>> = OnceLock::new();
+    static PY_M: OnceLock<Vec<String>> = OnceLock::new();
+    static RUST_M: OnceLock<Vec<String>> = OnceLock::new();
+
+    let cell = match lang {
+        LspLangId::Java => &JAVA_M,
+        LspLangId::Go => &GO_M,
+        LspLangId::Cpp => &CPP_M,
+        LspLangId::Php => &PHP_M,
+        LspLangId::TypeScript => &TS_M,
+        LspLangId::Vue => &VUE_M,
+        LspLangId::Python => &PY_M,
+        LspLangId::Rust => &RUST_M,
+    };
+    cell.get_or_init(|| default_markers_for_lang(lang))
+}
+
+/// 全局多语言 LSP 调度与内存控制配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalLspConfig {
+    #[serde(default = "default_max_active_servers")]
+    pub max_active_servers: usize,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_light_index_idle_timeout_secs")]
+    pub light_index_idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub unload_light_index_when_lsp_ready: bool,
+}
+
+impl Default for GlobalLspConfig {
+    fn default() -> Self {
+        Self {
+            max_active_servers: default_max_active_servers(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            light_index_idle_timeout_secs: default_light_index_idle_timeout_secs(),
+            unload_light_index_when_lsp_ready: true,
+        }
+    }
+}
+
+/// Java 专项 LSP 配置（支持 jdtls 调优及多后端切换）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JavaLspServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: JavaBackendKind,
+    #[serde(default)]
+    pub java_home: Option<PathBuf>,
+    #[serde(default)]
+    pub jdtls_bin: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub lombok_enabled: bool,
+    #[serde(default)]
+    pub lombok_jar_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub shared_index_enabled: bool,
+    #[serde(default)]
+    pub autobuild_enabled: bool,
+    #[serde(default = "default_true")]
+    pub maven_download_sources: bool,
+    #[serde(default)]
+    pub custom_command: Option<String>,
+    #[serde(default)]
+    pub custom_args: Vec<String>,
+    #[serde(default = "default_java_root_markers")]
+    pub root_markers: Vec<String>,
+}
+
+impl Default for JavaLspServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: JavaBackendKind::Jdtls,
+            java_home: None,
+            jdtls_bin: None,
+            lombok_enabled: true,
+            lombok_jar_path: None,
+            shared_index_enabled: true,
+            autobuild_enabled: false,
+            maven_download_sources: true,
+            custom_command: None,
+            custom_args: Vec::new(),
+            root_markers: default_java_root_markers(),
+        }
+    }
+}
+
+/// 通用单语言 LSP 配置（Go / C++ / PHP / TypeScript / Vue / Python / Rust）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LangLspServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub root_markers: Vec<String>,
+}
+
+impl Default for LangLspServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            root_markers: Vec::new(),
+        }
+    }
+}
+
+fn default_lang_config(lang: LspLangId) -> LangLspServerConfig {
+    LangLspServerConfig {
+        enabled: true,
+        command: None,
+        args: Vec::new(),
+        root_markers: default_markers_for_lang(lang),
+    }
+}
+
+fn default_go_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Go)
+}
+
+fn default_cpp_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Cpp)
+}
+
+fn default_php_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Php)
+}
+
+fn default_typescript_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::TypeScript)
+}
+
+fn default_vue_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Vue)
+}
+
+fn default_python_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Python)
+}
+
+fn default_rust_config() -> LangLspServerConfig {
+    default_lang_config(LspLangId::Rust)
+}
+
+/// 完整多语言 LSP 配置文件结构（对应 `~/.arbiter/lsp_servers.toml`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultiLspConfig {
+    #[serde(default)]
+    pub global: GlobalLspConfig,
+    #[serde(default)]
+    pub java: JavaLspServerConfig,
+    #[serde(default = "default_go_config")]
+    pub go: LangLspServerConfig,
+    #[serde(default = "default_cpp_config")]
+    pub cpp: LangLspServerConfig,
+    #[serde(default = "default_php_config")]
+    pub php: LangLspServerConfig,
+    #[serde(default = "default_typescript_config")]
+    pub typescript: LangLspServerConfig,
+    #[serde(default = "default_vue_config")]
+    pub vue: LangLspServerConfig,
+    #[serde(default = "default_python_config")]
+    pub python: LangLspServerConfig,
+    #[serde(default = "default_rust_config")]
+    pub rust: LangLspServerConfig,
+}
+
+impl Default for MultiLspConfig {
+    fn default() -> Self {
+        Self {
+            global: GlobalLspConfig::default(),
+            java: JavaLspServerConfig::default(),
+            go: default_go_config(),
+            cpp: default_cpp_config(),
+            php: default_php_config(),
+            typescript: default_typescript_config(),
+            vue: default_vue_config(),
+            python: default_python_config(),
+            rust: default_rust_config(),
+        }
+    }
+}
+
+impl MultiLspConfig {
+    /// 获取非 Java 语言的单项配置切片。
+    pub fn lang_config(&self, lang: LspLangId) -> Option<&LangLspServerConfig> {
+        match lang {
+            LspLangId::Java => None,
+            LspLangId::Go => Some(&self.go),
+            LspLangId::Cpp => Some(&self.cpp),
+            LspLangId::Php => Some(&self.php),
+            LspLangId::TypeScript => Some(&self.typescript),
+            LspLangId::Vue => Some(&self.vue),
+            LspLangId::Python => Some(&self.python),
+            LspLangId::Rust => Some(&self.rust),
+        }
+    }
+
+    /// 获取非 Java 语言的可变单项配置。
+    pub fn lang_config_mut(&mut self, lang: LspLangId) -> Option<&mut LangLspServerConfig> {
+        match lang {
+            LspLangId::Java => None,
+            LspLangId::Go => Some(&mut self.go),
+            LspLangId::Cpp => Some(&mut self.cpp),
+            LspLangId::Php => Some(&mut self.php),
+            LspLangId::TypeScript => Some(&mut self.typescript),
+            LspLangId::Vue => Some(&mut self.vue),
+            LspLangId::Python => Some(&mut self.python),
+            LspLangId::Rust => Some(&mut self.rust),
+        }
+    }
+
+    /// 判断指定语言在当前配置中是否启用。
+    pub fn is_lang_enabled(&self, lang: LspLangId) -> bool {
+        match lang {
+            LspLangId::Java => self.java.enabled,
+            _ => self.lang_config(lang).is_some_and(|c| c.enabled),
+        }
+    }
+
+    /// 返回指定语言的根探测标记列表；若配置为空则回退内置默认标记。
+    pub fn root_markers_for(&self, lang: LspLangId) -> &[String] {
+        match lang {
+            LspLangId::Java => {
+                if self.java.root_markers.is_empty() {
+                    static_default_markers_for_lang(LspLangId::Java)
+                } else {
+                    &self.java.root_markers
+                }
+            }
+            _ => match self.lang_config(lang) {
+                Some(cfg) if !cfg.root_markers.is_empty() => &cfg.root_markers,
+                _ => static_default_markers_for_lang(lang),
+            },
+        }
+    }
+
+    fn normalize(&mut self) {
+        self.global.max_active_servers = self
+            .global
+            .max_active_servers
+            .clamp(MIN_ACTIVE_SERVERS, MAX_ACTIVE_SERVERS);
+    }
+}
+
+/// 单个 LSP 进程的解析后启动规格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspServerSpec {
+    pub lang_id: LspLangId,
+    pub server_label: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub initialization_options: Value,
+    pub workspace_configuration: Value,
+    pub init_timeout_ms: u64,
+    pub is_java_jdtls: bool,
+}
+
+/// 设置页展示用的单语言工具链探测状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageProbeStatus {
+    pub lang_id: LspLangId,
+    pub display_name: String,
+    pub enabled: bool,
+    pub installed: bool,
+    pub resolved_command: Option<PathBuf>,
+    pub effective_args: Vec<String>,
+    pub backend_label: String,
+    pub detail: String,
+    pub lombok_jar: Option<PathBuf>,
+}
+
+/// 声明式多语言 LSP 注册表。
+pub struct LspRegistry;
+
+#[derive(Clone, Copy)]
+struct LangPresetCandidate {
+    command: &'static str,
+    args: &'static [&'static str],
+}
+
+fn preset_candidates_for_lang(lang: LspLangId) -> &'static [LangPresetCandidate] {
+    match lang {
+        LspLangId::Java => &[],
+        LspLangId::Go => &[LangPresetCandidate {
+            command: "gopls",
+            args: &[],
+        }],
+        LspLangId::Cpp => &[LangPresetCandidate {
+            command: "clangd",
+            args: &["--background-index"],
+        }],
+        LspLangId::Php => &[
+            LangPresetCandidate {
+                command: "intelephense",
+                args: &["--stdio"],
+            },
+            LangPresetCandidate {
+                command: "phpactor",
+                args: &["language-server"],
+            },
+        ],
+        LspLangId::TypeScript => &[
+            LangPresetCandidate {
+                command: "vtsls",
+                args: &["--stdio"],
+            },
+            LangPresetCandidate {
+                command: "typescript-language-server",
+                args: &["--stdio"],
+            },
+        ],
+        LspLangId::Vue => &[LangPresetCandidate {
+            command: "vue-language-server",
+            args: &["--stdio"],
+        }],
+        LspLangId::Python => &[
+            LangPresetCandidate {
+                command: "basedpyright-langserver",
+                args: &["--stdio"],
+            },
+            LangPresetCandidate {
+                command: "pyright-langserver",
+                args: &["--stdio"],
+            },
+        ],
+        LspLangId::Rust => &[LangPresetCandidate {
+            command: "rust-analyzer",
+            args: &[],
+        }],
+    }
+}
+
+fn user_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
+    let home = user_home_dir();
+    let mut dirs: Vec<PathBuf> = prefix.to_vec();
+    let extra = [
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".cargo/bin"),
+        home.join(".local/bin"),
+        home.join("go/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    for p in extra {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(cur) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&cur) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn build_enriched_path(prefix: &[PathBuf]) -> OsString {
+    let dirs = enriched_search_dirs(prefix);
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+fn resolve_executable_in_enriched_path(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    for dir in enriched_search_dirs(&[]) {
+        let cand = dir.join(trimmed);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// 计算输入字符串的 64-bit FNV-1a 十六进制摘要。
+pub fn fnv1a_64_hex(input: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in input.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_identity(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing_suffix: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_suffix.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut full = canon_parent;
+            for seg in missing_suffix.into_iter().rev() {
+                full.push(seg);
+            }
+            return lexically_normalize_path(&full);
+        }
+        cur = parent;
+    }
+    lexically_normalize_path(path)
+}
+
+/// 根据规范化后的仓库根路径生成跨重启稳定的 jdtls `-data` 工作区目录。
+pub fn jdtls_data_dir_for_root(arbiter_home: &Path, repo_root: &Path) -> PathBuf {
+    let norm = normalize_path_for_identity(repo_root);
+    let hex = fnv1a_64_hex(&norm.to_string_lossy());
+    arbiter_home.join("cache/jdtls-data").join(hex)
+}
+
+fn parse_version_segments(ver_name: &str) -> Vec<u64> {
+    ver_name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
+}
+
+fn compare_version_vecs(a: &[u64], b: &[u64]) -> CmpOrdering {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            CmpOrdering::Equal => continue,
+            non_eq => return non_eq,
+        }
+    }
+    CmpOrdering::Equal
+}
+
+fn detect_lombok_jar_with_m2(
+    arbiter_home: &Path,
+    custom: Option<&Path>,
+    m2_lombok_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(c) = custom
+        && !c.as_os_str().is_empty()
+    {
+        if c.is_file() {
+            return Some(c.to_path_buf());
+        }
+        let nested = c.join("lombok.jar");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+
+    let managed = arbiter_home.join("tools/lombok/lombok.jar");
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    let Ok(ver_dirs) = fs::read_dir(m2_lombok_root) else {
+        return None;
+    };
+
+    let mut best: Option<(Vec<u64>, SystemTime, PathBuf)> = None;
+    for ver_ent in ver_dirs.flatten() {
+        let ver_path = ver_ent.path();
+        if !ver_path.is_dir() {
+            continue;
+        }
+        let ver_name = ver_ent.file_name().to_string_lossy().to_string();
+        let ver_segs = parse_version_segments(&ver_name);
+
+        let Ok(files) = fs::read_dir(&ver_path) else {
+            continue;
+        };
+        for file_ent in files.flatten() {
+            let fp = file_ent.path();
+            if !fp.is_file() {
+                continue;
+            }
+            let name = file_ent.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".jar")
+                || lower.ends_with("-sources.jar")
+                || lower.ends_with("-javadoc.jar")
+            {
+                continue;
+            }
+            let mtime = file_ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+
+            let replace = match &best {
+                None => true,
+                Some((best_ver, best_mtime, best_path)) => {
+                    match compare_version_vecs(&ver_segs, best_ver) {
+                        CmpOrdering::Greater => true,
+                        CmpOrdering::Less => false,
+                        CmpOrdering::Equal => {
+                            mtime > *best_mtime || (mtime == *best_mtime && fp > *best_path)
+                        }
+                    }
+                }
+            };
+            if replace {
+                best = Some((ver_segs.clone(), mtime, fp));
+            }
+        }
+    }
+
+    best.map(|(_, _, p)| p)
+}
+
+/// 按优先级探测 `lombok.jar`：自定义路径 -> `~/.arbiter/tools/lombok/lombok.jar` -> `~/.m2` 最新版本。
+pub fn detect_lombok_jar(arbiter_home: &Path, custom: Option<&Path>) -> Option<PathBuf> {
+    let m2_lombok_root = user_home_dir().join(".m2/repository/org/projectlombok/lombok");
+    detect_lombok_jar_with_m2(arbiter_home, custom, &m2_lombok_root)
+}
+
+fn resolve_java_launch_spec(
+    repo_root: &Path,
+    arbiter_home: &Path,
+    cfg: &JavaLspServerConfig,
+    create_cache_dirs: bool,
+) -> Result<LspServerSpec> {
+    let java_cfg = JavaLspConfig {
+        selected_java_home: cfg.java_home.clone(),
+        selected_jdtls_bin: cfg.jdtls_bin.clone(),
+    };
+    let env_status = probe_java_lsp_env(arbiter_home, &java_cfg);
+
+    match cfg.backend {
+        JavaBackendKind::Jdtls => {
+            let eff_jdtls = env_status.effective_jdtls.ok_or_else(|| {
+                anyhow!("未检测到 `jdtls`（可在多语言 LSP 设置中一键安装或指定本地 jdtls 路径）")
+            })?;
+            let eff_jdk = env_status.effective_jdk.ok_or_else(|| {
+                anyhow!("未检测到可用 JDK（运行 `jdtls` 需要 JDK 21+）")
+            })?;
+            if !eff_jdk.jdtls_compatible {
+                return Err(anyhow!(
+                    "当前选用 JDK 为 Java {} ({})，运行 `jdtls` 需要 JDK 21+",
+                    eff_jdk.major,
+                    eff_jdk.home.display()
+                ));
+            }
+
+            let mut args = Vec::new();
+            if cfg.lombok_enabled
+                && let Some(lombok_jar) =
+                    detect_lombok_jar(arbiter_home, cfg.lombok_jar_path.as_deref())
+            {
+                args.push(format!("--jvm-arg=-javaagent:{}", lombok_jar.display()));
+            }
+            if cfg.shared_index_enabled {
+                let shared_index_dir = arbiter_home.join("cache/jdtls-shared-index");
+                if create_cache_dirs {
+                    let _ = fs::create_dir_all(&shared_index_dir);
+                }
+                args.push(format!(
+                    "--jvm-arg=-Djdt.core.sharedIndexLocation={}",
+                    shared_index_dir.display()
+                ));
+            }
+
+            let data_dir = jdtls_data_dir_for_root(arbiter_home, repo_root);
+            if create_cache_dirs {
+                let _ = fs::create_dir_all(&data_dir);
+            }
+            args.push("-data".to_string());
+            args.push(data_dir.to_string_lossy().to_string());
+
+            let java_settings = json!({
+                "autobuild": {
+                    "enabled": cfg.autobuild_enabled
+                },
+                "maven": {
+                    "downloadSources": cfg.maven_download_sources
+                },
+                "eclipse": {
+                    "downloadSources": cfg.maven_download_sources
+                }
+            });
+            let initialization_options = json!({
+                "extendedClientCapabilities": {
+                    "classFileContentsSupport": true
+                },
+                "settings": {
+                    "java": java_settings.clone()
+                }
+            });
+            let workspace_configuration = json!({
+                "java": java_settings
+            });
+
+            let enriched_path = build_enriched_path(&[eff_jdk.home.join("bin")]);
+            let env = vec![
+                (
+                    "JAVA_HOME".to_string(),
+                    eff_jdk.home.to_string_lossy().to_string(),
+                ),
+                (
+                    "PATH".to_string(),
+                    enriched_path.to_string_lossy().to_string(),
+                ),
+            ];
+
+            Ok(LspServerSpec {
+                lang_id: LspLangId::Java,
+                server_label: "jdtls".to_string(),
+                command: eff_jdtls.bin_path,
+                args,
+                env,
+                initialization_options,
+                workspace_configuration,
+                init_timeout_ms: JDTLS_INIT_TIMEOUT_MS,
+                is_java_jdtls: true,
+            })
+        }
+        JavaBackendKind::JavaAnalyzer => {
+            let custom_cmd = cfg
+                .custom_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (resolved, label) = if let Some(cmd) = custom_cmd {
+                let path = resolve_executable_in_enriched_path(cmd)
+                    .ok_or_else(|| anyhow!("未找到指定的 Java Analyzer 命令: {cmd}"))?;
+                (path, cmd.to_string())
+            } else if let Some(path) = resolve_executable_in_enriched_path("java-analyzer") {
+                (path, "java-analyzer".to_string())
+            } else if let Some(path) = resolve_executable_in_enriched_path("lathe") {
+                (path, "lathe".to_string())
+            } else {
+                return Err(anyhow!(
+                    "未检测到 Java Analyzer（已尝试 `java-analyzer`、`lathe`）"
+                ));
+            };
+
+            Ok(build_non_jdtls_java_spec(
+                resolved,
+                label,
+                cfg.custom_args.clone(),
+                env_status.effective_jdk.map(|j| j.home),
+            ))
+        }
+        JavaBackendKind::IntellijServer => {
+            let cmd = cfg
+                .custom_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("intellij-server");
+            let resolved = resolve_executable_in_enriched_path(cmd)
+                .ok_or_else(|| anyhow!("未检测到 IntelliJ Server 命令: {cmd}"))?;
+            Ok(build_non_jdtls_java_spec(
+                resolved,
+                "intellij-server".to_string(),
+                cfg.custom_args.clone(),
+                env_status.effective_jdk.map(|j| j.home),
+            ))
+        }
+        JavaBackendKind::Custom => {
+            let cmd = cfg
+                .custom_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Java 自定义后端未配置命令（custom_command 为空）"))?;
+            let resolved = resolve_executable_in_enriched_path(cmd)
+                .ok_or_else(|| anyhow!("未找到 Java 自定义后端命令: {cmd}"))?;
+            let label = Path::new(cmd)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(cmd)
+                .to_string();
+            Ok(build_non_jdtls_java_spec(
+                resolved,
+                label,
+                cfg.custom_args.clone(),
+                env_status.effective_jdk.map(|j| j.home),
+            ))
+        }
+    }
+}
+
+fn build_non_jdtls_java_spec(
+    command: PathBuf,
+    server_label: String,
+    args: Vec<String>,
+    jdk_home: Option<PathBuf>,
+) -> LspServerSpec {
+    let mut env = Vec::new();
+    let prefix: Vec<PathBuf> = jdk_home.iter().map(|h| h.join("bin")).collect();
+    if let Some(jh) = &jdk_home {
+        env.push(("JAVA_HOME".to_string(), jh.to_string_lossy().to_string()));
+    }
+    env.push((
+        "PATH".to_string(),
+        build_enriched_path(&prefix).to_string_lossy().to_string(),
+    ));
+    LspServerSpec {
+        lang_id: LspLangId::Java,
+        server_label,
+        command,
+        args,
+        env,
+        initialization_options: json!({}),
+        workspace_configuration: json!({}),
+        init_timeout_ms: DEFAULT_INIT_TIMEOUT_MS,
+        is_java_jdtls: false,
+    }
+}
+
+fn resolve_generic_lang_spec(
+    lang_id: LspLangId,
+    lang_cfg: &LangLspServerConfig,
+) -> Result<LspServerSpec> {
+    let custom_cmd = lang_cfg
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (command, args, server_label) = if let Some(cmd) = custom_cmd {
+        let resolved = resolve_executable_in_enriched_path(cmd)
+            .ok_or_else(|| anyhow!("未找到 {} LSP 命令: {}", lang_id.display_name(), cmd))?;
+        let label = Path::new(cmd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(cmd)
+            .to_string();
+        (resolved, lang_cfg.args.clone(), label)
+    } else {
+        let candidates = preset_candidates_for_lang(lang_id);
+        let mut matched: Option<(PathBuf, Vec<String>, String)> = None;
+        for cand in candidates {
+            if let Some(resolved) = resolve_executable_in_enriched_path(cand.command) {
+                let effective_args = if lang_cfg.args.is_empty() {
+                    cand.args.iter().map(|s| (*s).to_string()).collect()
+                } else {
+                    lang_cfg.args.clone()
+                };
+                matched = Some((resolved, effective_args, cand.command.to_string()));
+                break;
+            }
+        }
+        let Some(found) = matched else {
+            let expected: Vec<&str> = candidates.iter().map(|c| c.command).collect();
+            return Err(anyhow!(
+                "未检测到 {} LSP 服务（已尝试: {}）",
+                lang_id.display_name(),
+                expected.join(", ")
+            ));
+        };
+        found
+    };
+
+    let env = vec![(
+        "PATH".to_string(),
+        build_enriched_path(&[]).to_string_lossy().to_string(),
+    )];
+
+    Ok(LspServerSpec {
+        lang_id,
+        server_label,
+        command,
+        args,
+        env,
+        initialization_options: json!({}),
+        workspace_configuration: json!({}),
+        init_timeout_ms: DEFAULT_INIT_TIMEOUT_MS,
+        is_java_jdtls: false,
+    })
+}
+
+impl LspRegistry {
+    /// 根据语言、仓库根目录与配置解析完整的外部 LSP 启动规格。
+    pub fn resolve_launch_spec(
+        lang_id: LspLangId,
+        repo_root: &Path,
+        arbiter_home: &Path,
+        cfg: &MultiLspConfig,
+    ) -> Result<LspServerSpec> {
+        if !cfg.is_lang_enabled(lang_id) {
+            return Err(anyhow!("{} LSP 已在配置中禁用", lang_id.display_name()));
+        }
+        match lang_id {
+            LspLangId::Java => resolve_java_launch_spec(repo_root, arbiter_home, &cfg.java, true),
+            _ => {
+                let lang_cfg = cfg
+                    .lang_config(lang_id)
+                    .ok_or_else(|| anyhow!("缺少 {} 语言配置", lang_id.display_name()))?;
+                resolve_generic_lang_spec(lang_id, lang_cfg)
+            }
+        }
+    }
+}
+
+/// 加载 `~/.arbiter/lsp_servers.toml`；若不存在且存在旧版 `java_lsp.json` 则自动平滑迁移并落盘。
+pub fn load_multi_lsp_config(arbiter_home: &Path) -> MultiLspConfig {
+    let toml_path = arbiter_home.join("lsp_servers.toml");
+    if toml_path.is_file() {
+        let Ok(txt) = fs::read_to_string(&toml_path) else {
+            return MultiLspConfig::default();
+        };
+        let mut cfg = toml::from_str::<MultiLspConfig>(&txt).unwrap_or_default();
+        cfg.normalize();
+        return cfg;
+    }
+
+    let legacy_path = arbiter_home.join("java_lsp.json");
+    if legacy_path.is_file() {
+        let legacy = load_java_lsp_config(arbiter_home);
+        let mut cfg = MultiLspConfig::default();
+        cfg.java.java_home = legacy.selected_java_home;
+        cfg.java.jdtls_bin = legacy.selected_jdtls_bin;
+        cfg.normalize();
+        if fs::create_dir_all(arbiter_home).is_ok()
+            && let Ok(body) = toml::to_string_pretty(&cfg)
+        {
+            let _ = fs::write(&toml_path, body);
+        }
+        return cfg;
+    }
+
+    MultiLspConfig::default()
+}
+
+/// 保存多语言 LSP 配置到 `lsp_servers.toml`，并双向同步 Java 路径回 `java_lsp.json`。
+pub fn save_multi_lsp_config(arbiter_home: &Path, cfg: &MultiLspConfig) -> Result<()> {
+    fs::create_dir_all(arbiter_home)?;
+    let mut normalized = cfg.clone();
+    normalized.normalize();
+
+    let body = toml::to_string_pretty(&normalized)?;
+    fs::write(arbiter_home.join("lsp_servers.toml"), body)?;
+
+    let legacy = JavaLspConfig {
+        selected_java_home: normalized.java.java_home,
+        selected_jdtls_bin: normalized.java.jdtls_bin,
+    };
+    save_java_lsp_config(arbiter_home, &legacy)?;
+    Ok(())
+}
+
+/// 在工作区边界内定位文件所属的 LSP 聚合根目录（绝不越界到 `workspace_root` 父目录）。
+pub fn resolve_lsp_root(file: &Path, workspace_roots: &[PathBuf], markers: &[String]) -> PathBuf {
+    let norm_file = normalize_path_for_identity(file);
+
+    let mut best_match: Option<(usize, usize, &PathBuf, PathBuf)> = None;
+    for ws in workspace_roots {
+        let norm_ws = normalize_path_for_identity(ws);
+        if norm_file.starts_with(&norm_ws) {
+            let comp_count = norm_ws.components().count();
+            let byte_len = norm_ws.as_os_str().len();
+            let replace = match &best_match {
+                None => true,
+                Some((best_c, best_b, _, _)) => {
+                    comp_count > *best_c || (comp_count == *best_c && byte_len > *best_b)
+                }
+            };
+            if replace {
+                best_match = Some((comp_count, byte_len, ws, norm_ws));
+            }
+        }
+    }
+
+    let Some((_, _, boundary, norm_boundary)) = best_match else {
+        return file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| file.to_path_buf());
+    };
+
+    let rel = norm_file
+        .strip_prefix(&norm_boundary)
+        .unwrap_or_else(|_| Path::new(""));
+    let rel_dir = if rel.as_os_str().is_empty() {
+        Path::new("")
+    } else {
+        rel.parent().unwrap_or_else(|| Path::new(""))
+    };
+    let start_dir = if rel_dir.as_os_str().is_empty() {
+        boundary.clone()
+    } else {
+        boundary.join(rel_dir)
+    };
+
+    let non_git_markers: Vec<&str> = markers
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|m| *m != ".git")
+        .collect();
+    let has_git_marker = markers.iter().any(|m| m == ".git");
+
+    let mut outermost_non_git: Option<PathBuf> = None;
+    let mut outermost_git: Option<PathBuf> = None;
+
+    let mut cur = start_dir;
+    loop {
+        if non_git_markers.iter().any(|m| cur.join(m).exists()) {
+            outermost_non_git = Some(cur.clone());
+        }
+        if has_git_marker && cur.join(".git").exists() {
+            outermost_git = Some(cur.clone());
+        }
+        if cur == *boundary {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+
+    outermost_non_git
+        .or(outermost_git)
+        .unwrap_or_else(|| boundary.clone())
+}
+
+/// 探测全部 8 类语言在本机的可用性、解析命令、有效参数与 Lombok 状态（无磁盘写入副作用）。
+pub fn probe_all_lsp_languages(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+) -> Vec<LanguageProbeStatus> {
+    LspLangId::all()
+        .iter()
+        .map(|&lang_id| probe_single_language(arbiter_home, cfg, lang_id))
+        .collect()
+}
+
+fn probe_single_language(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    lang_id: LspLangId,
+) -> LanguageProbeStatus {
+    let enabled = cfg.is_lang_enabled(lang_id);
+    let display_name = lang_id.display_name().to_string();
+
+    if lang_id == LspLangId::Java {
+        let lombok_jar = if cfg.java.lombok_enabled {
+            detect_lombok_jar(arbiter_home, cfg.java.lombok_jar_path.as_deref())
+        } else {
+            None
+        };
+        let backend_label = cfg.java.backend.label().to_string();
+        return match resolve_java_launch_spec(arbiter_home, arbiter_home, &cfg.java, false) {
+            Ok(spec) => {
+                let detail = if cfg.java.backend == JavaBackendKind::Jdtls {
+                    let java_cfg = JavaLspConfig {
+                        selected_java_home: cfg.java.java_home.clone(),
+                        selected_jdtls_bin: cfg.java.jdtls_bin.clone(),
+                    };
+                    let env_status = probe_java_lsp_env(arbiter_home, &java_cfg);
+                    let jdtls_ver = env_status
+                        .effective_jdtls
+                        .and_then(|d| d.version)
+                        .unwrap_or_else(|| "已安装".to_string());
+                    let jdk_desc = env_status
+                        .effective_jdk
+                        .map(|j| format!("JDK {} ({})", j.major, j.source))
+                        .unwrap_or_else(|| "JDK 21+".to_string());
+                    format!("jdtls {jdtls_ver} · {jdk_desc}")
+                } else {
+                    format!("已就绪: {}", spec.command.display())
+                };
+                LanguageProbeStatus {
+                    lang_id,
+                    display_name,
+                    enabled,
+                    installed: true,
+                    resolved_command: Some(spec.command),
+                    effective_args: spec.args,
+                    backend_label,
+                    detail,
+                    lombok_jar,
+                }
+            }
+            Err(err) => {
+                let resolved_cmd = if cfg.java.backend == JavaBackendKind::Jdtls {
+                    let java_cfg = JavaLspConfig {
+                        selected_java_home: cfg.java.java_home.clone(),
+                        selected_jdtls_bin: cfg.java.jdtls_bin.clone(),
+                    };
+                    probe_java_lsp_env(arbiter_home, &java_cfg)
+                        .effective_jdtls
+                        .map(|d| d.bin_path)
+                } else {
+                    None
+                };
+                LanguageProbeStatus {
+                    lang_id,
+                    display_name,
+                    enabled,
+                    installed: false,
+                    resolved_command: resolved_cmd,
+                    effective_args: if cfg.java.backend == JavaBackendKind::Jdtls {
+                        Vec::new()
+                    } else {
+                        cfg.java.custom_args.clone()
+                    },
+                    backend_label,
+                    detail: err.to_string(),
+                    lombok_jar,
+                }
+            }
+        };
+    }
+
+    let lang_cfg = cfg.lang_config(lang_id).cloned().unwrap_or_default();
+    let custom_cmd = lang_cfg
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let backend_label = if let Some(cmd) = &custom_cmd {
+        format!("自定义 ({cmd})")
+    } else {
+        preset_candidates_for_lang(lang_id)
+            .iter()
+            .map(|c| c.command)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+
+    match resolve_generic_lang_spec(lang_id, &lang_cfg) {
+        Ok(spec) => LanguageProbeStatus {
+            lang_id,
+            display_name,
+            enabled,
+            installed: true,
+            detail: format!("已检测到: {}", spec.command.display()),
+            resolved_command: Some(spec.command),
+            effective_args: spec.args,
+            backend_label,
+            lombok_jar: None,
+        },
+        Err(err) => {
+            let default_args = if custom_cmd.is_some() || !lang_cfg.args.is_empty() {
+                lang_cfg.args
+            } else {
+                preset_candidates_for_lang(lang_id)
+                    .first()
+                    .map(|c| c.args.iter().map(|s| (*s).to_string()).collect())
+                    .unwrap_or_default()
+            };
+            LanguageProbeStatus {
+                lang_id,
+                display_name,
+                enabled,
+                installed: false,
+                resolved_command: None,
+                effective_args: default_args,
+                backend_label,
+                detail: err.to_string(),
+                lombok_jar: None,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "arbiter-lsp-reg-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_dummy_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn maps_extensions_and_lsp_language_ids_across_all_stacks() {
+        let cases = [
+            ("src/Main.java", Some(LspLangId::Java), "java"),
+            ("pkg/server.go", Some(LspLangId::Go), "go"),
+            ("src/core.c", Some(LspLangId::Cpp), "c"),
+            ("include/api.h", Some(LspLangId::Cpp), "c"),
+            ("src/engine.cpp", Some(LspLangId::Cpp), "cpp"),
+            ("src/engine.cc", Some(LspLangId::Cpp), "cpp"),
+            ("src/engine.cxx", Some(LspLangId::Cpp), "cpp"),
+            ("include/types.hpp", Some(LspLangId::Cpp), "cpp"),
+            ("include/types.hh", Some(LspLangId::Cpp), "cpp"),
+            ("include/types.hxx", Some(LspLangId::Cpp), "cpp"),
+            ("index.php", Some(LspLangId::Php), "php"),
+            ("view.phtml", Some(LspLangId::Php), "php"),
+            ("app.ts", Some(LspLangId::TypeScript), "typescript"),
+            ("app.mts", Some(LspLangId::TypeScript), "typescript"),
+            ("app.cts", Some(LspLangId::TypeScript), "typescript"),
+            ("App.tsx", Some(LspLangId::TypeScript), "typescriptreact"),
+            ("util.js", Some(LspLangId::TypeScript), "javascript"),
+            ("util.mjs", Some(LspLangId::TypeScript), "javascript"),
+            ("util.cjs", Some(LspLangId::TypeScript), "javascript"),
+            ("Button.jsx", Some(LspLangId::TypeScript), "javascriptreact"),
+            ("Page.vue", Some(LspLangId::Vue), "vue"),
+            ("worker.py", Some(LspLangId::Python), "python"),
+            ("stubs.pyi", Some(LspLangId::Python), "python"),
+            ("lib.rs", Some(LspLangId::Rust), "rust"),
+            ("README.md", None, "plaintext"),
+        ];
+
+        for (rel, expected_lang, expected_id) in cases {
+            let p = Path::new(rel);
+            assert_eq!(LspLangId::from_path(p), expected_lang, "path={rel}");
+            assert_eq!(
+                LspLangId::language_id_for_file(p),
+                expected_id,
+                "language_id_for_file path={rel}"
+            );
+            assert_eq!(
+                detect_lsp_language_id(p),
+                expected_id,
+                "detect_lsp_language_id path={rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn loads_toml_clamps_bounds_and_migrates_legacy_java_lsp_json() {
+        let home = make_temp_dir("migrate");
+        let legacy = JavaLspConfig {
+            selected_java_home: Some(PathBuf::from("/opt/jdk-21")),
+            selected_jdtls_bin: Some(PathBuf::from("/opt/jdtls/bin/jdtls")),
+        };
+        save_java_lsp_config(&home, &legacy).unwrap();
+
+        let migrated = load_multi_lsp_config(&home);
+        assert_eq!(migrated.java.java_home, legacy.selected_java_home);
+        assert_eq!(migrated.java.jdtls_bin, legacy.selected_jdtls_bin);
+        assert!(home.join("java_lsp.json").is_file(), "legacy file must be preserved");
+        assert!(home.join("lsp_servers.toml").is_file(), "lsp_servers.toml must be created");
+
+        // Update and save, verifying clamping + bidirectional sync back to java_lsp.json
+        let mut updated = migrated.clone();
+        updated.global.max_active_servers = 99;
+        updated.java.java_home = Some(PathBuf::from("/opt/jdk-23"));
+        updated.go.enabled = false;
+        save_multi_lsp_config(&home, &updated).unwrap();
+
+        let reloaded = load_multi_lsp_config(&home);
+        assert_eq!(reloaded.global.max_active_servers, 8);
+        assert_eq!(reloaded.java.java_home, Some(PathBuf::from("/opt/jdk-23")));
+        assert!(!reloaded.go.enabled);
+
+        let synced_legacy = load_java_lsp_config(&home);
+        assert_eq!(
+            synced_legacy.selected_java_home,
+            Some(PathBuf::from("/opt/jdk-23"))
+        );
+        assert_eq!(synced_legacy.selected_jdtls_bin, legacy.selected_jdtls_bin);
+
+        // Partial TOML with missing fields & out-of-range low value
+        fs::write(
+            home.join("lsp_servers.toml"),
+            "[global]\nmax_active_servers = 0\n\n[rust]\nenabled = false\n",
+        )
+        .unwrap();
+        let partial = load_multi_lsp_config(&home);
+        assert_eq!(partial.global.max_active_servers, 1);
+        assert_eq!(partial.global.idle_timeout_secs, 600);
+        assert!(!partial.rust.enabled);
+        assert_eq!(
+            partial.root_markers_for(LspLangId::Rust),
+            &["Cargo.toml".to_string(), ".git".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn fnv1a_and_jdtls_data_dir_are_deterministic() {
+        assert_eq!(fnv1a_64_hex("hello"), "a430d84680aabd0b");
+        assert_eq!(fnv1a_64_hex("hello"), fnv1a_64_hex("hello"));
+        assert_ne!(fnv1a_64_hex("repo-a"), fnv1a_64_hex("repo-b"));
+
+        let home = make_temp_dir("fnv-data");
+        let repo = home.join("workspace/demo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let d1 = jdtls_data_dir_for_root(&home, &repo);
+        let d2 = jdtls_data_dir_for_root(&home, &repo.join("."));
+        assert_eq!(d1, d2);
+        assert!(d1.starts_with(home.join("cache/jdtls-data")));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resolve_lsp_root_respects_outermost_aggregator_and_worktree_boundary() {
+        let root = make_temp_dir("lsp-root");
+
+        // 1. Multi-module Go: go.work at repo root, go.mod inside sub-service
+        let go_repo = root.join("go-mono");
+        write_dummy_file(&go_repo.join("go.work"), "go 1.22\n");
+        write_dummy_file(&go_repo.join("services/auth/go.mod"), "module auth\n");
+        let go_file = go_repo.join("services/auth/internal/handler.go");
+        write_dummy_file(&go_file, "package internal\n");
+
+        let go_markers = default_markers_for_lang(LspLangId::Go);
+        let resolved_go = resolve_lsp_root(&go_file, &[go_repo.clone()], &go_markers);
+        assert_eq!(resolved_go, go_repo);
+
+        // 2. Nested worktree must NEVER cross out into host repo's .git / Cargo.toml
+        let host_repo = root.join("host");
+        write_dummy_file(&host_repo.join("Cargo.toml"), "[package]\nname = \"host\"\n");
+        fs::create_dir_all(host_repo.join(".git")).unwrap();
+
+        let nested_wt = host_repo.join(".worktrees/feat-x/subcrate");
+        let wt_file = nested_wt.join("src/lib.rs");
+        write_dummy_file(&wt_file, "pub fn x() {}\n");
+
+        let rust_markers = default_markers_for_lang(LspLangId::Rust);
+        let resolved_wt = resolve_lsp_root(
+            &wt_file,
+            &[host_repo.clone(), nested_wt.clone()],
+            &rust_markers,
+        );
+        assert_eq!(resolved_wt, nested_wt);
+
+        // Also test when only nested_wt is passed as workspace root
+        let resolved_wt_single = resolve_lsp_root(&wt_file, &[nested_wt.clone()], &rust_markers);
+        assert_eq!(resolved_wt_single, nested_wt);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_lombok_and_assembles_jdtls_launch_spec() {
+        let sandbox = make_temp_dir("jdtls-spec");
+        let arbiter_home = sandbox.join("arbiter_home");
+        let repo_root = sandbox.join("java-app");
+        let fake_jdk = sandbox.join("jdk21");
+        let fake_jdtls = sandbox.join("jdtls/bin/jdtls");
+        let m2_lombok = sandbox.join("m2-lombok");
+
+        write_dummy_file(&fake_jdk.join("bin/java"), "#!/bin/sh\necho 21\n");
+        write_dummy_file(
+            &fake_jdk.join("release"),
+            "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.5\"\n",
+        );
+        write_dummy_file(&fake_jdtls, "#!/bin/sh\nexit 0\n");
+        fs::create_dir_all(&repo_root).unwrap();
+
+        // Test m2 version selection and -sources/-javadoc filtering
+        write_dummy_file(&m2_lombok.join("1.18.8/lombok-1.18.8.jar"), "old");
+        write_dummy_file(&m2_lombok.join("1.18.36/lombok-1.18.36-sources.jar"), "src");
+        write_dummy_file(&m2_lombok.join("1.18.36/lombok-1.18.36-javadoc.jar"), "doc");
+        let expected_m2_jar = m2_lombok.join("1.18.36/lombok-1.18.36.jar");
+        write_dummy_file(&expected_m2_jar, "jar");
+        let picked_m2 = detect_lombok_jar_with_m2(&arbiter_home, None, &m2_lombok);
+        assert_eq!(picked_m2.as_ref(), Some(&expected_m2_jar));
+
+        // Test managed arbiter_home/tools/lombok/lombok.jar precedence
+        let managed_lombok = arbiter_home.join("tools/lombok/lombok.jar");
+        write_dummy_file(&managed_lombok, "managed-jar");
+        assert_eq!(detect_lombok_jar(&arbiter_home, None), Some(managed_lombok.clone()));
+
+        // Test custom override precedence
+        let custom_lombok = sandbox.join("custom-lombok.jar");
+        write_dummy_file(&custom_lombok, "custom-jar");
+        assert_eq!(
+            detect_lombok_jar(&arbiter_home, Some(&custom_lombok)),
+            Some(custom_lombok.clone())
+        );
+        let _ = Duration::from_millis(1);
+
+        let mut cfg = MultiLspConfig::default();
+        cfg.java.java_home = Some(fake_jdk.clone());
+        cfg.java.jdtls_bin = Some(fake_jdtls.clone());
+        cfg.java.lombok_enabled = true;
+        cfg.java.shared_index_enabled = true;
+        cfg.java.autobuild_enabled = false;
+        cfg.java.maven_download_sources = true;
+
+        let spec = LspRegistry::resolve_launch_spec(
+            LspLangId::Java,
+            &repo_root,
+            &arbiter_home,
+            &cfg,
+        )
+        .expect("jdtls launch spec should resolve with fake JDK 21 and fake jdtls");
+
+        assert!(spec.is_java_jdtls);
+        assert_eq!(spec.init_timeout_ms, 20_000);
+        assert_eq!(spec.command, fake_jdtls);
+
+        let expected_javaagent = format!("--jvm-arg=-javaagent:{}", managed_lombok.display());
+        let expected_shared_idx = format!(
+            "--jvm-arg=-Djdt.core.sharedIndexLocation={}",
+            arbiter_home.join("cache/jdtls-shared-index").display()
+        );
+        let expected_data = jdtls_data_dir_for_root(&arbiter_home, &repo_root);
+        assert!(spec.args.contains(&expected_javaagent));
+        assert!(spec.args.contains(&expected_shared_idx));
+        let data_idx = spec.args.iter().position(|a| a == "-data").unwrap();
+        assert_eq!(
+            spec.args.get(data_idx + 1).map(String::as_str),
+            Some(expected_data.to_string_lossy().as_ref())
+        );
+
+        assert_eq!(
+            spec.initialization_options["extendedClientCapabilities"]["classFileContentsSupport"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec.initialization_options["settings"]["java"]["autobuild"]["enabled"],
+            Value::Bool(false)
+        );
+        assert_eq!(
+            spec.initialization_options["settings"]["java"]["maven"]["downloadSources"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec.initialization_options["settings"]["java"]["eclipse"]["downloadSources"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec.workspace_configuration["java"]["maven"]["downloadSources"],
+            Value::Bool(true)
+        );
+
+        // Verify JAVA_HOME env injection
+        assert!(
+            spec.env
+                .iter()
+                .any(|(k, v)| k == "JAVA_HOME" && v == &fake_jdk.to_string_lossy().to_string())
+        );
+
+        // Also test Custom Java backend error when custom_command is empty
+        let mut custom_cfg = cfg.clone();
+        custom_cfg.java.backend = JavaBackendKind::Custom;
+        custom_cfg.java.custom_command = None;
+        assert!(
+            LspRegistry::resolve_launch_spec(
+                LspLangId::Java,
+                &repo_root,
+                &arbiter_home,
+                &custom_cfg
+            )
+            .is_err()
+        );
+
+        // Test JavaAnalyzer & Custom with explicit executable
+        let fake_analyzer = sandbox.join("bin/java-analyzer");
+        write_dummy_file(&fake_analyzer, "#!/bin/sh\nexit 0\n");
+        let mut analyzer_cfg = cfg.clone();
+        analyzer_cfg.java.backend = JavaBackendKind::JavaAnalyzer;
+        analyzer_cfg.java.custom_command = Some(fake_analyzer.to_string_lossy().to_string());
+        analyzer_cfg.java.custom_args = vec!["--stdio".to_string()];
+        let analyzer_spec = LspRegistry::resolve_launch_spec(
+            LspLangId::Java,
+            &repo_root,
+            &arbiter_home,
+            &analyzer_cfg,
+        )
+        .unwrap();
+        assert!(!analyzer_spec.is_java_jdtls);
+        assert_eq!(analyzer_spec.init_timeout_ms, 6_000);
+        assert_eq!(analyzer_spec.command, fake_analyzer);
+        assert_eq!(analyzer_spec.args, vec!["--stdio".to_string()]);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn parses_config_template_and_probes_all_languages_without_side_effects() {
+        let toml_text = r#"
+[global]
+max_active_servers = 3
+idle_timeout_secs = 900
+light_index_idle_timeout_secs = 180
+unload_light_index_when_lsp_ready = false
+
+[java]
+enabled = true
+backend = "java_analyzer"
+lombok_enabled = false
+shared_index_enabled = false
+autobuild_enabled = true
+maven_download_sources = false
+custom_command = "java-analyzer"
+custom_args = ["--stdio"]
+
+[typescript]
+enabled = true
+command = "vtsls"
+args = ["--stdio"]
+"#;
+        let mut parsed: MultiLspConfig = toml::from_str(toml_text).unwrap();
+        parsed.normalize();
+        assert_eq!(parsed.global.max_active_servers, 3);
+        assert_eq!(parsed.global.idle_timeout_secs, 900);
+        assert!(!parsed.global.unload_light_index_when_lsp_ready);
+        assert_eq!(parsed.java.backend, JavaBackendKind::JavaAnalyzer);
+        assert!(!parsed.java.lombok_enabled);
+        assert!(parsed.java.autobuild_enabled);
+        assert_eq!(parsed.typescript.command.as_deref(), Some("vtsls"));
+        assert_eq!(
+            parsed.root_markers_for(LspLangId::TypeScript),
+            &[
+                "tsconfig.json".to_string(),
+                "jsconfig.json".to_string(),
+                "package.json".to_string(),
+                ".git".to_string(),
+            ]
+        );
+
+        let sandbox = make_temp_dir("probe-all");
+        let arbiter_home = sandbox.join("home");
+        fs::create_dir_all(&arbiter_home).unwrap();
+        let fake_gopls = sandbox.join("bin/gopls");
+        write_dummy_file(&fake_gopls, "#!/bin/sh\nexit 0\n");
+
+        let mut cfg = MultiLspConfig::default();
+        cfg.go.command = Some(fake_gopls.to_string_lossy().to_string());
+        cfg.rust.enabled = false;
+
+        let statuses = probe_all_lsp_languages(&arbiter_home, &cfg);
+        assert_eq!(statuses.len(), LspLangId::all().len());
+
+        let go_status = statuses.iter().find(|s| s.lang_id == LspLangId::Go).unwrap();
+        assert!(go_status.enabled);
+        assert!(go_status.installed);
+        assert_eq!(go_status.resolved_command.as_ref(), Some(&fake_gopls));
+
+        let rust_status = statuses
+            .iter()
+            .find(|s| s.lang_id == LspLangId::Rust)
+            .unwrap();
+        assert!(!rust_status.enabled);
+
+        // Probing must not create cache/jdtls-data directories
+        assert!(!arbiter_home.join("cache/jdtls-data").exists());
+        assert!(!arbiter_home.join("cache/jdtls-shared-index").exists());
+
+        // Outside workspace root falls back to file parent
+        let outside = sandbox.join("other/file.go");
+        write_dummy_file(&outside, "package main\n");
+        let resolved_outside = resolve_lsp_root(
+            &outside,
+            &[sandbox.join("unrelated-ws")],
+            cfg.root_markers_for(LspLangId::Go),
+        );
+        assert_eq!(resolved_outside, outside.parent().unwrap());
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+}

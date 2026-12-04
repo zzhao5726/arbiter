@@ -6,14 +6,19 @@
 mod board_view;
 mod code_view;
 mod diff_view;
+mod inline_peek;
+mod light_index;
+mod lsp_ui;
 mod merge_resolver_modal;
 mod mermaid_plugin;
 mod modals;
+mod nav_providers;
 mod plugin_view;
 mod search_replace;
 mod self_check;
 mod state;
 mod swarm_view;
+mod symbol_nav;
 mod terminal_view;
 mod ui_tokens;
 mod updater;
@@ -62,6 +67,8 @@ actions!(
         ReplaceInFile,
         GlobalSearch,
         GlobalSearchReplace,
+        GoToClass,
+        GoToSymbol,
         ToggleSidebar,
         SwitchTabSwarm,
         SwitchTabBoard,
@@ -119,6 +126,23 @@ impl Render for ArbiterApp {
                                     cx,
                                 );
                                 fh.focus(window, cx);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        if let Some(peek) = self.inline_peek.as_mut()
+            && peek.needs_focus
+        {
+            peek.needs_focus = false;
+            if !peek.collapsed {
+                let weak_peek_focus = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if let Some(ent) = weak_peek_focus.upgrade() {
+                        ent.update(cx, |this, cx| {
+                            if this.inline_peek.as_ref().is_some_and(|p| !p.collapsed) {
+                                this.inline_peek_focus.focus(window, cx);
                             }
                         });
                     }
@@ -556,6 +580,39 @@ impl Render for ArbiterApp {
                 #[cfg(not(target_os = "macos"))]
                 let primary_mod = ks.modifiers.control && !ks.modifiers.alt;
 
+                if this.symbol_search.is_some() {
+                    if ks.key == "down" {
+                        this.symbol_search_move_selection(1, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "up" {
+                        this.symbol_search_move_selection(-1, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "tab" {
+                        let next_mode = if this
+                            .symbol_search
+                            .as_ref()
+                            .is_some_and(|s| s.mode == crate::symbol_nav::SymbolSearchMode::ClassesAndTypes)
+                        {
+                            crate::symbol_nav::SymbolSearchMode::AllSymbols
+                        } else {
+                            crate::symbol_nav::SymbolSearchMode::ClassesAndTypes
+                        };
+                        this.switch_symbol_search_mode(next_mode, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "enter" {
+                        this.confirm_symbol_search_selection(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "escape" {
+                        this.close_symbol_search(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+
                 if this.jump_chooser.is_some() {
                     if ks.key == "down" {
                         if let Some(chooser) = this.jump_chooser.as_mut()
@@ -668,74 +725,74 @@ impl Render for ArbiterApp {
                         && ks.key.eq_ignore_ascii_case("p"))
                 {
                     this.show_global_search = !this.show_global_search;
-                    if this.jump_chooser.is_some() {
-                    if ks.key == "down" {
-                        if let Some(chooser) = this.jump_chooser.as_mut()
-                            && !chooser.candidates.is_empty()
-                        {
-                            chooser.selected_idx =
-                                (chooser.selected_idx + 1) % chooser.candidates.len();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "up" {
-                        if let Some(chooser) = this.jump_chooser.as_mut()
-                            && !chooser.candidates.is_empty()
-                        {
-                            let len = chooser.candidates.len();
-                            chooser.selected_idx = (chooser.selected_idx + len - 1) % len;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "enter" {
-                        this.confirm_jump_chooser_selection(window, cx);
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "escape" {
-                        this.jump_chooser = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-
-                if this.file_outline_open {
-                    let count = this.filtered_file_outline_items(cx).len();
-                    if ks.key == "down" {
-                        if count > 0 {
-                            this.file_outline_selected = (this.file_outline_selected + 1) % count;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "up" {
-                        if count > 0 {
-                            this.file_outline_selected =
-                                (this.file_outline_selected + count - 1) % count;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "enter" {
-                        this.confirm_file_outline_selection(window, cx);
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "escape" {
-                        this.file_outline_open = false;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-
-                if this.show_global_search {
+                    if this.show_global_search {
                         this.global_search_tab = GlobalSearchTab::FilesAndSymbols;
                         this.run_global_search(cx);
                         this.search_input.update(cx, |i, cx| i.focus(window, cx));
                     }
                     cx.notify();
+                    cx.stop_propagation();
+                } else if ((cfg!(target_os = "macos")
+                    && ks.modifiers.platform
+                    && !ks.modifiers.control)
+                    || (!cfg!(target_os = "macos") && ks.modifiers.control))
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("o")
+                {
+                    let mode = if ks.modifiers.alt {
+                        crate::symbol_nav::SymbolSearchMode::AllSymbols
+                    } else {
+                        crate::symbol_nav::SymbolSearchMode::ClassesAndTypes
+                    };
+                    this.open_symbol_search(mode, window, cx);
+                    cx.stop_propagation();
+                } else if this.inline_peek.as_ref().is_some_and(|p| !p.collapsed)
+                    && this.mermaid_lightbox.is_none()
+                    && this.jump_chooser.is_none()
+                    && !this.file_outline_open
+                    && !this.show_global_search
+                    && this.symbol_search.is_none()
+                    && !this.lsp_toolbar_menu_open
+                    && this.breadcrumbs.open_dropdown_idx.is_none()
+                    && this.merge_resolver.as_ref().is_none_or(|_| this.merge_resolver_minimized)
+                    && !this.show_cli_edit_modal
+                    && this.force_delete_ws_confirm.is_none()
+                    && !this.show_unsaved_exit_modal
+                    && this.pending_rail_delete_sessions.is_empty()
+                    && !this.show_sessions_modal
+                    && !this.show_usage_modal
+                    && this.rename_target.is_none()
+                    && !this.show_add_project
+                    && !this.show_new_workspace
+                    && this.pending_specs_modal_project_id.is_none()
+                    && !this.show_new_req_modal
+                    && !this.board_collab_popover_open
+                    && this.pending_delete_fs_target.is_none()
+                    && !this.show_amend_modal
+                    && !this.show_external_drift_diff_modal
+                    && !this.show_full_regenerate_confirm_modal
+                    && !this.board_design_regen_menu_open
+                    && !this.show_cli_settings
+                    && !this.show_git_ops_modal
+                    && this.batch_merge_summary.is_none()
+                    && !this.show_updater_modal
+                    && !this.show_about_modal
+                    && this.inline_create.is_none()
+                    && !this.file_find_open
+                    && (this.inline_peek_focus.is_focused(window)
+                        || !this.code_editor.read(cx).focus_handle(cx).is_focused(window))
+                    && !this
+                        .terminal_views
+                        .values()
+                        .any(|tv| tv.read(cx).focus_handle.is_focused(window))
+                    && matches!(ks.key.as_str(), "down" | "up" | "enter")
+                {
+                    match ks.key.as_str() {
+                        "down" => this.inline_peek_move_selection(1, cx),
+                        "up" => this.inline_peek_move_selection(-1, cx),
+                        "enter" => this.inline_peek_confirm_selection(window, cx),
+                        _ => {}
+                    }
                     cx.stop_propagation();
                 } else if primary_mod && ks.key == "1" {
                     this.switch_main_tab(MainTab::Swarm, false, cx);
@@ -863,14 +920,23 @@ impl Render for ArbiterApp {
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
                         || this.show_about_modal
+                        || this.symbol_search.is_some()
+                        || this.lsp_toolbar_menu_open
+                        || this.breadcrumbs.open_dropdown_idx.is_some()
                         || this.show_global_search
                         || this.inline_create.is_some()
                         || this.file_find_open
-                        || this.peek_references.is_some()
+                        || this.inline_peek.is_some()
                         || this.rail_multiselect_ws.is_some())
                 {
                     if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
+                    } else if this.symbol_search.is_some() {
+                        this.close_symbol_search(cx);
+                    } else if this.lsp_toolbar_menu_open {
+                        this.lsp_toolbar_menu_open = false;
+                    } else if this.breadcrumbs.open_dropdown_idx.is_some() {
+                        this.close_breadcrumb_dropdown(cx);
                     } else if let Some(resolver) = this
                         .merge_resolver
                         .as_ref()
@@ -918,8 +984,11 @@ impl Render for ArbiterApp {
                         this.cancel_inline_create(cx);
                     } else if this.file_find_open {
                         this.close_file_find_bar(window, cx);
-                    } else if this.peek_references.is_some() {
-                        this.peek_references = None;
+                    } else if this.inline_peek.is_some() {
+                        this.close_inline_peek(cx);
+                        if this.current_file.is_some() {
+                            this.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                        }
                     } else {
                         this.exit_rail_multiselect(cx);
                     }
@@ -1381,6 +1450,23 @@ impl Render for ArbiterApp {
             shell = shell.child(overlay);
         }
 
+        if let Some(lsp_popover) = crate::lsp_ui::render_lsp_toolbar_popover(self, &theme, cx) {
+            shell = shell.child(lsp_popover);
+        }
+        if let Some(crumb_menu) =
+            crate::symbol_nav::render_breadcrumb_dropdown_overlay(self, &theme, cx)
+        {
+            shell = shell.child(crumb_menu);
+        }
+        if let Some(sym_search) = &self.symbol_search {
+            shell = shell.child(crate::symbol_nav::render_symbol_search_modal(
+                self,
+                sym_search,
+                &theme,
+                cx,
+            ));
+        }
+
         // 右下角轻量自动消失 Toast（不挤压界面布局）
         if let Some((is_err, msg)) = &self.status_banner {
             let tone = if *is_err { &tokens.danger } else { &tokens.success };
@@ -1772,6 +1858,8 @@ fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new("alt-cmd-s", SaveAllFiles, None),
         KeyBinding::new("cmd-p", GlobalSearch, None),
         KeyBinding::new("alt-cmd-f", GlobalSearchReplace, None),
+        KeyBinding::new("cmd-o", GoToClass, None),
+        KeyBinding::new("alt-cmd-o", GoToSymbol, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("alt-cmd-h", HideOtherApps, None),
@@ -1785,6 +1873,8 @@ fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-alt-s", SaveAllFiles, None),
         KeyBinding::new("ctrl-shift-p", GlobalSearch, None),
         KeyBinding::new("ctrl-shift-h", GlobalSearchReplace, None),
+        KeyBinding::new("ctrl-o", GoToClass, None),
+        KeyBinding::new("ctrl-alt-o", GoToSymbol, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
     ]);
@@ -2007,6 +2097,36 @@ fn register_app_menu_handlers(
                         state.search_input.update(cx, |i, cx| i.focus(window, cx));
                     }
                     cx.notify();
+                });
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &GoToClass, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_symbol_search(
+                        crate::symbol_nav::SymbolSearchMode::ClassesAndTypes,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &GoToSymbol, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_symbol_search(
+                        crate::symbol_nav::SymbolSearchMode::AllSymbols,
+                        window,
+                        cx,
+                    );
                 });
             });
         });

@@ -1,5 +1,7 @@
+pub use crate::lsp_registry::detect_lsp_language_id;
+pub use crate::lsp_uri::*;
+
 use anyhow::{Context, Result, anyhow};
-use lsp_types::{LocationLink, Range};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -51,15 +53,6 @@ pub struct JavaLspEnvStatus {
     pub detected_jdks: Vec<DetectedJdk>,
     pub has_brew: bool,
     pub jdk_ready_for_jdtls: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct LspLocationHit {
-    pub path: PathBuf,
-    pub line: u32,
-    pub col: u32,
-    pub end_line: u32,
-    pub end_col: u32,
 }
 
 pub struct SingleActiveLsp {
@@ -653,25 +646,6 @@ fn write_lsp_notification(
     )
 }
 
-pub fn detect_lsp_language_id(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "rs" => "rust",
-        "java" => "java",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascriptreact",
-        "vue" => "vue",
-        "py" | "pyi" => "python",
-        _ => "plaintext",
-    }
-}
-
 pub fn default_lsp_command_for_path(path: &Path) -> Option<(&'static str, &'static [&'static str])> {
     let ext = path
         .extension()
@@ -687,150 +661,6 @@ pub fn default_lsp_command_for_path(path: &Path) -> Option<(&'static str, &'stat
         "java" => Some(("jdtls", &[])),
         _ => None,
     }
-}
-
-pub fn char_col_1based_to_utf16_col(line: &str, col_1based: u32) -> u32 {
-    let target_chars = col_1based.saturating_sub(1) as usize;
-    let mut u16_count = 0u32;
-    for (idx, ch) in line.chars().enumerate() {
-        if idx >= target_chars {
-            break;
-        }
-        u16_count += ch.len_utf16() as u32;
-    }
-    u16_count
-}
-
-pub fn utf16_col_0based_to_char_col_1based(line: &str, utf16_col: u32) -> u32 {
-    let mut seen_u16 = 0u32;
-    let mut chars = 0u32;
-    for ch in line.chars() {
-        if seen_u16 >= utf16_col {
-            break;
-        }
-        seen_u16 += ch.len_utf16() as u32;
-        chars += 1;
-    }
-    chars + 1
-}
-
-pub fn path_to_uri_string(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let normalized = if raw.starts_with('/') {
-        raw
-    } else {
-        format!("/{raw}")
-    };
-    let mut encoded = String::from("file://");
-    for &b in normalized.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{:02X}", b));
-        }
-    }
-    encoded
-}
-
-pub fn uri_string_to_path(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(raw.len());
-    let src = raw.as_bytes();
-    let mut i = 0usize;
-    while i < src.len() {
-        if src[i] == b'%' && i + 2 < src.len() {
-            if let Ok(hex) = std::str::from_utf8(&src[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    bytes.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        bytes.push(src[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    #[cfg(target_os = "windows")]
-    let decoded = decoded.strip_prefix('/').unwrap_or(&decoded).to_string();
-    Some(PathBuf::from(decoded))
-}
-
-pub fn parse_location_hits(value: &Value) -> Vec<LspLocationHit> {
-    let mut out = Vec::new();
-    match value {
-        Value::Null => {}
-        Value::Array(items) => {
-            for item in items {
-                if let Some(hit) = parse_single_location_obj(item) {
-                    out.push(hit);
-                }
-            }
-        }
-        Value::Object(_) => {
-            if let Some(hit) = parse_single_location_obj(value) {
-                out.push(hit);
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn parse_single_location_obj(obj: &Value) -> Option<LspLocationHit> {
-    let uri = obj
-        .get("targetUri")
-        .or_else(|| obj.get("uri"))
-        .and_then(|v| v.as_str())?;
-    let path = uri_string_to_path(uri)?;
-    let range = obj
-        .get("targetSelectionRange")
-        .or_else(|| obj.get("targetRange"))
-        .or_else(|| obj.get("range"))?;
-    let sl = range.get("start")?.get("line")?.as_u64()? as u32;
-    let sc = range.get("start")?.get("character")?.as_u64()? as u32;
-    let el = range
-        .get("end")
-        .and_then(|e| e.get("line"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .unwrap_or(sl);
-    let ec = range
-        .get("end")
-        .and_then(|e| e.get("character"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .unwrap_or(sc);
-    Some(LspLocationHit {
-        path,
-        line: sl + 1,
-        col: sc + 1,
-        end_line: el + 1,
-        end_col: ec + 1,
-    })
-}
-
-pub fn hits_to_location_links(hits: &[LspLocationHit]) -> Vec<LocationLink> {
-    hits.iter()
-        .filter_map(|hit| {
-            let uri = path_to_uri_string(&hit.path).parse().ok()?;
-            let pos = lsp_types::Position::new(
-                hit.line.saturating_sub(1),
-                hit.col.saturating_sub(1),
-            );
-            let end_pos = lsp_types::Position::new(
-                hit.end_line.saturating_sub(1),
-                hit.end_col.saturating_sub(1),
-            );
-            let range = Range::new(pos, end_pos);
-            Some(LocationLink {
-                origin_selection_range: None,
-                target_uri: uri,
-                target_range: range,
-                target_selection_range: range,
-            })
-        })
-        .collect()
 }
 
 fn parse_hover_markdown(val: &Value) -> Option<String> {

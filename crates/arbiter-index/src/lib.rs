@@ -1,17 +1,28 @@
 pub mod lsp_bridge;
+pub mod lsp_client;
+pub mod lsp_manager;
+pub mod lsp_registry;
+pub mod lsp_uri;
 pub mod maven_pom;
 pub mod model;
 pub mod overlay;
 pub mod parser;
 
 pub use lsp_bridge::{
-    DetectedJdk, DetectedJdtls, JavaLspConfig, JavaLspEnvStatus, LspLocationHit, SharedLsp,
-    SingleActiveLsp, char_col_1based_to_utf16_col, default_lsp_command_for_path,
-    load_java_lsp_config, path_to_uri_string, probe_java_lsp_env, resolve_jdk21_install_cmd,
+    DetectedJdk, DetectedJdtls, JavaLspConfig, JavaLspEnvStatus, SharedLsp, SingleActiveLsp,
+    default_lsp_command_for_path, detect_installed_jdks, detect_installed_jdtls,
+    load_java_lsp_config, normalize_jdk_home, normalize_jdtls_bin, parse_java_major_version,
+    parse_jdk_release_file, probe_java_lsp_env, resolve_jdk21_install_cmd,
     resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd, resolve_jdtls_upgrade_cmd,
-    save_java_lsp_config, uri_string_to_path, utf16_col_0based_to_char_col_1based,
-    validate_jdk_home, validate_jdtls_bin,
+    save_java_lsp_config, validate_jdk_home, validate_jdtls_bin,
 };
+pub use lsp_client::{
+    AsyncLspClient, DocumentSymbolNode, LspKey, LspPhase, LspServerCapabilities,
+    LspStatusSnapshot, WorkspaceSymbolHit,
+};
+pub use lsp_manager::{LspManager, LspPoolEntrySummary, SharedLspManager};
+pub use lsp_registry::*;
+pub use lsp_uri::*;
 pub use maven_pom::{
     extract_maven_pom_outline, hover_maven_pom, is_maven_pom, resolve_maven_pom_definition,
     resolve_maven_pom_super,

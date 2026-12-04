@@ -4,8 +4,6 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,20 +23,17 @@ use arbiter_git::{
     stash_pop, stash_push, stash_working_tree, start_pull_into_current, start_push_to_target,
     write_and_stage_resolved_file,
 };
-use arbiter_index::lsp_bridge::{
-    hits_to_location_links, path_to_uri_string, uri_string_to_path,
-};
 use arbiter_index::{
-    FileOutlineItem, HierarchyGutterMark, HierarchyMarkKind, IndexedFile, JavaLspConfig,
-    JavaLspEnvStatus, MatchConfidence, NavAction, NavCandidate, NavResolution, ProjectBaseIndex,
-    ReferenceQueryResult, SharedLsp, SingleActiveLsp, SymbolDef,
-    SymbolKind, WorkspaceIndexView, WorktreeOverlayIndex, analyze_cursor_context,
-    compute_overlay_fingerprint, compute_project_fingerprint, default_lsp_command_for_path,
-    extract_file_outline, hover_maven_pom, is_maven_pom, load_cached_base_index,
-    load_cached_overlay_index, load_java_lsp_config, probe_java_lsp_env,
+    DocumentSymbolNode, FileOutlineItem, HierarchyGutterMark, HierarchyMarkKind, IndexedFile,
+    JavaLspConfig, JavaLspEnvStatus, LanguageProbeStatus, LspLangId, LspManager, LspPhase,
+    LspTargetUri, MultiLspConfig, NavAction, NavCandidate, NavResolution, ProjectBaseIndex,
+    SharedLspManager, SymbolDef, WorkspaceIndexView, WorktreeOverlayIndex,
+    compute_overlay_fingerprint, compute_project_fingerprint, detect_lsp_language_id,
+    extract_file_outline, load_cached_base_index, load_cached_overlay_index, load_java_lsp_config,
+    load_multi_lsp_config, parse_lsp_uri, probe_java_lsp_env, read_jar_entry,
     resolve_jdk21_install_cmd, resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd,
     resolve_jdtls_upgrade_cmd, save_cached_base_index, save_cached_overlay_index,
-    save_java_lsp_config, validate_jdk_home, validate_jdtls_bin,
+    save_java_lsp_config, save_multi_lsp_config, validate_jdk_home, validate_jdtls_bin,
 };
 use arbiter_plugin::{
     AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult, NativeCliSession,
@@ -84,14 +79,10 @@ use arbiter_workspace::{
     delete_worktree_workspace_with_report, normalize_user_path, remove_sub_repo,
 };
 use gpui_kit::component::input::{
-    DefinitionProvider, EditorState, GutterDecoration, GutterDecorationCollection, HoverProvider,
-    InputEvent, InputState, Position, RangeDecoration, RangeDecorationCollection,
-    RangeDecorationStyle, Rope, RopeExt, TextareaState,
+    EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, InputState, Position,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt, TextareaState,
 };
 use gpui_kit::*;
-use lsp_types::{
-    Hover, HoverContents, LocationLink, MarkupContent, MarkupKind, Range as LspRange, Uri,
-};
 use uuid::Uuid;
 
 use crate::search_replace::{
@@ -759,13 +750,13 @@ fn save_ws_git_cache(path: &Path, statuses: &[RepoGitStatus], diffs: &[RepoDiffG
     }
 }
 
-fn project_base_cache_path(home: &Path, project_id: ProjectId) -> PathBuf {
+pub(crate) fn project_base_cache_path(home: &Path, project_id: ProjectId) -> PathBuf {
     home.join("cache")
         .join("index")
         .join(format!("base_v2_{project_id}.json"))
 }
 
-fn workspace_overlay_cache_path(home: &Path, ws_id: WorkspaceId) -> PathBuf {
+pub(crate) fn workspace_overlay_cache_path(home: &Path, ws_id: WorkspaceId) -> PathBuf {
     home.join("cache")
         .join("index")
         .join(format!("overlay_v2_{ws_id}.json"))
@@ -789,6 +780,7 @@ fn cleanup_legacy_index_caches(home: &Path) {
 #[derive(Debug, Clone)]
 pub struct NavEntry {
     pub path: PathBuf,
+    pub virtual_uri: Option<String>,
     pub line: u32,
     pub col: u32,
     pub readonly: bool,
@@ -809,6 +801,7 @@ pub struct JumpChooserState {
 #[derive(Debug, Clone)]
 pub struct OpenFileTab {
     pub path: PathBuf,
+    pub virtual_uri: Option<String>,
     pub kind: OpenFileKind,
     pub readonly: bool,
     pub disk_content: String,
@@ -825,7 +818,13 @@ pub struct ArbiterApp {
     pub hub: Arc<SwarmHub>,
     pub _ipc: IpcServer,
     pub plugin_host: Arc<PluginHost>,
-    pub lsp: SharedLsp,
+    pub lsp: SharedLspManager,
+    pub multi_lsp_config: MultiLspConfig,
+    pub lsp_doc_versions: HashMap<PathBuf, i32>,
+    pub lsp_synced_doc_versions: HashMap<PathBuf, i32>,
+    pub lsp_did_change_seq: HashMap<PathBuf, u64>,
+    pub light_index_last_used_at: Option<Instant>,
+    pub light_index_gen: u64,
 
     pub base_indexes: HashMap<ProjectId, Arc<ProjectBaseIndex>>,
     pub overlay_indexes: HashMap<WorkspaceId, Arc<WorktreeOverlayIndex>>,
@@ -902,10 +901,17 @@ pub struct ArbiterApp {
     pub openspec_uninstall_cmd_input: Entity<InputState>,
     pub openspec_registry_input: Entity<InputState>,
 
-    // Java 语义引擎（jdtls + JDK）生命周期与本地路径配置
+    // Java 语义引擎（jdtls + JDK）与多语言 LSP 工具链管理
     pub java_lsp_config: JavaLspConfig,
     pub java_lsp_status: Option<JavaLspEnvStatus>,
     pub java_lsp_checking: bool,
+    pub lsp_probe_statuses: Vec<LanguageProbeStatus>,
+    pub lsp_toolbar_menu_open: bool,
+    pub lsp_diag_expanded: bool,
+    pub lsp_custom_cmd_inputs: HashMap<LspLangId, Entity<InputState>>,
+    pub lsp_custom_args_inputs: HashMap<LspLangId, Entity<InputState>>,
+    pub lsp_java_custom_cmd_input: Entity<InputState>,
+    pub lsp_lombok_jar_input: Entity<InputState>,
 
     // 左侧多需求 Worktree 树缓存
     pub rail_pending_changes: HashMap<ProjectId, Vec<PendingHubChange>>,
@@ -1069,6 +1075,7 @@ pub struct ArbiterApp {
     pub editor_auto_save: bool,
     pub auto_save_seq: u64,
     pub current_file: Option<PathBuf>,
+    pub current_virtual_uri: Option<String>,
     pub current_file_kind: OpenFileKind,
     pub current_file_readonly: bool,
     pub current_lang: String,
@@ -1083,9 +1090,16 @@ pub struct ArbiterApp {
     pub show_repo_mount_panel: bool,
     pub nav_history: Vec<NavEntry>,
     pub nav_cursor: usize,
-    pub peek_references: Option<ReferenceQueryResult>,
+    pub inline_peek: Option<crate::inline_peek::InlinePeekState>,
+    pub inline_peek_focus: FocusHandle,
+    pub inline_peek_gen: u64,
     pub peek_category_filter: PeekCategoryFilter,
     pub peek_include_candidates: bool,
+    pub symbol_search: Option<crate::symbol_nav::SymbolSearchState>,
+    pub symbol_search_gen: u64,
+    pub symbol_search_input: Entity<InputState>,
+    pub breadcrumbs: crate::symbol_nav::BreadcrumbsState,
+    pub doc_symbol_cache: HashMap<PathBuf, (i32, Vec<DocumentSymbolNode>)>,
     pub code_comment_input: Entity<InputState>,
     pub ws_search_query_input: Entity<InputState>,
     pub ws_search_replace_input: Entity<InputState>,
@@ -1250,7 +1264,59 @@ impl ArbiterApp {
             .map(|p| p.id.clone())
             .unwrap_or_default();
 
-        let lsp = Arc::new(SingleActiveLsp::new());
+        let multi_lsp_config = load_multi_lsp_config(&home);
+        let lsp = Arc::new(LspManager::new(home.clone(), multi_lsp_config.clone()));
+        let lsp_java_custom_cmd_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("自定义 Java LSP 可执行命令（仅 Custom 后端生效）");
+            if let Some(cmd) = &multi_lsp_config.java.custom_command {
+                s.set_value(cmd, window, cx);
+            }
+            s
+        });
+        let lsp_lombok_jar_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Lombok JAR 路径（留空自动探测 Maven/Gradle 缓存）");
+            if let Some(jar) = &multi_lsp_config.java.lombok_jar_path {
+                s.set_value(&jar.display().to_string(), window, cx);
+            }
+            s
+        });
+        let mut lsp_custom_cmd_inputs = HashMap::new();
+        let mut lsp_custom_args_inputs = HashMap::new();
+        for &lang in LspLangId::all() {
+            if lang == LspLangId::Java {
+                continue;
+            }
+            let init_cmd = multi_lsp_config
+                .lang_config(lang)
+                .and_then(|c| c.command.clone())
+                .unwrap_or_default();
+            let init_args = multi_lsp_config
+                .lang_config(lang)
+                .map(|c| c.args.join(" "))
+                .unwrap_or_default();
+            let cmd_ent = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("自定义命令（留空自动探测）");
+                if !init_cmd.is_empty() {
+                    s.set_value(&init_cmd, window, cx);
+                }
+                s
+            });
+            let args_ent = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("附加参数（空格分隔）");
+                if !init_args.is_empty() {
+                    s.set_value(&init_args, window, cx);
+                }
+                s
+            });
+            lsp_custom_cmd_inputs.insert(lang, cmd_ent);
+            lsp_custom_args_inputs.insert(lang, args_ent);
+        }
+        let symbol_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入类名或符号名（支持驼峰如 US -> UserService）...")
+        });
 
         let add_project_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入本地项目目录路径"));
@@ -1761,6 +1827,82 @@ impl ArbiterApp {
                     if this.editor_auto_save && !this.current_file_readonly {
                         this.schedule_debounced_auto_save(cx);
                     }
+                    if this.current_virtual_uri.is_none()
+                        && !this.current_file_readonly
+                        && this.current_file_kind == OpenFileKind::Text
+                        && let Some(path) = this.current_file.clone()
+                    {
+                        let ver = {
+                            let entry = this.lsp_doc_versions.entry(path.clone()).or_insert(1);
+                            *entry += 1;
+                            *entry
+                        };
+                        let seq = {
+                            let entry = this.lsp_did_change_seq.entry(path.clone()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                if app.lsp_did_change_seq.get(&path).copied() != Some(seq) {
+                                    return;
+                                }
+                                if !app
+                                    .open_files
+                                    .iter()
+                                    .any(|t| t.virtual_uri.is_none() && t.path == path)
+                                {
+                                    return;
+                                }
+                                let text_opt = if app.current_virtual_uri.is_none()
+                                    && app.current_file.as_ref() == Some(&path)
+                                    && app.current_file_kind == OpenFileKind::Text
+                                {
+                                    let rope = app.code_editor.read(cx).text();
+                                    (rope.len() <= 2 * 1024 * 1024).then(|| rope.to_string())
+                                } else {
+                                    app.open_files
+                                        .iter()
+                                        .find(|t| {
+                                            t.virtual_uri.is_none()
+                                                && t.path == path
+                                                && t.kind == OpenFileKind::Text
+                                        })
+                                        .and_then(|t| {
+                                            t.draft_content
+                                                .as_ref()
+                                                .or(Some(&t.disk_content))
+                                                .filter(|s| s.len() <= 2 * 1024 * 1024)
+                                                .cloned()
+                                        })
+                                };
+                                if let Some(text) = text_opt {
+                                    let latest_ver = app
+                                        .lsp_doc_versions
+                                        .get(&path)
+                                        .copied()
+                                        .unwrap_or(ver);
+                                    let roots = app.all_workspace_roots_for_lsp();
+                                    if let Some(client) =
+                                        app.lsp.active_client_for_file(&path, &roots)
+                                        && client.did_change(&path, latest_ver, &text).is_ok()
+                                    {
+                                        app.lsp_synced_doc_versions
+                                            .insert(path.clone(), latest_ver);
+                                        if app.current_virtual_uri.is_none()
+                                            && app.current_file.as_ref() == Some(&path)
+                                        {
+                                            app.schedule_breadcrumbs_refresh(cx);
+                                        }
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     cx.notify();
                 }
             }),
@@ -1778,6 +1920,30 @@ impl ArbiterApp {
                     _ => {}
                 },
             ),
+            cx.subscribe_in(
+                &symbol_search_input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => {
+                        this.on_symbol_search_input_changed(cx);
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.confirm_symbol_search_selection(window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.observe(&code_editor, |this, editor, cx| {
+                if this.current_file_kind != OpenFileKind::Text {
+                    return;
+                }
+                let cur_line1 = editor.read(cx).cursor_position().line + 1;
+                if this.breadcrumbs.file_path.as_ref() != this.current_file.as_ref()
+                    || this.breadcrumbs.cursor_line != cur_line1
+                {
+                    this.schedule_breadcrumbs_refresh(cx);
+                }
+            }),
         ];
 
         let mut app = Self {
@@ -1786,6 +1952,12 @@ impl ArbiterApp {
             _ipc: ipc,
             plugin_host,
             lsp,
+            multi_lsp_config,
+            lsp_doc_versions: HashMap::new(),
+            lsp_synced_doc_versions: HashMap::new(),
+            lsp_did_change_seq: HashMap::new(),
+            light_index_last_used_at: None,
+            light_index_gen: 0,
             base_indexes: HashMap::new(),
             overlay_indexes: HashMap::new(),
             indexing_projects: HashSet::new(),
@@ -1853,6 +2025,13 @@ impl ArbiterApp {
             java_lsp_config,
             java_lsp_status: None,
             java_lsp_checking: false,
+            lsp_probe_statuses: Vec::new(),
+            lsp_toolbar_menu_open: false,
+            lsp_diag_expanded: false,
+            lsp_custom_cmd_inputs,
+            lsp_custom_args_inputs,
+            lsp_java_custom_cmd_input,
+            lsp_lombok_jar_input,
             rail_pending_changes: HashMap::new(),
             pending_specs_modal_project_id: None,
             rail_worktree_spec_units: HashMap::new(),
@@ -2005,6 +2184,7 @@ impl ArbiterApp {
             editor_auto_save,
             auto_save_seq: 0,
             current_file: None,
+            current_virtual_uri: None,
             current_file_kind: OpenFileKind::Text,
             current_file_readonly: false,
             current_lang: "rust".to_string(),
@@ -2019,9 +2199,16 @@ impl ArbiterApp {
             show_repo_mount_panel: false,
             nav_history: Vec::new(),
             nav_cursor: 0,
-            peek_references: None,
+            inline_peek: None,
+            inline_peek_focus: cx.focus_handle(),
+            inline_peek_gen: 0,
             peek_category_filter: PeekCategoryFilter::All,
             peek_include_candidates: false,
+            symbol_search: None,
+            symbol_search_gen: 0,
+            symbol_search_input,
+            breadcrumbs: Default::default(),
+            doc_symbol_cache: HashMap::new(),
             code_comment_input,
             ws_search_query_input,
             ws_search_replace_input,
@@ -2146,7 +2333,7 @@ impl ArbiterApp {
             .detach();
 
         if matches!(app.active_tab, MainTab::Code | MainTab::Diff) {
-            app.ensure_active_index_loaded(cx);
+            app.ensure_active_index_loaded_if_needed(cx);
         }
         if let Some(ws_id) = active_workspace_id {
             app.restore_saved_terminals_for(ws_id, true, cx);
@@ -2168,123 +2355,8 @@ impl ArbiterApp {
     }
 
     /// 注册 Editor Cmd+Click 定义查询与跳转回调（定义自身点击联动弹出 Peek 引用/实现）
-    fn install_editor_definition_provider(&self, _window: &mut Window, cx: &mut Context<Self>) {
-        let app_weak = cx.weak_entity();
-        let app_weak_show = cx.weak_entity();
-        let pending_nav: Arc<Mutex<Option<PendingNavShowDoc>>> = Arc::new(Mutex::new(None));
-
-        let provider = Rc::new(ArbiterDefinitionProvider {
-            app: app_weak.clone(),
-            pending_nav: pending_nav.clone(),
-        });
-        let hover_provider = Rc::new(ArbiterHoverProvider { app: app_weak });
-
-        self.code_editor.update(cx, |editor, _| {
-            editor.lsp_mut().definition_provider = Some(provider);
-            editor.lsp_mut().hover_provider = Some(hover_provider);
-            editor.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
-                let is_arbiter = params
-                    .uri
-                    .scheme()
-                    .map(|s| s.as_str() == "arbiter")
-                    .unwrap_or(false);
-                if is_arbiter {
-                    let pending = pending_nav.lock().ok().and_then(|mut g| g.take());
-                    let app_weak_defer = app_weak_show.clone();
-                    window.defer(cx, move |window, cx| {
-                        if let Some(app_entity) = app_weak_defer.upgrade()
-                            && let Some(item) = pending
-                        {
-                            app_entity.update(cx, |app, cx| match item {
-                                PendingNavShowDoc::Usages {
-                                    symbol,
-                                    file,
-                                    line_0,
-                                    col_0,
-                                } => {
-                                    app.code_editor.update(cx, |editor, cx| {
-                                        let pos = Position::new(line_0, col_0);
-                                        editor.unfold_at(pos, cx);
-                                        editor.set_cursor_position(pos, window, cx);
-                                        editor.refresh(cx);
-                                    });
-                                    app.show_usages_for_symbol(
-                                        &symbol,
-                                        Some((file.as_path(), line_0 as usize + 1)),
-                                        cx,
-                                    );
-                                }
-                                PendingNavShowDoc::Chooser {
-                                    title,
-                                    action,
-                                    origin_file,
-                                    origin_line: _,
-                                    origin_col: _,
-                                    candidates,
-                                } => {
-                                    app.jump_chooser = Some(JumpChooserState {
-                                        title,
-                                        action,
-                                        origin_file,
-                                        candidates,
-                                        selected_idx: 0,
-                                    });
-                                    cx.notify();
-                                }
-                                PendingNavShowDoc::Notice { is_err, msg } => {
-                                    app.set_notice(is_err, msg, cx);
-                                }
-                            });
-                        }
-                    });
-                    return true;
-                }
-
-                let Some(target_path) = uri_string_to_path(params.uri.as_str()) else {
-                    return false;
-                };
-                let (line, col) = params
-                    .selection
-                    .map(|r| (r.start.line, r.start.character))
-                    .unwrap_or((0, 0));
-                let app_weak_defer = app_weak_show.clone();
-                window.defer(cx, move |window, cx| {
-                    if let Some(app_entity) = app_weak_defer.upgrade() {
-                        app_entity.update(cx, |app, cx| {
-                            app.jump_chooser = None;
-                            app.record_live_nav_entry(cx);
-                            let readonly = app.is_path_readonly_in_active_ws(&target_path);
-                            if app.current_file.as_ref() == Some(&target_path)
-                                && app.current_file_readonly == readonly
-                            {
-                                if app.nav_cursor < app.nav_history.len() {
-                                    app.nav_history.truncate(app.nav_cursor);
-                                }
-                                app.nav_history.push(NavEntry {
-                                    path: target_path.clone(),
-                                    line,
-                                    col,
-                                    readonly,
-                                });
-                                app.nav_cursor = app.nav_history.len();
-                                app.reveal_editor_target(line, col, true, window, cx);
-                            } else {
-                                app.open_file_at(
-                                    &target_path,
-                                    line,
-                                    col,
-                                    readonly,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        });
-                    }
-                });
-                true
-            }));
-        });
+    fn install_editor_definition_provider(&self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::nav_providers::install_editor_providers(self, window, cx);
     }
 
     /// 后台自适应轮询终端局部重绘及工作区元数据变化（输出与状态彻底解耦，避免刷屏拖垮主窗）
@@ -2296,6 +2368,7 @@ impl ArbiterApp {
             let mut last_term_revs: Vec<(String, u64)> = Vec::new();
             let mut last_ui_meta: Vec<(String, AgentState, String, Option<String>)> = Vec::new();
             let mut last_ws_id: Option<WorkspaceId> = None;
+            let mut last_lsp_digest: u64 = 0;
             let mut diff_elapsed = Duration::ZERO;
             let mut merge_poll_elapsed = Duration::ZERO;
             let mut upd_elapsed = Duration::ZERO;
@@ -2340,6 +2413,11 @@ impl ArbiterApp {
 
                 let alive = this
                     .update(cx, |app, cx| {
+                        let cur_lsp_digest = app.lsp.status_digest();
+                        if cur_lsp_digest != last_lsp_digest {
+                            last_lsp_digest = cur_lsp_digest;
+                            cx.notify();
+                        }
                         let Some(ws_id) = app.active_workspace_id else {
                             return;
                         };
@@ -2460,7 +2538,14 @@ impl ArbiterApp {
                             app.refresh_diffs(cx);
                         }
                         if check_upd {
-                            let _ = app.lsp.shutdown_if_idle(600);
+                            let idle_secs = app.multi_lsp_config.global.idle_timeout_secs;
+                            let lsp = app.lsp.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = lsp.evict_idle_async(idle_secs).await;
+                                })
+                                .detach();
+                            app.maybe_unload_light_indexes(cx);
                         }
                         if check_upd
                             && app.updater_config.auto_check
@@ -2587,6 +2672,7 @@ impl ArbiterApp {
         for tab in &self.open_files {
             if tab.kind == OpenFileKind::Text
                 && !tab.readonly
+                && tab.virtual_uri.is_none()
                 && tab.dirty
                 && !out.contains(&tab.path)
             {
@@ -2597,6 +2683,7 @@ impl ArbiterApp {
             for tab in tabs {
                 if tab.kind == OpenFileKind::Text
                     && !tab.readonly
+                    && tab.virtual_uri.is_none()
                     && tab.dirty
                     && !out.contains(&tab.path)
                 {
@@ -2622,10 +2709,16 @@ impl ArbiterApp {
         let mut errors = Vec::new();
 
         for tab in &mut self.open_files {
-            if tab.kind != OpenFileKind::Text || tab.readonly || !tab.dirty {
+            if tab.kind != OpenFileKind::Text
+                || tab.readonly
+                || tab.virtual_uri.is_some()
+                || !tab.dirty
+            {
                 continue;
             }
-            let text_opt = if self.current_file.as_ref() == Some(&tab.path) {
+            let text_opt = if self.current_virtual_uri.is_none()
+                && self.current_file.as_ref() == Some(&tab.path)
+            {
                 cur_text.clone().filter(|t| *t != tab.disk_content)
             } else {
                 tab.draft_content.clone()
@@ -2647,7 +2740,11 @@ impl ArbiterApp {
 
         for (tabs, _) in self.ws_open_files_cache.values_mut() {
             for tab in tabs.iter_mut() {
-                if tab.kind != OpenFileKind::Text || tab.readonly || !tab.dirty {
+                if tab.kind != OpenFileKind::Text
+                    || tab.readonly
+                    || tab.virtual_uri.is_some()
+                    || !tab.dirty
+                {
                     continue;
                 }
                 let Some(next_text) = tab.draft_content.clone() else {
@@ -2685,7 +2782,7 @@ impl ArbiterApp {
             if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
                 let _ = cleanup_merge_lease(lease);
             }
-            self.lsp.shutdown();
+            self.lsp.shutdown_all_detached();
             self.hub.shutdown_all();
             return true;
         }
@@ -2699,7 +2796,7 @@ impl ArbiterApp {
             if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
                 let _ = cleanup_merge_lease(lease);
             }
-            self.lsp.shutdown();
+            self.lsp.shutdown_all_detached();
             self.hub.shutdown_all();
             return true;
         }
@@ -2735,6 +2832,18 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         let ws_changed = self.active_workspace_id != Some(workspace_id);
+        let (closing_paths_for_lsp, old_roots_for_lsp) = if ws_changed {
+            let paths: Vec<PathBuf> = self
+                .open_files
+                .iter()
+                .filter(|t| t.virtual_uri.is_none() && t.kind == OpenFileKind::Text)
+                .map(|t| t.path.clone())
+                .collect();
+            let roots = self.all_workspace_roots_for_lsp();
+            (paths, roots)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if ws_changed && let Some(prev_ws) = self.active_workspace_id {
             if let Some(prev_term) = self.active_terminal.clone() {
                 self.ws_active_terminal_cache.insert(prev_ws, prev_term);
@@ -2807,7 +2916,21 @@ impl ArbiterApp {
         self.pending_ws_terminal_focus = remembered_term.map(|n| (workspace_id, n));
 
         if ws_changed {
-            self.lsp.shutdown();
+            self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
+            self.lsp_doc_versions.clear();
+            self.lsp_synced_doc_versions.clear();
+            self.lsp_did_change_seq.clear();
+            let lsp = self.lsp.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for path in closing_paths_for_lsp {
+                        if let Some(client) = lsp.active_client_for_file(&path, &old_roots_for_lsp) {
+                            let _ = client.did_close(&path);
+                        }
+                    }
+                    lsp.shutdown_all_async().await;
+                })
+                .detach();
             self.jump_chooser = None;
             self.file_outline_open = false;
             self.file_outline_items.clear();
@@ -2856,14 +2979,18 @@ impl ArbiterApp {
             {
                 self.open_files = cached_tabs;
                 self.current_file = None;
+                self.current_virtual_uri = None;
                 self.pending_ws_file_restore = Some(cached_active);
             } else {
                 self.open_files.clear();
                 self.current_file = None;
+                self.current_virtual_uri = None;
                 self.pending_ws_file_restore = Some(None);
             }
         }
-        self.peek_references = None;
+        self.inline_peek = None;
+        self.breadcrumbs = Default::default();
+        self.doc_symbol_cache.clear();
         self.highlighted_jump_line = None;
         self.clear_jump_highlights(cx);
         if let Some((cached_st, cached_df)) = self.ws_git_cache.get(&workspace_id).cloned() {
@@ -2883,7 +3010,7 @@ impl ArbiterApp {
         self.base_indexes.retain(|&k, _| k == project_id);
         self.overlay_indexes.retain(|&k, _| k == workspace_id);
         if matches!(self.active_tab, MainTab::Code | MainTab::Diff) || self.show_global_search {
-            self.ensure_active_index_loaded(cx);
+            self.ensure_active_index_loaded_if_needed(cx);
         }
         self.refresh_diffs(cx);
         if ws_changed {
@@ -2934,7 +3061,7 @@ impl ArbiterApp {
                 if matches!(self.active_tab, MainTab::Code | MainTab::Diff)
                     || self.show_global_search
                 {
-                    self.ensure_active_index_loaded(cx);
+                    self.ensure_active_index_loaded_if_needed(cx);
                 }
                 self.refresh_rail_spec_overview(cx);
                 self.set_notice(false, format!("已导入根项目: {imported_dir}"), cx);
@@ -4203,6 +4330,9 @@ impl ArbiterApp {
         self.show_updater_modal = false;
         self.show_about_modal = false;
         self.show_unsaved_exit_modal = false;
+        self.lsp_toolbar_menu_open = false;
+        self.symbol_search = None;
+        self.breadcrumbs.open_dropdown_idx = None;
     }
 
     pub fn open_mermaid_lightbox(&mut self, source: String, cx: &mut Context<Self>) {
@@ -4233,7 +4363,50 @@ impl ArbiterApp {
         self.check_cli_updates_async(false, cx);
         self.refresh_openspec_cli_status(false, cx);
         self.refresh_java_lsp_status(cx);
+        self.sync_multi_lsp_inputs_from_config(window, cx);
+        self.refresh_multi_lsp_probes(cx);
         cx.notify();
+    }
+
+    fn sync_multi_lsp_inputs_from_config(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let java_cmd = self
+            .multi_lsp_config
+            .java
+            .custom_command
+            .clone()
+            .unwrap_or_default();
+        self.lsp_java_custom_cmd_input
+            .update(cx, |i, cx| i.set_value(&java_cmd, window, cx));
+        let lombok = self
+            .multi_lsp_config
+            .java
+            .lombok_jar_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.lsp_lombok_jar_input
+            .update(cx, |i, cx| i.set_value(&lombok, window, cx));
+        for &lang in LspLangId::all() {
+            if lang == LspLangId::Java {
+                continue;
+            }
+            let cmd = self
+                .multi_lsp_config
+                .lang_config(lang)
+                .and_then(|c| c.command.clone())
+                .unwrap_or_default();
+            let args = self
+                .multi_lsp_config
+                .lang_config(lang)
+                .map(|c| c.args.join(" "))
+                .unwrap_or_default();
+            if let Some(ent) = self.lsp_custom_cmd_inputs.get(&lang) {
+                ent.update(cx, |i, cx| i.set_value(&cmd, window, cx));
+            }
+            if let Some(ent) = self.lsp_custom_args_inputs.get(&lang) {
+                ent.update(cx, |i, cx| i.set_value(&args, window, cx));
+            }
+        }
     }
 
     pub fn open_project_spec_settings(
@@ -4579,8 +4752,12 @@ impl ArbiterApp {
             return;
         }
         self.java_lsp_config = cfg;
+        self.multi_lsp_config.java.java_home = self.java_lsp_config.selected_java_home.clone();
+        let _ = save_multi_lsp_config(&arbiter_home(), &self.multi_lsp_config);
+        self.lsp.update_config(self.multi_lsp_config.clone());
         self.java_lsp_checking = false;
         self.refresh_java_lsp_status(cx);
+        self.refresh_multi_lsp_probes(cx);
     }
 
     pub fn select_jdtls_bin_override(
@@ -4613,8 +4790,12 @@ impl ArbiterApp {
             return;
         }
         self.java_lsp_config = cfg;
+        self.multi_lsp_config.java.jdtls_bin = self.java_lsp_config.selected_jdtls_bin.clone();
+        let _ = save_multi_lsp_config(&arbiter_home(), &self.multi_lsp_config);
+        self.lsp.update_config(self.multi_lsp_config.clone());
         self.java_lsp_checking = false;
         self.refresh_java_lsp_status(cx);
+        self.refresh_multi_lsp_probes(cx);
     }
 
     pub fn pick_local_jdk_dir(&mut self, cx: &mut Context<Self>) {
@@ -4686,8 +4867,27 @@ impl ArbiterApp {
             _ => return,
         };
 
-        if action == "uninstall_jdtls" && self.lsp.active_info().is_some_and(|(_, s)| s == "jdtls") {
-            self.lsp.shutdown();
+        if action == "uninstall_jdtls" {
+            let java_keys: Vec<_> = self
+                .lsp
+                .all_statuses()
+                .into_iter()
+                .filter(|s| {
+                    s.key.lang_id == LspLangId::Java
+                        && !matches!(s.phase, LspPhase::Idle | LspPhase::Error { .. })
+                })
+                .map(|s| s.key)
+                .collect();
+            if !java_keys.is_empty() {
+                let lsp = self.lsp.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        for key in java_keys {
+                            lsp.stop_key(&key).await;
+                        }
+                    })
+                    .detach();
+            }
         }
 
         self.cli_task_busy = Some((
@@ -4740,8 +4940,13 @@ impl ArbiterApp {
                 app.cli_task_busy = None;
                 match res {
                     Ok((out, updated_cfg, fresh_status)) => {
-                        app.java_lsp_config = updated_cfg;
+                        app.java_lsp_config = updated_cfg.clone();
+                        app.multi_lsp_config.java.java_home = updated_cfg.selected_java_home;
+                        app.multi_lsp_config.java.jdtls_bin = updated_cfg.selected_jdtls_bin;
+                        let _ = save_multi_lsp_config(&arbiter_home(), &app.multi_lsp_config);
+                        app.lsp.update_config(app.multi_lsp_config.clone());
                         app.java_lsp_status = Some(fresh_status);
+                        app.refresh_multi_lsp_probes(cx);
                         app.cli_last_failed_cmd = None;
                         app.cli_task_log = Some((
                             false,
@@ -5771,6 +5976,15 @@ impl ArbiterApp {
         if self.current_file_kind != OpenFileKind::Text {
             return;
         }
+        if self.current_virtual_uri.is_some()
+            || self
+                .open_files
+                .iter()
+                .any(|t| t.path == path && t.virtual_uri.is_some())
+        {
+            self.set_notice(true, "三方库虚拟源码为只读，禁止解锁编辑或保存", cx);
+            return;
+        }
         if self.current_file_readonly {
             self.set_notice(true, "当前为只读参考文件，禁止保存修改", cx);
             return;
@@ -5779,7 +5993,11 @@ impl ArbiterApp {
         let (repo_name, rel_path) = self.workspace_relative_path(&path);
         match fs::write(&path, &text) {
             Ok(()) => {
-                if let Some(tab) = self.open_files.iter_mut().find(|t| t.path == path) {
+                if let Some(tab) = self
+                    .open_files
+                    .iter_mut()
+                    .find(|t| t.virtual_uri.is_none() && t.path == path)
+                {
                     tab.disk_content = text.clone();
                     tab.draft_content = None;
                     tab.dirty = false;
@@ -6053,8 +6271,20 @@ impl ArbiterApp {
         if self.current_file_kind != OpenFileKind::Text {
             return;
         }
+        let tab_is_virtual = self
+            .open_files
+            .iter()
+            .any(|t| t.path == path && t.virtual_uri.is_some());
+        if self.current_virtual_uri.is_some() || tab_is_virtual {
+            self.set_notice(true, "三方库虚拟源码为只读，禁止解锁编辑或保存", cx);
+            return;
+        }
         self.current_file_readonly = false;
-        if let Some(tab) = self.open_files.iter_mut().find(|t| t.path == path) {
+        if let Some(tab) = self
+            .open_files
+            .iter_mut()
+            .find(|t| t.virtual_uri.is_none() && t.path == path)
+        {
             tab.readonly = false;
         }
         self.code_editor.update(cx, |ed, cx| {
@@ -6070,15 +6300,19 @@ impl ArbiterApp {
         let cur_text = self
             .current_file
             .as_ref()
-            .filter(|_| self.current_file_kind == OpenFileKind::Text)
+            .filter(|_| {
+                self.current_virtual_uri.is_none() && self.current_file_kind == OpenFileKind::Text
+            })
             .map(|_| self.code_editor.read(cx).text().to_string());
         let mut saved_paths: Vec<(PathBuf, String)> = Vec::new();
         let mut errors = Vec::new();
         for tab in &mut self.open_files {
-            if tab.kind != OpenFileKind::Text || tab.readonly {
+            if tab.kind != OpenFileKind::Text || tab.readonly || tab.virtual_uri.is_some() {
                 continue;
             }
-            let text_opt = if self.current_file.as_ref() == Some(&tab.path) {
+            let text_opt = if self.current_virtual_uri.is_none()
+                && self.current_file.as_ref() == Some(&tab.path)
+            {
                 cur_text.clone().filter(|t| *t != tab.disk_content)
             } else {
                 tab.draft_content.clone()
@@ -6149,15 +6383,23 @@ impl ArbiterApp {
         let cur_text = self
             .current_file
             .as_ref()
-            .filter(|_| self.current_file_kind == OpenFileKind::Text)
+            .filter(|_| {
+                self.current_virtual_uri.is_none() && self.current_file_kind == OpenFileKind::Text
+            })
             .map(|_| self.code_editor.read(cx).text().to_string());
         let mut saved_paths: Vec<(PathBuf, String)> = Vec::new();
         let mut errors = Vec::new();
         for tab in &mut self.open_files {
-            if tab.kind != OpenFileKind::Text || tab.readonly || !tab.dirty {
+            if tab.kind != OpenFileKind::Text
+                || tab.readonly
+                || tab.virtual_uri.is_some()
+                || !tab.dirty
+            {
                 continue;
             }
-            let text_opt = if self.current_file.as_ref() == Some(&tab.path) {
+            let text_opt = if self.current_virtual_uri.is_none()
+                && self.current_file.as_ref() == Some(&tab.path)
+            {
                 cur_text.clone().filter(|t| *t != tab.disk_content)
             } else {
                 tab.draft_content.clone()
@@ -14618,20 +14860,6 @@ impl ArbiterApp {
         self.base_indexes.contains_key(&pid) || self.overlay_indexes.contains_key(&wid)
     }
 
-    /// 驱逐非活跃项目/工作区索引缓存，并按需加载当前活跃项
-    pub fn ensure_active_index_loaded(&mut self, cx: &mut Context<Self>) {
-        let pid = self.active_project_id;
-        let wid = self.active_workspace_id;
-        self.base_indexes.retain(|&k, _| Some(k) == pid);
-        self.overlay_indexes.retain(|&k, _| Some(k) == wid);
-        if let Some(p) = pid {
-            self.ensure_project_indexed(p, cx);
-        }
-        if let Some(w) = wid {
-            self.rebuild_overlay_for_workspace(w, cx);
-        }
-    }
-
     pub fn index_view_for(&self, pid: ProjectId, wid: WorkspaceId) -> WorkspaceIndexView<'_> {
         let base = self
             .base_indexes
@@ -14642,10 +14870,17 @@ impl ArbiterApp {
         WorkspaceIndexView { base, overlay }
     }
 
-    fn refresh_peek_references_if_active(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_peek_references_if_active(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_project_id == Some(project_id)
             && self.active_workspace_id.is_some()
-            && let Some(prev) = self.peek_references.as_ref()
+            && let Some(prev) = self
+                .inline_peek
+                .as_ref()
+                .filter(|p| p.mode == crate::inline_peek::InlinePeekMode::Usages)
         {
             let sym = prev.symbol.clone();
             if !sym.is_empty() {
@@ -14698,6 +14933,7 @@ impl ArbiterApp {
                     app.indexing_projects.remove(&project_id);
                     app.refresh_peek_references_if_active(project_id, cx);
                     app.refresh_active_file_hierarchy_marks(cx);
+                    app.refresh_symbol_search_if_waiting(cx);
                     if app.show_global_search {
                         app.run_global_search(cx);
                     }
@@ -14722,6 +14958,7 @@ impl ArbiterApp {
                 app.base_indexes.insert(project_id, built);
                 app.refresh_peek_references_if_active(project_id, cx);
                 app.refresh_active_file_hierarchy_marks(cx);
+                app.refresh_symbol_search_if_waiting(cx);
                 if app.show_global_search {
                     app.run_global_search(cx);
                 }
@@ -14928,7 +15165,7 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         if matches!(next, MainTab::Code | MainTab::Diff) {
-            self.ensure_active_index_loaded(cx);
+            self.ensure_active_index_loaded_if_needed(cx);
             match self.code_sub_mode {
                 CodeSubMode::Changes => self.refresh_diffs(cx),
                 CodeSubMode::History => {
@@ -14985,11 +15222,16 @@ impl ArbiterApp {
         let (cur_text, pos) = self
             .code_editor
             .read_with(cx, |ed, _| (ed.value().to_string(), ed.cursor_position()));
-        if let Some(tab) = self.open_files.iter_mut().find(|t| t.path == cur_path) {
+        let cur_vuri = self.current_virtual_uri.as_deref();
+        if let Some(tab) = self
+            .open_files
+            .iter_mut()
+            .find(|t| t.virtual_uri.as_deref() == cur_vuri && t.path == cur_path)
+        {
             tab.cursor_line = pos.line;
             tab.cursor_col = pos.character;
             tab.doc_view_mode = self.doc_view_mode;
-            if !tab.readonly {
+            if !tab.readonly && tab.virtual_uri.is_none() {
                 if cur_text != tab.disk_content {
                     tab.dirty = true;
                     tab.draft_content = Some(cur_text);
@@ -14999,41 +15241,6 @@ impl ArbiterApp {
                 }
             }
         }
-    }
-
-    pub fn incremental_update_indexed_file(
-        &mut self,
-        path: &Path,
-        content: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(pid), Some(wid)) = (self.active_project_id, self.active_workspace_id) else {
-            return;
-        };
-        let (repo_id, rel_str) = self.workspace_relative_path(path);
-        let rel_path = PathBuf::from(&rel_str);
-        let is_wt = self.active_workspace().is_some_and(|w| w.is_worktree());
-        if is_wt {
-            let arc_overlay = self
-                .overlay_indexes
-                .entry(wid)
-                .or_insert_with(|| Arc::new(WorktreeOverlayIndex::default()));
-            Arc::make_mut(arc_overlay).update_file(path, &rel_path, &repo_id, content);
-        } else {
-            let arc_base = self
-                .base_indexes
-                .entry(pid)
-                .or_insert_with(|| Arc::new(ProjectBaseIndex::default()));
-            Arc::make_mut(arc_base).update_file(path, &rel_path, &repo_id, content);
-        }
-        self.lsp.notify_saved(path, Some(content));
-        if self.current_file.as_deref() == Some(path) {
-            self.refresh_active_file_hierarchy_marks(cx);
-        }
-        if self.show_global_search {
-            self.run_global_search(cx);
-        }
-        cx.notify();
     }
 
     pub fn record_live_nav_entry(&mut self, cx: &mut Context<Self>) {
@@ -15049,6 +15256,7 @@ impl ArbiterApp {
             && self.nav_cursor <= self.nav_history.len()
             && let Some(prev) = self.nav_history.get(self.nav_cursor - 1)
             && prev.path == path
+            && prev.virtual_uri == self.current_virtual_uri
             && prev.line.abs_diff(pos.line) <= 2
         {
             return;
@@ -15058,6 +15266,7 @@ impl ArbiterApp {
         }
         self.nav_history.push(NavEntry {
             path,
+            virtual_uri: self.current_virtual_uri.clone(),
             line: pos.line,
             col: pos.character,
             readonly,
@@ -15123,8 +15332,49 @@ impl ArbiterApp {
         self.editor_hierarchy_gutters.set(decorations, cx);
     }
 
+    pub(crate) fn all_workspace_roots_for_lsp(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .writable_workspace_roots()
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+        if let Some(proj) = self.active_project() {
+            push_unique(proj.root_path.clone());
+            for repo in &proj.discovered_repos {
+                push_unique(repo.abs_path.clone());
+            }
+            for ws in self.workspaces_for_project(proj.id) {
+                push_unique(ws.effective_dir(&proj).to_path_buf());
+            }
+        }
+        roots
+    }
+
+    fn notify_lsp_did_close_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let roots = self.all_workspace_roots_for_lsp();
+        for path in paths {
+            self.lsp_doc_versions.remove(&path);
+            self.lsp_synced_doc_versions.remove(&path);
+            self.lsp_did_change_seq.remove(&path);
+            self.doc_symbol_cache.remove(&path);
+            if let Some(client) = self.lsp.active_client_for_file(&path, &roots) {
+                let _ = client.did_close(&path);
+            }
+        }
+    }
+
     pub fn clear_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
         self.current_file = None;
+        self.current_virtual_uri = None;
         self.current_file_kind = OpenFileKind::Text;
         self.current_file_readonly = false;
         self.highlighted_jump_line = None;
@@ -15152,61 +15402,125 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current_file.as_ref() == Some(&path) {
-            return;
-        }
-        let Some((readonly, line, col)) = self
+        let virtual_uri = self
             .open_files
             .iter()
-            .find(|t| t.path == path)
-            .map(|t| (t.readonly, t.cursor_line, t.cursor_col))
+            .find(|t| t.virtual_uri.is_none() && t.path == path)
+            .or_else(|| self.open_files.iter().find(|t| t.path == path))
+            .and_then(|t| t.virtual_uri.clone());
+        self.activate_open_tab(path, virtual_uri, window, cx);
+    }
+
+    pub fn activate_open_tab(
+        &mut self,
+        path: PathBuf,
+        virtual_uri: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_virtual_uri, readonly, line, col)) = self
+            .open_files
+            .iter()
+            .find(|t| t.path == path && t.virtual_uri == virtual_uri)
+            .map(|t| (t.virtual_uri.clone(), t.readonly, t.cursor_line, t.cursor_col))
         else {
             return;
         };
+        if self.current_file.as_ref() == Some(&path) && self.current_virtual_uri == tab_virtual_uri
+        {
+            return;
+        }
+        if let Some(raw_uri) = tab_virtual_uri
+            && let Some(target) = parse_lsp_uri(&raw_uri)
+        {
+            self.open_virtual_uri_at(target, line, col, true, window, cx);
+            self.highlighted_jump_line = None;
+            self.clear_jump_highlights(cx);
+            return;
+        }
         self.open_file_at(&path, line, col, readonly, true, window, cx);
         self.highlighted_jump_line = None;
         self.clear_jump_highlights(cx);
     }
 
-    pub fn close_open_file_tab(
+    pub fn close_open_tab(
         &mut self,
         path: PathBuf,
+        virtual_uri: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_current_tab_state(cx);
-        let Some(idx) = self.open_files.iter().position(|t| t.path == path) else {
+        let Some(idx) = self
+            .open_files
+            .iter()
+            .position(|t| t.path == path && t.virtual_uri == virtual_uri)
+        else {
             return;
         };
-        self.open_files.remove(idx);
-        if self.current_file.as_ref() == Some(&path) {
+        let removed = self.open_files.remove(idx);
+        let was_active = self.current_file.as_ref() == Some(&removed.path)
+            && self.current_virtual_uri == removed.virtual_uri;
+        if removed.virtual_uri.is_none()
+            && removed.kind == OpenFileKind::Text
+            && !self
+                .open_files
+                .iter()
+                .any(|t| t.virtual_uri.is_none() && t.path == removed.path)
+        {
+            self.notify_lsp_did_close_paths(vec![removed.path]);
+        }
+        if was_active {
             if self.open_files.is_empty() {
                 self.clear_active_editor(window, cx);
             } else {
                 let next_idx = idx.min(self.open_files.len() - 1);
                 let next_path = self.open_files[next_idx].path.clone();
-                self.activate_open_file_tab(next_path, window, cx);
+                let next_vuri = self.open_files[next_idx].virtual_uri.clone();
+                self.activate_open_tab(next_path, next_vuri, window, cx);
             }
         }
         cx.notify();
     }
 
-    pub fn close_other_file_tabs(
+    pub fn close_other_tabs(
         &mut self,
         keep_path: PathBuf,
+        keep_virtual_uri: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_current_tab_state(cx);
-        self.open_files.retain(|t| t.path == keep_path);
-        if self.current_file.as_ref() != Some(&keep_path) {
-            self.activate_open_file_tab(keep_path, window, cx);
+        let closed_paths: Vec<PathBuf> = self
+            .open_files
+            .iter()
+            .filter(|t| {
+                !(t.path == keep_path && t.virtual_uri == keep_virtual_uri)
+                    && t.virtual_uri.is_none()
+                    && t.kind == OpenFileKind::Text
+            })
+            .map(|t| t.path.clone())
+            .collect();
+        self.open_files
+            .retain(|t| t.path == keep_path && t.virtual_uri == keep_virtual_uri);
+        self.notify_lsp_did_close_paths(closed_paths);
+        if self.current_file.as_ref() != Some(&keep_path)
+            || self.current_virtual_uri != keep_virtual_uri
+        {
+            self.activate_open_tab(keep_path, keep_virtual_uri, window, cx);
         }
         cx.notify();
     }
 
     pub fn close_all_file_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed_paths: Vec<PathBuf> = self
+            .open_files
+            .iter()
+            .filter(|t| t.virtual_uri.is_none() && t.kind == OpenFileKind::Text)
+            .map(|t| t.path.clone())
+            .collect();
         self.open_files.clear();
+        self.notify_lsp_did_close_paths(closed_paths);
         self.clear_active_editor(window, cx);
         cx.notify();
     }
@@ -15221,7 +15535,8 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same_target = self.current_file.as_deref() == Some(path)
+        let same_target = self.current_virtual_uri.is_none()
+            && self.current_file.as_deref() == Some(path)
             && (self.current_file_kind != OpenFileKind::Text
                 || self.current_file_readonly == readonly);
         if push_nav {
@@ -15230,6 +15545,7 @@ impl ArbiterApp {
             }
             self.nav_history.push(NavEntry {
                 path: path.to_path_buf(),
+                virtual_uri: None,
                 line,
                 col,
                 readonly,
@@ -15238,6 +15554,7 @@ impl ArbiterApp {
         }
 
         if !same_target {
+            self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
             self.sync_current_tab_state(cx);
             if self.editor_auto_save {
                 self.save_all_dirty_files_silent(cx);
@@ -15261,8 +15578,10 @@ impl ArbiterApp {
                 }
             };
 
-            let (kind, content) = if let Some(tab) =
-                self.open_files.iter_mut().find(|t| t.path == path)
+            let (kind, content) = if let Some(tab) = self
+                .open_files
+                .iter_mut()
+                .find(|t| t.virtual_uri.is_none() && t.path == path)
             {
                 tab.readonly = readonly;
                 if tab.kind == OpenFileKind::Text
@@ -15308,6 +15627,7 @@ impl ArbiterApp {
                     };
                 self.open_files.push(OpenFileTab {
                     path: path.to_path_buf(),
+                    virtual_uri: None,
                     kind: disk_kind,
                     readonly,
                     disk_content: disk_text.clone(),
@@ -15322,7 +15642,10 @@ impl ArbiterApp {
 
             if kind == OpenFileKind::Text
                 && doc_preview_kind(path).is_some()
-                && let Some(tab) = self.open_files.iter_mut().find(|t| t.path == path)
+                && let Some(tab) = self
+                    .open_files
+                    .iter_mut()
+                    .find(|t| t.virtual_uri.is_none() && t.path == path)
             {
                 if line > 0 && tab.doc_view_mode == DocViewMode::Preview {
                     tab.doc_view_mode = DocViewMode::Split;
@@ -15333,10 +15656,22 @@ impl ArbiterApp {
             let effective_ro = readonly || kind != OpenFileKind::Text;
             let lang = editor_lang_for_path(path);
             self.current_file = Some(path.to_path_buf());
+            self.current_virtual_uri = None;
             self.current_file_kind = kind;
             self.current_file_readonly = effective_ro;
             self.current_lang = lang.to_string();
             if kind == OpenFileKind::Text {
+                if content.len() <= 2 * 1024 * 1024 {
+                    let ver = *self.lsp_doc_versions.entry(path.to_path_buf()).or_insert(1);
+                    let roots = self.all_workspace_roots_for_lsp();
+                    if let Some(client) = self.lsp.active_client_for_file(path, &roots)
+                        && client
+                            .did_open(path, detect_lsp_language_id(path), ver, &content)
+                            .is_ok()
+                    {
+                        self.lsp_synced_doc_versions.insert(path.to_path_buf(), ver);
+                    }
+                }
                 self.code_editor.update(cx, |editor, cx| {
                     editor.set_readonly(effective_ro, cx);
                     editor.set_highlighter(lang, cx);
@@ -15347,6 +15682,7 @@ impl ArbiterApp {
                 }
                 self.refresh_active_file_hierarchy_marks(cx);
                 self.reveal_editor_target(line, col, true, window, cx);
+                self.schedule_breadcrumbs_refresh(cx);
             } else {
                 self.highlighted_jump_line = None;
                 self.current_file_hierarchy_marks.clear();
@@ -15374,9 +15710,221 @@ impl ArbiterApp {
                 self.doc_view_mode = DocViewMode::Split;
             }
             self.reveal_editor_target(line, col, true, window, cx);
+            self.schedule_breadcrumbs_refresh(cx);
         } else {
             cx.notify();
         }
+    }
+
+    pub fn open_virtual_uri_at(
+        &mut self,
+        target: LspTargetUri,
+        line_0: u32,
+        col_0: u32,
+        push_nav: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let LspTargetUri::File(path) = target {
+            let readonly = self.is_path_readonly_in_active_ws(&path);
+            self.open_file_at(&path, line_0, col_0, readonly, push_nav, window, cx);
+            return;
+        }
+
+        let raw_uri = target.raw_uri();
+        let display_name = target.display_name();
+        let tab_path = PathBuf::from(&display_name);
+        let lang = match &target {
+            LspTargetUri::File(_) => unreachable!(),
+            LspTargetUri::Jdt { .. } => "java",
+            LspTargetUri::Jar { inner_path, .. } => {
+                if inner_path.ends_with(".class") || inner_path.ends_with(".java") {
+                    "java"
+                } else {
+                    editor_lang_for_path(&tab_path)
+                }
+            }
+        };
+
+        if push_nav {
+            if self.nav_cursor < self.nav_history.len() {
+                self.nav_history.truncate(self.nav_cursor);
+            }
+            self.nav_history.push(NavEntry {
+                path: tab_path.clone(),
+                virtual_uri: Some(raw_uri.clone()),
+                line: line_0,
+                col: col_0,
+                readonly: true,
+            });
+            self.nav_cursor = self.nav_history.len();
+        }
+
+        if let Some(cached_content) = self
+            .open_files
+            .iter()
+            .find(|t| t.virtual_uri.as_deref() == Some(raw_uri.as_str()))
+            .map(|t| t.disk_content.clone())
+        {
+            if self.current_virtual_uri.as_deref() == Some(raw_uri.as_str()) {
+                self.reveal_editor_target(line_0, col_0, true, window, cx);
+                return;
+            }
+            self.apply_loaded_virtual_tab(
+                tab_path,
+                raw_uri,
+                lang,
+                cached_content,
+                line_0,
+                col_0,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
+        let seq = self.nav_request_seq;
+        let window_handle = window.window_handle();
+
+        match target {
+            LspTargetUri::File(_) => unreachable!(),
+            LspTargetUri::Jdt { uri, .. } => {
+                let java_client = self.lsp.any_ready_java_client().or_else(|| {
+                    let roots = self.all_workspace_roots_for_lsp();
+                    self.current_file
+                        .as_ref()
+                        .filter(|_| self.current_virtual_uri.is_none())
+                        .and_then(|cf| self.lsp.active_client_for_file(cf, &roots))
+                        .filter(|c| c.key().lang_id == LspLangId::Java)
+                        .or_else(|| {
+                            self.open_files
+                                .iter()
+                                .filter(|t| t.virtual_uri.is_none())
+                                .find_map(|t| {
+                                    self.lsp
+                                        .active_client_for_file(&t.path, &roots)
+                                        .filter(|c| c.key().lang_id == LspLangId::Java)
+                                })
+                        })
+                });
+                let Some(client) = java_client else {
+                    self.set_notice(
+                        true,
+                        "未找到可用的 Java LSP 实例，无法读取 jdt:// 虚拟源码",
+                        cx,
+                    );
+                    return;
+                };
+                cx.spawn(async move |this, cx| {
+                    let res = client.class_file_contents(&uri).await;
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.nav_request_seq != seq {
+                                return;
+                            }
+                            match res {
+                                Ok(content) => app.apply_loaded_virtual_tab(
+                                    tab_path, raw_uri, lang, content, line_0, col_0, window, cx,
+                                ),
+                                Err(err) => app.set_notice(
+                                    true,
+                                    format!("读取 jdt:// 虚拟源码失败 ({display_name}): {err:#}"),
+                                    cx,
+                                ),
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+            LspTargetUri::Jar {
+                jar_path,
+                inner_path,
+                ..
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { read_jar_entry(&jar_path, &inner_path) })
+                        .await;
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.nav_request_seq != seq {
+                                return;
+                            }
+                            match res {
+                                Ok(content) => app.apply_loaded_virtual_tab(
+                                    tab_path, raw_uri, lang, content, line_0, col_0, window, cx,
+                                ),
+                                Err(err) => app.set_notice(
+                                    true,
+                                    format!("读取 jar:// 虚拟源码失败 ({display_name}): {err:#}"),
+                                    cx,
+                                ),
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_loaded_virtual_tab(
+        &mut self,
+        tab_path: PathBuf,
+        raw_uri: String,
+        lang: &'static str,
+        content: String,
+        line_0: u32,
+        col_0: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_current_tab_state(cx);
+        if self.editor_auto_save {
+            self.save_all_dirty_files_silent(cx);
+        }
+        if let Some(tab) = self
+            .open_files
+            .iter_mut()
+            .find(|t| t.virtual_uri.as_deref() == Some(raw_uri.as_str()))
+        {
+            tab.cursor_line = line_0;
+            tab.cursor_col = col_0;
+        } else {
+            self.open_files.push(OpenFileTab {
+                path: tab_path.clone(),
+                virtual_uri: Some(raw_uri.clone()),
+                kind: OpenFileKind::Text,
+                readonly: true,
+                disk_content: content.clone(),
+                draft_content: None,
+                dirty: false,
+                cursor_line: line_0,
+                cursor_col: col_0,
+                doc_view_mode: self.doc_view_mode,
+            });
+        }
+        self.current_file = Some(tab_path);
+        self.current_virtual_uri = Some(raw_uri);
+        self.current_file_kind = OpenFileKind::Text;
+        self.current_file_readonly = true;
+        self.current_lang = lang.to_string();
+        self.code_editor.update(cx, |editor, cx| {
+            editor.set_readonly(false, cx);
+            editor.set_highlighter(lang, cx);
+            editor.set_value(content, window, cx);
+            editor.set_readonly(true, cx);
+        });
+        if self.file_find_open {
+            self.refresh_file_find_decorations_only(cx);
+        }
+        self.current_file_hierarchy_marks.clear();
+        self.editor_hierarchy_gutters.set(Vec::new(), cx);
+        self.reveal_editor_target(line_0, col_0, true, window, cx);
     }
 
     pub fn terminal_link_search_roots(&self, term_cwd: &Path) -> Vec<PathBuf> {
@@ -15443,16 +15991,22 @@ impl ArbiterApp {
         }
         self.nav_cursor -= 1;
         if let Some(entry) = self.nav_history.get(self.nav_cursor - 1).cloned() {
-            self.expand_tree_to_path(&entry.path);
-            self.open_file_at(
-                &entry.path,
-                entry.line,
-                entry.col,
-                entry.readonly,
-                false,
-                window,
-                cx,
-            );
+            if let Some(raw_uri) = entry.virtual_uri.as_deref()
+                && let Some(target) = parse_lsp_uri(raw_uri)
+            {
+                self.open_virtual_uri_at(target, entry.line, entry.col, false, window, cx);
+            } else {
+                self.expand_tree_to_path(&entry.path);
+                self.open_file_at(
+                    &entry.path,
+                    entry.line,
+                    entry.col,
+                    entry.readonly,
+                    false,
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -15462,321 +16016,26 @@ impl ArbiterApp {
         }
         self.nav_cursor += 1;
         if let Some(entry) = self.nav_history.get(self.nav_cursor - 1).cloned() {
-            self.expand_tree_to_path(&entry.path);
-            self.open_file_at(
-                &entry.path,
-                entry.line,
-                entry.col,
-                entry.readonly,
-                false,
-                window,
-                cx,
-            );
-        }
-    }
-
-    /// 统一查找符号引用与实现（后台并发扫描 Worktree Overlay + Base 索引，常驻零引用内存）
-    pub fn show_usages_for_symbol(
-        &mut self,
-        symbol: &str,
-        origin: Option<(&Path, usize)>,
-        cx: &mut Context<Self>,
-    ) {
-        let sym = symbol.trim().to_string();
-        if sym.is_empty() {
-            return;
-        }
-        let (Some(pid), Some(wid)) = (self.active_project_id, self.active_workspace_id) else {
-            return;
-        };
-        if !self.has_any_index_ready(pid, wid) {
-            self.ensure_active_index_loaded(cx);
-            self.set_notice(false, "正在后台构建代码索引，请稍候重试...", cx);
-            return;
-        }
-
-        let origin_file = origin
-            .map(|(p, _)| p.to_path_buf())
-            .or_else(|| self.current_file.clone());
-        let origin_line_1 = origin.map(|(_, l)| l.max(1) as u32);
-        let active_override: Option<(PathBuf, String)> = self
-            .current_file
-            .clone()
-            .filter(|_| self.current_file_kind == OpenFileKind::Text)
-            .map(|p| (p, self.code_editor.read(cx).text().to_string()));
-
-        let target_def: Option<SymbolDef> = {
-            let view = self.index_view_for(pid, wid);
-            if let (Some(cf), Some(line_1)) = (origin_file.as_ref(), origin_line_1) {
-                view.defs_in_file(cf)
-                    .into_iter()
-                    .find(|d| d.name == sym && d.line.abs_diff(line_1) <= 1)
+            if let Some(raw_uri) = entry.virtual_uri.as_deref()
+                && let Some(target) = parse_lsp_uri(raw_uri)
+            {
+                self.open_virtual_uri_at(target, entry.line, entry.col, false, window, cx);
             } else {
-                None
+                self.expand_tree_to_path(&entry.path);
+                self.open_file_at(
+                    &entry.path,
+                    entry.line,
+                    entry.col,
+                    entry.readonly,
+                    false,
+                    window,
+                    cx,
+                );
             }
-        };
-
-        let base_idx = self
-            .base_indexes
-            .get(&pid)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(ProjectBaseIndex::default()));
-        let overlay_idx = self.overlay_indexes.get(&wid).cloned();
-
-        self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
-        let seq = self.nav_request_seq;
-        self.usages_loading = true;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let view = WorkspaceIndexView {
-                        base: &base_idx,
-                        overlay: overlay_idx.as_deref(),
-                    };
-                    let active_ref = active_override
-                        .as_ref()
-                        .map(|(p, txt)| (p.as_path(), txt.as_str()));
-                    view.find_references_with_target(&sym, target_def.as_ref(), active_ref)
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                if app.nav_request_seq != seq {
-                    return;
-                }
-                app.usages_loading = false;
-                if res.definitions.is_empty() && res.references.is_empty() {
-                    app.peek_references = None;
-                    if app.indexing_projects.contains(&pid) {
-                        app.set_notice(
-                            false,
-                            format!("未找到 `{}` 的其他引用（索引扫描中...）", res.symbol),
-                            cx,
-                        );
-                    } else {
-                        app.set_notice(
-                            false,
-                            format!("未找到 `{}` 的其他引用或实现", res.symbol),
-                            cx,
-                        );
-                    }
-                } else {
-                    let precise_defs = if res.scoped_definitions_count > 0 {
-                        res.scoped_definitions_count
-                    } else {
-                        res.definitions.len()
-                    };
-                    let precise_refs = res
-                        .references
-                        .iter()
-                        .filter(|r| r.confidence != MatchConfidence::Low)
-                        .count();
-                    app.peek_category_filter = PeekCategoryFilter::All;
-                    app.peek_include_candidates = precise_defs == 0 && precise_refs == 0;
-                    app.peek_references = Some(res);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        }
     }
 
-    pub fn trigger_code_navigation(
-        &mut self,
-        action: NavAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.current_file_kind != OpenFileKind::Text {
-            return;
-        }
-        let Some(cur_file) = self.current_file.clone() else {
-            return;
-        };
-        let (Some(pid), Some(wid)) = (self.active_project_id, self.active_workspace_id) else {
-            return;
-        };
-        let (pos, content) = self.code_editor.read_with(cx, |editor, _| {
-            (editor.cursor_position(), editor.text().to_string())
-        });
-        let line_1 = pos.line + 1;
-        let col_1 = pos.character + 1;
-        let is_pom = is_maven_pom(&cur_file);
-
-        if !self.has_any_index_ready(pid, wid)
-            && !(is_pom && matches!(action, NavAction::Definition | NavAction::Super))
-        {
-            self.ensure_active_index_loaded(cx);
-            self.set_notice(false, "正在后台构建代码索引，请稍候...", cx);
-            return;
-        }
-
-        let extra_roots: Vec<PathBuf> = self
-            .writable_workspace_roots()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect();
-        let base_idx = self
-            .base_indexes
-            .get(&pid)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(ProjectBaseIndex::default()));
-        let overlay_idx = self.overlay_indexes.get(&wid).cloned();
-        let lsp = self.lsp.clone();
-        self.nav_request_seq = self.nav_request_seq.wrapping_add(1);
-        let seq = self.nav_request_seq;
-        let window_handle = window.window_handle();
-
-        cx.spawn(async move |this, cx| {
-            enum NavOutcome {
-                LspJump(Vec<arbiter_index::lsp_bridge::LspLocationHit>),
-                Ast(NavResolution),
-            }
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    if lsp.is_attached() {
-                        let lsp_res = match action {
-                            NavAction::Definition => {
-                                lsp.definition(&cur_file, line_1, col_1, Some(&content))
-                            }
-                            NavAction::Implementation => {
-                                lsp.implementation(&cur_file, line_1, col_1, Some(&content))
-                            }
-                            NavAction::TypeDefinition => {
-                                lsp.type_definition(&cur_file, line_1, col_1, Some(&content))
-                            }
-                            NavAction::Super | NavAction::Usages => Ok(Vec::new()),
-                        };
-                        if let Ok(hits) = lsp_res
-                            && !hits.is_empty()
-                        {
-                            let filtered: Vec<_> = hits
-                                .into_iter()
-                                .filter(|h| !(h.path == cur_file && h.line == line_1))
-                                .collect();
-                            if !filtered.is_empty() {
-                                return NavOutcome::LspJump(filtered);
-                            }
-                        }
-                    }
-
-                    let view = WorkspaceIndexView {
-                        base: &base_idx,
-                        overlay: overlay_idx.as_deref(),
-                    };
-                    let file_defs = view.defs_in_file(&cur_file);
-                    let nav_ctx =
-                        analyze_cursor_context(&cur_file, &content, line_1, col_1, &file_defs);
-                    let res = match action {
-                        NavAction::Definition => view.resolve_definition_at(
-                            &cur_file,
-                            Some(&content),
-                            line_1,
-                            col_1,
-                            &nav_ctx,
-                            &extra_roots,
-                        ),
-                        NavAction::Implementation => {
-                            view.resolve_implementations(&cur_file, &nav_ctx)
-                        }
-                        NavAction::Super => view.resolve_super_definitions_at(
-                            &cur_file,
-                            Some(&content),
-                            &nav_ctx,
-                            &extra_roots,
-                        ),
-                        NavAction::TypeDefinition => {
-                            view.resolve_type_definition(&cur_file, &nav_ctx)
-                        }
-                        NavAction::Usages => {
-                            if nav_ctx.token.trim().is_empty() {
-                                NavResolution::NotFound {
-                                    reason: "当前位置未选中有效符号".to_string(),
-                                }
-                            } else {
-                                NavResolution::TriggerUsages {
-                                    symbol: nav_ctx.token,
-                                    line: line_1,
-                                    col: col_1,
-                                }
-                            }
-                        }
-                    };
-                    NavOutcome::Ast(res)
-                })
-                .await;
-
-            let _ = window_handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |app, cx| {
-                    if app.nav_request_seq != seq {
-                        return;
-                    }
-                    match outcome {
-                        NavOutcome::LspJump(hits) => {
-                            if hits.len() == 1 {
-                                let h = &hits[0];
-                                app.record_live_nav_entry(cx);
-                                app.jump_chooser = None;
-                                app.jump_to_file_location(
-                                    &h.path,
-                                    h.line.saturating_sub(1),
-                                    h.col.saturating_sub(1),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                let candidates: Vec<NavCandidate> = hits
-                                    .into_iter()
-                                    .map(|h| NavCandidate {
-                                        def: SymbolDef {
-                                            name: h
-                                                .path
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("target")
-                                                .to_string(),
-                                            qualified_name: format!("{}:{}", h.path.display(), h.line),
-                                            kind: SymbolKind::Function,
-                                            file: h.path,
-                                            line: h.line,
-                                            col: h.col,
-                                            end_line: h.end_line,
-                                            parent_name: None,
-                                            package_ns: None,
-                                            signature: Some("LSP 精确目标".to_string()),
-                                            return_or_type: None,
-                                            repo_id: "LSP".to_string(),
-                                        },
-                                        confidence: MatchConfidence::Exact,
-                                        score: 100,
-                                        reason: "LSP".to_string(),
-                                    })
-                                    .collect();
-                                app.jump_chooser = Some(JumpChooserState {
-                                    title: nav_action_title(action).to_string(),
-                                    action,
-                                    origin_file: app.current_file.clone().unwrap_or_default(),
-                                    candidates,
-                                    selected_idx: 0,
-                                });
-                                cx.notify();
-                            }
-                        }
-                        NavOutcome::Ast(res) => {
-                            app.apply_nav_resolution(action, res, window, cx);
-                        }
-                    }
-                });
-            });
-        })
-        .detach();
-    }
-
-    fn apply_nav_resolution(
+    pub(crate) fn apply_nav_resolution(
         &mut self,
         action: NavAction,
         res: NavResolution,
@@ -15796,15 +16055,31 @@ impl ArbiterApp {
                 );
             }
             NavResolution::Choose(candidates) => {
-                let origin_file = self.current_file.clone().unwrap_or_default();
-                self.jump_chooser = Some(JumpChooserState {
-                    title: nav_action_title(action).to_string(),
-                    action,
-                    origin_file,
-                    candidates,
-                    selected_idx: 0,
-                });
-                cx.notify();
+                if let Some(mode) = match action {
+                    NavAction::Definition => Some(crate::inline_peek::InlinePeekMode::Definition),
+                    NavAction::Implementation => {
+                        Some(crate::inline_peek::InlinePeekMode::Implementation)
+                    }
+                    NavAction::Usages => Some(crate::inline_peek::InlinePeekMode::Usages),
+                    _ => None,
+                } {
+                    let sym = candidates
+                        .first()
+                        .map(|c| c.def.name.clone())
+                        .unwrap_or_else(|| nav_action_title(action).to_string());
+                    self.jump_chooser = None;
+                    self.open_inline_peek_from_candidates(mode, sym, candidates, cx);
+                } else {
+                    let origin_file = self.current_file.clone().unwrap_or_default();
+                    self.jump_chooser = Some(JumpChooserState {
+                        title: nav_action_title(action).to_string(),
+                        action,
+                        origin_file,
+                        candidates,
+                        selected_idx: 0,
+                    });
+                    cx.notify();
+                }
             }
             NavResolution::TriggerUsages { symbol, line, col: _ } => {
                 self.jump_chooser = None;
@@ -15918,7 +16193,32 @@ impl ArbiterApp {
             return;
         }
         let idx = chooser.selected_idx.min(chooser.candidates.len() - 1);
-        let cand = &chooser.candidates[idx];
+        let cand = chooser.candidates[idx].clone();
+        let virtual_target = cand
+            .def
+            .file
+            .to_str()
+            .and_then(parse_lsp_uri)
+            .filter(|t| t.is_virtual())
+            .or_else(|| {
+                cand.def
+                    .signature
+                    .as_deref()
+                    .and_then(parse_lsp_uri)
+                    .filter(|t| t.is_virtual())
+            });
+        if let Some(target) = virtual_target {
+            self.record_live_nav_entry(cx);
+            self.open_virtual_uri_at(
+                target,
+                cand.def.line.saturating_sub(1),
+                cand.def.col.saturating_sub(1),
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
         self.record_live_nav_entry(cx);
         self.jump_to_file_location(
             &cand.def.file,
@@ -15930,70 +16230,127 @@ impl ArbiterApp {
     }
 
     pub fn toggle_active_repo_lsp(&mut self, cx: &mut Context<Self>) {
-        if self.lsp.is_attached() {
-            self.lsp.shutdown();
-            self.set_notice(false, "已关闭按需 LSP（已释放语言服务器内存）", cx);
-            cx.notify();
-            return;
-        }
-        if self.lsp_attaching {
+        if self.current_virtual_uri.is_some() {
+            self.set_notice(
+                false,
+                "当前为三方库虚拟源码，请切换回本地工作区文件后再操作 LSP",
+                cx,
+            );
             return;
         }
         let Some(file) = self.current_file.clone() else {
             self.set_notice(true, "请先打开一个源码文件再开启对应语言的 LSP", cx);
             return;
         };
-        let Some((cmd, args)) = default_lsp_command_for_path(&file) else {
-            self.set_notice(
-                false,
-                "当前文件类型暂无可启动的外部 LSP（内置多语言 AST 引擎已提供完整导航）",
-                cx,
-            );
+        let roots = self.all_workspace_roots_for_lsp();
+        let Some(key) = self.lsp.resolve_key_for_file(&file, &roots) else {
+            if let Some(lang) = LspLangId::from_path(&file) {
+                self.set_notice(
+                    false,
+                    format!(
+                        "{} LSP 已在配置中禁用（当前使用轻索引）",
+                        lang.display_name()
+                    ),
+                    cx,
+                );
+            } else {
+                self.set_notice(
+                    false,
+                    "当前文件类型暂无可启动的外部 LSP（内置多语言轻索引已提供完整导航）",
+                    cx,
+                );
+            }
             return;
         };
-        let repo_root = self
-            .writable_workspace_roots()
-            .into_iter()
-            .map(|(_, p)| p)
-            .filter(|root| file.starts_with(root))
-            .max_by_key(|p| p.as_os_str().len())
-            .or_else(|| file.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| file.clone());
+
+        if self.lsp.active_client_for_file(&file, &roots).is_some() {
+            let lsp = self.lsp.clone();
+            let lang_name = key.lang_id.display_name();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        lsp.stop_key(&key).await;
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.set_notice(
+                        false,
+                        format!("已停止 {lang_name} LSP（已释放语言服务器内存）"),
+                        cx,
+                    );
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if self.lsp_attaching {
+            return;
+        }
 
         let lsp = self.lsp.clone();
-        let cmd_str = cmd.to_string();
-        let args_vec: Vec<&'static str> = args.to_vec();
-        let home = arbiter_home();
-        let java_cfg = self.java_lsp_config.clone();
+        let key_for_task = key.clone();
+        let lang_name = key.lang_id.display_name();
+        let idle_mins = (self.multi_lsp_config.global.idle_timeout_secs / 60).max(1);
         self.lsp_attaching = true;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    lsp.attach_with_env(&repo_root, &cmd_str, &args_vec, Some(&home), Some(&java_cfg))
-                })
+                .spawn(async move { lsp.ensure_started(key_for_task).await })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.lsp_attaching = false;
                 match res {
-                    Ok(()) => {
+                    Ok(client) => {
+                        let cur_roots = app.all_workspace_roots_for_lsp();
+                        if app.current_virtual_uri.is_none()
+                            && let Some(cur_path) = app.current_file.clone()
+                            && app.current_file_kind == OpenFileKind::Text
+                            && app
+                                .lsp
+                                .resolve_key_for_file(&cur_path, &cur_roots)
+                                .as_ref()
+                                == Some(&key)
+                        {
+                            let rope = app.code_editor.read(cx).text();
+                            if rope.len() <= 2 * 1024 * 1024 {
+                                let text = rope.to_string();
+                                let ver =
+                                    *app.lsp_doc_versions.entry(cur_path.clone()).or_insert(1);
+                                if client
+                                    .did_open(
+                                        &cur_path,
+                                        detect_lsp_language_id(&cur_path),
+                                        ver,
+                                        &text,
+                                    )
+                                    .is_ok()
+                                {
+                                    app.lsp_synced_doc_versions.insert(cur_path.clone(), ver);
+                                }
+                            }
+                        }
                         app.set_notice(
                             false,
-                            format!("已按需挂载 LSP: {cmd}（闲置 10 分钟或切工作区自动释放）"),
+                            format!(
+                                "已启动 {lang_name} LSP（{}，闲置 {idle_mins} 分钟或切工作区自动释放）",
+                                client.server_label()
+                            ),
                             cx,
                         );
                     }
                     Err(e) => {
-                        let hint = if cmd == "jdtls" {
-                            " · 可点工具栏设置图标打开「Agent → Java 语义引擎」一键安装或选择本地 JDK/jdtls"
+                        let hint = if key.lang_id == LspLangId::Java {
+                            " · 可打开「多语言 LSP 设置」一键安装或选择本地 JDK/jdtls"
                         } else {
                             ""
                         };
                         app.set_notice(
                             true,
-                            format!("LSP `{cmd}` 启动失败（已保持纯 AST 低内存导航）: {e:#}{hint}"),
+                            format!("{lang_name} LSP 启动失败，已自动回退轻索引: {e:#}{hint}"),
                             cx,
                         );
                     }
@@ -19365,426 +19722,13 @@ impl ArbiterApp {
     }
 }
 
-fn nav_action_title(action: NavAction) -> &'static str {
+pub(crate) fn nav_action_title(action: NavAction) -> &'static str {
     match action {
         NavAction::Definition => "选择跳转定义",
         NavAction::Implementation => "选择实现类 / 实现方法",
         NavAction::Super => "选择父类 / 接口定义",
         NavAction::TypeDefinition => "选择类型定义",
         NavAction::Usages => "选择引用目标",
-    }
-}
-
-#[derive(Clone)]
-enum PendingNavShowDoc {
-    Usages {
-        symbol: String,
-        file: PathBuf,
-        line_0: u32,
-        col_0: u32,
-    },
-    Chooser {
-        title: String,
-        action: NavAction,
-        origin_file: PathBuf,
-        #[allow(dead_code)]
-        origin_line: u32,
-        #[allow(dead_code)]
-        origin_col: u32,
-        candidates: Vec<NavCandidate>,
-    },
-    Notice {
-        is_err: bool,
-        msg: String,
-    },
-}
-
-struct ArbiterDefinitionProvider {
-    app: WeakEntity<ArbiterApp>,
-    pending_nav: Arc<Mutex<Option<PendingNavShowDoc>>>,
-}
-
-fn pom_token_lsp_range(text: &Rope, content: &str, offset: usize) -> LspRange {
-    if !content.is_empty() && offset <= content.len() {
-        let bytes = content.as_bytes();
-        let is_val = |b: u8| {
-            !matches!(
-                b,
-                b'<' | b'>' | b'"' | b'\'' | b'\r' | b'\n' | b' ' | b'\t'
-            )
-        };
-        let mut s = offset;
-        while s > 0 && is_val(bytes[s - 1]) {
-            s -= 1;
-        }
-        let mut e = offset;
-        while e < bytes.len() && is_val(bytes[e]) {
-            e += 1;
-        }
-        if s < e && content.is_char_boundary(s) && content.is_char_boundary(e) {
-            return LspRange {
-                start: text.offset_to_position(s),
-                end: text.offset_to_position(e),
-            };
-        }
-    }
-    if let Some(r) = text.word_range(offset) {
-        return LspRange {
-            start: text.offset_to_position(r.start),
-            end: text.offset_to_position(r.end),
-        };
-    }
-    let p = text.offset_to_position(offset);
-    LspRange { start: p, end: p }
-}
-
-impl DefinitionProvider for ArbiterDefinitionProvider {
-    fn definitions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Task<anyhow::Result<Vec<LocationLink>>> {
-        let Some(app_entity) = self.app.upgrade() else {
-            return Task::ready(Ok(Vec::new()));
-        };
-
-        let snapshot = app_entity.read_with(cx, |app, _| {
-            let cur_file = app.current_file.clone();
-            let base = app
-                .active_project_id
-                .and_then(|pid| app.base_indexes.get(&pid).cloned());
-            let overlay = app
-                .active_workspace_id
-                .and_then(|wid| app.overlay_indexes.get(&wid).cloned());
-            let lsp = app.lsp.clone();
-            let extra_roots: Vec<PathBuf> = app
-                .writable_workspace_roots()
-                .into_iter()
-                .map(|(_, p)| p)
-                .collect();
-            (cur_file, base, overlay, lsp, extra_roots)
-        });
-        let (cur_file, base_opt, overlay_opt, lsp, extra_roots) = snapshot;
-        let is_pom = cur_file.as_deref().is_some_and(is_maven_pom);
-        let content = if text.len() <= 2 * 1024 * 1024 {
-            text.to_string()
-        } else {
-            String::new()
-        };
-
-        let (origin_selection_range, line_1, col_1) = if is_pom {
-            let cur_pos = text.offset_to_position(offset);
-            let sel = pom_token_lsp_range(text, &content, offset);
-            (Some(sel), cur_pos.line + 1, cur_pos.character + 1)
-        } else {
-            let Some(range) = text.word_range(offset) else {
-                return Task::ready(Ok(Vec::new()));
-            };
-            let symbol = text.slice(range.clone()).to_string();
-            if symbol.trim().is_empty() {
-                return Task::ready(Ok(Vec::new()));
-            }
-            let origin_pos = text.offset_to_position(range.start);
-            let origin_end = text.offset_to_position(range.end);
-            (
-                Some(LspRange {
-                    start: origin_pos,
-                    end: origin_end,
-                }),
-                origin_pos.line + 1,
-                origin_pos.character + 1,
-            )
-        };
-        let pending_nav = self.pending_nav.clone();
-
-        cx.background_executor().spawn(async move {
-            let mut links = Vec::new();
-            let mut next_pending: Option<PendingNavShowDoc> = None;
-
-            if let Some(cf) = cur_file.as_ref()
-                && lsp.is_attached()
-                && let Ok(hits) = lsp.definition(cf, line_1, col_1, Some(&content))
-            {
-                let filtered: Vec<_> = hits
-                    .into_iter()
-                    .filter(|h| !(h.path == *cf && h.line == line_1))
-                    .collect();
-                if !filtered.is_empty() {
-                    for mut l in hits_to_location_links(&filtered) {
-                        l.origin_selection_range = origin_selection_range;
-                        links.push(l);
-                    }
-                    if let Ok(mut guard) = pending_nav.lock() {
-                        *guard = None;
-                    }
-                    return Ok(links);
-                }
-            }
-
-            if let Some(cf) = cur_file.as_ref()
-                && (base_opt.is_some() || is_pom)
-            {
-                let empty_base;
-                let base_idx = match base_opt.as_ref() {
-                    Some(b) => b.as_ref(),
-                    None => {
-                        empty_base = ProjectBaseIndex::default();
-                        &empty_base
-                    }
-                };
-                let view = WorkspaceIndexView {
-                    base: base_idx,
-                    overlay: overlay_opt.as_deref(),
-                };
-                let file_defs = view.defs_in_file(cf);
-                let nav_ctx = analyze_cursor_context(cf, &content, line_1, col_1, &file_defs);
-                let res = view.resolve_definition_at(
-                    cf,
-                    Some(&content),
-                    line_1,
-                    col_1,
-                    &nav_ctx,
-                    &extra_roots,
-                );
-                match res {
-                    NavResolution::Jump(cand) => {
-                        let uri_str = path_to_uri_string(&cand.def.file);
-                        if let Ok(target_uri) = Uri::from_str(&uri_str) {
-                            let ln0 = cand.def.line.saturating_sub(1);
-                            let col0 = cand.def.col.saturating_sub(1);
-                            let target_range = LspRange {
-                                start: Position::new(ln0, col0),
-                                end: Position::new(
-                                    cand.def.end_line.saturating_sub(1).max(ln0),
-                                    col0 + cand.def.name.len() as u32,
-                                ),
-                            };
-                            links.push(LocationLink {
-                                origin_selection_range,
-                                target_uri,
-                                target_range,
-                                target_selection_range: target_range,
-                            });
-                        }
-                    }
-                    NavResolution::Choose(candidates) => {
-                        if let Ok(target_uri) = Uri::from_str("arbiter://chooser") {
-                            let self_range = origin_selection_range.unwrap_or_default();
-                            next_pending = Some(PendingNavShowDoc::Chooser {
-                                title: "选择跳转目标".to_string(),
-                                action: NavAction::Definition,
-                                origin_file: cf.clone(),
-                                origin_line: line_1,
-                                origin_col: col_1,
-                                candidates,
-                            });
-                            links.push(LocationLink {
-                                origin_selection_range,
-                                target_uri,
-                                target_range: self_range,
-                                target_selection_range: self_range,
-                            });
-                        }
-                    }
-                    NavResolution::TriggerUsages { symbol, line, col } => {
-                        if let Ok(target_uri) = Uri::from_str("arbiter://usages") {
-                            let self_range = origin_selection_range.unwrap_or_default();
-                            next_pending = Some(PendingNavShowDoc::Usages {
-                                symbol,
-                                file: cf.clone(),
-                                line_0: line.saturating_sub(1),
-                                col_0: col.saturating_sub(1),
-                            });
-                            links.push(LocationLink {
-                                origin_selection_range,
-                                target_uri,
-                                target_range: self_range,
-                                target_selection_range: self_range,
-                            });
-                        }
-                    }
-                    NavResolution::NotFound { reason } => {
-                        if let Ok(target_uri) = Uri::from_str("arbiter://notice") {
-                            let self_range = origin_selection_range.unwrap_or_default();
-                            next_pending = Some(PendingNavShowDoc::Notice {
-                                is_err: false,
-                                msg: reason,
-                            });
-                            links.push(LocationLink {
-                                origin_selection_range,
-                                target_uri,
-                                target_range: self_range,
-                                target_selection_range: self_range,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if let Ok(mut guard) = pending_nav.lock() {
-                *guard = next_pending;
-            }
-            Ok(links)
-        })
-    }
-}
-
-struct ArbiterHoverProvider {
-    app: WeakEntity<ArbiterApp>,
-}
-
-impl HoverProvider for ArbiterHoverProvider {
-    fn hover(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> Task<anyhow::Result<Option<Hover>>> {
-        let Some(app_entity) = self.app.upgrade() else {
-            return Task::ready(Ok(None));
-        };
-        let (cur_file, base_opt, overlay_opt, lsp, extra_roots) = app_entity.read_with(cx, |app, _| {
-            (
-                app.current_file.clone(),
-                app.active_project_id
-                    .and_then(|pid| app.base_indexes.get(&pid).cloned()),
-                app.active_workspace_id
-                    .and_then(|wid| app.overlay_indexes.get(&wid).cloned()),
-                app.lsp.clone(),
-                app.writable_workspace_roots()
-                    .into_iter()
-                    .map(|(_, p)| p)
-                    .collect::<Vec<_>>(),
-            )
-        });
-        let is_pom = cur_file.as_deref().is_some_and(is_maven_pom);
-        let content = if text.len() <= 2 * 1024 * 1024 {
-            text.to_string()
-        } else {
-            String::new()
-        };
-        let (hover_range, line_1, col_1) = if is_pom {
-            let cur_pos = text.offset_to_position(offset);
-            let sel = pom_token_lsp_range(text, &content, offset);
-            (Some(sel), cur_pos.line + 1, cur_pos.character + 1)
-        } else {
-            let Some(range) = text.word_range(offset) else {
-                return Task::ready(Ok(None));
-            };
-            let symbol = text.slice(range.clone()).to_string();
-            if symbol.trim().is_empty() {
-                return Task::ready(Ok(None));
-            }
-            let origin_pos = text.offset_to_position(range.start);
-            let origin_end = text.offset_to_position(range.end);
-            (
-                Some(LspRange {
-                    start: origin_pos,
-                    end: origin_end,
-                }),
-                origin_pos.line + 1,
-                origin_pos.character + 1,
-            )
-        };
-
-        cx.background_executor().spawn(async move {
-            let mut md_parts: Vec<String> = Vec::new();
-            if let Some(cf) = cur_file.as_ref()
-                && lsp.is_attached()
-                && let Ok(Some(lsp_md)) = lsp.hover(cf, line_1, col_1, Some(&content))
-            {
-                let trimmed = lsp_md.trim();
-                if !trimmed.is_empty() {
-                    md_parts.push(trimmed.to_string());
-                }
-            }
-
-            if md_parts.is_empty()
-                && is_pom
-                && let Some(cf) = cur_file.as_ref()
-            {
-                let mut roots = extra_roots.clone();
-                if let Some(base_idx) = base_opt.as_ref() {
-                    let view = WorkspaceIndexView {
-                        base: base_idx,
-                        overlay: overlay_opt.as_deref(),
-                    };
-                    for r in view.workspace_roots() {
-                        if !roots.contains(&r) {
-                            roots.push(r);
-                        }
-                    }
-                }
-                if let Some(pom_md) = hover_maven_pom(cf, &content, line_1, col_1, &roots) {
-                    md_parts.push(pom_md);
-                }
-            }
-
-            if md_parts.is_empty()
-                && let (Some(cf), Some(base_idx)) = (cur_file.as_ref(), base_opt.as_ref())
-            {
-                let view = WorkspaceIndexView {
-                    base: base_idx,
-                    overlay: overlay_opt.as_deref(),
-                };
-                let file_defs = view.defs_in_file(cf);
-                let nav_ctx = analyze_cursor_context(cf, &content, line_1, col_1, &file_defs);
-                let cand_def = match view.resolve_definition_at(
-                    cf,
-                    Some(&content),
-                    line_1,
-                    col_1,
-                    &nav_ctx,
-                    &extra_roots,
-                ) {
-                    NavResolution::Jump(c) => Some((c.def, Some(c.reason))),
-                    NavResolution::Choose(mut cs) if !cs.is_empty() => {
-                        let c = cs.remove(0);
-                        Some((c.def, Some(c.reason)))
-                    }
-                    _ => nav_ctx
-                        .at_declaration_def
-                        .clone()
-                        .map(|d| (d, Some("当前声明".to_string()))),
-                };
-                if let Some((def, reason)) = cand_def {
-                    let lang = editor_lang_for_path(&def.file);
-                    let sig_line = def.signature.as_deref().unwrap_or(&def.qualified_name);
-                    let mut md = format!(
-                        "```{lang}\n{sig_line}\n```\n**[{}]** `{}`",
-                        def.kind.badge_label(),
-                        def.qualified_name
-                    );
-                    if let Some(ret) = def.return_or_type.as_deref() {
-                        md.push_str(&format!("\n\n类型/返回: `{ret}`"));
-                    }
-                    let file_name = def
-                        .file
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file");
-                    md.push_str(&format!("\n\n位置: `{file_name}:{}`", def.line));
-                    if let Some(r) = reason {
-                        md.push_str(&format!(" · {r}"));
-                    }
-                    md_parts.push(md);
-                }
-            }
-
-            if md_parts.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: md_parts.join("\n\n---\n\n"),
-                }),
-                range: hover_range,
-            }))
-        })
     }
 }
 
