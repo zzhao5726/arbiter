@@ -2,8 +2,8 @@ use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 use arbiter_swarm::{
-    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, ReviewFinding, SwarmTaskStatus,
-    send_ipc_request,
+    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, RepoScopeSuggestionKind, ReviewFinding,
+    SwarmTaskStatus, send_ipc_request,
 };
 use uuid::Uuid;
 
@@ -63,6 +63,8 @@ fn run() -> Result<()> {
         other => bail!("未知子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
     };
 
+    let is_repo_add = matches!(request, IpcRequest::RepoAdd { .. });
+
     let resp = send_ipc_request(
         &endpoint,
         &IpcRequestEnvelope {
@@ -79,6 +81,9 @@ fn run() -> Result<()> {
 
     println!("{}", resp.message);
     if let Some(data) = resp.data {
+        if is_repo_add && let Some(obj) = data.as_object() {
+            print_repo_add_summary(obj);
+        }
         println!("{}", serde_json::to_string_pretty(&data)?);
     }
     Ok(())
@@ -601,10 +606,71 @@ fn parse_broadcast(args: &[String]) -> Result<IpcRequest> {
     Ok(IpcRequest::Broadcast { message })
 }
 
+fn print_repo_add_summary(obj: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(added_arr) = obj.get("added").and_then(|v| v.as_array()) {
+        for item in added_arr {
+            let name = item.get("repo_name").and_then(|v| v.as_str()).unwrap_or("-");
+            let branch = item.get("branch").and_then(|v| v.as_str()).unwrap_or("-");
+            let wt = item
+                .get("worktree_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            println!("  + {name} (branch: {branch}) -> {wt}");
+        }
+    }
+    if let Some(biz) = obj.get("business_repos").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = biz.iter().filter_map(|v| v.as_str()).collect();
+        let is_multi = obj
+            .get("is_multi_repo")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(names.len() >= 2);
+        let primary = obj
+            .get("primary_repo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        println!(
+            "  业务子仓 ({} 个, {}): {} | 主仓: {}",
+            names.len(),
+            if is_multi { "多仓模式" } else { "单仓模式" },
+            if names.is_empty() {
+                "-".to_string()
+            } else {
+                names.join(", ")
+            },
+            primary
+        );
+    }
+    if let Some(od) = obj.get("overall_design_path").and_then(|v| v.as_str()) {
+        println!("  全局方案路径 (overall-design.md): {od}");
+    }
+    if let Some(synced) = obj.get("proposal_synced_paths").and_then(|v| v.as_array())
+        && !synced.is_empty()
+    {
+        println!("  已同步 proposal.md ({} 个):", synced.len());
+        for p in synced {
+            if let Some(s) = p.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+}
+
+fn parse_cli_suggestion_kind(raw: &str) -> Result<RepoScopeSuggestionKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "missing" => Ok(RepoScopeSuggestionKind::Missing),
+        "auto-mounted" => Ok(RepoScopeSuggestionKind::AutoMounted),
+        "reference" => Ok(RepoScopeSuggestionKind::Reference),
+        "redundant" => Ok(RepoScopeSuggestionKind::Redundant),
+        _ => bail!(
+            "无效的 --kind 参数: {raw}（仅允许 missing | auto-mounted | reference | redundant）"
+        ),
+    }
+}
+
 fn parse_repo(args: &[String]) -> Result<IpcRequest> {
     let sub = args
         .first()
-        .context("用法: arbiter-ctl repo <list|add|remove> ...")?;
+        .context("用法: arbiter-ctl repo <list|add|remove|suggest> ...")?;
     match sub.as_str() {
         "list" => Ok(IpcRequest::RepoList),
         "add" => {
@@ -634,7 +700,69 @@ fn parse_repo(args: &[String]) -> Result<IpcRequest> {
                 .context("用法: arbiter-ctl repo remove <repo> [--force]")?;
             Ok(IpcRequest::RepoRemove { repo, force })
         }
-        other => bail!("未知 repo 子命令: {other}"),
+        "suggest" => {
+            if args.get(1).map(String::as_str) == Some("list") {
+                if args.len() > 2 {
+                    bail!("用法: arbiter-ctl repo suggest list");
+                }
+                return Ok(IpcRequest::RepoSuggestList);
+            }
+            let mut repo: Option<String> = None;
+            let mut kind_raw: Option<String> = None;
+            let mut reason: Option<String> = None;
+            let mut paused_planning = false;
+            let mut i = 1;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "--pause" {
+                    paused_planning = true;
+                    i += 1;
+                } else if arg == "--kind" {
+                    let val = args.get(i + 1).context("缺少 --kind 参数值")?;
+                    kind_raw = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--kind=") {
+                    kind_raw = Some(val.to_string());
+                    i += 1;
+                } else if arg == "--reason" {
+                    let val = args.get(i + 1).context("缺少 --reason 参数值")?;
+                    reason = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--reason=") {
+                    reason = Some(val.to_string());
+                    i += 1;
+                } else if arg.starts_with('-') {
+                    bail!(
+                        "未知参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                    );
+                } else if repo.is_none() {
+                    repo = Some(arg.to_string());
+                    i += 1;
+                } else {
+                    bail!(
+                        "多余的位置参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                    );
+                }
+            }
+            let repo = repo
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]")?;
+            let kind_str =
+                kind_raw.context("缺少 --kind <missing|auto-mounted|reference|redundant> 参数")?;
+            let kind = parse_cli_suggestion_kind(&kind_str)?;
+            let reason = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("缺少 --reason \"<原因>\" 参数或原因不能为空")?;
+            Ok(IpcRequest::RepoSuggest {
+                repo,
+                kind,
+                reason,
+                paused_planning,
+            })
+        }
+        other => bail!("未知 repo 子命令: {other}（支持: list | add | remove | suggest）"),
     }
 }
 
@@ -780,8 +908,94 @@ fn print_help() {
   arbiter-ctl repo list                                  列出当前 Worktree 已挂载及可挂载子仓库
   arbiter-ctl repo add <repo...> [--base <branch>]       动态挂载子仓库
   arbiter-ctl repo remove <repo> [--force]               移除指定子仓库
+  arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason "<原因>" [--pause]  上报仓库范围调整建议
+  arbiter-ctl repo suggest list                          查看当前仓库范围调整建议清单
 
 兼容命令:
   arbiter-ctl board | goal | task add | task update      兼容旧协同看板（已并入 SpecFlow）"#
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_repo_suggest_variants_and_validation() {
+        let req1 = parse_repo(&vec_args(&[
+            "suggest",
+            "./services/sub-b",
+            "--kind",
+            "missing",
+            "--reason",
+            "需要修改 DTO",
+            "--pause",
+        ]))
+        .unwrap();
+        match req1 {
+            IpcRequest::RepoSuggest {
+                repo,
+                kind,
+                reason,
+                paused_planning,
+            } => {
+                assert_eq!(repo, "./services/sub-b");
+                assert_eq!(kind, RepoScopeSuggestionKind::Missing);
+                assert_eq!(reason, "需要修改 DTO");
+                assert!(paused_planning);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        let req2 = parse_repo(&vec_args(&[
+            "suggest",
+            "sub-b",
+            "--kind=auto-mounted",
+            "--reason=自动补充挂载",
+        ]))
+        .unwrap();
+        match req2 {
+            IpcRequest::RepoSuggest {
+                kind,
+                paused_planning,
+                ..
+            } => {
+                assert_eq!(kind, RepoScopeSuggestionKind::AutoMounted);
+                assert!(!paused_planning);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_repo(&vec_args(&["suggest", "list"])).unwrap(),
+            IpcRequest::RepoSuggestList
+        ));
+
+        assert!(
+            parse_repo(&vec_args(&[
+                "suggest",
+                "sub-b",
+                "--kind",
+                "invalid",
+                "--reason",
+                "x",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_repo(&vec_args(&[
+                "suggest",
+                "sub-b",
+                "--kind",
+                "reference",
+                "--reason",
+                "   ",
+            ]))
+            .is_err()
+        );
+    }
 }

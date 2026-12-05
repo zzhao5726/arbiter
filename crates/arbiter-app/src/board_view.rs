@@ -7,8 +7,8 @@ use arbiter_plugin::{
 };
 use arbiter_swarm::{
     FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask, ManagedTerminal,
-    StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig, is_proposal_design_drifted,
-    is_task_blocked,
+    RepoScopeSuggestionKind, RepoScopeSuggestionStatus, StageFlowKind, SwarmTaskStatus,
+    WorkspaceFlowConfig, is_proposal_design_drifted, is_task_blocked,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -17,6 +17,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +25,7 @@ use gpui_kit::*;
 
 use crate::state::{
     ArbiterApp, BoardDispatchRole, BoardSessionChoice, BoardSubView, CodeSubMode, DeliverScope,
-    MainTab, NewRequirementMode,
+    MainTab, NewRequirementMode, has_remaining_paused_suggestions, visible_repo_scope_suggestions,
 };
 use crate::ui_tokens;
 
@@ -252,7 +253,8 @@ fn is_stepper_drift_visible(
         overlay.design_sync_in_progress || active_phase == Some("incremental_recompute");
     let version_drifted = is_proposal_design_drifted(&overlay);
     let ext_drifted = has_external_proposal_drift(app);
-    sync_in_progress || version_drifted || ext_drifted
+    let has_paused_repo_scope = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
+    sync_in_progress || version_drifted || ext_drifted || has_paused_repo_scope
 }
 
 fn render_stepper_drift_strip(
@@ -267,6 +269,7 @@ fn render_stepper_drift_strip(
     let overlay = app.hub.flow_get_overlay(ws_id);
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
+    let has_paused_repo_scope = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
     let sync_in_progress =
         overlay.design_sync_in_progress || active_phase == Some("incremental_recompute");
     let version_drifted = is_proposal_design_drifted(&overlay);
@@ -283,7 +286,7 @@ fn render_stepper_drift_strip(
     let ext_drifted =
         has_local_diff || behind_count > 0 || default_behind > 0 || default_has_diff;
 
-    if !sync_in_progress && !version_drifted && !ext_drifted {
+    if !sync_in_progress && !version_drifted && !ext_drifted && !has_paused_repo_scope {
         return None;
     }
 
@@ -318,12 +321,16 @@ fn render_stepper_drift_strip(
     };
 
     let tokens = ui_tokens::UiTokens::from_theme(theme);
-    let tone = if sync_in_progress {
+    let tone = if has_paused_repo_scope {
+        &tokens.warning
+    } else if sync_in_progress {
         &tokens.info
     } else {
         &tokens.warning
     };
-    let title = if sync_in_progress {
+    let title = if has_paused_repo_scope {
+        "等待确认仓库范围"
+    } else if sync_in_progress {
         "方案同步中"
     } else if ext_drifted && !version_drifted {
         "外部规范仓需求已更新"
@@ -336,7 +343,12 @@ fn render_stepper_drift_strip(
         .map(|d| format!("+{} / -{} 行", d.added_lines, d.removed_lines));
 
     let mut tooltip_lines: Vec<String> = Vec::new();
-    if sync_in_progress {
+    if has_paused_repo_scope {
+        tooltip_lines.push(
+            "规划端发现仓库范围待确认并已暂停等待，请在「② 方案 → 涉及仓库」建议卡片确认补充或忽略后继续。"
+                .to_string(),
+        );
+    } else if sync_in_progress {
         tooltip_lines.push(
             "技术方案与任务正在增量同步中，待规划端执行 arbiter-ctl spec sync-design 或人工点击「标记已同步」闭合。"
                 .to_string(),
@@ -607,7 +619,19 @@ fn render_stepper_drift_strip(
         .child(explore_btn);
 
     if is_design_view {
-        if !sync_in_progress {
+        if has_paused_repo_scope {
+            actions = actions.when(include_primary_cta, |el| {
+                el.child(
+                    Button::new("unified-drift-paused-repo-scope")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Clock)
+                        .label("等待确认仓库范围")
+                        .disabled(true)
+                        .tooltip("请先在「涉及仓库」建议卡片中确认仓库范围后再继续同步"),
+                )
+            });
+        } else if !sync_in_progress {
             actions = actions
                 .child(
                     Button::new("unified-drift-synced-design")
@@ -880,6 +904,7 @@ fn render_stage_stepper(
     let finalizing_proposal = active_phase == Some("proposal_finalize");
     let sync_in_progress =
         overlay.design_sync_in_progress || active_phase == Some("incremental_recompute");
+    let has_paused_repo_scope = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
     let plan_generating = matches!(
         active_phase,
         Some("plan_bundle" | "design" | "specs" | "tasks" | "test-plan" | "overall-design")
@@ -896,6 +921,7 @@ fn render_stage_stepper(
         && has_existing_plan
         && !drifted
         && !sync_in_progress
+        && !has_paused_repo_scope
         && (overlay.design_synced_version >= proposal_ver.max(1)
             || overlay.design_synced_version > 0);
 
@@ -1075,7 +1101,9 @@ fn render_stage_stepper(
                     num: "2",
                     label: "生成/增量更新方案",
                     state: s2,
-                    badge: if sync_in_progress {
+                    badge: if has_paused_repo_scope {
+                        Some("等待确认仓库范围".to_string())
+                    } else if sync_in_progress {
                         Some("同步中".to_string())
                     } else if plan_generating {
                         Some("生成中".to_string())
@@ -1421,6 +1449,15 @@ fn render_stage_stepper(
                         this.board_sub_view = BoardSubView::Requirement;
                         cx.notify();
                     }))
+                    .into_any_element()
+            } else if has_paused_repo_scope {
+                Button::new("stepper-primary-design-paused-scope")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::Clock)
+                    .label("等待确认仓库范围")
+                    .disabled(true)
+                    .tooltip("请先在「② 方案 → 涉及仓库」建议卡片确认补充或忽略后再继续生成方案")
                     .into_any_element()
             } else if sync_in_progress {
                 Button::new("stepper-primary-design-mark-synced")
@@ -2985,9 +3022,11 @@ fn render_board_top_bar(
 
     let overlay = app.hub.flow_get_overlay(ws_id);
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+    let has_paused_repo_scope = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
     let design_drifted = has_active_change
         && (is_proposal_design_drifted(&overlay) || has_external_proposal_drift(app));
-    let top_menu_show_sync = design_drifted || overlay.design_sync_in_progress;
+    let top_menu_show_sync =
+        (design_drifted || overlay.design_sync_in_progress) && !has_paused_repo_scope;
     let has_existing_plan = snap
         .is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists));
 
@@ -6175,67 +6214,750 @@ fn render_design_subview(
         );
     }
 
-    // 多仓「主仓选择器」（从顶栏迁入 ② 方案）
-    if let Some(wt_spec) = app.active_workspace().and_then(|w| w.worktree_spec().cloned()) {
-        let biz_repos: Vec<String> = wt_spec
-            .business_repos()
-            .into_iter()
-            .map(|r| r.repo_name.clone())
-            .collect();
-        if biz_repos.len() >= 2 {
-            let cur_primary = wt_spec
-                .resolved_primary_repo()
-                .unwrap_or_else(|| biz_repos[0].clone());
-            let w_prim = cx.weak_entity();
-            let cur_p_cmp = cur_primary.clone();
-            left_list = left_list.child(
+    // Worktree 工作区：② 方案左侧常驻「涉及仓库」紧凑卡片 + AI 仓库范围诊断建议卡片
+    let ws_opt = app.active_workspace();
+    if let Some(ws) = ws_opt.as_ref().filter(|w| w.is_worktree())
+        && let Some(wt_spec) = ws.worktree_spec().cloned()
+    {
+        let tokens = ui_tokens::UiTokens::from_theme(theme);
+        let biz_entries = wt_spec.business_repos();
+        let biz_names: Vec<String> = biz_entries.iter().map(|r| r.repo_name.clone()).collect();
+        let ref_names = wt_spec.ref_repos.clone();
+        let cur_primary = wt_spec
+            .resolved_primary_repo()
+            .or_else(|| biz_names.first().cloned());
+
+        let mut scope_card = v_flex()
+            .p_2()
+            .gap_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(ui_tokens::card_surface_bg(theme))
+            .child(
                 h_flex()
-                    .p_2()
-                    .justify_between()
                     .items_center()
-                    .gap_2()
-                    .rounded_md()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(LucideIcon::Layers)
+                                    .size(px(12.))
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(format!(
+                                        "涉及仓库 ({} 业务 · {} 参考)",
+                                        biz_names.len(),
+                                        ref_names.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("design-toggle-repo-adjust")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .label(if app.show_design_repo_adjust_popover {
+                                "收起调整"
+                            } else {
+                                "调整子仓"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_design_repo_adjust_popover =
+                                    !this.show_design_repo_adjust_popover;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if biz_names.is_empty() {
+            scope_card = scope_card.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(tokens.warning.border)
+                    .bg(tokens.warning.bg)
+                    .text_xs()
+                    .text_color(tokens.warning.fg)
+                    .child("当前未挂载任何业务子仓，请点击「调整子仓」挂载后再规划"),
+            );
+        } else {
+            let mut tags_row = h_flex().flex_wrap().gap_1();
+            for rname in &biz_names {
+                let is_prim = cur_primary.as_deref() == Some(rname.as_str());
+                tags_row = tags_row.child(
+                    h_flex()
+                        .px_1p5()
+                        .py_0p5()
+                        .gap_1()
+                        .items_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if is_prim {
+                            theme.primary.opacity(0.5)
+                        } else {
+                            theme.border
+                        })
+                        .bg(if is_prim {
+                            theme.primary.opacity(0.1)
+                        } else {
+                            theme.secondary
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_prim {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_prim {
+                                    theme.primary
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(if is_prim && biz_names.len() >= 2 {
+                                    format!("★ {rname}")
+                                } else {
+                                    rname.clone()
+                                }),
+                        ),
+                );
+            }
+            for rref in &ref_names {
+                tags_row = tags_row.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("参考: {rref}")),
+                );
+            }
+            scope_card = scope_card.child(tags_row);
+
+            if biz_names.len() >= 2 {
+                let prim_label = cur_primary
+                    .clone()
+                    .unwrap_or_else(|| biz_names[0].clone());
+                let cur_p_cmp = prim_label.clone();
+                let w_prim = cx.weak_entity();
+                let prim_choices = biz_names.clone();
+                scope_card = scope_card.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("全局方案主仓"),
+                        )
+                        .child(
+                            Button::new("board-primary-repo-select")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Star)
+                                .label(format!("主仓: {prim_label} ▾"))
+                                .tooltip("多业务子仓时选定主仓，全局技术方案 overall-design.md 将落盘在主仓下")
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for rname in &prim_choices {
+                                        let checked = rname == &cur_p_cmp;
+                                        let r_c = rname.clone();
+                                        let w = w_prim.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(rname.clone())
+                                                .checked(checked)
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(ent) = w.upgrade() {
+                                                        ent.update(cx, |this, cx| {
+                                                            this.set_active_worktree_primary_repo(
+                                                                r_c.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        ),
+                );
+            }
+        }
+
+        if app.show_design_repo_adjust_popover
+            && let Some(project) = app.active_project()
+        {
+            let spec_hub_name = project
+                .spec_hub
+                .as_ref()
+                .and_then(|h| h.repo_name.as_deref());
+            let mut adjust_box = v_flex()
+                .p_1p5()
+                .gap_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background);
+
+            for repo in &project.discovered_repos {
+                if spec_hub_name == Some(repo.name.as_str())
+                    || wt_spec
+                        .mounted_repos
+                        .iter()
+                        .any(|m| m.is_spec_hub && m.origin_repo_path == repo.abs_path)
+                {
+                    continue;
+                }
+                let rname = repo.name.clone();
+                let is_biz = biz_names.contains(&rname);
+                let is_ref = ref_names.contains(&rname);
+                let is_busy = app.is_repo_op_busy(ws_id, &rname);
+                let mut row = h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(if is_busy {
+                                format!("{rname} (处理中)")
+                            } else if is_biz {
+                                format!("{rname} [业务]")
+                            } else if is_ref {
+                                format!("{rname} [参考]")
+                            } else {
+                                rname.clone()
+                            }),
+                    );
+                if is_biz {
+                    let r_ref = rname.clone();
+                    let r_un = rname.clone();
+                    row = row
+                        .child(
+                            Button::new(SharedString::from(format!("adj-to-ref-{rname}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("转参考")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.convert_sub_repo_to_ref(
+                                        ws_id,
+                                        r_ref.clone(),
+                                        None,
+                                        None,
+                                        false,
+                                        None,
+                                        Some(window.window_handle()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("adj-unmount-{rname}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("卸载")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.unmount_sub_repo_ex(
+                                        ws_id,
+                                        r_un.clone(),
+                                        false,
+                                        false,
+                                        None,
+                                        None,
+                                        false,
+                                        None,
+                                        Some(window.window_handle()),
+                                        cx,
+                                    );
+                                })),
+                        );
+                } else if is_ref {
+                    let r_m = rname.clone();
+                    let r_ur = rname.clone();
+                    row = row
+                        .child(
+                            Button::new(SharedString::from(format!("adj-ref-mount-{rname}")))
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("挂载")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.mount_sub_repos_batch(
+                                        ws_id,
+                                        vec![r_m.clone()],
+                                        None,
+                                        false,
+                                        None,
+                                        None,
+                                        Some(window.window_handle()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("adj-rm-ref-{rname}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("取消参考")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_worktree_ref_repo_action(ws_id, r_ur.clone(), cx);
+                                })),
+                        );
+                } else {
+                    let r_m = rname.clone();
+                    let r_ar = rname.clone();
+                    row = row
+                        .child(
+                            Button::new(SharedString::from(format!("adj-mount-{rname}")))
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("挂载")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.mount_sub_repos_batch(
+                                        ws_id,
+                                        vec![r_m.clone()],
+                                        None,
+                                        false,
+                                        None,
+                                        None,
+                                        Some(window.window_handle()),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("adj-set-ref-{rname}")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .disabled(is_busy)
+                                .label("设为参考")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.add_worktree_ref_repo_action(
+                                        ws_id,
+                                        r_ar.clone(),
+                                        None,
+                                        false,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                }
+                adjust_box = adjust_box.child(row);
+            }
+            scope_card = scope_card.child(adjust_box);
+        }
+
+        scope_card = scope_card.child(
+            h_flex()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Switch::new("design-auto-mount-missing-switch")
+                        .checked(cfg.auto_mount_missing_repos)
+                        .label("自动补充漏选仓")
+                        .on_change(cx.listener(move |this, next: &bool, _, cx| {
+                            this.toggle_auto_mount_missing_repos(ws_id, *next, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("design-auto-mount-hint")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("开启后 AI 若确认漏选必须改代码的业务仓，将自动挂载并继续一次出齐方案；关闭则暂停等您确认")
+                                .build(window, cx)
+                        })
+                        .child(if cfg.auto_mount_missing_repos {
+                            "自动挂载"
+                        } else {
+                            "手动确认"
+                        }),
+                ),
+        );
+        left_list = left_list.child(scope_card);
+
+        let overlay_sug = app.hub.flow_get_overlay(ws_id);
+        let visible_sugs = visible_repo_scope_suggestions(&overlay_sug.repo_scope_suggestions);
+        if !visible_sugs.is_empty() {
+            let pending_paused_count = overlay_sug
+                .repo_scope_suggestions
+                .iter()
+                .filter(|s| s.status == RepoScopeSuggestionStatus::Pending && s.paused_planning)
+                .count();
+            let mut sug_card = v_flex()
+                .p_2()
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(if pending_paused_count > 0 {
+                    tokens.warning.border
+                } else {
+                    theme.border
+                })
+                .bg(ui_tokens::card_surface_bg(theme))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(if pending_paused_count > 0 {
+                                    format!("仓库范围建议 (待确认 {pending_paused_count})")
+                                } else {
+                                    "仓库范围建议".to_string()
+                                }),
+                        )
+                        .when(pending_paused_count > 0, |el| {
+                            el.child(
+                                Button::new("design-resume-paused-planning")
+                                    .primary()
+                                    .with_size(Size::XSmall)
+                                    .disabled(app.is_ws_repo_op_busy(ws_id))
+                                    .icon(LucideIcon::Play)
+                                    .label("立即按当前范围续跑")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.resume_paused_planning_now(ws_id, window, cx);
+                                    })),
+                            )
+                        }),
+                );
+
+            for sug in visible_sugs {
+                let sid = sug.id.clone();
+                let rname = sug.repo_name.clone();
+                let paused = sug.paused_planning;
+                let src_agent = sug.source_agent.clone();
+                let is_pending = sug.status == RepoScopeSuggestionStatus::Pending;
+                let busy = app.is_repo_op_busy(ws_id, &rname);
+                let kind_label = match sug.kind {
+                    RepoScopeSuggestionKind::Missing => "漏选业务仓",
+                    RepoScopeSuggestionKind::AutoMounted => "已自动补充",
+                    RepoScopeSuggestionKind::Reference => "参考仓建议",
+                    RepoScopeSuggestionKind::Redundant => "冗余子仓",
+                };
+                let status_label = match sug.status {
+                    RepoScopeSuggestionStatus::Pending if paused => "待确认·已暂停",
+                    RepoScopeSuggestionStatus::Pending => "待处理",
+                    RepoScopeSuggestionStatus::Applied => "已挂载应用",
+                    RepoScopeSuggestionStatus::ConvertedToRef => "已设为参考仓",
+                    RepoScopeSuggestionStatus::Reverted => "已撤销",
+                    RepoScopeSuggestionStatus::Dismissed => "已忽略",
+                };
+
+                let mut item_box = v_flex()
+                    .p_1p5()
+                    .gap_1()
+                    .rounded_sm()
                     .border_1()
                     .border_color(theme.border)
-                    .bg(ui_tokens::card_surface_bg(theme))
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(format!("{rname} · {kind_label}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_pending && paused {
+                                        tokens.warning.fg
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(status_label),
+                            ),
+                    )
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("全局方案主仓"),
-                    )
-                    .child(
-                        Button::new("board-primary-repo-select")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Star)
-                            .label(format!("主仓: {cur_primary} ▾"))
-                            .tooltip("多业务子仓时选定主仓，全局技术方案 overall-design.md 将落盘在主仓下")
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for rname in &biz_repos {
-                                    let checked = rname == &cur_p_cmp;
-                                    let r_c = rname.clone();
-                                    let w = w_prim.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(rname.clone())
-                                            .checked(checked)
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(ent) = w.upgrade() {
-                                                    ent.update(cx, |this, cx| {
-                                                        this.set_active_worktree_primary_repo(
-                                                            r_c.clone(),
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
-            );
+                            .child(sug.reason.clone()),
+                    );
+
+                if is_pending {
+                    let mut btn_row = h_flex().flex_wrap().gap_1();
+                    match sug.kind {
+                        RepoScopeSuggestionKind::Missing => {
+                            let sid1 = sid.clone();
+                            let rn1 = rname.clone();
+                            let sa1 = src_agent.clone();
+                            let sid2 = sid.clone();
+                            let rn2 = rname.clone();
+                            let sa2 = src_agent.clone();
+                            let sid3 = sid.clone();
+                            let sa3 = src_agent.clone();
+                            btn_row = btn_row
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-mount-{sid}")))
+                                        .primary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label(if busy { "处理中" } else { "挂载" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_repo_scope_suggestion_mount(
+                                                ws_id,
+                                                sid1.clone(),
+                                                rn1.clone(),
+                                                paused,
+                                                sa1.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-ref-{sid}")))
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("设为参考")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_repo_scope_suggestion_ref(
+                                                ws_id,
+                                                sid2.clone(),
+                                                rn2.clone(),
+                                                paused,
+                                                sa2.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-dismiss-{sid}")))
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("忽略")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_repo_scope_suggestion(
+                                                ws_id,
+                                                sid3.clone(),
+                                                paused,
+                                                sa3.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        }
+                        RepoScopeSuggestionKind::AutoMounted => {
+                            let sid1 = sid.clone();
+                            let sid2 = sid.clone();
+                            let rn2 = rname.clone();
+                            btn_row = btn_row
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-keep-{sid}")))
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("保留")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.acknowledge_repo_scope_suggestion(
+                                                ws_id,
+                                                sid1.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-revert-{sid}")))
+                                        .danger()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label(if busy { "处理中" } else { "撤销卸载" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.revert_auto_mounted_suggestion(
+                                                ws_id,
+                                                sid2.clone(),
+                                                rn2.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        }
+                        RepoScopeSuggestionKind::Reference => {
+                            let sid1 = sid.clone();
+                            let rn1 = rname.clone();
+                            let sa1 = src_agent.clone();
+                            let sid2 = sid.clone();
+                            let rn2 = rname.clone();
+                            let sa2 = src_agent.clone();
+                            let sid3 = sid.clone();
+                            let sa3 = src_agent.clone();
+                            btn_row = btn_row
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-setref-{sid}")))
+                                        .primary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("设为参考")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_repo_scope_suggestion_ref(
+                                                ws_id,
+                                                sid1.clone(),
+                                                rn1.clone(),
+                                                paused,
+                                                sa1.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-tomount-{sid}")))
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label(if busy { "处理中" } else { "改为挂载" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_repo_scope_suggestion_mount(
+                                                ws_id,
+                                                sid2.clone(),
+                                                rn2.clone(),
+                                                paused,
+                                                sa2.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-refdim-{sid}")))
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("忽略")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_repo_scope_suggestion(
+                                                ws_id,
+                                                sid3.clone(),
+                                                paused,
+                                                sa3.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        }
+                        RepoScopeSuggestionKind::Redundant => {
+                            let sid1 = sid.clone();
+                            let rn1 = rname.clone();
+                            let sa1 = src_agent.clone();
+                            let sid2 = sid.clone();
+                            let rn2 = rname.clone();
+                            let sa2 = src_agent.clone();
+                            let sid3 = sid.clone();
+                            let sa3 = src_agent.clone();
+                            btn_row = btn_row
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-rm-{sid}")))
+                                        .danger()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label(if busy { "处理中" } else { "移出 Worktree" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_redundant_repo_suggestion(
+                                                ws_id,
+                                                sid1.clone(),
+                                                rn1.clone(),
+                                                false,
+                                                paused,
+                                                sa1.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-tref-{sid}")))
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("转为参考")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_redundant_repo_suggestion(
+                                                ws_id,
+                                                sid2.clone(),
+                                                rn2.clone(),
+                                                true,
+                                                paused,
+                                                sa2.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("sug-redkeep-{sid}")))
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label("保留")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_repo_scope_suggestion(
+                                                ws_id,
+                                                sid3.clone(),
+                                                paused,
+                                                sa3.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        }
+                    }
+                    item_box = item_box.child(btn_row);
+                }
+
+                sug_card = sug_card.child(item_box);
+            }
+
+            left_list = left_list.child(sug_card);
         }
     }
 
@@ -7062,7 +7784,168 @@ fn render_design_subview(
                 .child(right_preview),
         );
 
-    split.into_any_element()
+    let tokens = ui_tokens::UiTokens::from_theme(theme);
+    let mut page = v_flex().size_full();
+
+    if let Some(confirm) = app
+        .pending_repo_remove_confirm
+        .as_ref()
+        .filter(|c| c.ws_id == ws_id)
+    {
+        let files_preview = if confirm.files.is_empty() {
+            confirm.change_rel_dir.clone()
+        } else {
+            confirm.files.join("、")
+        };
+        page = page.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(tokens.warning.border)
+                .bg(tokens.warning.bg)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.warning.fg)
+                                .child(format!(
+                                    "子仓库 {} 下仅含已生成 OpenSpec 方案文档，是否清理并移除？",
+                                    confirm.repo_name
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("待清理内容: {files_preview}")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            Button::new("design-confirm-repo-remove")
+                                .danger()
+                                .with_size(Size::XSmall)
+                                .label("确认清理并移除")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_pending_repo_remove(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("design-cancel-repo-remove")
+                                .outline()
+                                .with_size(Size::XSmall)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_pending_repo_remove(cx);
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(prompt) = app
+        .plan_precheck_prompt
+        .as_ref()
+        .filter(|p| p.ws_id == ws_id)
+    {
+        let any_busy = app.is_ws_repo_op_busy(ws_id);
+        let mut cands_row = h_flex().flex_wrap().gap_1p5().items_center();
+        for cand in &prompt.candidates {
+            let cname = cand.name.clone();
+            let checked = prompt.selected_repos.contains(&cname);
+            let cname_act = cname.clone();
+            cands_row = cands_row.child(
+                Button::new(SharedString::from(format!("precheck-cand-{cname}")))
+                    .with_size(Size::XSmall)
+                    .when(checked, |b| b.primary().icon(LucideIcon::Check))
+                    .when(!checked, |b| b.outline())
+                    .label(cname)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_plan_precheck_candidate(ws_id, cname_act.clone(), cx);
+                    })),
+            );
+        }
+        page = page.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(tokens.info.border)
+                .bg(tokens.info.bg)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.info.fg)
+                                .child("规划前仓库范围检查：需求正文提到以下未挂载的候选仓库，是否一键补挂后继续？"),
+                        )
+                        .child(cands_row),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            Button::new("precheck-mount-continue")
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .disabled(any_busy)
+                                .label(if any_busy {
+                                    "补挂中..."
+                                } else {
+                                    "一键补挂并继续"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_plan_precheck_mount_and_continue(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("precheck-ignore-continue")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .disabled(any_busy)
+                                .label("忽略继续")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ignore_plan_precheck_and_continue(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("precheck-cancel")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_plan_precheck(cx);
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    page.child(div().flex_1().min_h(px(0.)).w_full().child(split))
+        .into_any_element()
 }
 
 /// ③ 任务工作台内嵌折叠「本地自检（命令检查 / 等待门禁 / 人工验收）」区

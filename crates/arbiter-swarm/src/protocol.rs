@@ -229,6 +229,14 @@ pub enum IpcRequest {
         #[serde(default)]
         force: bool,
     },
+    RepoSuggest {
+        repo: String,
+        kind: crate::flow::RepoScopeSuggestionKind,
+        reason: String,
+        #[serde(default)]
+        paused_planning: bool,
+    },
+    RepoSuggestList,
     SpecStatus,
     SpecAdd {
         #[serde(default)]

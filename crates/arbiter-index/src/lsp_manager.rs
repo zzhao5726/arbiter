@@ -578,6 +578,66 @@ impl LspManager {
         stopped_count
     }
 
+    /// 异步停止指定仓库根路径（含子目录）下的所有活跃与启动中 LSP 会话，清理相关错误状态并返回停止的活跃实例数量。
+    pub async fn stop_repo_async(&self, repo_root: &Path) -> usize {
+        let norm_root = normalize_repo_root(repo_root);
+        let matches_repo = |k: &LspKey| normalize_repo_root(&k.repo_root).starts_with(&norm_root);
+
+        let (clients, cancelled_inflights) = {
+            let Ok(mut guard) = self.state.write() else {
+                return 0;
+            };
+            guard.epoch = guard.epoch.wrapping_add(1);
+
+            let client_keys: Vec<LspKey> = guard
+                .clients
+                .keys()
+                .filter(|k| matches_repo(k))
+                .cloned()
+                .collect();
+            let mut clients = Vec::with_capacity(client_keys.len());
+            for k in client_keys {
+                if let Some(c) = guard.clients.remove(&k) {
+                    clients.push(c);
+                }
+            }
+
+            let inflight_keys: Vec<LspKey> = guard
+                .inflight
+                .keys()
+                .filter(|k| matches_repo(k))
+                .cloned()
+                .collect();
+            let mut inflights = Vec::with_capacity(inflight_keys.len());
+            for k in inflight_keys {
+                if let Some(ent) = guard.inflight.remove(&k) {
+                    inflights.push(ent);
+                }
+            }
+
+            guard.last_errors.retain(|k, _| !matches_repo(k));
+            (clients, inflights)
+        };
+
+        let mut inflight_done = Vec::with_capacity(cancelled_inflights.len());
+        for ent in cancelled_inflights {
+            ent.cancel_tx.close();
+            for tx in ent.waiters {
+                let _ = tx.try_send(Err("LSP 仓库会话已停止".to_string()));
+            }
+            inflight_done.push(ent.done_rx);
+        }
+
+        let stopped_count = clients.len();
+        for client in clients {
+            client.shutdown_async().await;
+        }
+        for done_rx in inflight_done {
+            let _ = done_rx.recv().await;
+        }
+        stopped_count
+    }
+
     /// 仅当对应会话已处于 `Ready` 且存活时刷新使用时间戳并返回；其余阶段零等待返回 `None`。
     pub fn ready_client_for_file(
         &self,
@@ -1329,5 +1389,177 @@ while True:
             let guard = mgr.state.read().unwrap();
             assert!(guard.inflight.is_empty());
         }
+    }
+
+    #[test]
+    fn stop_repo_async_stops_target_repo_and_submodules_without_affecting_prefix_siblings() {
+        let sandbox = TempDirGuard::new("stop-repo-prefix");
+        let arbiter_home = sandbox.0.join("home");
+        let ws_dir = sandbox.0.join("ws");
+        let app_root = ws_dir.join("app");
+        let app_sub = app_root.join("sub-mod");
+        let app_v2_root = ws_dir.join("app-v2");
+
+        let f_app = app_root.join("src/lib.rs");
+        let f_sub = app_sub.join("main.go");
+        let f_app_v2 = app_v2_root.join("src/lib.rs");
+        let f_app_py = app_root.join("helper.py");
+        let f_v2_py = app_v2_root.join("helper.py");
+
+        write_file(&app_root.join("Cargo.toml"), "[package]\nname = \"app\"\n");
+        write_file(&app_sub.join("go.mod"), "module app/sub\n");
+        write_file(
+            &app_v2_root.join("Cargo.toml"),
+            "[package]\nname = \"app-v2\"\n",
+        );
+        write_file(&f_app, "pub fn app() {}\n");
+        write_file(&f_sub, "package main\n");
+        write_file(&f_app_v2, "pub fn v2() {}\n");
+        write_file(&f_app_py, "x = 1\n");
+        write_file(&f_v2_py, "y = 2\n");
+
+        let script = write_mock_lsp_script(&sandbox.0, "mock_lsp.py");
+        let count_file = sandbox.0.join("spawns.log");
+        let mut cfg = test_config_with_mock(&script, &count_file, 0);
+        cfg.global.max_active_servers = 6;
+        cfg.python.command = Some(
+            sandbox
+                .0
+                .join("missing-python-lsp")
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let mgr = Arc::new(LspManager::new(arbiter_home, cfg));
+        let k_app = mgr
+            .resolve_key_for_file(&f_app, std::slice::from_ref(&app_root))
+            .unwrap();
+        let k_sub = mgr
+            .resolve_key_for_file(&f_sub, std::slice::from_ref(&app_root))
+            .unwrap();
+        let k_app_v2 = mgr
+            .resolve_key_for_file(&f_app_v2, std::slice::from_ref(&app_v2_root))
+            .unwrap();
+        let k_app_py = mgr
+            .resolve_key_for_file(&f_app_py, std::slice::from_ref(&app_root))
+            .unwrap();
+        let k_v2_py = mgr
+            .resolve_key_for_file(&f_v2_py, std::slice::from_ref(&app_v2_root))
+            .unwrap();
+
+        smol::block_on(async {
+            let c_app = mgr.ensure_started(k_app.clone()).await.expect("start app");
+            let c_sub = mgr.ensure_started(k_sub.clone()).await.expect("start sub");
+            let c_v2 = mgr
+                .ensure_started(k_app_v2.clone())
+                .await
+                .expect("start app-v2");
+            let _ = mgr.ensure_started(k_app_py.clone()).await;
+            let _ = mgr.ensure_started(k_v2_py.clone()).await;
+
+            let k_inflight = LspKey {
+                repo_root: app_root.join("nested-inflight"),
+                lang_id: LspLangId::Rust,
+            };
+            let (wait_tx, wait_rx) = async_channel::bounded(1);
+            let (cancel_tx, _cancel_rx) = async_channel::bounded(1);
+            let (done_tx, done_rx) = async_channel::bounded(1);
+            drop(done_tx);
+            let epoch_before = {
+                let mut guard = mgr.state.write().unwrap();
+                let ep = guard.epoch;
+                guard.inflight.insert(
+                    k_inflight.clone(),
+                    InflightEntry {
+                        epoch: ep,
+                        waiters: vec![wait_tx],
+                        cancel_tx,
+                        done_rx,
+                    },
+                );
+                guard.epoch
+            };
+
+            let stopped = mgr.stop_repo_async(&app_root).await;
+            assert_eq!(stopped, 2, "must stop /ws/app and /ws/app/sub-mod only");
+            assert!(!c_app.is_alive());
+            assert!(!c_sub.is_alive());
+            assert!(
+                c_v2.is_alive(),
+                "/ws/app-v2 must NOT be affected by stopping /ws/app"
+            );
+
+            let waiter_res = wait_rx.recv().await.expect("waiter notified");
+            assert!(waiter_res.is_err());
+
+            {
+                let guard = mgr.state.read().unwrap();
+                assert!(guard.epoch > epoch_before, "epoch must advance");
+                assert!(!guard.clients.contains_key(&k_app));
+                assert!(!guard.clients.contains_key(&k_sub));
+                assert!(guard.clients.contains_key(&k_app_v2));
+                assert!(guard.inflight.is_empty());
+                assert!(!guard.last_errors.contains_key(&k_app_py));
+                assert!(
+                    guard.last_errors.contains_key(&k_v2_py),
+                    "/ws/app-v2 error state must be preserved"
+                );
+            }
+
+            mgr.shutdown_all_async().await;
+        });
+    }
+
+    #[test]
+    fn stop_repo_async_cancels_and_awaits_starting_inflight_child_process() {
+        let sandbox = TempDirGuard::new("stop-repo-starting");
+        let arbiter_home = sandbox.0.join("home");
+        let repo = sandbox.0.join("app");
+        let file = repo.join("src/lib.rs");
+        write_file(&repo.join("Cargo.toml"), "[package]\nname = \"app\"\n");
+        write_file(&file, "pub fn app() {}\n");
+
+        let script = write_mock_lsp_script(&sandbox.0, "mock_lsp.py");
+        let count_file = sandbox.0.join("spawns.log");
+        let cfg = test_config_with_mock(&script, &count_file, 5000);
+        let mgr = Arc::new(LspManager::new(arbiter_home, cfg));
+        let key = mgr
+            .resolve_key_for_file(&file, std::slice::from_ref(&repo))
+            .unwrap();
+
+        let mgr_bg = Arc::clone(&mgr);
+        let key_bg = key.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = smol::block_on(mgr_bg.ensure_started(key_bg));
+            let _ = tx.send(res.is_err());
+        });
+
+        let mut saw_starting = false;
+        for _ in 0..80 {
+            if let Some(st) = mgr.status_for_file(&file, std::slice::from_ref(&repo))
+                && st.phase == LspPhase::Starting
+            {
+                saw_starting = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_starting, "expected LSP to enter Starting state");
+
+        let t0 = std::time::Instant::now();
+        let stopped = smol::block_on(mgr.stop_repo_async(&repo));
+        assert_eq!(stopped, 0);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stop_repo_async must abort Starting child quickly, took {:?}",
+            t0.elapsed()
+        );
+        let leader_err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("leader must have exited");
+        assert!(leader_err, "cancelled ensure_started must fail cleanly");
+        assert!(mgr.pool_summaries().is_empty());
+        assert!(mgr.state.read().unwrap().inflight.is_empty());
     }
 }

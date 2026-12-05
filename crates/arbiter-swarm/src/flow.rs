@@ -198,6 +198,91 @@ fn default_true_bool() -> bool {
     true
 }
 
+/// 仓库范围调整建议类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoScopeSuggestionKind {
+    Missing,
+    #[serde(alias = "auto-mounted")]
+    AutoMounted,
+    Reference,
+    Redundant,
+}
+
+impl RepoScopeSuggestionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionKind::Missing => "missing",
+            RepoScopeSuggestionKind::AutoMounted => "auto-mounted",
+            RepoScopeSuggestionKind::Reference => "reference",
+            RepoScopeSuggestionKind::Redundant => "redundant",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionKind::Missing => "漏选仓",
+            RepoScopeSuggestionKind::AutoMounted => "自动挂载",
+            RepoScopeSuggestionKind::Reference => "参考仓",
+            RepoScopeSuggestionKind::Redundant => "冗余仓",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "missing" => Some(Self::Missing),
+            "auto-mounted" | "auto_mounted" => Some(Self::AutoMounted),
+            "reference" => Some(Self::Reference),
+            "redundant" => Some(Self::Redundant),
+            _ => None,
+        }
+    }
+}
+
+/// 仓库范围调整建议处理状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoScopeSuggestionStatus {
+    #[default]
+    Pending,
+    Applied,
+    ConvertedToRef,
+    Reverted,
+    Dismissed,
+}
+
+impl RepoScopeSuggestionStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionStatus::Pending => "待处理",
+            RepoScopeSuggestionStatus::Applied => "已应用",
+            RepoScopeSuggestionStatus::ConvertedToRef => "已转参考仓",
+            RepoScopeSuggestionStatus::Reverted => "已撤销",
+            RepoScopeSuggestionStatus::Dismissed => "已忽略",
+        }
+    }
+}
+
+/// 仓库范围调整建议条目（持久化于 FlowRuntimeOverlay）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoScopeSuggestion {
+    pub id: String,
+    pub repo_name: String,
+    pub kind: RepoScopeSuggestionKind,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub status: RepoScopeSuggestionStatus,
+    #[serde(default)]
+    pub paused_planning: bool,
+    #[serde(default)]
+    pub source_agent: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// 工作区级 SpecFlow 配置（持久化于 ~/.arbiter/workspaces/<ws>/spec_flow.json）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceFlowConfig {
@@ -227,6 +312,8 @@ pub struct WorkspaceFlowConfig {
     pub max_auto_review_rounds: u32,
     #[serde(default)]
     pub decisions: Vec<DecisionEntry>,
+    #[serde(default = "default_true_bool")]
+    pub auto_mount_missing_repos: bool,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -245,6 +332,7 @@ impl Default for WorkspaceFlowConfig {
             design_critic_enabled: false,
             max_auto_review_rounds: 2,
             decisions: Vec::new(),
+            auto_mount_missing_repos: true,
         }
     }
 }
@@ -356,6 +444,8 @@ pub struct FlowRuntimeOverlay {
     pub stage_history: Vec<StageFlowEvent>,
     #[serde(default)]
     pub design_critic_reviewed_version: Option<u32>,
+    #[serde(default)]
+    pub repo_scope_suggestions: Vec<RepoScopeSuggestion>,
 }
 
 fn default_next_id() -> u32 {
@@ -377,6 +467,7 @@ impl Default for FlowRuntimeOverlay {
             last_drift_alert_sha256: None,
             stage_history: Vec::new(),
             design_critic_reviewed_version: None,
+            repo_scope_suggestions: Vec::new(),
         }
     }
 }
@@ -891,5 +982,52 @@ mod tests {
         overlay.proposal_content_drifted = true;
         assert!(is_proposal_design_drifted(&overlay));
         assert!(has_stale_or_drifted_state(&overlay));
+    }
+
+    #[test]
+    fn legacy_flow_config_and_overlay_repo_suggestions_compat() {
+        let legacy_cfg = r#"{
+            "mode": "spec_driven",
+            "active_change": "demo-chg"
+        }"#;
+        let cfg: WorkspaceFlowConfig = serde_json::from_str(legacy_cfg).unwrap();
+        assert!(cfg.auto_mount_missing_repos);
+        assert!(WorkspaceFlowConfig::default().auto_mount_missing_repos);
+
+        let legacy_overlay = r#"{
+            "next_scratch_id": 1,
+            "tasks": []
+        }"#;
+        let overlay: FlowRuntimeOverlay = serde_json::from_str(legacy_overlay).unwrap();
+        assert!(overlay.repo_scope_suggestions.is_empty());
+
+        let kebab_kind: RepoScopeSuggestionKind = serde_json::from_str("\"auto-mounted\"").unwrap();
+        assert_eq!(kebab_kind, RepoScopeSuggestionKind::AutoMounted);
+        let snake_kind: RepoScopeSuggestionKind = serde_json::from_str("\"auto_mounted\"").unwrap();
+        assert_eq!(snake_kind, RepoScopeSuggestionKind::AutoMounted);
+
+        let mut ov = overlay.clone();
+        ov.repo_scope_suggestions.push(RepoScopeSuggestion {
+            id: "s-1".to_string(),
+            repo_name: "sub-b".to_string(),
+            kind: RepoScopeSuggestionKind::AutoMounted,
+            reason: "需要修改公共 DTO".to_string(),
+            status: RepoScopeSuggestionStatus::Pending,
+            paused_planning: false,
+            source_agent: Some("agy-1".to_string()),
+            created_at: 100,
+            updated_at: 100,
+        });
+        let raw = serde_json::to_string(&ov).unwrap();
+        let decoded: FlowRuntimeOverlay = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.repo_scope_suggestions.len(), 1);
+        assert_eq!(
+            decoded.repo_scope_suggestions[0].kind,
+            RepoScopeSuggestionKind::AutoMounted
+        );
+        assert_eq!(
+            decoded.repo_scope_suggestions[0].status,
+            RepoScopeSuggestionStatus::Pending
+        );
     }
 }

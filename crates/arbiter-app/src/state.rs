@@ -53,9 +53,13 @@ use arbiter_plugin::{
     init_openspec_repo, init_unqueried_agent_cards, list_openspec_change_summaries,
     list_openspec_stores, load_cached_cli_version_statuses, load_openspec_cli_config,
     load_openspec_workspace_with_change_id, native_session_exists, parse_proposal_version_header,
-    prepare_openspec_amend_explore_dispatch, prepare_openspec_incremental_recompute_dispatch,
-    prepare_openspec_parallel_apply_dispatch_ex, prepare_openspec_plan_bundle_dispatch,
-    prepare_openspec_proposal_finalize_dispatch, prepare_openspec_stage_dispatch_ex,
+    precheck_plan_repos, prepare_openspec_amend_explore_dispatch,
+    prepare_openspec_incremental_recompute_dispatch_with_scope,
+    prepare_openspec_parallel_apply_dispatch_ex,
+    prepare_openspec_plan_bundle_dispatch_with_scope,
+    prepare_openspec_proposal_finalize_dispatch,
+    prepare_openspec_stage_dispatch_ex_with_scope, CandidateRepoInfo, RepoScopeDispatchContext,
+    resolve_subrepo_change_dir,
     probe_and_check_cli_updates, probe_openspec_cli_status, probe_provider_version,
     probe_spec_repo_remote_proposal, query_session_title, query_single_agent_native_quota,
     refresh_env_probe_disk, rename_native_session, repo_has_commits_ahead_of_default,
@@ -71,15 +75,16 @@ use arbiter_plugin::{
 };
 use arbiter_swarm::{
     AgentRole, AgentState, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask,
-    IpcServer, ManagedTerminal, ProposalBaseline, ReviewFinding, StageFlowEvent, StageFlowKind,
-    SwarmHub, SwarmTaskStatus, WorkspaceSessionRecord, is_task_blocked,
-    resolve_effective_role_agent,
+    IpcServer, ManagedTerminal, ProposalBaseline, RepoScopeSuggestionStatus, RepoTopologyEvent,
+    ReviewFinding, StageFlowEvent, StageFlowKind, SwarmHub, SwarmTaskStatus,
+    WorkspaceSessionRecord, is_task_blocked, resolve_effective_role_agent,
 };
 use arbiter_workspace::{
-    BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RepoMountPlan, RootProject,
-    SpecHubConfig, SpecHubMode, Workspace, WorkspaceId, WorkspaceKind, add_sub_repos,
-    add_sub_repos_ex, arbiter_home, create_spec_worktree_workspace,
-    delete_worktree_workspace_with_report, normalize_user_path, remove_sub_repo,
+    BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RemoveSubRepoOptions,
+    RepoMountPlan, RepoRemoveReadiness, RootProject, SpecHubConfig, SpecHubMode, Workspace,
+    WorkspaceId, WorkspaceKind, add_sub_repos, add_sub_repos_ex, arbiter_home,
+    create_spec_worktree_workspace, delete_worktree_workspace_with_report,
+    inspect_repo_remove_readiness, normalize_user_path, remove_sub_repo_with_options,
 };
 use gpui_kit::component::input::{
     EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, InputState, Position,
@@ -919,6 +924,28 @@ pub struct PendingLspUninstall {
     pub exec_cmd: String,
 }
 
+/// Worktree 子仓卸载前仅存在生成规划文档的二次确认上下文
+#[derive(Debug, Clone)]
+pub struct PendingRepoRemoveConfirm {
+    pub ws_id: WorkspaceId,
+    pub repo_name: String,
+    pub convert_to_ref: bool,
+    pub suggestion_id: Option<String>,
+    pub files: Vec<String>,
+    pub change_rel_dir: String,
+    pub resume_after_done: bool,
+    pub source_agent: Option<String>,
+}
+
+/// 规划前本地静态预检命中未挂载非参考候选仓的确认条状态
+#[derive(Debug, Clone)]
+pub struct PlanPrecheckPrompt {
+    pub ws_id: WorkspaceId,
+    pub candidates: Vec<CandidateRepoInfo>,
+    pub selected_repos: HashSet<String>,
+    pub user_brief: Option<String>,
+}
+
 /// 全局应用实体状态（由 ArbiterApp 唯一持有并与后台线程协同）
 pub struct ArbiterApp {
     pub store: Arc<Mutex<ProjectStore>>,
@@ -1086,6 +1113,13 @@ pub struct ArbiterApp {
     pub show_timeline: bool,
     pub show_swarm_timeline_fold: bool,
     pub last_seen_spec_seq: u64,
+    pub last_seen_repo_seq: u64,
+    pub busy_repo_ops: HashSet<(WorkspaceId, String)>,
+    pub pending_paused_resume_workspaces: HashMap<WorkspaceId, (Option<String>, Option<AnyWindowHandle>)>,
+    pub paused_planning_resume_in_flight: HashSet<WorkspaceId>,
+    pub pending_repo_remove_confirm: Option<PendingRepoRemoveConfirm>,
+    pub plan_precheck_prompt: Option<PlanPrecheckPrompt>,
+    pub show_design_repo_adjust_popover: bool,
     pub openspec_snapshot: Option<OpenSpecWorkspaceSnapshot>,
     pub openspec_loading: bool,
     pub openspec_selected_root: Option<PathBuf>,
@@ -1395,6 +1429,20 @@ impl ArbiterApp {
 
         let multi_lsp_config = load_multi_lsp_config(&home);
         let lsp = Arc::new(LspManager::new(home.clone(), multi_lsp_config.clone()));
+        let lsp_for_hook = lsp.clone();
+        let bg_for_hook = cx.background_executor().clone();
+        hub.set_before_repo_remove_hook(Arc::new(move |path| {
+            let lsp = lsp_for_hook.clone();
+            let path = path.to_path_buf();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            bg_for_hook
+                .spawn(async move {
+                    let _ = lsp.stop_repo_async(&path).await;
+                    let _ = tx.send(());
+                })
+                .detach();
+            let _ = rx.recv();
+        }));
         let lsp_java_custom_cmd_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder("自定义 Java LSP 可执行命令（仅 Custom 后端生效）");
@@ -2257,6 +2305,13 @@ impl ArbiterApp {
             show_timeline: false,
             show_swarm_timeline_fold: false,
             last_seen_spec_seq: hub.spec_change_seq(),
+            last_seen_repo_seq: hub.repo_change_seq(),
+            busy_repo_ops: HashSet::new(),
+            pending_paused_resume_workspaces: HashMap::new(),
+            paused_planning_resume_in_flight: HashSet::new(),
+            pending_repo_remove_confirm: None,
+            plan_precheck_prompt: None,
+            show_design_repo_adjust_popover: false,
             openspec_snapshot: None,
             openspec_loading: false,
             openspec_selected_root: None,
@@ -3161,6 +3216,7 @@ impl ArbiterApp {
             self.show_external_drift_diff_modal = false;
             self.show_full_regenerate_confirm_modal = false;
             self.board_design_regen_menu_open = false;
+            self.show_design_repo_adjust_popover = false;
             self.board_tasks_group_dropdown_open = false;
             self.diff_reject_task_key = None;
             self.git_ops_repo_name = None;
@@ -3741,6 +3797,8 @@ impl ArbiterApp {
                         app.board_validate_reports.remove(&wid);
                         app.board_dispatch_state.remove(&wid);
                         app.board_apply_dispatch_state.remove(&wid);
+                        app.pending_paused_resume_workspaces.remove(&wid);
+                        app.paused_planning_resume_in_flight.remove(&wid);
                         app.last_tasks_poll_hash.remove(&wid);
                         app.refresh_rail_spec_overview(cx);
                         let _ = fs::remove_file(workspace_overlay_cache_path(&arbiter_home(), wid));
@@ -4231,48 +4289,1520 @@ impl ArbiterApp {
         }
     }
 
-    pub fn mount_sub_repo(&mut self, repo_name: String, cx: &mut Context<Self>) {
-        let (Some(project), Some(mut ws)) = (self.active_project(), self.active_workspace()) else {
-            return;
+    pub fn is_repo_op_busy(&self, ws_id: WorkspaceId, repo_name: &str) -> bool {
+        self.busy_repo_ops.contains(&(ws_id, repo_name.to_string()))
+    }
+
+    pub fn is_ws_repo_op_busy(&self, ws_id: WorkspaceId) -> bool {
+        self.busy_repo_ops.iter().any(|(id, _)| *id == ws_id)
+    }
+
+    /// 仅针对 Worktree 工作区构造候选仓与自动补充配置上下文（非 Worktree 返回 None 保持零回归）
+    pub fn build_repo_scope_dispatch_context(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Option<RepoScopeDispatchContext> {
+        let (ws, proj) = {
+            let store = self.store.lock().ok()?;
+            let ws = store.get_workspace(ws_id)?.clone();
+            let proj = store.get_project(ws.project_id)?.clone();
+            (ws, proj)
         };
-        match add_sub_repos(&project, &mut ws, &[repo_name.clone()], None) {
-            Ok(_) => {
-                let ws_id = ws.id;
-                if let Ok(mut store) = self.store.lock() {
-                    let _ = store.update_workspace(ws);
-                }
-                self.rebuild_overlay_for_workspace(ws_id, cx);
-                self.refresh_diffs(cx);
-                self.set_notice(
-                    false,
-                    format!("已挂载子仓库 {repo_name} 到当前 Worktree"),
-                    cx,
-                );
+        if !ws.is_worktree() {
+            return None;
+        }
+        let spec = ws.worktree_spec()?;
+        let mounted_names: HashSet<&str> = spec
+            .mounted_repos
+            .iter()
+            .map(|r| r.repo_name.as_str())
+            .collect();
+        let spec_hub_name = proj.spec_hub.as_ref().and_then(|h| h.repo_name.as_deref());
+        let ref_set: HashSet<&str> = spec.ref_repos.iter().map(String::as_str).collect();
+        let mut candidate_repos = Vec::new();
+        for r in &proj.discovered_repos {
+            if mounted_names.contains(r.name.as_str()) {
+                continue;
             }
-            Err(e) => self.set_notice(true, format!("挂载子仓库失败: {e:#}"), cx),
+            if spec_hub_name == Some(r.name.as_str()) {
+                continue;
+            }
+            if spec
+                .mounted_repos
+                .iter()
+                .any(|m| m.is_spec_hub && m.origin_repo_path == r.abs_path)
+            {
+                continue;
+            }
+            candidate_repos.push(CandidateRepoInfo {
+                name: r.name.clone(),
+                rel_path: r.rel_path.clone(),
+                abs_path: r.abs_path.clone(),
+                is_ref_repo: ref_set.contains(r.name.as_str()),
+            });
+        }
+        let auto_mount_missing_repos = self.hub.workspace_flow_config(ws_id).auto_mount_missing_repos;
+        Some(RepoScopeDispatchContext {
+            candidate_repos,
+            auto_mount_missing_repos,
+        })
+    }
+
+    fn resolve_workspace_spec_context(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Option<(PathBuf, String, Vec<(String, PathBuf)>, Option<String>)> {
+        let (ws, proj) = {
+            let store = self.store.lock().ok()?;
+            let ws = store.get_workspace(ws_id)?.clone();
+            let proj = store.get_project(ws.project_id)?.clone();
+            (ws, proj)
+        };
+        let flow_cfg = self.hub.workspace_flow_config(ws_id);
+        let wt_spec = ws.worktree_spec();
+        let slug = if self.active_workspace_id == Some(ws_id) {
+            self.openspec_snapshot
+                .as_ref()
+                .and_then(|s| s.selected_change.clone())
+        } else {
+            None
+        }
+        .or_else(|| {
+            (flow_cfg.mode != FlowMode::Scratch)
+                .then(|| {
+                    flow_cfg
+                        .active_change
+                        .clone()
+                        .or_else(|| wt_spec.and_then(|s| s.change_slug.clone()))
+                })
+                .flatten()
+        })?;
+        let spec_root = if self.active_workspace_id == Some(ws_id) {
+            self.openspec_snapshot
+                .as_ref()
+                .and_then(|s| s.spec_root.clone())
+        } else {
+            None
+        }
+        .or_else(|| flow_cfg.spec_root.clone())
+        .or_else(|| {
+            wt_spec
+                .and_then(|s| s.mounted_repos.iter().find(|r| r.is_spec_hub))
+                .map(|r| r.worktree_path.clone())
+        })
+        .or_else(|| proj.spec_hub.as_ref().map(|h| h.path.clone()))
+        .unwrap_or_else(|| ws.effective_dir(&proj).to_path_buf());
+        let change_id = wt_spec
+            .and_then(|s| s.change_id.clone())
+            .or(flow_cfg.change_id);
+        let mut repos = wt_spec
+            .map(|s| {
+                s.business_repos()
+                    .into_iter()
+                    .map(|r| (r.repo_name.clone(), r.worktree_path.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if repos.is_empty() && wt_spec.is_none() && proj.discovered_repos.len() <= 1 {
+            repos.push((proj.name.clone(), ws.effective_dir(&proj).to_path_buf()));
+        }
+        Some((spec_root, slug, repos, change_id))
+    }
+
+    fn sync_proposal_for_workspace(&self, ws_id: WorkspaceId) -> anyhow::Result<Vec<PathBuf>> {
+        let Some((spec_root, slug, repos, change_id)) = self.resolve_workspace_spec_context(ws_id)
+        else {
+            return Ok(Vec::new());
+        };
+        let prop_file = spec_root
+            .join("openspec")
+            .join("changes")
+            .join(&slug)
+            .join("proposal.md");
+        if !prop_file.is_file() || repos.is_empty() {
+            return Ok(Vec::new());
+        }
+        sync_proposal_to_target_repos(&spec_root, &slug, &repos, change_id.as_deref())
+    }
+
+    pub fn handle_repo_topology_events(
+        &mut self,
+        events: Vec<RepoTopologyEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let mut affected: HashMap<WorkspaceId, Vec<PathBuf>> = HashMap::new();
+        let mut all_removed_paths: Vec<PathBuf> = Vec::new();
+        for ev in events {
+            match ev {
+                RepoTopologyEvent::Mounted { workspace_id, .. } => {
+                    affected.entry(workspace_id).or_default();
+                }
+                RepoTopologyEvent::Removed {
+                    workspace_id,
+                    worktree_path,
+                    ..
+                } => {
+                    all_removed_paths.push(worktree_path.clone());
+                    affected
+                        .entry(workspace_id)
+                        .or_default()
+                        .push(worktree_path);
+                }
+            }
+        }
+        if !all_removed_paths.is_empty() {
+            let lsp = self.lsp.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    for wt_path in all_removed_paths {
+                        let _ = lsp.stop_repo_async(&wt_path).await;
+                    }
+                })
+                .detach();
+        }
+        for (ws_id, removed_paths) in affected {
+            self.on_workspace_repos_changed(ws_id, &removed_paths, cx);
         }
     }
 
-    pub fn unmount_sub_repo(&mut self, repo_name: String, force: bool, cx: &mut Context<Self>) {
-        let Some(mut ws) = self.active_workspace() else {
+    /// 统一收口仓库拓扑变化：同步 proposal.md、刷新终端提示词、清理已移除仓残余 Tab/目录/状态并刷新活跃 UI
+    pub fn on_workspace_repos_changed(
+        &mut self,
+        ws_id: WorkspaceId,
+        removed_paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.sync_proposal_for_workspace(ws_id);
+        self.hub.refresh_workspace_prompt_files(ws_id);
+
+        if !removed_paths.is_empty() {
+            if let Some((cached_tabs, cached_active)) = self.ws_open_files_cache.get_mut(&ws_id) {
+                cleanup_open_tabs_for_removed_paths(cached_tabs, removed_paths);
+                if cached_active
+                    .as_deref()
+                    .is_some_and(|p| path_matches_any_removed_root(p, removed_paths))
+                {
+                    *cached_active = cached_tabs.first().map(|t| t.path.clone());
+                }
+            }
+            if self.active_workspace_id == Some(ws_id) {
+                cleanup_open_tabs_for_removed_paths(&mut self.open_files, removed_paths);
+                if self.current_virtual_uri.is_none()
+                    && self
+                        .current_file
+                        .as_deref()
+                        .is_some_and(|p| path_matches_any_removed_root(p, removed_paths))
+                {
+                    let next_path = self.open_files.first().map(|t| t.path.clone());
+                    self.current_file = None;
+                    self.current_virtual_uri = None;
+                    self.pending_ws_file_restore = Some(next_path);
+                    self.inline_peek = None;
+                    self.inline_peek_gen = self.inline_peek_gen.wrapping_add(1);
+                } else if let Some(peek) = self.inline_peek.as_mut() {
+                    match cleanup_inline_peek_for_removed_paths(peek, removed_paths) {
+                        CleanupInlinePeekOutcome::Empty => {
+                            self.inline_peek = None;
+                            self.inline_peek_gen = self.inline_peek_gen.wrapping_add(1);
+                        }
+                        CleanupInlinePeekOutcome::PreviewInvalidated => {
+                            self.inline_peek_load_selected_preview(cx);
+                        }
+                        CleanupInlinePeekOutcome::Unchanged => {}
+                    }
+                }
+                self.lsp_doc_versions
+                    .retain(|p, _| !path_matches_any_removed_root(p, removed_paths));
+                self.lsp_synced_doc_versions
+                    .retain(|p, _| !path_matches_any_removed_root(p, removed_paths));
+                self.lsp_did_change_seq
+                    .retain(|p, _| !path_matches_any_removed_root(p, removed_paths));
+                self.doc_symbol_cache
+                    .retain(|p, _| !path_matches_any_removed_root(p, removed_paths));
+                self.expanded_dirs
+                    .retain(|p| !path_matches_any_removed_root(p, removed_paths));
+                if self
+                    .selected_tree_dir
+                    .as_deref()
+                    .is_some_and(|p| path_matches_any_removed_root(p, removed_paths))
+                {
+                    self.selected_tree_dir = None;
+                }
+                if self
+                    .breadcrumbs
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|p| path_matches_any_removed_root(p, removed_paths))
+                {
+                    self.breadcrumbs = Default::default();
+                }
+            }
+        }
+
+        if self.active_workspace_id == Some(ws_id) {
+            self.refresh_openspec_snapshot(cx);
+            self.rebuild_overlay_for_workspace(ws_id, cx);
+            self.refresh_diffs(cx);
+            self.refresh_rail_spec_overview(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn mount_sub_repo(&mut self, repo_name: String, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
             return;
         };
-        match remove_sub_repo(&mut ws, &repo_name, force) {
-            Ok(removed_path) => {
-                let ws_id = ws.id;
-                if let Ok(mut store) = self.store.lock() {
-                    let _ = store.update_workspace(ws);
+        self.mount_sub_repos_batch(ws_id, vec![repo_name], None, false, None, None, None, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_sub_repos_batch(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_names: Vec<String>,
+        suggestion_id: Option<String>,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        after_plan_bundle: Option<(Option<String>, AnyWindowHandle)>,
+        wh: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique_repos = Vec::new();
+        for name in repo_names {
+            let clean = name.trim().to_string();
+            if !clean.is_empty()
+                && !self.is_repo_op_busy(ws_id, &clean)
+                && !unique_repos.contains(&clean)
+            {
+                unique_repos.push(clean);
+            }
+        }
+        if unique_repos.is_empty() {
+            return;
+        }
+        for name in &unique_repos {
+            self.busy_repo_ops.insert((ws_id, name.clone()));
+        }
+        cx.notify();
+
+        let store = self.store.clone();
+        let hub = self.hub.clone();
+        let repos_bg = unique_repos.clone();
+        let repos_done = unique_repos;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let op_lock = hub.repo_op_lock(ws_id);
+                    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+                    let (mut ws, proj) = {
+                        let Ok(s) = store.lock() else {
+                            anyhow::bail!("Store 锁异常");
+                        };
+                        let ws = s
+                            .get_workspace(ws_id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("未找到工作区"))?;
+                        let proj = s
+                            .get_project(ws.project_id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("未找到根项目"))?;
+                        (ws, proj)
+                    };
+
+                    let added = add_sub_repos(&proj, &mut ws, &repos_bg, None)?;
+                    let updated_spec = ws.worktree_spec().cloned();
+                    {
+                        let Ok(mut s) = store.lock() else {
+                            anyhow::bail!("Store 锁异常");
+                        };
+                        let mut latest_ws = s
+                            .get_workspace(ws_id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("未找到工作区"))?;
+                        if let WorkspaceKind::Physical {
+                            worktree_spec: dst_spec,
+                            ..
+                        } = &mut latest_ws.kind
+                            && let Some(new_spec) = updated_spec
+                        {
+                            *dst_spec = Some(new_spec);
+                        }
+                        s.update_workspace(latest_ws)?;
+                    }
+                    Ok::<Vec<String>, anyhow::Error>(
+                        added.into_iter().map(|r| r.repo_name).collect(),
+                    )
+                })
+                .await;
+
+            let mut post_plan_bundle: Option<(Option<String>, AnyWindowHandle)> = None;
+            let mut post_resume_target: Option<(Option<String>, AnyWindowHandle)> = None;
+            let _ = this.update(cx, |app, cx| {
+                for name in &repos_done {
+                    app.busy_repo_ops.remove(&(ws_id, name.clone()));
                 }
-                self.rebuild_overlay_for_workspace(ws_id, cx);
-                self.refresh_diffs(cx);
+                match res {
+                    Ok(added_names) => {
+                        if let Some(sid) = suggestion_id.as_deref() {
+                            let _ = app.hub.update_repo_scope_suggestion_status(
+                                ws_id,
+                                sid,
+                                RepoScopeSuggestionStatus::Applied,
+                            );
+                        }
+                        for rname in &added_names {
+                            app.hub
+                                .converge_repo_scope_suggestions_for_repo(ws_id, rname, true);
+                        }
+                        app.on_workspace_repos_changed(ws_id, &[], cx);
+                        let joined = if added_names.is_empty() {
+                            repos_done.join("、")
+                        } else {
+                            added_names.join("、")
+                        };
+                        app.set_notice(false, format!("已挂载子仓库 {joined} 到当前 Worktree"), cx);
+
+                        if let Some(plan) = after_plan_bundle {
+                            if !app.is_ws_repo_op_busy(ws_id) {
+                                app.pending_paused_resume_workspaces.remove(&ws_id);
+                            }
+                            post_plan_bundle = Some(plan);
+                        } else {
+                            post_resume_target = app.finish_repo_op_paused_resume(
+                                ws_id,
+                                true,
+                                resume_after_done,
+                                source_agent,
+                                wh,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        app.set_notice(true, format!("挂载子仓库失败: {e:#}"), cx);
+                        post_resume_target = app.finish_repo_op_paused_resume(
+                            ws_id,
+                            false,
+                            resume_after_done,
+                            source_agent,
+                            wh,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+            if let Some((user_brief, plan_wh)) = post_plan_bundle {
+                let _ = plan_wh.update(cx, |_, window, cx| {
+                    if let Some(ent) = this.upgrade() {
+                        let _ = ent.update(cx, |app2, cx| {
+                            if app2.active_workspace_id == Some(ws_id) {
+                                app2.dispatch_openspec_plan_bundle_inner(
+                                    user_brief, true, window, cx,
+                                );
+                            }
+                        });
+                    }
+                });
+            } else if let Some((src_agent, handle)) = post_resume_target {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(ent) = this.upgrade() {
+                        let _ = ent.update(cx, |app2, cx| {
+                            app2.trigger_paused_planning_resume(ws_id, src_agent, window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn unmount_sub_repo(&mut self, repo_name: String, force: bool, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        self.unmount_or_convert_sub_repo_internal(
+            ws_id,
+            repo_name,
+            force,
+            force,
+            false,
+            None,
+            None,
+            false,
+            None,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unmount_sub_repo_ex(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        force: bool,
+        allow_last_business_repo: bool,
+        suggestion_id: Option<String>,
+        confirmed_clean_dir: Option<String>,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        wh: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unmount_or_convert_sub_repo_internal(
+            ws_id,
+            repo_name,
+            force,
+            allow_last_business_repo,
+            false,
+            suggestion_id,
+            confirmed_clean_dir,
+            resume_after_done,
+            source_agent,
+            wh,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_sub_repo_to_ref(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        suggestion_id: Option<String>,
+        confirmed_clean_dir: Option<String>,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        wh: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unmount_or_convert_sub_repo_internal(
+            ws_id,
+            repo_name,
+            false,
+            false,
+            true,
+            suggestion_id,
+            confirmed_clean_dir,
+            resume_after_done,
+            source_agent,
+            wh,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unmount_or_convert_sub_repo_internal(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        force: bool,
+        allow_last_business_repo: bool,
+        convert_to_ref: bool,
+        suggestion_id: Option<String>,
+        confirmed_clean_dir: Option<String>,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        wh: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_name = repo_name.trim().to_string();
+        if clean_name.is_empty() || self.is_repo_op_busy(ws_id, &clean_name) {
+            return;
+        }
+        self.busy_repo_ops.insert((ws_id, clean_name.clone()));
+        cx.notify();
+
+        let flow_cfg = self.hub.workspace_flow_config(ws_id);
+        let active_slug = (flow_cfg.mode != FlowMode::Scratch)
+            .then(|| flow_cfg.active_change.clone())
+            .flatten();
+        let flow_change_id = flow_cfg.change_id;
+        let store = self.store.clone();
+        let hub = self.hub.clone();
+        let lsp = self.lsp.clone();
+        let repo_bg = clean_name.clone();
+        let repo_done = clean_name;
+
+        enum UnmountOutcome {
+            Removed {
+                removed_path: PathBuf,
+            },
+            NeedsConfirm {
+                files: Vec<String>,
+                change_rel_dir: String,
+            },
+            GuardBlocked(RemoveGuardError),
+        }
+
+        cx.spawn(async move |this, cx| {
+            let res: anyhow::Result<UnmountOutcome> = cx
+                .background_executor()
+                .spawn(async move {
+                    let op_lock = hub.repo_op_lock(ws_id);
+                    let (target_wt_path, clean_dir) = {
+                        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let ws = {
+                            let Ok(s) = store.lock() else {
+                                anyhow::bail!("Store 锁异常");
+                            };
+                            s.get_workspace(ws_id)
+                                .cloned()
+                                .ok_or_else(|| anyhow::anyhow!("未找到工作区"))?
+                        };
+
+                        let (
+                            target_wt_path,
+                            is_spec_hub,
+                            business_repo_count,
+                            active_change_rel_dir,
+                        ) = {
+                            let spec = ws.worktree_spec().ok_or_else(|| {
+                                anyhow::anyhow!("工作区 {} 不是 Worktree 容器", ws.name)
+                            })?;
+                            let target = spec
+                                .mounted_repos
+                                .iter()
+                                .find(|r| r.repo_name == repo_bg)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Worktree {} 中未挂载子仓库: {}",
+                                        ws.name,
+                                        repo_bg
+                                    )
+                                })?;
+                            let biz_count = spec.business_repos().len();
+                            let eff_slug = active_slug
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    spec.change_slug
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                });
+                            let eff_cid = spec.change_id.as_deref().or(flow_change_id.as_deref());
+                            let rel_dir = eff_slug.and_then(|slug| {
+                                let sub_dir = resolve_subrepo_change_dir(
+                                    &target.worktree_path,
+                                    slug,
+                                    eff_cid,
+                                );
+                                sub_dir
+                                    .strip_prefix(&target.worktree_path)
+                                    .ok()
+                                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            });
+                            (target.worktree_path.clone(), target.is_spec_hub, biz_count, rel_dir)
+                        };
+
+                        if is_spec_hub {
+                            anyhow::bail!("需求总仓 {repo_bg} 禁止从 Worktree 中卸载");
+                        }
+                        if !allow_last_business_repo && business_repo_count <= 1 {
+                            anyhow::bail!(
+                                "工作区 {} 至少需要保留一个业务子仓库，不能移除最后一个业务仓 {}",
+                                ws.name,
+                                repo_bg
+                            );
+                        }
+
+                        let clean_dir = if force {
+                            None
+                        } else if confirmed_clean_dir.is_some() {
+                            confirmed_clean_dir
+                        } else if target_wt_path.exists() {
+                            match inspect_repo_remove_readiness(
+                                &target_wt_path,
+                                active_change_rel_dir.as_deref(),
+                            ) {
+                                RepoRemoveReadiness::Clean => None,
+                                RepoRemoveReadiness::AutoSyncedProposalOnly => active_change_rel_dir,
+                                RepoRemoveReadiness::HasGeneratedPlanDocsOnly(files) => {
+                                    return Ok(UnmountOutcome::NeedsConfirm {
+                                        files,
+                                        change_rel_dir: active_change_rel_dir.unwrap_or_default(),
+                                    });
+                                }
+                                RepoRemoveReadiness::HasBusinessChanges(guard) => {
+                                    return Ok(UnmountOutcome::GuardBlocked(guard));
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        (target_wt_path, clean_dir)
+                    };
+
+                    if target_wt_path.exists() {
+                        let _ = lsp.stop_repo_async(&target_wt_path).await;
+                    }
+
+                    let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ws = {
+                        let Ok(s) = store.lock() else {
+                            anyhow::bail!("Store 锁异常");
+                        };
+                        s.get_workspace(ws_id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("未找到工作区"))?
+                    };
+                    if let Some(spec) = ws.worktree_spec()
+                        && !spec.mounted_repos.iter().any(|r| r.repo_name == repo_bg)
+                    {
+                        return Ok(UnmountOutcome::Removed {
+                            removed_path: target_wt_path,
+                        });
+                    }
+
+                    let removed_path = match remove_sub_repo_with_options(
+                        &mut ws,
+                        &repo_bg,
+                        RemoveSubRepoOptions {
+                            force,
+                            allow_spec_hub: false,
+                            allow_last_business_repo,
+                            clean_untracked_change_dir: clean_dir,
+                        },
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Some(guard) =
+                                e.chain().find_map(|c| c.downcast_ref::<RemoveGuardError>())
+                            {
+                                return Ok(UnmountOutcome::GuardBlocked(guard.clone()));
+                            }
+                            return Err(e);
+                        }
+                    };
+
+                    let updated_spec = ws.worktree_spec().cloned();
+                    {
+                        let Ok(mut s) = store.lock() else {
+                            anyhow::bail!("Store 锁异常");
+                        };
+                        let mut latest_ws = s
+                            .get_workspace(ws_id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("未找到工作区"))?;
+                        if let WorkspaceKind::Physical {
+                            worktree_spec: dst_spec,
+                            ..
+                        } = &mut latest_ws.kind
+                            && let Some(new_spec) = updated_spec
+                        {
+                            *dst_spec = Some(new_spec);
+                        }
+                        s.update_workspace(latest_ws)?;
+                        if convert_to_ref {
+                            let _ = s.add_worktree_ref_repo(ws_id, &repo_bg)?;
+                        }
+                    }
+
+                    Ok(UnmountOutcome::Removed { removed_path })
+                })
+                .await;
+
+            let mut post_resume_target: Option<(Option<String>, AnyWindowHandle)> = None;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_repo_ops.remove(&(ws_id, repo_done.clone()));
+                match res {
+                    Ok(UnmountOutcome::NeedsConfirm {
+                        files,
+                        change_rel_dir,
+                    }) => {
+                        app.pending_repo_remove_confirm = Some(PendingRepoRemoveConfirm {
+                            ws_id,
+                            repo_name: repo_done.clone(),
+                            convert_to_ref,
+                            suggestion_id,
+                            files,
+                            change_rel_dir,
+                            resume_after_done,
+                            source_agent: source_agent.clone(),
+                        });
+                        post_resume_target = app.finish_repo_op_paused_resume(
+                            ws_id,
+                            false,
+                            resume_after_done,
+                            source_agent,
+                            wh,
+                        );
+                    }
+                    Ok(UnmountOutcome::GuardBlocked(guard)) => {
+                        app.set_notice(true, format_remove_guard_error(&guard), cx);
+                        post_resume_target = app.finish_repo_op_paused_resume(
+                            ws_id,
+                            false,
+                            resume_after_done,
+                            source_agent,
+                            wh,
+                        );
+                    }
+                    Ok(UnmountOutcome::Removed { removed_path }) => {
+                        if app
+                            .pending_repo_remove_confirm
+                            .as_ref()
+                            .is_some_and(|c| c.ws_id == ws_id && c.repo_name == repo_done)
+                        {
+                            app.pending_repo_remove_confirm = None;
+                        }
+                        app.hub
+                            .converge_repo_scope_suggestions_for_repo(ws_id, &repo_done, false);
+                        if convert_to_ref
+                            && let Some(sid) = suggestion_id.as_deref()
+                        {
+                            let _ = app.hub.update_repo_scope_suggestion_status(
+                                ws_id,
+                                sid,
+                                RepoScopeSuggestionStatus::ConvertedToRef,
+                            );
+                        }
+                        app.on_workspace_repos_changed(ws_id, &[removed_path.clone()], cx);
+                        if convert_to_ref {
+                            app.set_notice(
+                                false,
+                                format!("已将子仓库 {repo_done} 移除 Worktree 并转为只读参考仓"),
+                                cx,
+                            );
+                        } else {
+                            app.set_notice(
+                                false,
+                                format!("已卸载子仓库 {repo_done} ({})", removed_path.display()),
+                                cx,
+                            );
+                        }
+                        post_resume_target = app.finish_repo_op_paused_resume(
+                            ws_id,
+                            true,
+                            resume_after_done,
+                            source_agent,
+                            wh,
+                        );
+                    }
+                    Err(e) => {
+                        app.set_notice(true, format!("{e:#}"), cx);
+                        post_resume_target = app.finish_repo_op_paused_resume(
+                            ws_id,
+                            false,
+                            resume_after_done,
+                            source_agent,
+                            wh,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+            if let Some((src_agent, handle)) = post_resume_target {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if let Some(ent) = this.upgrade() {
+                        let _ = ent.update(cx, |app2, cx| {
+                            app2.trigger_paused_planning_resume(ws_id, src_agent, window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn confirm_pending_repo_remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.pending_repo_remove_confirm.take() else {
+            return;
+        };
+        let wh = Some(window.window_handle());
+        if confirm.convert_to_ref {
+            self.convert_sub_repo_to_ref(
+                confirm.ws_id,
+                confirm.repo_name,
+                confirm.suggestion_id,
+                Some(confirm.change_rel_dir),
+                confirm.resume_after_done,
+                confirm.source_agent,
+                wh,
+                cx,
+            );
+        } else {
+            self.unmount_sub_repo_ex(
+                confirm.ws_id,
+                confirm.repo_name,
+                false,
+                false,
+                confirm.suggestion_id,
+                Some(confirm.change_rel_dir),
+                confirm.resume_after_done,
+                confirm.source_agent,
+                wh,
+                cx,
+            );
+        }
+    }
+
+    pub fn cancel_pending_repo_remove(&mut self, cx: &mut Context<Self>) {
+        self.pending_repo_remove_confirm = None;
+        cx.notify();
+    }
+
+    pub fn add_worktree_ref_repo_action(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        suggestion_id: Option<String>,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self
+            .store
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Store 锁异常: {e}"))
+            .and_then(|mut s| s.add_worktree_ref_repo(ws_id, &repo_name));
+        match res {
+            Ok(_) => {
+                if let Some(sid) = suggestion_id.as_deref() {
+                    let _ = self.hub.update_repo_scope_suggestion_status(
+                        ws_id,
+                        sid,
+                        RepoScopeSuggestionStatus::ConvertedToRef,
+                    );
+                }
+                self.hub.refresh_workspace_prompt_files(ws_id);
+                if self.active_workspace_id == Some(ws_id) {
+                    self.refresh_openspec_snapshot(cx);
+                }
+                self.set_notice(false, format!("已将 {repo_name} 设为只读参考仓"), cx);
+                if resume_after_done {
+                    self.maybe_resume_paused_planning(ws_id, source_agent, window, cx);
+                }
+            }
+            Err(e) => self.set_notice(true, format!("设置参考仓失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_worktree_ref_repo_action(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let res = self
+            .store
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Store 锁异常: {e}"))
+            .and_then(|mut s| s.remove_worktree_ref_repo(ws_id, &repo_name));
+        match res {
+            Ok(_) => {
+                self.hub.refresh_workspace_prompt_files(ws_id);
+                if self.active_workspace_id == Some(ws_id) {
+                    self.refresh_openspec_snapshot(cx);
+                }
+                self.set_notice(false, format!("已取消 {repo_name} 的只读参考仓标记"), cx);
+            }
+            Err(e) => self.set_notice(true, format!("取消参考仓失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_auto_mount_missing_repos(
+        &mut self,
+        ws_id: WorkspaceId,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.hub.set_auto_mount_missing_repos(ws_id, enabled) {
+            Ok(()) => {
                 self.set_notice(
                     false,
-                    format!("已卸载子仓库 {repo_name} ({})", removed_path.display()),
+                    if enabled {
+                        "已开启「自动补充漏选仓」（AI 确认需改代码的候选仓可自动挂载并一次出齐方案）"
+                    } else {
+                        "已切换为「手动确认模式」（AI 发现漏选仓将暂停等待您确认范围后再继续）"
+                    },
                     cx,
                 );
             }
-            Err(e) => self.set_notice(true, format!("{e:#}"), cx),
+            Err(e) => self.set_notice(true, format!("更新自动补充开关失败: {e:#}"), cx),
         }
+        cx.notify();
+    }
+
+    pub fn apply_repo_scope_suggestion_mount(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        repo_name: String,
+        paused_planning: bool,
+        source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount_sub_repos_batch(
+            ws_id,
+            vec![repo_name],
+            Some(suggestion_id),
+            paused_planning,
+            source_agent,
+            None,
+            Some(window.window_handle()),
+            cx,
+        );
+    }
+
+    pub fn apply_repo_scope_suggestion_ref(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        repo_name: String,
+        paused_planning: bool,
+        source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_worktree_ref_repo_action(
+            ws_id,
+            repo_name,
+            Some(suggestion_id),
+            paused_planning,
+            source_agent,
+            window,
+            cx,
+        );
+    }
+
+    pub fn revert_auto_mounted_suggestion(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        repo_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unmount_sub_repo_ex(
+            ws_id,
+            repo_name,
+            false,
+            false,
+            Some(suggestion_id),
+            None,
+            false,
+            None,
+            Some(window.window_handle()),
+            cx,
+        );
+    }
+
+    pub fn remove_redundant_repo_suggestion(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        repo_name: String,
+        convert_to_ref: bool,
+        paused_planning: bool,
+        source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wh = Some(window.window_handle());
+        if convert_to_ref {
+            self.convert_sub_repo_to_ref(
+                ws_id,
+                repo_name,
+                Some(suggestion_id),
+                None,
+                paused_planning,
+                source_agent,
+                wh,
+                cx,
+            );
+        } else {
+            self.unmount_sub_repo_ex(
+                ws_id,
+                repo_name,
+                false,
+                false,
+                Some(suggestion_id),
+                None,
+                paused_planning,
+                source_agent,
+                wh,
+                cx,
+            );
+        }
+    }
+
+    pub fn dismiss_repo_scope_suggestion(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        paused_planning: bool,
+        source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.hub.update_repo_scope_suggestion_status(
+            ws_id,
+            &suggestion_id,
+            RepoScopeSuggestionStatus::Dismissed,
+        ) {
+            self.set_notice(true, format!("更新建议状态失败: {e:#}"), cx);
+            return;
+        }
+        if paused_planning {
+            self.maybe_resume_paused_planning(ws_id, source_agent, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn acknowledge_repo_scope_suggestion(
+        &mut self,
+        ws_id: WorkspaceId,
+        suggestion_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.hub.update_repo_scope_suggestion_status(
+            ws_id,
+            &suggestion_id,
+            RepoScopeSuggestionStatus::Dismissed,
+        ) {
+            self.set_notice(true, format!("确认建议失败: {e:#}"), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn resume_paused_planning_now(
+        &mut self,
+        ws_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_ws_repo_op_busy(ws_id) {
+            self.set_notice(true, "正在执行子仓库变更，请等待完成后再续跑", cx);
+            cx.notify();
+            return;
+        }
+        if self.paused_planning_resume_in_flight.contains(&ws_id) {
+            self.set_notice(false, "正在准备续跑规划指令，请稍候", cx);
+            cx.notify();
+            return;
+        }
+        self.pending_paused_resume_workspaces.remove(&ws_id);
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let mut preferred_agent = None;
+        let pending_paused_ids: Vec<String> = overlay
+            .repo_scope_suggestions
+            .iter()
+            .filter(|s| s.status == RepoScopeSuggestionStatus::Pending && s.paused_planning)
+            .map(|s| {
+                if preferred_agent.is_none() {
+                    preferred_agent = s.source_agent.clone();
+                }
+                s.id.clone()
+            })
+            .collect();
+        for sid in pending_paused_ids {
+            let _ = self.hub.update_repo_scope_suggestion_status(
+                ws_id,
+                &sid,
+                RepoScopeSuggestionStatus::Dismissed,
+            );
+        }
+        self.trigger_paused_planning_resume(ws_id, preferred_agent, window, cx);
+    }
+
+    fn finish_repo_op_paused_resume(
+        &mut self,
+        ws_id: WorkspaceId,
+        op_succeeded: bool,
+        resume_after_done: bool,
+        source_agent: Option<String>,
+        wh: Option<AnyWindowHandle>,
+    ) -> Option<(Option<String>, AnyWindowHandle)> {
+        let ws_busy = self.is_ws_repo_op_busy(ws_id);
+        let has_remaining = has_remaining_paused_suggestions(
+            &self.hub.flow_get_overlay(ws_id).repo_scope_suggestions,
+        );
+        let in_flight = self.paused_planning_resume_in_flight.contains(&ws_id);
+        let pending_entry = if !ws_busy && !in_flight {
+            self.pending_paused_resume_workspaces.remove(&ws_id)
+        } else {
+            None
+        };
+        let pending_agent = pending_entry.as_ref().map(|(agent, _)| agent.clone());
+        let pending_wh = pending_entry.and_then(|(_, handle)| handle);
+
+        match decide_paused_planning_resume(
+            ws_busy,
+            has_remaining,
+            in_flight,
+            op_succeeded,
+            resume_after_done,
+            source_agent.clone(),
+            pending_agent,
+        ) {
+            PausedPlanningResumeDecision::DeferWhileBusy => {
+                let entry = self
+                    .pending_paused_resume_workspaces
+                    .entry(ws_id)
+                    .or_insert((None, None));
+                if entry.0.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    entry.0 = source_agent;
+                }
+                if entry.1.is_none() {
+                    entry.1 = wh;
+                }
+                None
+            }
+            PausedPlanningResumeDecision::ResumeNow {
+                source_agent: resolved_agent,
+            } => {
+                let target_wh = wh.or(pending_wh)?;
+                Some((resolved_agent, target_wh))
+            }
+            PausedPlanningResumeDecision::Noop => None,
+        }
+    }
+
+    fn maybe_resume_paused_planning(
+        &mut self,
+        ws_id: WorkspaceId,
+        preferred_source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let has_remaining = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
+        let ws_busy = self.is_ws_repo_op_busy(ws_id);
+        let in_flight = self.paused_planning_resume_in_flight.contains(&ws_id);
+        match decide_paused_planning_resume(
+            ws_busy,
+            has_remaining,
+            in_flight,
+            true,
+            true,
+            preferred_source_agent.clone(),
+            None,
+        ) {
+            PausedPlanningResumeDecision::DeferWhileBusy => {
+                let entry = self
+                    .pending_paused_resume_workspaces
+                    .entry(ws_id)
+                    .or_insert((None, None));
+                if entry.0.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    entry.0 = preferred_source_agent;
+                }
+                if entry.1.is_none() {
+                    entry.1 = Some(window.window_handle());
+                }
+            }
+            PausedPlanningResumeDecision::ResumeNow { source_agent } => {
+                self.pending_paused_resume_workspaces.remove(&ws_id);
+                self.trigger_paused_planning_resume(ws_id, source_agent, window, cx);
+            }
+            PausedPlanningResumeDecision::Noop => {}
+        }
+    }
+
+    pub fn trigger_paused_planning_resume(
+        &mut self,
+        ws_id: WorkspaceId,
+        preferred_source_agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_ws_repo_op_busy(ws_id) {
+            self.set_notice(true, "正在执行子仓库变更，请等待完成后再续跑", cx);
+            cx.notify();
+            return;
+        }
+        if self.paused_planning_resume_in_flight.contains(&ws_id) {
+            return;
+        }
+        if has_remaining_paused_suggestions(&self.hub.flow_get_overlay(ws_id).repo_scope_suggestions)
+        {
+            return;
+        }
+        let Some((root, change, business_repos, change_id)) =
+            self.resolve_workspace_spec_context(ws_id)
+        else {
+            self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更，无法续跑规划", cx);
+            return;
+        };
+        if !root.join("openspec").join("changes").join(&change).is_dir() {
+            self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
+            return;
+        }
+        let is_worktree = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.get_workspace(ws_id).map(|w| w.is_worktree()))
+            .unwrap_or(false);
+        if is_worktree && business_repos.is_empty() {
+            self.show_design_repo_adjust_popover = true;
+            self.set_notice(
+                true,
+                "当前 Worktree 未挂载任何业务子仓，请先挂载至少 1 个业务子仓后再续跑规划",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.sync_proposal_for_workspace(ws_id) {
+            self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
+            return;
+        }
+
+        let (ref_repos, primary_repo) = {
+            let Ok(s) = self.store.lock() else {
+                self.set_notice(true, "Store 锁异常", cx);
+                return;
+            };
+            let ws_opt = s.get_workspace(ws_id);
+            let proj_opt = ws_opt.and_then(|w| s.get_project(w.project_id));
+            let spec_opt = ws_opt.and_then(|w| w.worktree_spec());
+            let primary = spec_opt.and_then(|sp| sp.resolved_primary_repo());
+            let refs = spec_opt
+                .zip(proj_opt)
+                .map(|(sp, proj)| {
+                    sp.ref_repos
+                        .iter()
+                        .filter_map(|rname| {
+                            proj.discovered_repos
+                                .iter()
+                                .find(|m| m.name == *rname)
+                                .map(|m| (m.name.clone(), m.abs_path.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (refs, primary)
+        };
+
+        let source_candidate = preferred_source_agent
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.hub
+                    .flow_get_overlay(ws_id)
+                    .repo_scope_suggestions
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.source_agent.clone())
+            })
+            .or_else(|| {
+                self.board_dispatch_state
+                    .get(&ws_id)
+                    .and_then(|d| d.target_agent.clone())
+            });
+        let choice = match source_candidate {
+            Some(agent)
+                if self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
+                    t.is_alive() && t.provider_id != "shell" && t.agent_name == agent
+                }) =>
+            {
+                BoardSessionChoice::Existing(agent)
+            }
+            _ => BoardSessionChoice::NewSession(None),
+        };
+
+        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
+        let prompt_dir = arbiter_home()
+            .join("workspaces")
+            .join(ws_id.to_string())
+            .join("prompts");
+        let root_for_title = root.clone();
+        let change_for_title = change.clone();
+        let wh = window.window_handle();
+
+        self.pending_paused_resume_workspaces.remove(&ws_id);
+        self.paused_planning_resume_in_flight.insert(ws_id);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    prepare_openspec_plan_bundle_dispatch_with_scope(
+                        &root,
+                        &change,
+                        &prompt_dir,
+                        None,
+                        &business_repos,
+                        &ref_repos,
+                        primary_repo.as_deref(),
+                        change_id.as_deref(),
+                        scope_ctx.as_ref(),
+                    )
+                })
+                .await;
+            let prepared_msg = this
+                .update(cx, |app, cx| {
+                    app.paused_planning_resume_in_flight.remove(&ws_id);
+                    match res {
+                        Ok((_, short_msg)) => {
+                            if app.is_ws_repo_op_busy(ws_id)
+                                || has_remaining_paused_suggestions(
+                                    &app.hub.flow_get_overlay(ws_id).repo_scope_suggestions,
+                                )
+                            {
+                                app.set_notice(
+                                    true,
+                                    "仓库范围在续跑准备期间发生变化，已取消本次旧快照派发，请确认后重试",
+                                    cx,
+                                );
+                                cx.notify();
+                                None
+                            } else {
+                                Some(short_msg)
+                            }
+                        }
+                        Err(e) => {
+                            app.set_notice(true, format!("重新生成规划指令失败: {e:#}"), cx);
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(short_msg) = prepared_msg {
+                let _ = wh.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        let Some((target_agent, newly_spawned)) = app
+                            .resolve_board_dispatch_terminal(
+                                ws_id,
+                                BoardDispatchRole::Planner,
+                                &choice,
+                                window,
+                                cx,
+                            )
+                        else {
+                            return;
+                        };
+                        if newly_spawned {
+                            app.active_tab = MainTab::Swarm;
+                            app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
+                            let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                            fh.focus(window, cx);
+                        }
+                        let msg = if newly_spawned {
+                            short_msg
+                        } else {
+                            format!(
+                                "[仓库范围已确认，请按最新范围继续生成全套方案]\n{short_msg}"
+                            )
+                        };
+                        match app.hub.dispatch_human_message(ws_id, &target_agent, msg) {
+                            Ok(()) => {
+                                app.board_dispatch_state.insert(
+                                    ws_id,
+                                    OpenSpecDispatchState {
+                                        active_phase: Some("plan_bundle".to_string()),
+                                        target_agent: Some(target_agent.clone()),
+                                        dispatched_at: now_unix_i64(),
+                                        ..Default::default()
+                                    },
+                                );
+                                let zh_title = app.resolve_change_display_title(
+                                    Some(&root_for_title),
+                                    &change_for_title,
+                                );
+                                app.maybe_set_auto_chinese_session_title(
+                                    ws_id,
+                                    &target_agent,
+                                    format!("方案规划 · {zh_title}"),
+                                );
+                                let _ = app.hub.flow_set_design_sync_in_progress(ws_id, true);
+                                app.set_notice(
+                                    false,
+                                    if newly_spawned {
+                                        format!(
+                                            "原规划会话已离线，已自动新建 @{target_agent} 并携带最新仓库范围续跑规划"
+                                        )
+                                    } else {
+                                        format!(
+                                            "已向原会话 @{target_agent} 发送最新规划指令并续跑方案生成"
+                                        )
+                                    },
+                                    cx,
+                                );
+                            }
+                            Err(e) => app.set_notice(true, format!("续跑规划派发失败: {e:#}"), cx),
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_plan_precheck_candidate(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prompt) = self.plan_precheck_prompt.as_mut()
+            && prompt.ws_id == ws_id
+            && !prompt.selected_repos.remove(&repo_name)
+        {
+            prompt.selected_repos.insert(repo_name);
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_plan_precheck_mount_and_continue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.plan_precheck_prompt.take() else {
+            return;
+        };
+        let repos_to_mount: Vec<String> = prompt
+            .candidates
+            .iter()
+            .filter(|c| prompt.selected_repos.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect();
+        if repos_to_mount.is_empty() {
+            self.dispatch_openspec_plan_bundle_inner(prompt.user_brief, true, window, cx);
+            return;
+        }
+        let wh = window.window_handle();
+        self.mount_sub_repos_batch(
+            prompt.ws_id,
+            repos_to_mount,
+            None,
+            false,
+            None,
+            Some((prompt.user_brief, wh)),
+            Some(wh),
+            cx,
+        );
+    }
+
+    pub fn ignore_plan_precheck_and_continue(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.plan_precheck_prompt.take() else {
+            return;
+        };
+        self.dispatch_openspec_plan_bundle_inner(prompt.user_brief, true, window, cx);
+    }
+
+    pub fn cancel_plan_precheck(&mut self, cx: &mut Context<Self>) {
+        self.plan_precheck_prompt = None;
+        cx.notify();
     }
 
     /// 独立启动系统交互式 Shell 终端（与 AI Agent 解耦）
@@ -10847,7 +12377,9 @@ impl ArbiterApp {
                 .join("workspaces")
                 .join(target_ws_id.to_string())
                 .join("prompts");
-            let (business_repos, change_id) = self.collect_active_business_repos_and_change_id(target_ws_id);
+            let (business_repos, change_id) =
+                self.collect_active_business_repos_and_change_id(target_ws_id);
+            let scope_ctx = self.build_repo_scope_dispatch_context(target_ws_id);
             let chg_clone = created.clone();
             let root_for_title = root.clone();
             let change_for_title = created.clone();
@@ -10860,7 +12392,7 @@ impl ArbiterApp {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        prepare_openspec_stage_dispatch_ex(
+                        prepare_openspec_stage_dispatch_ex_with_scope(
                             &root,
                             &chg_clone,
                             "proposal",
@@ -10868,6 +12400,7 @@ impl ArbiterApp {
                             Some(&full_brief),
                             &business_repos,
                             change_id.as_deref(),
+                            scope_ctx.as_ref(),
                         )
                     })
                     .await;
@@ -11476,6 +13009,7 @@ impl ArbiterApp {
             .and_then(|mut s| s.set_worktree_primary_repo(ws_id, Some(repo_name.clone())));
         match res {
             Ok(_) => {
+                self.hub.refresh_workspace_prompt_files(ws_id);
                 self.refresh_openspec_snapshot(cx);
                 self.set_notice(false, format!("已切换主仓为 {repo_name}"), cx);
             }
@@ -16005,6 +17539,7 @@ impl ArbiterApp {
             .join("workspaces")
             .join(ws_id.to_string())
             .join("prompts");
+        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
         let root_for_title = root.clone();
         let change_for_title = change.clone();
         let wh = window.window_handle();
@@ -16013,7 +17548,7 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_stage_dispatch_ex(
+                    prepare_openspec_stage_dispatch_ex_with_scope(
                         &root,
                         &change,
                         &phase_or_artifact,
@@ -16021,6 +17556,7 @@ impl ArbiterApp {
                         None,
                         &business_repos,
                         change_id.as_deref(),
+                        scope_ctx.as_ref(),
                     )
                 })
                 .await;
@@ -16110,6 +17646,16 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dispatch_openspec_plan_bundle_inner(None, false, window, cx);
+    }
+
+    pub fn dispatch_openspec_plan_bundle_inner(
+        &mut self,
+        user_brief: Option<String>,
+        bypass_precheck: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws_id) = self.active_workspace_id else {
             self.set_notice(true, "请先选择工作区", cx);
             return;
@@ -16126,12 +17672,11 @@ impl ArbiterApp {
             self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
             return;
         }
-        if let Err(e) = self.sync_active_proposal_to_business_repos() {
-            self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
-            return;
-        }
-        let choice = self.board_dispatch_session_for(ws_id);
+        let is_worktree = self
+            .active_workspace()
+            .is_some_and(|w| w.is_worktree());
 
+        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
         let project_opt = self.active_project();
         let (business_repos, ref_repos, primary_repo, change_id) = {
             let flow_cfg = self.hub.workspace_flow_config(ws_id);
@@ -16169,6 +17714,64 @@ impl ArbiterApp {
                 .unwrap_or_default();
             (repos, refs, primary, cid)
         };
+
+        if is_worktree && !bypass_precheck {
+            let prop_path = root
+                .join("openspec")
+                .join("changes")
+                .join(&change)
+                .join("proposal.md");
+            let proposal_content = fs::read_to_string(&prop_path).unwrap_or_default();
+            let unmounted_non_ref: Vec<CandidateRepoInfo> = scope_ctx
+                .as_ref()
+                .map(|c| {
+                    c.candidate_repos
+                        .iter()
+                        .filter(|r| !r.is_ref_repo)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let precheck = precheck_plan_repos(
+                business_repos.len(),
+                &proposal_content,
+                &unmounted_non_ref,
+            );
+            if precheck.zero_business_repos {
+                self.board_sub_view = BoardSubView::Design;
+                self.show_design_repo_adjust_popover = true;
+                self.set_notice(
+                    true,
+                    "当前 Worktree 未挂载任何业务子仓，请先挂载至少 1 个业务子仓",
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            if !precheck.mentioned_unmounted_repos.is_empty() {
+                let selected_repos = precheck
+                    .mentioned_unmounted_repos
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<HashSet<_>>();
+                self.board_sub_view = BoardSubView::Design;
+                self.plan_precheck_prompt = Some(PlanPrecheckPrompt {
+                    ws_id,
+                    candidates: precheck.mentioned_unmounted_repos,
+                    selected_repos,
+                    user_brief,
+                });
+                cx.notify();
+                return;
+            }
+        }
+        self.plan_precheck_prompt = None;
+
+        if let Err(e) = self.sync_active_proposal_to_business_repos() {
+            self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
+            return;
+        }
+        let choice = self.board_dispatch_session_for(ws_id);
         let prompt_dir = arbiter_home()
             .join("workspaces")
             .join(ws_id.to_string())
@@ -16181,15 +17784,16 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_plan_bundle_dispatch(
+                    prepare_openspec_plan_bundle_dispatch_with_scope(
                         &root,
                         &change,
                         &prompt_dir,
-                        None,
+                        user_brief.as_deref(),
                         &business_repos,
                         &ref_repos,
                         primary_repo.as_deref(),
                         change_id.as_deref(),
+                        scope_ctx.as_ref(),
                     )
                 })
                 .await;
@@ -16340,6 +17944,7 @@ impl ArbiterApp {
             .active_workspace()
             .and_then(|w| w.worktree_spec().cloned())
             .and_then(|s| s.resolved_primary_repo());
+        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
         let choice = self.board_dispatch_session_for(ws_id);
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -16349,7 +17954,7 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_incremental_recompute_dispatch(
+                    prepare_openspec_incremental_recompute_dispatch_with_scope(
                         Some(&root),
                         &change,
                         old_version,
@@ -16360,6 +17965,7 @@ impl ArbiterApp {
                         &business_repos,
                         primary_repo.as_deref(),
                         change_id.as_deref(),
+                        scope_ctx.as_ref(),
                     )
                 })
                 .await;
@@ -22174,6 +23780,182 @@ pub(crate) fn should_trigger_macos_pasteboard_image_fallback(text: &str) -> bool
     false
 }
 
+fn path_matches_any_removed_root(path: &Path, removed_roots: &[PathBuf]) -> bool {
+    removed_roots.iter().any(|root| path.starts_with(root))
+}
+
+fn cleanup_open_tabs_for_removed_paths(
+    tabs: &mut Vec<OpenFileTab>,
+    removed_roots: &[PathBuf],
+) {
+    if removed_roots.is_empty() || tabs.is_empty() {
+        return;
+    }
+    tabs.retain(|tab| {
+        if tab.virtual_uri.is_some() {
+            return true;
+        }
+        !path_matches_any_removed_root(&tab.path, removed_roots)
+    });
+}
+
+fn is_lsp_uri_in_removed_roots(uri: &str, removed_roots: &[PathBuf]) -> bool {
+    matches!(
+        parse_lsp_uri(uri),
+        Some(LspTargetUri::File(path)) if path_matches_any_removed_root(&path, removed_roots)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupInlinePeekOutcome {
+    Empty,
+    PreviewInvalidated,
+    Unchanged,
+}
+
+fn cleanup_inline_peek_for_removed_paths(
+    peek: &mut crate::inline_peek::InlinePeekState,
+    removed_roots: &[PathBuf],
+) -> CleanupInlinePeekOutcome {
+    let old_selected_idx = peek.selected_idx;
+    let mut old_selected_removed = old_selected_idx >= peek.items.len();
+    let mut new_selected_idx = None;
+    let mut kept = Vec::with_capacity(peek.items.len());
+
+    for (idx, item) in peek.items.drain(..).enumerate() {
+        let removed = item
+            .path
+            .as_deref()
+            .is_some_and(|p| path_matches_any_removed_root(p, removed_roots))
+            || is_lsp_uri_in_removed_roots(&item.target_uri, removed_roots);
+        if removed {
+            if idx == old_selected_idx {
+                old_selected_removed = true;
+            }
+            continue;
+        }
+        if idx == old_selected_idx {
+            new_selected_idx = Some(kept.len());
+        }
+        kept.push(item);
+    }
+
+    peek.items = kept;
+    if peek.items.is_empty() {
+        peek.selected_idx = 0;
+        peek.preview = None;
+        peek.preview_loading = false;
+        return CleanupInlinePeekOutcome::Empty;
+    }
+
+    peek.selected_idx = new_selected_idx.unwrap_or_else(|| old_selected_idx.min(peek.items.len() - 1));
+
+    let preview_matches_removed = peek
+        .preview
+        .as_ref()
+        .is_some_and(|pv| is_lsp_uri_in_removed_roots(&pv.target_uri, removed_roots));
+
+    if old_selected_removed || preview_matches_removed {
+        peek.preview = None;
+        peek.preview_loading = false;
+        CleanupInlinePeekOutcome::PreviewInvalidated
+    } else {
+        CleanupInlinePeekOutcome::Unchanged
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PausedPlanningResumeDecision {
+    ResumeNow { source_agent: Option<String> },
+    DeferWhileBusy,
+    Noop,
+}
+
+fn decide_paused_planning_resume(
+    ws_busy: bool,
+    has_remaining_paused: bool,
+    resume_in_flight: bool,
+    op_succeeded: bool,
+    resume_after_done: bool,
+    source_agent: Option<String>,
+    pending_agent: Option<Option<String>>,
+) -> PausedPlanningResumeDecision {
+    if ws_busy {
+        if op_succeeded && resume_after_done && !has_remaining_paused && !resume_in_flight {
+            return PausedPlanningResumeDecision::DeferWhileBusy;
+        }
+        return PausedPlanningResumeDecision::Noop;
+    }
+    if has_remaining_paused || resume_in_flight {
+        return PausedPlanningResumeDecision::Noop;
+    }
+    if op_succeeded && resume_after_done {
+        let resolved_agent = source_agent
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| pending_agent.flatten().filter(|s| !s.trim().is_empty()));
+        return PausedPlanningResumeDecision::ResumeNow {
+            source_agent: resolved_agent,
+        };
+    }
+    if let Some(pending) = pending_agent {
+        return PausedPlanningResumeDecision::ResumeNow {
+            source_agent: pending.filter(|s| !s.trim().is_empty()),
+        };
+    }
+    PausedPlanningResumeDecision::Noop
+}
+
+fn format_remove_guard_error(err: &arbiter_workspace::RemoveGuardError) -> String {
+    let mut parts = Vec::new();
+    if !err.dirty_files.is_empty() {
+        parts.push(format!("{} 个已修改/暂存文件", err.dirty_files.len()));
+    }
+    if !err.untracked_files.is_empty() {
+        parts.push(format!("{} 个未追踪文件", err.untracked_files.len()));
+    }
+    if err.unpushed_commits > 0 {
+        parts.push(format!("{} 个未推送提交", err.unpushed_commits));
+    }
+    if !err.leftover_files.is_empty() {
+        parts.push(format!("{} 个残留文件", err.leftover_files.len()));
+    }
+    let detail = if !parts.is_empty() {
+        parts.join("、")
+    } else if !err.reasons.is_empty() {
+        err.reasons.join("；")
+    } else {
+        "存在未清理的业务修改或未推送提交".to_string()
+    };
+    format!(
+        "无法安全移除子仓库 {}：{detail}；请先提交/推送，或在代码视图中手动强删",
+        err.repo_name
+    )
+}
+
+pub(crate) fn has_remaining_paused_suggestions(
+    suggestions: &[arbiter_swarm::RepoScopeSuggestion],
+) -> bool {
+    suggestions.iter().any(|s| {
+        s.status == arbiter_swarm::RepoScopeSuggestionStatus::Pending && s.paused_planning
+    })
+}
+
+pub(crate) fn visible_repo_scope_suggestions(
+    suggestions: &[arbiter_swarm::RepoScopeSuggestion],
+) -> Vec<&arbiter_swarm::RepoScopeSuggestion> {
+    suggestions
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status,
+                arbiter_swarm::RepoScopeSuggestionStatus::Pending
+                    | arbiter_swarm::RepoScopeSuggestionStatus::Applied
+                    | arbiter_swarm::RepoScopeSuggestionStatus::ConvertedToRef
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22437,5 +24219,332 @@ mod tests {
         assert!(!amend_dir.exists(), "双空 amend 草稿目录应被清理");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_path_matches_any_removed_root_uses_component_boundary() {
+        let removed = vec![PathBuf::from("/tmp/wt/app")];
+        assert!(path_matches_any_removed_root(
+            Path::new("/tmp/wt/app"),
+            &removed
+        ));
+        assert!(path_matches_any_removed_root(
+            Path::new("/tmp/wt/app/src/main.rs"),
+            &removed
+        ));
+        assert!(!path_matches_any_removed_root(
+            Path::new("/tmp/wt/app-2/src/main.rs"),
+            &removed
+        ));
+        assert!(!path_matches_any_removed_root(
+            Path::new("/tmp/wt/other/lib.rs"),
+            &removed
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_cleanup_open_tabs_preserves_virtual_tabs() {
+        let mut tabs = vec![
+            OpenFileTab {
+                path: PathBuf::from("/tmp/wt/app/src/a.rs"),
+                virtual_uri: None,
+                kind: OpenFileKind::Text,
+                readonly: false,
+                disk_content: String::new(),
+                draft_content: None,
+                dirty: false,
+                cursor_line: 0,
+                cursor_col: 0,
+                doc_view_mode: DocViewMode::Source,
+            },
+            OpenFileTab {
+                path: PathBuf::from("/tmp/wt/app/jdk/String.java"),
+                virtual_uri: Some("jdt://contents/String.java".to_string()),
+                kind: OpenFileKind::Text,
+                readonly: true,
+                disk_content: String::new(),
+                draft_content: None,
+                dirty: false,
+                cursor_line: 0,
+                cursor_col: 0,
+                doc_view_mode: DocViewMode::Source,
+            },
+            OpenFileTab {
+                path: PathBuf::from("/tmp/wt/app-2/src/b.rs"),
+                virtual_uri: None,
+                kind: OpenFileKind::Text,
+                readonly: false,
+                disk_content: String::new(),
+                draft_content: None,
+                dirty: false,
+                cursor_line: 0,
+                cursor_col: 0,
+                doc_view_mode: DocViewMode::Source,
+            },
+        ];
+        cleanup_open_tabs_for_removed_paths(&mut tabs, &[PathBuf::from("/tmp/wt/app")]);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(
+            tabs[0].virtual_uri.as_deref(),
+            Some("jdt://contents/String.java")
+        );
+        assert_eq!(tabs[1].path, PathBuf::from("/tmp/wt/app-2/src/b.rs"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_repo_scope_suggestion_helpers_paused_and_visibility() {
+        use arbiter_swarm::{
+            RepoScopeSuggestion, RepoScopeSuggestionKind, RepoScopeSuggestionStatus,
+        };
+        let s1 = RepoScopeSuggestion {
+            id: "1".into(),
+            repo_name: "repo-a".into(),
+            kind: RepoScopeSuggestionKind::Missing,
+            status: RepoScopeSuggestionStatus::Pending,
+            reason: "需要修改".into(),
+            paused_planning: true,
+            source_agent: Some("planner".into()),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let s2 = RepoScopeSuggestion {
+            id: "2".into(),
+            repo_name: "repo-b".into(),
+            kind: RepoScopeSuggestionKind::Redundant,
+            status: RepoScopeSuggestionStatus::Dismissed,
+            reason: "无需修改".into(),
+            paused_planning: true,
+            source_agent: None,
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(has_remaining_paused_suggestions(&[s1.clone(), s2.clone()]));
+        assert!(!has_remaining_paused_suggestions(&[s2.clone()]));
+        assert_eq!(visible_repo_scope_suggestions(&[s1, s2]).len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_cleanup_inline_peek_handles_file_uri_and_preserves_virtual_uris() {
+        use crate::inline_peek::{InlinePeekItem, InlinePeekMode, InlinePeekPreview, InlinePeekState};
+        use arbiter_index::{MatchConfidence, path_to_uri_string};
+
+        let removed_root = PathBuf::from("/tmp/wt/repo-removed");
+        let kept_root = PathBuf::from("/tmp/wt/repo-kept");
+        let removed_file = removed_root.join("src/Foo.java");
+        let kept_file = kept_root.join("src/Bar.java");
+
+        let make_local_item = |p: &Path| InlinePeekItem {
+            path: Some(p.to_path_buf()),
+            target_uri: path_to_uri_string(p),
+            display_path: p.display().to_string(),
+            file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+            line: 10,
+            col: 2,
+            preview_snippet: "class Foo".into(),
+            category: "定义".into(),
+            confidence: MatchConfidence::Exact,
+            is_candidate: false,
+        };
+        let virtual_item = InlinePeekItem {
+            path: None,
+            target_uri: "jdt://contents/java.base/java/lang/String.class".into(),
+            display_path: "[jdt] String.java".into(),
+            file_name: "String.java".into(),
+            line: 1,
+            col: 1,
+            preview_snippet: "String".into(),
+            category: "定义".into(),
+            confidence: MatchConfidence::Exact,
+            is_candidate: false,
+        };
+
+        // 场景 1：选中项为已移除仓文件，preview.target_uri 为 file:// URI，且列表中仍有虚拟 URI 与保留仓文件
+        let mut peek = InlinePeekState {
+            mode: InlinePeekMode::Usages,
+            symbol: "Foo".into(),
+            from_lsp: true,
+            collapsed: false,
+            items: vec![
+                make_local_item(&removed_file),
+                virtual_item.clone(),
+                make_local_item(&kept_file),
+            ],
+            selected_idx: 0,
+            preview: Some(InlinePeekPreview {
+                target_uri: path_to_uri_string(&removed_file),
+                title: "Foo.java".into(),
+                start_line: 1,
+                focus_line: 10,
+                lines: vec!["stale source".into()],
+                is_readonly_virtual: false,
+                error: None,
+            }),
+            preview_loading: true,
+            preview_gen: 1,
+            needs_focus: false,
+            precise_def_count: 1,
+            precise_ref_count: 2,
+            candidate_count: 0,
+        };
+
+        let outcome = cleanup_inline_peek_for_removed_paths(&mut peek, &[removed_root.clone()]);
+        assert_eq!(outcome, CleanupInlinePeekOutcome::PreviewInvalidated);
+        assert_eq!(peek.items.len(), 2);
+        assert_eq!(
+            peek.items[0].target_uri,
+            "jdt://contents/java.base/java/lang/String.class"
+        );
+        assert_eq!(peek.selected_idx, 0);
+        assert!(peek.preview.is_none(), "已移除仓的 file:// 预览必须清空");
+        assert!(!peek.preview_loading);
+
+        // 场景 2：仅虚拟 URI 预览且选中项为虚拟 URI，清理其它已移除项后应保留预览不被误清
+        let mut peek_virtual = InlinePeekState {
+            mode: InlinePeekMode::Definition,
+            symbol: "String".into(),
+            from_lsp: true,
+            collapsed: false,
+            items: vec![make_local_item(&removed_file), virtual_item],
+            selected_idx: 1,
+            preview: Some(InlinePeekPreview {
+                target_uri: "jdt://contents/java.base/java/lang/String.class".into(),
+                title: "[jdt] String.java".into(),
+                start_line: 1,
+                focus_line: 1,
+                lines: vec!["public final class String {}".into()],
+                is_readonly_virtual: true,
+                error: None,
+            }),
+            preview_loading: false,
+            preview_gen: 2,
+            needs_focus: false,
+            precise_def_count: 2,
+            precise_ref_count: 0,
+            candidate_count: 0,
+        };
+        let outcome2 = cleanup_inline_peek_for_removed_paths(&mut peek_virtual, &[removed_root.clone()]);
+        assert_eq!(outcome2, CleanupInlinePeekOutcome::Unchanged);
+        assert_eq!(peek_virtual.items.len(), 1);
+        assert_eq!(peek_virtual.selected_idx, 0);
+        assert!(peek_virtual.preview.is_some(), "jdt:// 虚拟预览应保留");
+
+        // 场景 3：所有 item 都来自已移除仓时返回 Empty
+        let mut peek_all_removed = InlinePeekState {
+            mode: InlinePeekMode::Definition,
+            symbol: "Foo".into(),
+            from_lsp: false,
+            collapsed: false,
+            items: vec![make_local_item(&removed_file)],
+            selected_idx: 0,
+            preview: None,
+            preview_loading: false,
+            preview_gen: 3,
+            needs_focus: false,
+            precise_def_count: 1,
+            precise_ref_count: 0,
+            candidate_count: 0,
+        };
+        assert_eq!(
+            cleanup_inline_peek_for_removed_paths(&mut peek_all_removed, &[removed_root]),
+            CleanupInlinePeekOutcome::Empty
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_decide_paused_planning_resume_prevents_race_and_reentry() {
+        // 1. 仍有在途仓操作时禁止提前续跑，若无剩余暂停建议且当前成功需要续跑则延迟记录
+        assert_eq!(
+            decide_paused_planning_resume(true, false, false, true, true, Some("planner".into()), None),
+            PausedPlanningResumeDecision::DeferWhileBusy
+        );
+        // 若仍有剩余暂停建议且在途，不延迟记录也不续跑
+        assert_eq!(
+            decide_paused_planning_resume(true, true, false, true, true, Some("planner".into()), None),
+            PausedPlanningResumeDecision::Noop
+        );
+
+        // 2. 最后一个普通仓操作(resume_after_done=false)完成时，消费 pending_agent 触发一次续跑
+        assert_eq!(
+            decide_paused_planning_resume(
+                false,
+                false,
+                false,
+                true,
+                false,
+                None,
+                Some(Some("planner".into()))
+            ),
+            PausedPlanningResumeDecision::ResumeNow {
+                source_agent: Some("planner".into())
+            }
+        );
+
+        // 3. 普通增删仓(resume_after_done=false 且无 pending_agent)绝不误触发续跑
+        assert_eq!(
+            decide_paused_planning_resume(false, false, false, true, false, None, None),
+            PausedPlanningResumeDecision::Noop
+        );
+
+        // 4. 续跑已处于 in_flight 状态时防重入
+        assert_eq!(
+            decide_paused_planning_resume(
+                false,
+                false,
+                true,
+                true,
+                true,
+                Some("planner".into()),
+                Some(Some("planner".into()))
+            ),
+            PausedPlanningResumeDecision::Noop
+        );
+
+        // 5. 无 pending_agent 时操作失败不自动续跑
+        assert_eq!(
+            decide_paused_planning_resume(
+                false,
+                false,
+                false,
+                false,
+                true,
+                Some("planner".into()),
+                None
+            ),
+            PausedPlanningResumeDecision::Noop
+        );
+        assert_eq!(
+            decide_paused_planning_resume(false, false, false, false, false, None, None),
+            PausedPlanningResumeDecision::Noop
+        );
+
+        // 6. 存在已就绪的 pending_agent 时，另一个在途普通仓操作失败仍不吞掉延迟续跑
+        assert_eq!(
+            decide_paused_planning_resume(
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+                Some(Some("planner".into()))
+            ),
+            PausedPlanningResumeDecision::ResumeNow {
+                source_agent: Some("planner".into())
+            }
+        );
+        assert_eq!(
+            decide_paused_planning_resume(
+                false,
+                false,
+                false,
+                false,
+                true,
+                Some("other".into()),
+                Some(Some("planner".into()))
+            ),
+            PausedPlanningResumeDecision::ResumeNow {
+                source_agent: Some("planner".into())
+            }
+        );
     }
 }

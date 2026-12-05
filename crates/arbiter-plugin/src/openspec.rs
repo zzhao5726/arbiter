@@ -112,6 +112,29 @@ pub struct ParallelApplyTask {
     pub ready: bool,
 }
 
+/// Worktree 未挂载候选业务仓/参考仓信息（用于规划前静态预检与规划指令候选仓透传）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateRepoInfo {
+    pub name: String,
+    pub rel_path: PathBuf,
+    pub abs_path: PathBuf,
+    pub is_ref_repo: bool,
+}
+
+/// 规划前本地静态预检结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanRepoPrecheckResult {
+    pub zero_business_repos: bool,
+    pub mentioned_unmounted_repos: Vec<CandidateRepoInfo>,
+}
+
+/// 规划阶段仓库范围与自动补充策略透传上下文
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoScopeDispatchContext {
+    pub candidate_repos: Vec<CandidateRepoInfo>,
+    pub auto_mount_missing_repos: bool,
+}
+
 fn has_openspec_dir(dir: &Path) -> bool {
     let os_dir = dir.join("openspec");
     os_dir.is_dir()
@@ -1720,6 +1743,185 @@ pub fn fetch_openspec_instructions(
     }
 }
 
+fn parse_markdown_fence_open(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_markdown_fence_close(trimmed: &str, fence_ch: char, fence_len: usize) -> bool {
+    if !trimmed.starts_with(fence_ch) {
+        return false;
+    }
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+fn strip_non_goals_sections(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut skipping_non_goals = false;
+
+    for line in content.lines() {
+        let line_no_cr = line.trim_end_matches('\r');
+        let trimmed = line_no_cr.trim_start();
+
+        if let Some((fch, flen)) = active_fence {
+            if is_markdown_fence_close(trimmed, fch, flen) {
+                active_fence = None;
+            }
+            if !skipping_non_goals {
+                out.push_str(line_no_cr);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        if let Some((fch, flen)) = parse_markdown_fence_open(trimmed) {
+            active_fence = Some((fch, flen));
+            if !skipping_non_goals {
+                out.push_str(line_no_cr);
+                out.push('\n');
+            }
+            continue;
+        }
+
+        if let Some(rest) = line_no_cr.trim_end().strip_prefix("## ") {
+            let heading_lower = rest.trim().to_ascii_lowercase();
+            skipping_non_goals = matches!(
+                heading_lower.as_str(),
+                "non-goals" | "非目标" | "非目标范围"
+            );
+            if skipping_non_goals {
+                continue;
+            }
+        }
+
+        if !skipping_non_goals {
+            out.push_str(line_no_cr);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+fn is_repo_boundary_excluded(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-')
+}
+
+fn proposal_mentions_repo_name(stripped_proposal: &str, repo_name: &str) -> bool {
+    if repo_name.is_empty() {
+        return false;
+    }
+    if repo_name.chars().count() < 3 {
+        let backticked = format!("`{repo_name}`");
+        return stripped_proposal.contains(&backticked);
+    }
+    for (idx, _) in stripped_proposal.match_indices(repo_name) {
+        let prev_ok = stripped_proposal[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_repo_boundary_excluded(c));
+        if !prev_ok {
+            continue;
+        }
+        let next_ok = stripped_proposal[idx + repo_name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_repo_boundary_excluded(c));
+        if next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 零耗时本地静态预检：检查是否 0 业务仓，以及 proposal 正文是否提及未挂载的候选非参考仓
+pub fn precheck_plan_repos(
+    business_repo_count: usize,
+    proposal_content: &str,
+    unmounted_candidates: &[CandidateRepoInfo],
+) -> PlanRepoPrecheckResult {
+    let stripped = strip_non_goals_sections(proposal_content);
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut mentioned_unmounted_repos = Vec::new();
+
+    for cand in unmounted_candidates {
+        if cand.is_ref_repo || cand.name.is_empty() {
+            continue;
+        }
+        if !seen_names.insert(cand.name.as_str()) {
+            continue;
+        }
+        if proposal_mentions_repo_name(&stripped, &cand.name) {
+            mentioned_unmounted_repos.push(cand.clone());
+        }
+    }
+
+    PlanRepoPrecheckResult {
+        zero_business_repos: business_repo_count == 0,
+        mentioned_unmounted_repos,
+    }
+}
+
+/// 生成未挂载候选仓清单与双模式仓库范围自检指令片段
+pub fn openspec_repo_scope_audit_section(scope_ctx: &RepoScopeDispatchContext) -> String {
+    let mut lines = Vec::new();
+    lines.push("\n## 仓库范围自检与未挂载候选仓清单（Worktree 协同规范）".to_string());
+
+    if scope_ctx.candidate_repos.is_empty() {
+        lines.push("- **未挂载候选仓清单**：当前无未挂载候选仓。".to_string());
+    } else {
+        lines.push("- **未挂载候选仓清单**（已排除已挂载业务仓与 SpecHub）：".to_string());
+        for cand in &scope_ctx.candidate_repos {
+            let ref_tag = if cand.is_ref_repo {
+                " [当前为只读参考仓]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  - `{}`{ref_tag}: 相对路径 `{}` · 绝对路径 `{}`",
+                cand.name,
+                cand.rel_path.display(),
+                cand.abs_path.display()
+            ));
+        }
+    }
+
+    if scope_ctx.auto_mount_missing_repos {
+        lines.push(
+            "- **漏选仓处理策略（自动补充模式）**：\n  \
+             - 若在 Phase 1 代码勘察中确认某候选仓（含标注 `[当前为只读参考仓]` 者）**必须修改代码**，允许直接调用 `arbiter-ctl repo add <repo>` 挂载该业务仓（读取返回 JSON 中的 `primary_repo`、`is_multi_repo`、`overall_design_path`），并同步调用 `arbiter-ctl repo suggest <repo> --kind auto-mounted --reason \"...\"` 记录审计条目，随后基于最新全量业务仓一次性出齐方案；\n  \
+             - 若仅需只读查阅既有实现模式、无需改动代码，可通过 `arbiter-ctl repo suggest <repo> --kind reference --reason \"...\"` 建议加入只读参考仓。"
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "- **漏选仓处理策略（手动确认模式）**：\n  \
+             - 若发现漏选候选仓需要修改代码，必须执行 `arbiter-ctl repo suggest <repo> --kind missing --pause --reason \"...\"` 上报，**严禁写入任何方案文件**（含 `overall-design.md`、`design.md`、`specs/`、`tasks.md`、`test-plan.md`），直接向用户汇报并暂停等待确认；\n  \
+             - 若仅需只读查阅既有实现模式、无需改动代码，可通过 `arbiter-ctl repo suggest <repo> --kind reference --reason \"...\"` 建议加入只读参考仓。"
+                .to_string(),
+        );
+    }
+
+    lines.push(
+        "- **多选仓安全铁律（双模式通用）**：若发现某个已挂载业务仓完全无需改动，**严禁 AI 自动执行 `arbiter-ctl repo remove` 或传 `--force`**，仅允许执行 `arbiter-ctl repo suggest <repo> --kind redundant --reason \"...\"` 交由用户决定。"
+            .to_string(),
+    );
+
+    lines.join("\n")
+}
+
 /// 将 `openspec instructions <stage> --json` 完整上下文落盘为文件，并构造不刷屏的短派发指令
 pub fn prepare_openspec_stage_dispatch(
     spec_root: &Path,
@@ -1849,6 +2051,30 @@ pub fn prepare_openspec_stage_dispatch_ex(
     business_repos: &[(String, PathBuf)],
     change_id: Option<&str>,
 ) -> Result<(PathBuf, String)> {
+    prepare_openspec_stage_dispatch_ex_with_scope(
+        spec_root,
+        change,
+        stage,
+        prompt_dir,
+        user_brief,
+        business_repos,
+        change_id,
+        None,
+    )
+}
+
+/// 支持多仓 + SpecHub 分层约束与候选仓范围透传的 OpenSpec 阶段指令生成
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_stage_dispatch_ex_with_scope(
+    spec_root: &Path,
+    change: &str,
+    stage: &str,
+    prompt_dir: &Path,
+    user_brief: Option<&str>,
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+) -> Result<(PathBuf, String)> {
     fs::create_dir_all(prompt_dir)?;
     let change_dir = spec_root.join("openspec").join("changes").join(change);
     let prompt_path = prompt_dir.join(format!("step-{change}-{stage}.md"));
@@ -1925,10 +2151,21 @@ pub fn prepare_openspec_stage_dispatch_ex(
         ));
     }
 
+    let is_planning_stage = matches!(
+        stage,
+        "overall-design" | "design" | "specs" | "tasks" | "test-plan"
+    );
+    let can_auto_expand_to_multi = is_planning_stage
+        && business_repos.len() == 1
+        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
+
     md_sections.extend(load_repo_openspec_context_sections(
         Some(spec_root),
         business_repos,
     ));
+    if is_planning_stage && let Some(ctx) = scope_ctx {
+        md_sections.push(openspec_repo_scope_audit_section(ctx));
+    }
     match stage {
         "proposal" => md_sections.push(openspec_proposal_skeleton_section().to_string()),
         "overall-design" => {
@@ -1937,6 +2174,15 @@ pub fn prepare_openspec_stage_dispatch_ex(
         "design" => md_sections.push(openspec_design_skeleton_section().to_string()),
         "tasks" => md_sections.push(openspec_tasks_format_rules_section().to_string()),
         _ => {}
+    }
+    if can_auto_expand_to_multi {
+        if stage != "overall-design" {
+            md_sections.push(openspec_overall_design_skeleton_section().to_string());
+        }
+        md_sections.push(
+            "- **单→多仓自动扩展说明**：当前初始为单业务仓，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）。"
+                .to_string(),
+        );
     }
 
     let is_subrepo_stage = !business_repos.is_empty()
@@ -2086,10 +2332,39 @@ pub fn prepare_openspec_plan_bundle_dispatch(
     primary_repo: Option<&str>,
     change_id: Option<&str>,
 ) -> Result<(PathBuf, String)> {
+    prepare_openspec_plan_bundle_dispatch_with_scope(
+        spec_root,
+        change,
+        prompt_dir,
+        user_brief,
+        business_repos,
+        ref_repos,
+        primary_repo,
+        change_id,
+        None,
+    )
+}
+
+/// 一次性协同产出「技术方案 + 涉及协议(specs) + 任务清单 + 自测计划」完整指令落盘（支持候选仓与双模式范围策略透传）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
+    spec_root: &Path,
+    change: &str,
+    prompt_dir: &Path,
+    user_brief: Option<&str>,
+    business_repos: &[(String, PathBuf)],
+    ref_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+) -> Result<(PathBuf, String)> {
     fs::create_dir_all(prompt_dir)?;
     let change_dir = spec_root.join("openspec").join("changes").join(change);
     let prompt_path = prompt_dir.join(format!("plan-bundle-{change}.md"));
     let is_multi_repo = business_repos.len() >= 2;
+    let can_auto_expand_to_multi = !is_multi_repo
+        && business_repos.len() == 1
+        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
 
     let mut md = vec![format!(
         "# OpenSpec 一体化规划指令（探索对齐 · 方案 · 协议 · 任务 · 自测）· {change}\n"
@@ -2117,6 +2392,10 @@ pub fn prepare_openspec_plan_bundle_dispatch(
         }
     }
 
+    if let Some(ctx) = scope_ctx {
+        md.push(openspec_repo_scope_audit_section(ctx));
+    }
+
     md.push(
         "\n## 两段式规划流程与一体化要求（本次一次出齐，禁止分步等待或漏项）\n\
          1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓，如有）的关键代码、既有业务规则文档（如 `docs/architecture.md`）与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
@@ -2129,7 +2408,7 @@ pub fn prepare_openspec_plan_bundle_dispatch(
             .to_string(),
     );
     md.push(openspec_design_skeleton_section().to_string());
-    if is_multi_repo {
+    if is_multi_repo || can_auto_expand_to_multi {
         md.push(openspec_overall_design_skeleton_section().to_string());
     }
     md.push(openspec_tasks_format_rules_section().to_string());
@@ -2213,10 +2492,17 @@ pub fn prepare_openspec_plan_bundle_dispatch(
         };
         let has_spechub_split = business_repos.len() == 1 && !same_dir_path(&target_dir, &change_dir);
         md.push("\n## 单仓库规划规范".to_string());
-        md.push(
-            "- **当前为单子仓库模式：不要生成 `overall-design.md`（无需冗余全局方案文件）**。"
-                .to_string(),
-        );
+        if can_auto_expand_to_multi {
+            md.push(
+                "- **当前初始为单子仓库，但已开启自动补充候选仓**：若维持单仓则不要生成 `overall-design.md`；**若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属自动生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）**。"
+                    .to_string(),
+            );
+        } else {
+            md.push(
+                "- **当前为单子仓库模式：不要生成 `overall-design.md`（无需冗余全局方案文件）**。"
+                    .to_string(),
+            );
+        }
         if has_spechub_split {
             md.push(format!(
                 "- 需求总仓 `{}` 仅保留 `proposal.md`；本仓所有设计、协议、任务与自测计划全部落在本子仓变更目录 `{}`：",
@@ -2253,9 +2539,14 @@ pub fn prepare_openspec_plan_bundle_dispatch(
         );
         fs::write(&prompt_path, md.join("\n"))?;
 
+        let overall_hint = if can_auto_expand_to_multi {
+            "（若自动补仓后业务仓 >= 2 则须以 `primary_repo` 为归属同步产出 `overall-design.md`；仍为单仓则勿生成 `overall-design.md`）"
+        } else {
+            "（单仓勿生成 `overall-design.md`）"
+        };
         let short_msg = format!(
             "[OpenSpec 一体化规划 · Change: {change}]\n\
-             请先探索关键代码再一次性产出：**技术方案 (`design.md`) + 涉及协议 (`specs/`) + 实施清单 (`tasks.md`) + 自测计划 (`test-plan.md`) + 按需 `changes.sql` / `config-changes.*`**（单仓勿生成 `overall-design.md`）。\n\
+             请先探索关键代码再一次性产出：**技术方案 (`design.md`) + 涉及协议 (`specs/`) + 实施清单 (`tasks.md`) + 自测计划 (`test-plan.md`) + 按需 `changes.sql` / `config-changes.*`**{overall_hint}。\n\
              完整指令与落盘路径见：`{}`\n\
              完成后请执行 `openspec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
             prompt_path.display()
@@ -2701,6 +2992,36 @@ pub fn prepare_openspec_incremental_recompute_dispatch(
     primary_repo: Option<&str>,
     change_id: Option<&str>,
 ) -> Result<(PathBuf, String)> {
+    prepare_openspec_incremental_recompute_dispatch_with_scope(
+        spec_root,
+        change,
+        old_version,
+        new_version,
+        diff_unified,
+        git_diff_stat,
+        tasks_status_summary,
+        business_repos,
+        primary_repo,
+        change_id,
+        None,
+    )
+}
+
+/// 需求变更后阶段二：基于版本 Diff、现网 Git 改动与 tasks 状态生成增量重算方案与任务指令（支持候选仓与双模式范围策略透传）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
+    spec_root: Option<&Path>,
+    change: &str,
+    old_version: u32,
+    new_version: u32,
+    diff_unified: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+) -> Result<(PathBuf, String)> {
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path =
@@ -2751,6 +3072,12 @@ pub fn prepare_openspec_incremental_recompute_dispatch(
         business_repos,
     ));
 
+    if let Some(ctx) = scope_ctx {
+        md.push(openspec_repo_scope_audit_section(ctx));
+    }
+    let can_auto_expand_to_multi = business_repos.len() == 1
+        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
+
     if !business_repos.is_empty() {
         let is_multi_repo = business_repos.len() >= 2;
         let primary_name = primary_repo
@@ -2787,8 +3114,14 @@ pub fn prepare_openspec_incremental_recompute_dispatch(
             .to_string(),
     );
     md.push(openspec_design_skeleton_section().to_string());
-    if business_repos.len() >= 2 {
+    if business_repos.len() >= 2 || can_auto_expand_to_multi {
         md.push(openspec_overall_design_skeleton_section().to_string());
+        if can_auto_expand_to_multi {
+            md.push(
+                "- **单→多仓自动扩展说明**：当前初始为单业务仓，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成或更新 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）。"
+                    .to_string(),
+            );
+        }
     }
     md.push(openspec_chinese_doc_constraints_section().to_string());
 
@@ -7569,6 +7902,263 @@ mod tests {
             assert!(msg.contains("严禁 Fixer 自证关闭"));
             assert!(msg.contains("连续 2 次失败"));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_candidate(name: &str, is_ref_repo: bool) -> CandidateRepoInfo {
+        CandidateRepoInfo {
+            name: name.to_string(),
+            rel_path: PathBuf::from(format!("services/{name}")),
+            abs_path: PathBuf::from(format!("/repo/{name}")),
+            is_ref_repo,
+        }
+    }
+
+    #[test]
+    fn precheck_plan_repos_handles_zero_repos_non_goals_fences_ref_repos_and_word_boundaries() {
+        let proposal = "\
+# 提案
+## Why
+需要修改 `ui` 与 order-svc，并调用 auth 服务。
+代码示例中出现的非目标标题不应触发跳过：
+```markdown
+## Non-Goals
+```
+之后需要继续调整 gateway-core 模块。
+
+## non-goals
+不修改 excluded-a 与 `db`。
+### 细分子项
+也不修改 excluded-b。
+```markdown
+## 误导标题
+不修改 excluded-c。
+```
+继续在 non-goals 中忽略 excluded-d。
+
+## 非目标
+不改 non-goal-zh。
+
+## 非目标范围
+不改 non-goal-scope。
+
+## What Changes
+- 路径 `src/app/main.rs`、包名 `com.foo.api` 与词 `rapid` 不应误命中。
+- 命名 `my-app` 与 `app_v2` 也不应误命中。
+- 短名 ui 不带反引号不应命中。
+- 参考仓 ref-repo 虽然被提及但应跳过。
+";
+
+        let candidates = vec![
+            make_candidate("excluded-a", false),
+            make_candidate("excluded-b", false),
+            make_candidate("excluded-c", false),
+            make_candidate("excluded-d", false),
+            make_candidate("non-goal-zh", false),
+            make_candidate("non-goal-scope", false),
+            make_candidate("db", false),
+            make_candidate("ui", false),
+            make_candidate("gateway-core", false),
+            make_candidate("order-svc", false),
+            make_candidate("order-svc", false), // 测试按候选顺序保留命中去重
+            make_candidate("app", false),
+            make_candidate("api", false),
+            make_candidate("ref-repo", true),
+            make_candidate("auth", false),
+        ];
+
+        let res_zero = precheck_plan_repos(0, proposal, &candidates);
+        assert!(res_zero.zero_business_repos);
+        let hit_names: Vec<&str> = res_zero
+            .mentioned_unmounted_repos
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(hit_names, vec!["ui", "gateway-core", "order-svc", "auth"]);
+
+        let res_one = precheck_plan_repos(1, "仅改 ui 不带反引号", &[make_candidate("ui", false)]);
+        assert!(!res_one.zero_business_repos);
+        assert!(res_one.mentioned_unmounted_repos.is_empty());
+
+        let res_short_backtick =
+            precheck_plan_repos(2, "改动 `ui` 视图", &[make_candidate("ui", false)]);
+        assert!(!res_short_backtick.zero_business_repos);
+        assert_eq!(res_short_backtick.mentioned_unmounted_repos.len(), 1);
+        assert_eq!(res_short_backtick.mentioned_unmounted_repos[0].name, "ui");
+    }
+
+    #[test]
+    fn plan_bundle_with_scope_dual_mode_and_single_to_multi_relaxation() {
+        let base = std::env::temp_dir().join(format!("arbiter-scope-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let repo_a = base.join("repo-a");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/scope-demo")).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        let ctx_auto = RepoScopeDispatchContext {
+            candidate_repos: vec![
+                make_candidate("billing-svc", false),
+                make_candidate("legacy-ref", true),
+            ],
+            auto_mount_missing_repos: true,
+        };
+        let (p_auto, msg_auto) = prepare_openspec_plan_bundle_dispatch_with_scope(
+            &hub,
+            "scope-demo",
+            &prompt_dir,
+            None,
+            &[("repo-a".to_string(), repo_a.clone())],
+            &[],
+            Some("repo-a"),
+            None,
+            Some(&ctx_auto),
+        )
+        .unwrap();
+        let body_auto = fs::read_to_string(&p_auto).unwrap();
+        assert!(body_auto.contains("`billing-svc`"));
+        assert!(body_auto.contains("`legacy-ref` [当前为只读参考仓]"));
+        assert!(body_auto.contains("arbiter-ctl repo add <repo>"));
+        assert!(body_auto.contains("primary_repo"));
+        assert!(body_auto.contains("is_multi_repo"));
+        assert!(body_auto.contains("overall_design_path"));
+        assert!(body_auto.contains("--kind auto-mounted"));
+        assert!(body_auto.contains("--kind reference"));
+        assert!(body_auto.contains("--kind redundant"));
+        assert!(body_auto.contains("严禁 AI 自动执行 `arbiter-ctl repo remove` 或传 `--force`"));
+        assert!(!body_auto.contains("不要生成 `overall-design.md`（无需冗余全局方案文件）"));
+        assert!(body_auto.contains("若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`"));
+        assert!(body_auto.contains("## 1. 系统边界与各子仓职责划分矩阵"));
+        assert!(!msg_auto.contains("（单仓勿生成 `overall-design.md`）"));
+
+        let ctx_manual = RepoScopeDispatchContext {
+            candidate_repos: vec![make_candidate("billing-svc", false)],
+            auto_mount_missing_repos: false,
+        };
+        let (p_manual, msg_manual) = prepare_openspec_plan_bundle_dispatch_with_scope(
+            &hub,
+            "scope-demo",
+            &prompt_dir,
+            None,
+            &[("repo-a".to_string(), repo_a.clone())],
+            &[],
+            Some("repo-a"),
+            None,
+            Some(&ctx_manual),
+        )
+        .unwrap();
+        let body_manual = fs::read_to_string(&p_manual).unwrap();
+        assert!(body_manual.contains("--kind missing --pause"));
+        assert!(body_manual.contains("严禁写入任何方案文件"));
+        assert!(body_manual.contains("--kind redundant"));
+        assert!(body_manual.contains("不要生成 `overall-design.md`（无需冗余全局方案文件）"));
+        assert!(!body_manual.contains("## 1. 系统边界与各子仓职责划分矩阵"));
+        assert!(msg_manual.contains("（单仓勿生成 `overall-design.md`）"));
+
+        let ctx_empty = RepoScopeDispatchContext {
+            candidate_repos: Vec::new(),
+            auto_mount_missing_repos: true,
+        };
+        let (p_empty, _) = prepare_openspec_plan_bundle_dispatch_with_scope(
+            &hub,
+            "scope-demo",
+            &prompt_dir,
+            None,
+            &[("repo-a".to_string(), repo_a)],
+            &[],
+            Some("repo-a"),
+            None,
+            Some(&ctx_empty),
+        )
+        .unwrap();
+        let body_empty = fs::read_to_string(&p_empty).unwrap();
+        assert!(body_empty.contains("当前无未挂载候选仓"));
+        assert!(body_empty.contains("不要生成 `overall-design.md`（无需冗余全局方案文件）"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_dispatch_with_scope_filters_stages_and_incremental_recompute_injects_scope() {
+        let base = std::env::temp_dir().join(format!("arbiter-scope-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let repo_a = base.join("repo-a");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/stage-demo")).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        let ctx = RepoScopeDispatchContext {
+            candidate_repos: vec![make_candidate("extra-svc", false)],
+            auto_mount_missing_repos: true,
+        };
+
+        for non_plan_stage in ["proposal", "apply"] {
+            let (p, _) = prepare_openspec_stage_dispatch_ex_with_scope(
+                &hub,
+                "stage-demo",
+                non_plan_stage,
+                &prompt_dir,
+                None,
+                &[("repo-a".to_string(), repo_a.clone())],
+                None,
+                Some(&ctx),
+            )
+            .unwrap();
+            let body = fs::read_to_string(&p).unwrap();
+            assert!(
+                !body.contains("未挂载候选仓清单"),
+                "stage {non_plan_stage} must not include candidate repo audit"
+            );
+            assert!(
+                !body.contains("单→多仓自动扩展说明"),
+                "stage {non_plan_stage} must not include multi-repo expansion hint"
+            );
+        }
+
+        for plan_stage in ["design", "specs", "tasks", "test-plan", "overall-design"] {
+            let (p, _) = prepare_openspec_stage_dispatch_ex_with_scope(
+                &hub,
+                "stage-demo",
+                plan_stage,
+                &prompt_dir,
+                None,
+                &[("repo-a".to_string(), repo_a.clone())],
+                None,
+                Some(&ctx),
+            )
+            .unwrap();
+            let body = fs::read_to_string(&p).unwrap();
+            assert!(
+                body.contains("未挂载候选仓清单"),
+                "stage {plan_stage} should include candidate repo audit"
+            );
+            assert!(body.contains("`extra-svc`"));
+            assert!(body.contains("## 1. 系统边界与各子仓职责划分矩阵"));
+            assert!(body.contains("单→多仓自动扩展说明"));
+        }
+
+        let (p_inc, _) = prepare_openspec_incremental_recompute_dispatch_with_scope(
+            Some(&prompt_dir),
+            "stage-demo",
+            1,
+            2,
+            "-old\n+new",
+            "",
+            "1.1 [x] done",
+            &[("repo-a".to_string(), repo_a)],
+            Some("repo-a"),
+            None,
+            Some(&ctx),
+        )
+        .unwrap();
+        let body_inc = fs::read_to_string(&p_inc).unwrap();
+        assert!(body_inc.contains("未挂载候选仓清单"));
+        assert!(body_inc.contains("`extra-svc`"));
+        assert!(body_inc.contains("## 1. 系统边界与各子仓职责划分矩阵"));
+        assert!(body_inc.contains("单→多仓自动扩展说明"));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -389,7 +389,7 @@ pub fn build_collab_prompt(agent_name: &str, ws_ctx: &WorkspacePromptContext) ->
          - `arbiter-ctl spec validate` 校验当前 OpenSpec 变更规范\n\
          - `arbiter-ctl spec sync-design` 增量更新方案并校验通过后闭合方案与需求基线同步状态\n\
          - `arbiter-ctl peers` / `arbiter-ctl send @<队友> \"消息\"` / `arbiter-ctl broadcast \"消息\"`\n\
-         - `arbiter-ctl repo list|add|remove` 管理 Worktree 挂载子仓",
+         - `arbiter-ctl repo list|add|remove|suggest` 管理 Worktree 挂载子仓",
     );
 
     if let Some(change) = ws_ctx.spec_change.as_deref().filter(|s| !s.is_empty()) {

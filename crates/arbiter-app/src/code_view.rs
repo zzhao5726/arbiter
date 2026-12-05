@@ -1023,6 +1023,7 @@ pub fn render_code_view(
                 for repo in &sorted_repos {
                     let rname = repo.name.clone();
                     let is_mounted = mounted_names.contains(&rname);
+                    let is_busy = app.is_repo_op_busy(ws.id, &rname);
                     let rname_act = rname.clone();
                     let mount_tip = rname.clone();
                     mount_box =
@@ -1051,8 +1052,18 @@ pub fn render_code_view(
                                         repo.name
                                     )))
                                     .with_size(Size::XSmall)
-                                    .label(if is_mounted { "卸载" } else { "挂载" })
+                                    .disabled(is_busy)
+                                    .label(if is_busy {
+                                        "处理中"
+                                    } else if is_mounted {
+                                        "卸载"
+                                    } else {
+                                        "挂载"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_busy {
+                                            return;
+                                        }
                                         if is_mounted {
                                             this.unmount_sub_repo(rname_act.clone(), false, cx);
                                         } else {
@@ -1154,7 +1165,9 @@ pub fn render_code_view(
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .child(
+                                            .child({
+                                                let repo_menu_busy =
+                                                    app.is_repo_op_busy(ws.id, &mounted.repo_name);
                                                 Button::new(SharedString::from(format!(
                                                     "wt-mounted-menu-{}",
                                                     mounted.repo_name
@@ -1209,26 +1222,40 @@ pub fn render_code_view(
                                                     )
                                                     .separator()
                                                     .item(
-                                                        PopupMenuItem::new("取消挂载")
-                                                            .icon(LucideIcon::Trash)
-                                                            .on_click(move |_, _, cx| {
-                                                                if let Some(ent) = w1.upgrade() {
-                                                                    ent.update(cx, |this, cx| {
-                                                                        this.unmount_sub_repo(
-                                                                            rn1.clone(),
-                                                                            false,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }
-                                                            }),
+                                                        PopupMenuItem::new(if repo_menu_busy {
+                                                            "取消挂载（处理中...）"
+                                                        } else {
+                                                            "取消挂载"
+                                                        })
+                                                        .icon(LucideIcon::Trash)
+                                                        .disabled(repo_menu_busy)
+                                                        .on_click(move |_, _, cx| {
+                                                            if repo_menu_busy {
+                                                                return;
+                                                            }
+                                                            if let Some(ent) = w1.upgrade() {
+                                                                ent.update(cx, |this, cx| {
+                                                                    this.unmount_sub_repo(
+                                                                        rn1.clone(),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        }),
                                                     )
                                                     .item(
-                                                        PopupMenuItem::new(
-                                                            "强制取消挂载（含未提交修改）",
-                                                        )
+                                                        PopupMenuItem::new(if repo_menu_busy {
+                                                            "强制取消挂载（处理中...）"
+                                                        } else {
+                                                            "强制取消挂载（含未提交修改）"
+                                                        })
                                                         .icon(LucideIcon::TriangleAlert)
+                                                        .disabled(repo_menu_busy)
                                                         .on_click(move |_, _, cx| {
+                                                            if repo_menu_busy {
+                                                                return;
+                                                            }
                                                             if let Some(ent) = w2.upgrade() {
                                                                 ent.update(cx, |this, cx| {
                                                                     this.unmount_sub_repo(
@@ -1269,8 +1296,8 @@ pub fn render_code_view(
                                                                 }
                                                             }),
                                                     )
-                                                }),
-                                            ),
+                                                })
+                                            }),
                                     ),
                             );
                             if repo_expanded {
@@ -1411,6 +1438,66 @@ pub fn render_code_view(
                     }
                     tree_scroll = render_dir_nodes(tree_scroll, eff, 0, false, app, &theme, cx);
                 }
+            }
+
+            if let Some(confirm) = app
+                .pending_repo_remove_confirm
+                .as_ref()
+                .filter(|c| c.ws_id == ws.id)
+            {
+                let files_preview = if confirm.files.is_empty() {
+                    confirm.change_rel_dir.clone()
+                } else {
+                    confirm.files.join("、")
+                };
+                tree_pane = tree_pane.child(
+                    v_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_1p5()
+                        .rounded_sm()
+                        .bg(theme.warning.opacity(0.12))
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.45))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(format!(
+                                    "{} 含已生成 OpenSpec 文档，是否清理后卸载？",
+                                    confirm.repo_name
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(files_preview),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("code-confirm-repo-remove")
+                                        .danger()
+                                        .with_size(Size::XSmall)
+                                        .label("确认清理并移除")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_pending_repo_remove(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("code-cancel-repo-remove")
+                                        .outline()
+                                        .with_size(Size::XSmall)
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_pending_repo_remove(cx);
+                                        })),
+                                ),
+                        ),
+                );
             }
 
             tree_pane = if let Some(mount_box) = mount_box_opt {

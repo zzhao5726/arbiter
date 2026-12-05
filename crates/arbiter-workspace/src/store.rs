@@ -507,6 +507,66 @@ impl ProjectStore {
         }
     }
 
+    fn update_worktree_ref_repos_with(
+        &mut self,
+        workspace_id: Uuid,
+        f: impl FnOnce(&mut Vec<String>, &[crate::model::MountedSubRepo]),
+    ) -> Result<Vec<String>> {
+        let ws = self
+            .registry
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .context("未找到指定工作区")?;
+        let WorkspaceKind::Physical {
+            worktree_spec: Some(spec),
+            ..
+        } = &mut ws.kind
+        else {
+            bail!("当前工作区不是 Worktree 工作区")
+        };
+        let mut next = std::mem::take(&mut spec.ref_repos);
+        f(&mut next, &spec.mounted_repos);
+        spec.ref_repos = normalize_ref_repos(next, &spec.mounted_repos);
+        let result = spec.ref_repos.clone();
+        self.save()?;
+        Ok(result)
+    }
+
+    /// 覆盖设置 Worktree 工作区的只读参考仓列表（自动 trim 去空、去重并过滤已挂载业务仓）
+    pub fn set_worktree_ref_repos(
+        &mut self,
+        workspace_id: Uuid,
+        ref_repos: Vec<String>,
+    ) -> Result<Vec<String>> {
+        self.update_worktree_ref_repos_with(workspace_id, |list, _| {
+            *list = ref_repos;
+        })
+    }
+
+    /// 向 Worktree 工作区追加一个只读参考仓（自动 trim 去空、去重并过滤已挂载业务仓）
+    pub fn add_worktree_ref_repo(
+        &mut self,
+        workspace_id: Uuid,
+        repo_name: &str,
+    ) -> Result<Vec<String>> {
+        self.update_worktree_ref_repos_with(workspace_id, |list, _| {
+            list.push(repo_name.to_string());
+        })
+    }
+
+    /// 从 Worktree 工作区移除指定只读参考仓
+    pub fn remove_worktree_ref_repo(
+        &mut self,
+        workspace_id: Uuid,
+        repo_name: &str,
+    ) -> Result<Vec<String>> {
+        let target = repo_name.trim();
+        self.update_worktree_ref_repos_with(workspace_id, |list, _| {
+            list.retain(|item| item.trim() != target);
+        })
+    }
+
     /// 更新根项目的协同与 OpenSpec 规范配置（SpecHub / 分支命名模板 / 提交模板）
     pub fn update_project_spec_settings(
         &mut self,
@@ -527,5 +587,150 @@ impl ProjectStore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self.save()
+    }
+}
+
+fn normalize_ref_repos(
+    raw: Vec<String>,
+    mounted_repos: &[crate::model::MountedSubRepo],
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if mounted_repos
+            .iter()
+            .any(|r| !r.is_spec_hub && r.repo_name == trimmed)
+        {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MountedSubRepo, WorktreeSpec};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn worktree_ref_repos_set_add_remove_normalizes_and_persists() {
+        let tmp = TempDirGuard::new("arbiter-store-ref-repos");
+        let mut store = ProjectStore::load_from_home(&tmp.0).expect("load store");
+        let project_id = Uuid::new_v4();
+        let ws_id = Uuid::new_v4();
+        store.registry.projects.push(RootProject {
+            id: project_id,
+            name: "demo".to_string(),
+            root_path: tmp.0.join("proj"),
+            discovered_repos: Vec::new(),
+            repo_base_branches: HashMap::new(),
+            spec_hub: None,
+            branch_naming: BranchNamingConfig::default(),
+            commit_template: None,
+        });
+        store
+            .add_workspace(Workspace {
+                id: ws_id,
+                project_id,
+                name: "wt-1".to_string(),
+                kind: WorkspaceKind::Physical {
+                    path: tmp.0.join("proj/.worktrees/wt-1"),
+                    worktree_spec: Some(WorktreeSpec {
+                        branch_name: "feat/demo".to_string(),
+                        change_slug: Some("demo".to_string()),
+                        change_id: None,
+                        primary_repo: Some("svc-a".to_string()),
+                        ref_repos: Vec::new(),
+                        mounted_repos: vec![
+                            MountedSubRepo {
+                                repo_name: "svc-a".to_string(),
+                                origin_repo_path: tmp.0.join("proj/svc-a"),
+                                worktree_path: tmp.0.join("proj/.worktrees/wt-1/svc-a"),
+                                branch: "feat/demo".to_string(),
+                                is_spec_hub: false,
+                                spec_change_slug: None,
+                            },
+                            MountedSubRepo {
+                                repo_name: "spec-hub".to_string(),
+                                origin_repo_path: tmp.0.join("proj/spec-hub"),
+                                worktree_path: tmp.0.join("proj/.worktrees/wt-1/spec-hub"),
+                                branch: "feat/demo".to_string(),
+                                is_spec_hub: true,
+                                spec_change_slug: None,
+                            },
+                        ],
+                    }),
+                },
+                is_default: false,
+                system_prompt: String::new(),
+                created_at: 0,
+            })
+            .expect("add workspace");
+
+        let set_res = store
+            .set_worktree_ref_repos(
+                ws_id,
+                vec![
+                    "  ".to_string(),
+                    "svc-a".to_string(),
+                    " svc-b ".to_string(),
+                    "svc-b".to_string(),
+                    "svc-c".to_string(),
+                ],
+            )
+            .expect("set ref repos");
+        assert_eq!(set_res, vec!["svc-b".to_string(), "svc-c".to_string()]);
+
+        let add_res = store
+            .add_worktree_ref_repo(ws_id, " svc-d ")
+            .expect("add ref repo");
+        assert_eq!(
+            add_res,
+            vec![
+                "svc-b".to_string(),
+                "svc-c".to_string(),
+                "svc-d".to_string()
+            ]
+        );
+
+        let add_mounted_res = store
+            .add_worktree_ref_repo(ws_id, "svc-a")
+            .expect("add mounted biz repo should filter");
+        assert_eq!(add_mounted_res, add_res);
+
+        let rem_res = store
+            .remove_worktree_ref_repo(ws_id, " svc-c ")
+            .expect("remove ref repo");
+        assert_eq!(rem_res, vec!["svc-b".to_string(), "svc-d".to_string()]);
+
+        let reloaded = ProjectStore::load_from_home(&tmp.0).expect("reload store");
+        let ws = reloaded.get_workspace(ws_id).expect("workspace exists");
+        assert_eq!(
+            ws.worktree_spec().unwrap().ref_repos,
+            vec!["svc-b".to_string(), "svc-d".to_string()]
+        );
     }
 }

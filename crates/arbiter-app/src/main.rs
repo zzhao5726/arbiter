@@ -95,6 +95,12 @@ impl Render for ArbiterApp {
             self.refresh_rail_spec_overview(cx);
             self.refresh_openspec_snapshot(cx);
         }
+        let cur_repo_seq = self.hub.repo_change_seq();
+        if cur_repo_seq != self.last_seen_repo_seq {
+            self.last_seen_repo_seq = cur_repo_seq;
+            let events = self.hub.take_repo_topology_events();
+            self.handle_repo_topology_events(events, cx);
+        }
         if let Some(restore_opt) = self.pending_ws_file_restore.take() {
             let weak_restore = cx.weak_entity();
             window.defer(cx, move |window, cx| {

@@ -15,12 +15,18 @@ use arbiter_plugin::{
     detect_live_process_session, edit_openspec_task_by_key, find_subrepo_change_dir,
     native_session_exists, parse_proposal_version_header, parse_tasks_markdown,
     prepare_openspec_task_dispatch, query_session_title, render_workspace_custom_prompt,
-    resolve_subrepo_change_dir, set_openspec_task_done_by_key,
+    resolve_subrepo_change_dir, set_openspec_task_done_by_key, sync_proposal_to_target_repos,
 };
-use arbiter_workspace::{ProjectStore, WorkspaceKind, add_sub_repos, remove_sub_repo};
+use arbiter_workspace::{
+    ProjectStore, RemoveSubRepoOptions, WorkspaceKind, add_sub_repos,
+    remove_sub_repo_with_options,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::flow::{
+    RepoScopeSuggestion, RepoScopeSuggestionKind, RepoScopeSuggestionStatus,
+};
 use crate::flow::{
     AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, ReviewFinding, SpecAmendment,
@@ -107,6 +113,20 @@ pub enum WorkspaceAggregatedState {
     WaitingApproval,
 }
 
+/// 工作区仓库拓扑变更事件（供 UI 消费清理 Tab / LSP 会话等）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepoTopologyEvent {
+    Mounted {
+        workspace_id: Uuid,
+        added_repos: Vec<String>,
+    },
+    Removed {
+        workspace_id: Uuid,
+        repo_name: String,
+        worktree_path: PathBuf,
+    },
+}
+
 /// 全局多 Agent 协同编排中心
 pub struct SwarmHub {
     arbiter_home: PathBuf,
@@ -119,6 +139,10 @@ pub struct SwarmHub {
     ui_wakeup: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     pty_activity_seq: Arc<AtomicU64>,
     spec_change_seq: Arc<AtomicU64>,
+    repo_op_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    before_repo_remove: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
+    repo_change_seq: AtomicU64,
+    repo_topology_events: Mutex<Vec<RepoTopologyEvent>>,
 }
 
 impl SwarmHub {
@@ -135,6 +159,10 @@ impl SwarmHub {
             ui_wakeup: RwLock::new(None),
             pty_activity_seq: Arc::new(AtomicU64::new(1)),
             spec_change_seq: Arc::new(AtomicU64::new(1)),
+            repo_op_locks: Mutex::new(HashMap::new()),
+            before_repo_remove: Mutex::new(None),
+            repo_change_seq: AtomicU64::new(1),
+            repo_topology_events: Mutex::new(Vec::new()),
         });
 
         Self::start_scheduler_loop(hub.clone());
@@ -147,6 +175,41 @@ impl SwarmHub {
 
     pub fn spec_change_seq(&self) -> u64 {
         self.spec_change_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn repo_change_seq(&self) -> u64 {
+        self.repo_change_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn repo_op_lock(&self, workspace_id: Uuid) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .repo_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(workspace_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn set_before_repo_remove_hook(&self, hook: Arc<dyn Fn(&Path) + Send + Sync>) {
+        if let Ok(mut g) = self.before_repo_remove.lock() {
+            *g = Some(hook);
+        }
+    }
+
+    pub fn take_repo_topology_events(&self) -> Vec<RepoTopologyEvent> {
+        let Ok(mut g) = self.repo_topology_events.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *g)
+    }
+
+    fn record_repo_topology_event(&self, event: RepoTopologyEvent) {
+        if let Ok(mut g) = self.repo_topology_events.lock() {
+            g.push(event);
+        }
+        self.repo_change_seq.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_ipc_info(&self, endpoint: String) {
@@ -2177,6 +2240,20 @@ impl SwarmHub {
             IpcRequest::RepoRemove { repo, force } => {
                 self.handle_repo_remove(env.workspace_id, &repo, force)
             }
+            IpcRequest::RepoSuggest {
+                repo,
+                kind,
+                reason,
+                paused_planning,
+            } => self.handle_repo_suggest(
+                env.workspace_id,
+                &env.from_agent,
+                &repo,
+                kind,
+                &reason,
+                paused_planning,
+            ),
+            IpcRequest::RepoSuggestList => self.handle_repo_suggest_list(env.workspace_id),
             IpcRequest::SpecStatus => {
                 let cfg = self.workspace_flow_config(env.workspace_id);
                 let md_tasks = self.parse_all_workspace_tasks(env.workspace_id, &cfg);
@@ -2538,6 +2615,127 @@ impl SwarmHub {
         }
     }
 
+    pub fn set_auto_mount_missing_repos(&self, workspace_id: Uuid, enabled: bool) -> Result<()> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let mut cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if cfg.auto_mount_missing_repos != enabled {
+            cfg.auto_mount_missing_repos = enabled;
+            ws.flow_config = Some(cfg.clone());
+            self.save_flow_config_disk(workspace_id, &cfg);
+        }
+        drop(map);
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub fn update_repo_scope_suggestion_status(
+        &self,
+        workspace_id: Uuid,
+        suggestion_id: &str,
+        status: RepoScopeSuggestionStatus,
+    ) -> Result<()> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        let item = overlay
+            .repo_scope_suggestions
+            .iter_mut()
+            .find(|s| s.id == suggestion_id)
+            .with_context(|| format!("未找到仓库范围建议: {suggestion_id}"))?;
+        item.status = status;
+        item.updated_at = now_unix_ts();
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        drop(map);
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub fn converge_repo_scope_suggestions_for_repo(
+        &self,
+        workspace_id: Uuid,
+        repo_name: &str,
+        is_mount: bool,
+    ) {
+        let target = repo_name.trim();
+        if target.is_empty() {
+            return;
+        }
+        let changed = {
+            let Ok(mut map) = self.workspaces.lock() else {
+                return;
+            };
+            let ws = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            let skey = active_overlay_key(&cfg);
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            let now = now_unix_ts();
+            let mut touched = false;
+            for item in &mut overlay.repo_scope_suggestions {
+                if item.repo_name != target {
+                    continue;
+                }
+                if is_mount {
+                    if item.status == RepoScopeSuggestionStatus::Pending
+                        && matches!(
+                            item.kind,
+                            RepoScopeSuggestionKind::Missing
+                                | RepoScopeSuggestionKind::Reference
+                                | RepoScopeSuggestionKind::Redundant
+                        )
+                    {
+                        item.status = RepoScopeSuggestionStatus::Applied;
+                        item.updated_at = now;
+                        touched = true;
+                    }
+                } else if item.kind == RepoScopeSuggestionKind::AutoMounted
+                    && matches!(
+                        item.status,
+                        RepoScopeSuggestionStatus::Pending | RepoScopeSuggestionStatus::Applied
+                    )
+                {
+                    item.status = RepoScopeSuggestionStatus::Reverted;
+                    item.updated_at = now;
+                    touched = true;
+                } else if item.status == RepoScopeSuggestionStatus::Pending {
+                    match item.kind {
+                        RepoScopeSuggestionKind::Redundant => {
+                            item.status = RepoScopeSuggestionStatus::Applied;
+                            item.updated_at = now;
+                            touched = true;
+                        }
+                        RepoScopeSuggestionKind::Missing | RepoScopeSuggestionKind::Reference => {
+                            item.status = RepoScopeSuggestionStatus::Dismissed;
+                            item.updated_at = now;
+                            touched = true;
+                        }
+                        RepoScopeSuggestionKind::AutoMounted => {}
+                    }
+                }
+            }
+            if touched {
+                let snap = overlay.clone();
+                Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            }
+            touched
+        };
+        if changed {
+            self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+            self.notify_ui();
+        }
+    }
+
     fn handle_repo_list(&self, workspace_id: Uuid) -> IpcResponse {
         let Ok(store_guard) = self.store.lock() else {
             return IpcResponse::err("Store 锁异常");
@@ -2567,59 +2765,483 @@ impl SwarmHub {
         repos: &[String],
         base: Option<&str>,
     ) -> IpcResponse {
-        let Ok(store_guard) = self.store.lock() else {
-            return IpcResponse::err("Store 锁异常");
+        let op_lock = self.repo_op_lock(workspace_id);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (mut ws, proj) = {
+            let Ok(store_guard) = self.store.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(store_arc) = store_guard.as_ref() else {
+                return IpcResponse::err("未挂载 ProjectStore");
+            };
+            let Ok(store) = store_arc.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(ws) = store.get_workspace(workspace_id).cloned() else {
+                return IpcResponse::err("未找到工作区");
+            };
+            let Some(proj) = store.get_project(ws.project_id).cloned() else {
+                return IpcResponse::err("未找到根项目");
+            };
+            (ws, proj)
         };
-        let Some(store_arc) = store_guard.as_ref() else {
-            return IpcResponse::err("未挂载 ProjectStore");
-        };
-        let Ok(mut store) = store_arc.lock() else {
-            return IpcResponse::err("Store 锁异常");
-        };
-        let Some(mut ws) = store.get_workspace(workspace_id).cloned() else {
-            return IpcResponse::err("未找到工作区");
-        };
-        let Some(proj) = store.get_project(ws.project_id).cloned() else {
-            return IpcResponse::err("未找到根项目");
-        };
-        match add_sub_repos(&proj, &mut ws, repos, base) {
-            Ok(added) => {
-                if let Err(e) = store.update_workspace(ws) {
-                    return IpcResponse::err(format!("保存工作区失败: {e}"));
+
+        let normalized_queries: Vec<String> = repos
+            .iter()
+            .map(|q| {
+                if proj.find_repo(q).is_some() {
+                    q.clone()
+                } else {
+                    let clean = strip_repo_query_prefix(q);
+                    if proj.find_repo(&clean).is_some() {
+                        clean
+                    } else {
+                        q.clone()
+                    }
                 }
-                self.notify_ui();
-                IpcResponse::ok_data(
-                    format!("已成功挂载 {} 个子仓库", added.len()),
-                    serde_json::to_value(&added).unwrap_or(serde_json::Value::Null),
-                )
+            })
+            .collect();
+
+        let added = match add_sub_repos(&proj, &mut ws, &normalized_queries, base) {
+            Ok(added) => added,
+            Err(e) => return IpcResponse::err(format!("{e:#}")),
+        };
+
+        let updated_spec = ws.worktree_spec().cloned();
+        let merged_ws = {
+            let Ok(store_guard) = self.store.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(store_arc) = store_guard.as_ref() else {
+                return IpcResponse::err("未挂载 ProjectStore");
+            };
+            let Ok(mut store) = store_arc.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(mut latest_ws) = store.get_workspace(workspace_id).cloned() else {
+                return IpcResponse::err("未找到工作区");
+            };
+            if let (
+                WorkspaceKind::Physical {
+                    worktree_spec: dst_spec,
+                    ..
+                },
+                Some(new_spec),
+            ) = (&mut latest_ws.kind, updated_spec)
+            {
+                *dst_spec = Some(new_spec);
             }
-            Err(e) => IpcResponse::err(format!("{e:#}")),
+            if let Err(e) = store.update_workspace(latest_ws.clone()) {
+                return IpcResponse::err(format!("保存工作区失败: {e}"));
+            }
+            latest_ws
+        };
+
+        let flow_cfg = self.workspace_flow_config(workspace_id);
+        let wt_spec = merged_ws.worktree_spec();
+        let active_slug = (flow_cfg.mode != FlowMode::Scratch)
+            .then(|| {
+                flow_cfg
+                    .active_change
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        wt_spec
+                            .and_then(|s| s.change_slug.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+            })
+            .flatten();
+        let change_id = wt_spec
+            .and_then(|s| s.change_id.clone())
+            .or_else(|| flow_cfg.change_id.clone());
+        let spec_root_opt = flow_cfg
+            .spec_root
+            .clone()
+            .or_else(|| {
+                wt_spec
+                    .and_then(|s| s.mounted_repos.iter().find(|r| r.is_spec_hub))
+                    .map(|r| r.worktree_path.clone())
+            })
+            .or_else(|| self.resolve_default_spec_root(workspace_id));
+
+        let mut proposal_synced_paths = Vec::new();
+        if let (Some(spec_root), Some(slug)) = (spec_root_opt.as_ref(), active_slug.as_deref()) {
+            let prop_file = spec_root
+                .join("openspec")
+                .join("changes")
+                .join(slug)
+                .join("proposal.md");
+            if prop_file.is_file() {
+                let targets: Vec<(String, PathBuf)> = added
+                    .iter()
+                    .filter(|r| !r.is_spec_hub)
+                    .map(|r| (r.repo_name.clone(), r.worktree_path.clone()))
+                    .collect();
+                if !targets.is_empty()
+                    && let Ok(written) = sync_proposal_to_target_repos(
+                        spec_root,
+                        slug,
+                        &targets,
+                        change_id.as_deref(),
+                    )
+                {
+                    proposal_synced_paths = written
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                }
+            }
         }
+
+        for r in &added {
+            if !r.is_spec_hub {
+                self.converge_repo_scope_suggestions_for_repo(workspace_id, &r.repo_name, true);
+            }
+        }
+
+        self.refresh_workspace_prompt_files(workspace_id);
+
+        let added_repos: Vec<String> = added.iter().map(|r| r.repo_name.clone()).collect();
+        self.record_repo_topology_event(RepoTopologyEvent::Mounted {
+            workspace_id,
+            added_repos,
+        });
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+
+        let business_repos: Vec<String> = wt_spec
+            .map(|s| {
+                s.business_repos()
+                    .into_iter()
+                    .map(|r| r.repo_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let primary_repo = wt_spec.and_then(|s| s.resolved_primary_repo());
+        let is_multi_repo = business_repos.len() >= 2;
+        let overall_design_path: Option<String> = if is_multi_repo {
+            active_slug.as_deref().and_then(|slug| {
+                primary_repo.as_deref().and_then(|pname| {
+                    wt_spec
+                        .and_then(|s| {
+                            s.mounted_repos
+                                .iter()
+                                .find(|r| !r.is_spec_hub && r.repo_name == pname)
+                        })
+                        .map(|primary| {
+                            resolve_subrepo_change_dir(
+                                &primary.worktree_path,
+                                slug,
+                                change_id.as_deref(),
+                            )
+                            .join("overall-design.md")
+                            .display()
+                            .to_string()
+                        })
+                })
+            })
+        } else {
+            None
+        };
+
+        let payload = serde_json::json!({
+            "added": added,
+            "business_repos": business_repos,
+            "primary_repo": primary_repo,
+            "is_multi_repo": is_multi_repo,
+            "overall_design_path": overall_design_path,
+            "proposal_synced_paths": proposal_synced_paths,
+        });
+        IpcResponse::ok_data(format!("已成功挂载 {} 个子仓库", added.len()), payload)
     }
 
     fn handle_repo_remove(&self, workspace_id: Uuid, repo: &str, force: bool) -> IpcResponse {
-        let Ok(store_guard) = self.store.lock() else {
-            return IpcResponse::err("Store 锁异常");
+        let op_lock = self.repo_op_lock(workspace_id);
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut ws = {
+            let Ok(store_guard) = self.store.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(store_arc) = store_guard.as_ref() else {
+                return IpcResponse::err("未挂载 ProjectStore");
+            };
+            let Ok(store) = store_arc.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(ws) = store.get_workspace(workspace_id).cloned() else {
+                return IpcResponse::err("未找到工作区");
+            };
+            ws
         };
-        let Some(store_arc) = store_guard.as_ref() else {
-            return IpcResponse::err("未挂载 ProjectStore");
-        };
-        let Ok(mut store) = store_arc.lock() else {
-            return IpcResponse::err("Store 锁异常");
-        };
-        let Some(mut ws) = store.get_workspace(workspace_id).cloned() else {
-            return IpcResponse::err("未找到工作区");
-        };
-        match remove_sub_repo(&mut ws, repo, force) {
-            Ok(removed) => {
-                if let Err(e) = store.update_workspace(ws) {
-                    return IpcResponse::err(format!("保存工作区失败: {e}"));
-                }
-                self.notify_ui();
-                IpcResponse::ok_msg(format!("已移除子仓库 Worktree: {}", removed.display()))
+
+        let clean_repo = strip_repo_query_prefix(repo);
+        let business_repo_count = ws
+            .worktree_spec()
+            .map(|s| s.mounted_repos.iter().filter(|r| !r.is_spec_hub).count())
+            .unwrap_or(0);
+        let target_info = ws.worktree_spec().and_then(|s| {
+            s.mounted_repos
+                .iter()
+                .find(|r| r.repo_name == repo || r.repo_name == clean_repo)
+                .map(|r| (r.repo_name.clone(), r.worktree_path.clone(), r.is_spec_hub))
+        });
+
+        if let Some((_, wt_path, is_spec_hub)) = &target_info
+            && !is_spec_hub
+            && business_repo_count > 1
+            && wt_path.exists()
+        {
+            let hook_opt = self
+                .before_repo_remove
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hook) = hook_opt {
+                hook(wt_path);
             }
-            Err(e) => IpcResponse::err(format!("{e:#}")),
         }
+
+        let target_repo_name = target_info
+            .as_ref()
+            .map(|(n, _, _)| n.clone())
+            .unwrap_or_else(|| repo.to_string());
+        let removed_path = match remove_sub_repo_with_options(
+            &mut ws,
+            &target_repo_name,
+            RemoveSubRepoOptions {
+                force,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: None,
+            },
+        ) {
+            Ok(removed) => removed,
+            Err(e) => return IpcResponse::err(format!("{e:#}")),
+        };
+
+        let updated_spec = ws.worktree_spec().cloned();
+        {
+            let Ok(store_guard) = self.store.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(store_arc) = store_guard.as_ref() else {
+                return IpcResponse::err("未挂载 ProjectStore");
+            };
+            let Ok(mut store) = store_arc.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(mut latest_ws) = store.get_workspace(workspace_id).cloned() else {
+                return IpcResponse::err("未找到工作区");
+            };
+            if let (
+                WorkspaceKind::Physical {
+                    worktree_spec: dst_spec,
+                    ..
+                },
+                Some(new_spec),
+            ) = (&mut latest_ws.kind, updated_spec)
+            {
+                *dst_spec = Some(new_spec);
+            }
+            if let Err(e) = store.update_workspace(latest_ws) {
+                return IpcResponse::err(format!("保存工作区失败: {e}"));
+            }
+        }
+
+        self.converge_repo_scope_suggestions_for_repo(workspace_id, &target_repo_name, false);
+        self.refresh_workspace_prompt_files(workspace_id);
+        self.record_repo_topology_event(RepoTopologyEvent::Removed {
+            workspace_id,
+            repo_name: target_repo_name,
+            worktree_path: removed_path.clone(),
+        });
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+        IpcResponse::ok_msg(format!("已移除子仓库 Worktree: {}", removed_path.display()))
+    }
+
+    fn handle_repo_suggest(
+        &self,
+        workspace_id: Uuid,
+        source_agent: &str,
+        repo: &str,
+        kind: RepoScopeSuggestionKind,
+        reason: &str,
+        paused_planning: bool,
+    ) -> IpcResponse {
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            return IpcResponse::err("建议原因 --reason 不能为空");
+        }
+
+        let (ws_snap, proj_snap) = {
+            let Ok(store_guard) = self.store.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(store_arc) = store_guard.as_ref() else {
+                return IpcResponse::err("未挂载 ProjectStore");
+            };
+            let Ok(store) = store_arc.lock() else {
+                return IpcResponse::err("Store 锁异常");
+            };
+            let Some(ws) = store.get_workspace(workspace_id).cloned() else {
+                return IpcResponse::err("未找到工作区");
+            };
+            let Some(proj) = store.get_project(ws.project_id).cloned() else {
+                return IpcResponse::err("未找到根项目");
+            };
+            (ws, proj)
+        };
+
+        let flow_cfg = self.workspace_flow_config(workspace_id);
+        let mounted_repos = ws_snap
+            .worktree_spec()
+            .map(|s| s.mounted_repos.as_slice())
+            .unwrap_or(&[]);
+
+        let raw_trimmed = repo.trim().trim_end_matches(['/', '\\']);
+        let clean_query = strip_repo_query_prefix(repo);
+        let query_path = Path::new(raw_trimmed);
+        let direct_spec_hub = mounted_repos.iter().any(|r| {
+            r.is_spec_hub
+                && (r.repo_name == raw_trimmed
+                    || r.repo_name == clean_query
+                    || paths_equal(&r.origin_repo_path, query_path)
+                    || paths_equal(&r.worktree_path, query_path))
+        }) || proj_snap.spec_hub.as_ref().is_some_and(|h| {
+            h.repo_name.as_deref() == Some(raw_trimmed)
+                || h.repo_name.as_deref() == Some(clean_query.as_str())
+                || paths_equal(&h.path, query_path)
+        }) || flow_cfg
+            .spec_root
+            .as_ref()
+            .is_some_and(|sr| paths_equal(sr, query_path));
+        if direct_spec_hub {
+            return IpcResponse::err(format!("需求总仓 {clean_query} 禁止上报范围建议"));
+        }
+
+        let Some(repo_meta) = proj_snap
+            .find_repo(repo)
+            .or_else(|| proj_snap.find_repo(&clean_query))
+        else {
+            return IpcResponse::err(format!(
+                "在根项目 {} 中未找到子仓库: {repo}",
+                proj_snap.name
+            ));
+        };
+        let repo_name = repo_meta.name.clone();
+
+        let is_spec_hub = mounted_repos.iter().any(|r| {
+            r.is_spec_hub
+                && (r.repo_name == repo_name
+                    || paths_equal(&r.origin_repo_path, &repo_meta.abs_path)
+                    || paths_equal(&r.worktree_path, &repo_meta.abs_path))
+        }) || proj_snap.spec_hub.as_ref().is_some_and(|h| {
+            h.repo_name.as_deref() == Some(repo_name.as_str())
+                || paths_equal(&h.path, &repo_meta.abs_path)
+        }) || flow_cfg
+            .spec_root
+            .as_ref()
+            .is_some_and(|sr| paths_equal(sr, &repo_meta.abs_path));
+        if is_spec_hub {
+            return IpcResponse::err(format!("需求总仓 {repo_name} 禁止上报范围建议"));
+        }
+
+        let mounted_business = mounted_repos
+            .iter()
+            .any(|r| !r.is_spec_hub && r.repo_name == repo_name);
+        match kind {
+            RepoScopeSuggestionKind::Redundant | RepoScopeSuggestionKind::AutoMounted => {
+                if !mounted_business {
+                    return IpcResponse::err(format!(
+                        "子仓库 {repo_name} 当前未作为业务仓挂载，不能上报 {} 建议",
+                        kind.as_str()
+                    ));
+                }
+            }
+            RepoScopeSuggestionKind::Missing | RepoScopeSuggestionKind::Reference => {
+                if mounted_business {
+                    return IpcResponse::err(format!(
+                        "子仓库 {repo_name} 当前已挂载，严禁上报 {} 建议",
+                        kind.as_str()
+                    ));
+                }
+            }
+        }
+
+        let src_agent = (!source_agent.trim().is_empty()).then(|| source_agent.trim().to_string());
+        let now = now_unix_ts();
+        let saved = {
+            let Ok(mut map) = self.workspaces.lock() else {
+                return IpcResponse::err("协同引擎锁异常");
+            };
+            let ws_state = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws_state);
+            let skey = active_overlay_key(&cfg);
+            let overlay =
+                Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws_state, &skey);
+            let item = if let Some(existing) = overlay.repo_scope_suggestions.iter_mut().find(|s| {
+                s.repo_name == repo_name && s.status == RepoScopeSuggestionStatus::Pending
+            }) {
+                existing.kind = kind;
+                existing.reason = clean_reason.to_string();
+                existing.paused_planning = paused_planning;
+                existing.source_agent = src_agent;
+                existing.updated_at = now;
+                existing.clone()
+            } else {
+                let created = RepoScopeSuggestion {
+                    id: Uuid::new_v4().to_string(),
+                    repo_name: repo_name.clone(),
+                    kind,
+                    reason: clean_reason.to_string(),
+                    status: RepoScopeSuggestionStatus::Pending,
+                    paused_planning,
+                    source_agent: src_agent,
+                    created_at: now,
+                    updated_at: now,
+                };
+                overlay.repo_scope_suggestions.push(created.clone());
+                created
+            };
+            if paused_planning && kind == RepoScopeSuggestionKind::Missing {
+                overlay.design_sync_in_progress = false;
+            }
+            let snap = overlay.clone();
+            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            item
+        };
+
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+        IpcResponse::ok_data(
+            format!("已记录仓库范围建议: {repo_name} ({})", kind.as_str()),
+            serde_json::to_value(&saved).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn handle_repo_suggest_list(&self, workspace_id: Uuid) -> IpcResponse {
+        let suggestions = {
+            let Ok(mut map) = self.workspaces.lock() else {
+                return IpcResponse::err("协同引擎锁异常");
+            };
+            let ws_state = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws_state);
+            let skey = active_overlay_key(&cfg);
+            let overlay =
+                Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws_state, &skey);
+            overlay.repo_scope_suggestions.clone()
+        };
+        IpcResponse::ok_data(
+            format!("当前共 {} 条仓库范围建议", suggestions.len()),
+            serde_json::to_value(&suggestions).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     /// 读取持久化保存的上次终端会话记录（优先内存缓存，冷启动读一次 terminals.json）
@@ -6352,6 +6974,21 @@ fn sanitize_key(k: &str) -> String {
         .collect()
 }
 
+fn strip_repo_query_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let without_dot = trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix(".\\"))
+        .unwrap_or(trimmed);
+    without_dot.replace('\\', "/")
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_handoff_packet(
     arbiter_home: &PathBuf,
@@ -7893,6 +8530,530 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&prop_path).unwrap(), initial_proposal);
         }
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn init_git_repo_for_hub_test(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+        fs::write(dir.join("README.md"), "# repo\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn repo_suggest_add_and_remove_lifecycle_works() {
+        use arbiter_workspace::{
+            RepoMountPlan, SpecHubConfig, SpecHubMode, create_spec_worktree_workspace,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-hub-repo-scope-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let root_dir = base.join("project");
+        let spec_hub_dir = root_dir.join("spec-hub");
+        let repo_a_dir = root_dir.join("repo-a");
+        let repo_b_dir = root_dir.join("services").join("sub-b");
+        let repo_c_dir = root_dir.join("repo-c");
+
+        init_git_repo_for_hub_test(&spec_hub_dir);
+        init_git_repo_for_hub_test(&repo_a_dir);
+        init_git_repo_for_hub_test(&repo_b_dir);
+        init_git_repo_for_hub_test(&repo_c_dir);
+
+        let mut store = ProjectStore::load_from_home(&home).unwrap();
+        let proj_id = store.register_or_refresh_project(&root_dir).unwrap();
+        store
+            .update_project_spec_settings(
+                proj_id,
+                Some(SpecHubConfig {
+                    path: spec_hub_dir.clone(),
+                    repo_name: Some("spec-hub".to_string()),
+                    mode: SpecHubMode::BranchPr,
+                }),
+                Default::default(),
+                None,
+            )
+            .unwrap();
+        let proj = store.get_project(proj_id).unwrap().clone();
+
+        let plans = vec![
+            RepoMountPlan {
+                repo_query: "spec-hub".to_string(),
+                base_override: None,
+                branch_override: None,
+                is_spec_hub: true,
+                origin_override: None,
+            },
+            RepoMountPlan {
+                repo_query: "repo-a".to_string(),
+                base_override: None,
+                branch_override: None,
+                is_spec_hub: false,
+                origin_override: None,
+            },
+        ];
+        let mut ws = create_spec_worktree_workspace(
+            &proj,
+            "ws-scope",
+            Some("feat-scope"),
+            Some("8801"),
+            None,
+            &plans,
+        )
+        .unwrap();
+        ws.worktree_spec_mut().unwrap().ref_repos =
+            vec!["sub-b".to_string(), "repo-c".to_string(), "sub-b".to_string()];
+        let ws_id = ws.id;
+        store.add_workspace(ws).unwrap();
+
+        let store_arc = Arc::new(Mutex::new(store));
+        let hub = SwarmHub::new(home.clone(), base.join("bin"));
+        hub.attach_project_store(store_arc.clone());
+
+        // 绑定活跃变更及 spec_root，构造 proposal.md 供自动同步验证
+        let mounted_spec_hub = {
+            let st = store_arc.lock().unwrap();
+            st.get_workspace(ws_id)
+                .unwrap()
+                .worktree_spec()
+                .unwrap()
+                .mounted_repos
+                .iter()
+                .find(|r| r.is_spec_hub)
+                .unwrap()
+                .worktree_path
+                .clone()
+        };
+        let prop_dir = mounted_spec_hub
+            .join("openspec")
+            .join("changes")
+            .join("feat-scope");
+        fs::create_dir_all(&prop_dir).unwrap();
+        fs::write(prop_dir.join("proposal.md"), "# 范围扩展提案\n").unwrap();
+
+        hub.set_workspace_flow_config(
+            ws_id,
+            WorkspaceFlowConfig {
+                mode: FlowMode::SpecDriven,
+                spec_root: Some(mounted_spec_hub.clone()),
+                active_change: Some("feat-scope".to_string()),
+                change_id: Some("8801".to_string()),
+                ..Default::default()
+            },
+        );
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws_st = map.entry(ws_id).or_default();
+            let skey = active_overlay_key(&WorkspaceFlowConfig {
+                mode: FlowMode::SpecDriven,
+                active_change: Some("feat-scope".to_string()),
+                ..Default::default()
+            });
+            let ov = SwarmHub::ensure_overlay_locked(&home, ws_id, ws_st, &skey);
+            ov.design_sync_in_progress = true;
+            SwarmHub::save_overlay_disk(&home, ws_id, &skey, ov);
+        }
+
+        // 1. handle_repo_suggest 校验：空 reason、未知仓、总仓、挂载状态冲突
+        let empty_reason = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "sub-b".to_string(),
+                kind: RepoScopeSuggestionKind::Missing,
+                reason: "   ".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!empty_reason.ok);
+
+        let unknown_repo = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "no-such-repo".to_string(),
+                kind: RepoScopeSuggestionKind::Missing,
+                reason: "需要此仓".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!unknown_repo.ok);
+
+        let hub_reject = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "spec-hub".to_string(),
+                kind: RepoScopeSuggestionKind::Redundant,
+                reason: "总仓无需修改".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!hub_reject.ok);
+
+        // 已挂载仓严禁报 Missing / Reference
+        let mounted_missing = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "repo-a".to_string(),
+                kind: RepoScopeSuggestionKind::Missing,
+                reason: "误报漏选".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!mounted_missing.ok);
+
+        let mounted_ref = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "repo-a".to_string(),
+                kind: RepoScopeSuggestionKind::Reference,
+                reason: "误报参考".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!mounted_ref.ok);
+
+        // 未挂载仓严禁报 Redundant / AutoMounted
+        let unmounted_redundant = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "sub-b".to_string(),
+                kind: RepoScopeSuggestionKind::Redundant,
+                reason: "未挂载".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(!unmounted_redundant.ok);
+
+        // 2. 路径规范化 ./services/sub-b + 同仓 Pending 幂等覆盖 + --pause 清除 design_sync_in_progress
+        let sug1 = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "./services/sub-b/".to_string(),
+                kind: RepoScopeSuggestionKind::Reference,
+                reason: "先参考实现".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(sug1.ok, "{}", sug1.message);
+        assert!(hub.flow_get_overlay(ws_id).design_sync_in_progress);
+
+        let sug2 = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "services/sub-b".to_string(),
+                kind: RepoScopeSuggestionKind::Missing,
+                reason: "确认必须改代码".to_string(),
+                paused_planning: true,
+            },
+        });
+        assert!(sug2.ok, "{}", sug2.message);
+        let ov = hub.flow_get_overlay(ws_id);
+        assert!(!ov.design_sync_in_progress);
+        assert_eq!(ov.repo_scope_suggestions.len(), 1);
+        assert_eq!(ov.repo_scope_suggestions[0].repo_name, "sub-b");
+        assert_eq!(
+            ov.repo_scope_suggestions[0].kind,
+            RepoScopeSuggestionKind::Missing
+        );
+        assert_eq!(ov.repo_scope_suggestions[0].reason, "确认必须改代码");
+        assert_eq!(
+            ov.repo_scope_suggestions[0].source_agent.as_deref(),
+            Some("agy-2")
+        );
+
+        let list_resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggestList,
+        });
+        assert!(list_resp.ok);
+        assert_eq!(list_resp.data.as_ref().unwrap().as_array().unwrap().len(), 1);
+
+        // 3. handle_repo_add: 结构化返回、proposal 自动同步、ref_repos 去重、Pending 收敛为 Applied、事件入队
+        let seq_before_add = hub.repo_change_seq();
+        let add_resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoAdd {
+                repos: vec!["services/sub-b".to_string()],
+                base: None,
+            },
+        });
+        assert!(add_resp.ok, "RepoAdd 失败: {}", add_resp.message);
+        let add_data = add_resp.data.unwrap();
+        assert_eq!(add_data["is_multi_repo"], true);
+        assert_eq!(add_data["primary_repo"], "repo-a");
+        let biz: Vec<&str> = add_data["business_repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(biz, vec!["repo-a", "sub-b"]);
+        assert!(
+            add_data["overall_design_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("repo-a/openspec/changes/feat-scope-8801/overall-design.md")
+        );
+        let synced = add_data["proposal_synced_paths"].as_array().unwrap();
+        assert_eq!(synced.len(), 1);
+        assert!(
+            synced[0]
+                .as_str()
+                .unwrap()
+                .ends_with("sub-b/openspec/changes/feat-scope-8801/proposal.md")
+        );
+        assert!(Path::new(synced[0].as_str().unwrap()).is_file());
+
+        // ref_repos 中 sub-b 已被自动去重移除，仅保留 repo-c
+        {
+            let st = store_arc.lock().unwrap();
+            let ref_repos = &st
+                .get_workspace(ws_id)
+                .unwrap()
+                .worktree_spec()
+                .unwrap()
+                .ref_repos;
+            assert_eq!(ref_repos, &vec!["repo-c".to_string()]);
+        }
+
+        // sub-b 的 Missing 建议已自动收敛为 Applied
+        let ov_after_add = hub.flow_get_overlay(ws_id);
+        assert_eq!(
+            ov_after_add.repo_scope_suggestions[0].status,
+            RepoScopeSuggestionStatus::Applied
+        );
+        assert!(hub.repo_change_seq() > seq_before_add);
+        let mounted_events = hub.take_repo_topology_events();
+        assert_eq!(
+            mounted_events,
+            vec![RepoTopologyEvent::Mounted {
+                workspace_id: ws_id,
+                added_repos: vec!["sub-b".to_string()],
+            }]
+        );
+
+        // 上报 AutoMounted 建议用于后续卸载收敛验证
+        let auto_sug = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "sub-b".to_string(),
+                kind: RepoScopeSuggestionKind::AutoMounted,
+                reason: "已自动挂载".to_string(),
+                paused_planning: false,
+            },
+        });
+        assert!(auto_sug.ok);
+
+        // 4. handle_repo_remove: 总仓拦截 + before_repo_remove 回调 + 锁外并发不覆盖 + 建议收敛 + Removed 事件
+        let rm_hub = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoRemove {
+                repo: "spec-hub".to_string(),
+                force: true,
+            },
+        });
+        assert!(!rm_hub.ok);
+
+        let hook_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_paths_ref = hook_paths.clone();
+        let store_in_hook = store_arc.clone();
+        hub.set_before_repo_remove_hook(Arc::new(move |wt_path| {
+            hook_paths_ref.lock().unwrap().push(wt_path.to_path_buf());
+            // 在回调内直接获取 store 锁修改 system_prompt，验证 hub 不持 store 锁且重读合并不会覆盖其他字段
+            let mut st = store_in_hook.lock().unwrap();
+            let mut latest = st.get_workspace(ws_id).unwrap().clone();
+            latest.system_prompt = "concurrent-updated-prompt".to_string();
+            st.update_workspace(latest).unwrap();
+        }));
+
+        let rm_sub_b = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoRemove {
+                repo: "sub-b".to_string(),
+                force: true,
+            },
+        });
+        assert!(rm_sub_b.ok, "RepoRemove 失败: {}", rm_sub_b.message);
+        let expected_sub_b_wt = proj
+            .root_path
+            .join(".worktrees")
+            .join("ws-scope")
+            .join("sub-b");
+        assert_eq!(hook_paths.lock().unwrap().as_slice(), &[expected_sub_b_wt.clone()]);
+        assert_eq!(
+            store_arc
+                .lock()
+                .unwrap()
+                .get_workspace(ws_id)
+                .unwrap()
+                .system_prompt,
+            "concurrent-updated-prompt"
+        );
+        let rm_events = hub.take_repo_topology_events();
+        assert_eq!(
+            rm_events,
+            vec![RepoTopologyEvent::Removed {
+                workspace_id: ws_id,
+                repo_name: "sub-b".to_string(),
+                worktree_path: expected_sub_b_wt,
+            }]
+        );
+        let ov_after_rm = hub.flow_get_overlay(ws_id);
+        let auto_item = ov_after_rm
+            .repo_scope_suggestions
+            .iter()
+            .find(|s| s.kind == RepoScopeSuggestionKind::AutoMounted)
+            .unwrap();
+        assert_eq!(auto_item.status, RepoScopeSuggestionStatus::Reverted);
+
+        // 最后一个业务仓 repo-a 即使 force=true 也必须被拒绝
+        let rm_last = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoRemove {
+                repo: "repo-a".to_string(),
+                force: true,
+            },
+        });
+        assert!(!rm_last.ok);
+
+        // set_auto_mount_missing_repos & update_repo_scope_suggestion_status
+        hub.set_auto_mount_missing_repos(ws_id, false).unwrap();
+        assert!(!hub.workspace_flow_config(ws_id).auto_mount_missing_repos);
+        hub.update_repo_scope_suggestion_status(
+            ws_id,
+            &auto_item.id,
+            RepoScopeSuggestionStatus::ConvertedToRef,
+        )
+        .unwrap();
+        let ov_final = hub.flow_get_overlay(ws_id);
+        assert_eq!(
+            ov_final
+                .repo_scope_suggestions
+                .iter()
+                .find(|s| s.id == auto_item.id)
+                .unwrap()
+                .status,
+            RepoScopeSuggestionStatus::ConvertedToRef
+        );
+
+        // 单仓模式或未绑定活跃变更时，handle_repo_add 返回 overall_design_path = null
+        // 且卸载时 Pending 的 Redundant -> Applied、Missing -> Dismissed
+        hub.set_workspace_flow_config(
+            ws_id,
+            WorkspaceFlowConfig {
+                mode: FlowMode::Scratch,
+                ..Default::default()
+            },
+        );
+        let add_scratch = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoAdd {
+                repos: vec!["repo-c".to_string()],
+                base: None,
+            },
+        });
+        assert!(add_scratch.ok, "{}", add_scratch.message);
+        let scratch_data = add_scratch.data.unwrap();
+        assert_eq!(scratch_data["is_multi_repo"], true);
+        assert!(scratch_data["overall_design_path"].is_null());
+
+        let _ = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "repo-c".to_string(),
+                kind: RepoScopeSuggestionKind::Redundant,
+                reason: "无需改动".to_string(),
+                paused_planning: false,
+            },
+        });
+        let _ = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoSuggest {
+                repo: "sub-b".to_string(),
+                kind: RepoScopeSuggestionKind::Reference,
+                reason: "仅作参考".to_string(),
+                paused_planning: false,
+            },
+        });
+        let rm_c = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-2".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::RepoRemove {
+                repo: "repo-c".to_string(),
+                force: true,
+            },
+        });
+        assert!(rm_c.ok, "{}", rm_c.message);
+        hub.converge_repo_scope_suggestions_for_repo(ws_id, "sub-b", false);
+        let ov_conv = hub.flow_get_overlay(ws_id);
+        let red_item = ov_conv
+            .repo_scope_suggestions
+            .iter()
+            .find(|s| s.repo_name == "repo-c" && s.kind == RepoScopeSuggestionKind::Redundant)
+            .unwrap();
+        assert_eq!(red_item.status, RepoScopeSuggestionStatus::Applied);
+        let ref_item = ov_conv
+            .repo_scope_suggestions
+            .iter()
+            .find(|s| s.repo_name == "sub-b" && s.kind == RepoScopeSuggestionKind::Reference)
+            .unwrap();
+        assert_eq!(ref_item.status, RepoScopeSuggestionStatus::Dismissed);
 
         hub.shutdown_all();
         let _ = fs::remove_dir_all(&base);
