@@ -16,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::state::{ArbiterApp, BoardSubView, MainTab, RenameTarget, TerminalLayout};
+use crate::state::{ArbiterApp, BoardSubView, DeliverScope, MainTab, RenameTarget, TerminalLayout};
 use crate::ui_tokens;
 
 /// 渲染 Multi-CLI 协同终端工作台（单屏/协同开发分屏 + 精简任务看板 + 一行派单栏）
@@ -727,7 +727,7 @@ fn render_spec_quick_drawer(
         .p_2p5()
         .gap_2();
 
-    // 0. 同步 4 步状态导航指示（① 需求 / ② 方案 / ③ 任务 / ④ 交付，任意步骤自由切换）
+    // 0. 同步看板 3 主阶段导航指示（① 需求 / ② 方案 / ③ 任务）与横切交付 / 归档收尾快捷入口
     let overlay = app.hub.flow_get_overlay(ws_id);
     let proposal_design_drifted = arbiter_swarm::is_proposal_design_drifted(&overlay);
     let design_sync_in_progress = overlay.design_sync_in_progress;
@@ -790,13 +790,6 @@ fn render_spec_quick_drawer(
             tasks_done,
             "切换至看板「③ 任务」",
         ),
-        (
-            "qd-step-ship",
-            BoardSubView::Ship,
-            "④ 交付",
-            false,
-            "切换至看板「④ 交付」",
-        ),
     ];
     let mut nav_row = h_flex().gap_1().items_center();
     for (id, sub, label, completed, tip) in steps {
@@ -819,7 +812,40 @@ fn render_spec_quick_drawer(
             }),
         )));
     }
-    body = body.child(nav_row);
+    let pending_deliver_count = app.deliver_pending_repo_count();
+    let deliver_btn = Button::new("qd-action-deliver")
+        .secondary()
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::GitBranch)
+        .label(format!("交付 ({pending_deliver_count})"))
+        .tooltip("打开横切「阶段交付」弹窗（按当前阶段预选变动仓库、提交/推送与自检）");
+    let archive_btn = Button::new("qd-action-archive")
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::Archive)
+        .label("归档收尾")
+        .tooltip("打开独立「归档收尾」弹窗（完结总览、OpenSpec 归档、MR 与 Worktree 清理）");
+    let archive_btn = if tasks_done {
+        archive_btn.primary()
+    } else {
+        archive_btn.secondary()
+    };
+    let quick_actions_row = h_flex()
+        .gap_1()
+        .items_center()
+        .child(div().flex_1().min_w(px(0.)).child(deliver_btn.w_full().on_click(
+            cx.listener(|this, _, _, cx| {
+                this.open_deliver_modal(
+                    DeliverScope::from_board_sub_view(this.board_sub_view),
+                    cx,
+                );
+            }),
+        )))
+        .child(div().flex_1().min_w(px(0.)).child(archive_btn.w_full().on_click(
+            cx.listener(|this, _, _, cx| {
+                this.open_archive_modal(cx);
+            }),
+        )));
+    body = body.child(v_flex().gap_1().child(nav_row).child(quick_actions_row));
 
     // 0.5 需求-方案版本漂移、外部规范仓漂移或增量同步中警示卡片
     if has_active_change && (proposal_design_drifted || external_drifted || design_sync_in_progress) {

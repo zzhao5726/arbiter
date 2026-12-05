@@ -794,9 +794,13 @@ impl Render for ArbiterApp {
                     && !this.show_external_drift_diff_modal
                     && !this.show_full_regenerate_confirm_modal
                     && !this.board_design_regen_menu_open
+                    && !this.stage_action_menu_open
                     && !this.show_cli_settings
                     && !this.show_lsp_settings
                     && !this.show_git_ops_modal
+                    && !this.show_deliver_modal
+                    && !this.show_archive_modal
+                    && !this.show_baseline_restore_confirm
                     && this.batch_merge_summary.is_none()
                     && !this.show_updater_modal
                     && !this.show_about_modal
@@ -937,9 +941,13 @@ impl Render for ArbiterApp {
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
                         || this.board_design_regen_menu_open
+                        || this.stage_action_menu_open
                         || this.show_cli_settings
                         || this.show_lsp_settings
                         || this.show_git_ops_modal
+                        || this.show_deliver_modal
+                        || this.show_archive_modal
+                        || this.show_baseline_restore_confirm
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
                         || this.show_about_modal
@@ -977,6 +985,14 @@ impl Render for ArbiterApp {
                         this.show_cli_edit_modal = false;
                     } else if this.show_lsp_settings && this.pending_uninstall_lsp.is_some() {
                         this.pending_uninstall_lsp = None;
+                    } else if this.show_baseline_restore_confirm {
+                        this.close_baseline_restore_confirm(cx);
+                    } else if this.show_deliver_modal {
+                        this.close_deliver_modal(cx);
+                    } else if this.show_archive_modal {
+                        this.close_archive_modal(cx);
+                    } else if this.stage_action_menu_open {
+                        this.stage_action_menu_open = false;
                     } else if this.show_global_search
                         || this.force_delete_ws_confirm.is_some()
                         || this.show_unsaved_exit_modal

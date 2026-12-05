@@ -9,10 +9,10 @@ pub mod terminal;
 pub use flow::{
     AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, ReviewFinding, RoleBindings,
-    SpecAmendment, TeamPreset, WorkspaceFlowConfig, has_stale_or_drifted_state,
-    is_proposal_design_drifted, is_task_blocked, merge_openspec_tasks,
-    merge_openspec_tasks_with_revision, overlay_storage_key, resolve_effective_role_agent,
-    unblocked_next_todo,
+    SpecAmendment, StageFlowEvent, StageFlowKind, TeamPreset, WorkspaceFlowConfig,
+    has_stale_or_drifted_state, is_proposal_design_drifted, is_task_blocked,
+    merge_openspec_tasks, merge_openspec_tasks_with_revision, overlay_storage_key,
+    resolve_effective_role_agent, unblocked_next_todo,
 };
 pub use hub::{SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState, WorkspaceSessionRecord};
 pub use ipc_server::{IpcServer, send_ipc_request};

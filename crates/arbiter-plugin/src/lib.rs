@@ -13,7 +13,8 @@ pub use openspec::{
     OpenSpecCliConfig, OpenSpecCliStatus, OpenSpecStoreEntry, OpenSpecTaskItem,
     OpenSpecWorkspaceSnapshot, ParallelApplyTask, PendingHubChange, ProposalLineDiff,
     ProposalVersionInfo, RepoArchiveBranchInput, RepoArchiveResult, RepoArchiveTarget,
-    RepoSpecUnit, WorkspaceArchiveReport, WorkspaceValidateReport, append_openspec_task,
+    RepoSpecUnit, WorkspaceArchiveReport, WorkspaceValidateReport,
+    amend_explore_summary_file_path, append_openspec_task,
     archive_openspec_change, archive_openspec_change_ex, archive_openspec_repo_with_branch_and_mr,
     archive_openspec_workspace_plan, archive_openspec_workspace_with_branches,
     build_openspec_single_task_prompt,
@@ -39,6 +40,7 @@ pub use openspec::{
     scan_worktree_spec_units,
     scan_worktree_spec_units_ex, set_openspec_task_done_by_key, suggest_change_slug,
     sync_proposal_from_git_ref, sync_proposal_to_target_repos, toggle_openspec_task_in_file,
+    // TODO(wave1-cleanup): 待 arbiter-app 移除旧调用后删除此导出
     upsert_proposal_version_header,
     validate_openspec_change, validate_openspec_workspace,
 };

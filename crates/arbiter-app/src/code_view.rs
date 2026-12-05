@@ -3493,26 +3493,7 @@ pub(crate) fn render_rich_doc_preview(
     .scrollable(true)
     .selectable(true)
     .image_source(move |uri| {
-        let raw: &str = uri.as_ref();
-        if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("data:") {
-            return ImageSource::from(uri.clone());
-        }
-        let local = if let Some(rest) = raw.strip_prefix("file://") {
-            PathBuf::from(rest)
-        } else {
-            let clean = raw.split(['?', '#']).next().unwrap_or(raw);
-            let p = Path::new(clean);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                img_base_dir.join(p)
-            }
-        };
-        if local.exists() {
-            ImageSource::from(local)
-        } else {
-            ImageSource::from(uri.clone())
-        }
+        crate::state::resolve_markdown_image_source(uri.as_ref(), Some(&img_base_dir))
     })
     .on_link_click(move |url, _, window, cx| {
         let raw: &str = url.as_ref();

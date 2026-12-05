@@ -1693,10 +1693,11 @@ pub fn fetch_openspec_instructions(
     let change_dir = spec_root.join("openspec").join("changes").join(change);
     let config_hint = fs::read_to_string(spec_root.join("openspec").join("config.yaml"))
         .ok()
+        .filter(|s| !s.trim().is_empty())
         .map(|s| {
             format!(
-                "\n\n[团队 OpenSpec config.yaml 规范]\n{}",
-                truncate_chars(s.trim(), 1200)
+                "\n\n[团队 OpenSpec config.yaml 规范（项目规范优先级高于 Arbiter 内置通用默认模板）]\n{}",
+                s.trim()
             )
         })
         .unwrap_or_default();
@@ -1734,6 +1735,108 @@ fn openspec_chinese_doc_constraints_section() -> &'static str {
     "\n## 文档中文化与结构锚点规范（必须遵守）\n\
      - **强制保留英文**：Change 目录 `slug`、Git 分支名，以及 `openspec validate` 硬性要求的英文结构锚点（`## Why`、`## What Changes`、`## Purpose`、`## ADDED|MODIFIED|REMOVED|RENAMED Requirements`、`### Requirement:`、`#### Scenario:`、`WHEN`、`THEN`）；\n\
      - **强制使用中文**：所有文档 H1 标题、`design.md`/`overall-design.md`/`tasks.md`/`test-plan.md` 章节标题，以及 `spec.md` 内的 Requirement 名称与 Scenario 名称（如 `### Requirement: <中文能力名>`、`#### Scenario: <中文场景名>`）。"
+}
+
+/// 读取 `spec_root` 与所有业务仓的完整 `openspec/config.yaml` 与 `docs/architecture.md` 上下文（无截断，按路径去重）
+fn load_repo_openspec_context_sections(
+    spec_root: Option<&Path>,
+    business_repos: &[(String, PathBuf)],
+) -> Vec<String> {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(root) = spec_root {
+        candidates.push(("规范根仓".to_string(), root.to_path_buf()));
+    }
+    for (name, path) in business_repos {
+        candidates.push((name.clone(), path.clone()));
+    }
+
+    let mut seen_roots: Vec<PathBuf> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    for (label, root) in candidates {
+        if seen_roots.iter().any(|seen| same_dir_path(seen, &root)) {
+            continue;
+        }
+        seen_roots.push(root.clone());
+
+        let cfg_path = root.join("openspec").join("config.yaml");
+        if let Ok(raw) = fs::read_to_string(&cfg_path)
+            && !raw.trim().is_empty()
+        {
+            blocks.push(format!(
+                "### `{label}` · `openspec/config.yaml`（完整内容）\n\n```yaml\n{}\n```",
+                raw.trim()
+            ));
+        }
+
+        let arch_path = root.join("docs").join("architecture.md");
+        if let Ok(raw) = fs::read_to_string(&arch_path)
+            && !raw.trim().is_empty()
+        {
+            blocks.push(format!(
+                "### `{label}` · `docs/architecture.md`（完整内容）\n\n```markdown\n{}\n```",
+                raw.trim()
+            ));
+        }
+    }
+
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = vec![
+        "\n## 仓库规范与架构上下文（项目规范优先级高于 Arbiter 内置通用默认模板）\n\n\
+         > **优先级声明**：目标仓库自身的 `openspec/config.yaml`（含末尾 `rules:`）与 `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板；若存在冲突或更细化约定，严格以仓库自身规范为准。"
+            .to_string(),
+    ];
+    out.extend(blocks);
+    out
+}
+
+fn openspec_proposal_skeleton_section() -> &'static str {
+    "\n## `proposal.md` 标准骨架与条件化 Mermaid 规范（若仓库规范另有约定以仓库规范优先）\n\
+     - **零私有头入侵**：首行直接输出 `# 需求标题`（H1 为简洁中文标题），**严禁写入 `arbiter:proposal-version` 私有 HTML 注释头或私有版本与变更记录块**；若为外部规范仓原生 `proposal.md` 则尊重其既有格式；\n\
+     - **需求与实现分离**：聚焦业务规则与验收标准，禁止在 `proposal.md` 中编写具体代码类名、表结构 DDL 或技术实现细节；\n\
+     - **标准章节顺序**：\n\
+       1. `# 需求标题` + 可选元信息表（需求负责人 / 提案日期 / 关联单号）；\n\
+       2. `## Why`（背景与业务痛点）；\n\
+       3. `## What Changes`（按模块描述业务规则，按需附条件化 Mermaid 图表）：\n\
+          - 存在多步业务分支或流转时，附业务流程图 `flowchart TD`；\n\
+          - 存在状态枚举流转时，附状态流转图 `stateDiagram-v2` + 状态说明表；\n\
+          - 若为纯配置/纯字段增删类需求，显式注明「不涉及流程/状态流转」；\n\
+          - 含图片或文件附件时遵循图文引用规范；\n\
+       4. `## Capabilities`（固定分 `### New Capabilities` 与 `### Modified Capabilities`，严格匹配 OpenSpec 校验契约）；\n\
+       5. `## 验收标准`（固定 Markdown 表：`| # | 场景 | 前置条件 | 预期结果 |`）；\n\
+       6. `## Impact`（影响范围 / 历史数据处理 / Non-Goals / 待确认问题表）；\n\
+       7. 可选通用 `## 变更记录` 表格（`| 版本 | 日期 | 变更说明 |`；若文件已有该表则保留历史行并追加新行）。"
+}
+
+fn openspec_design_skeleton_section() -> &'static str {
+    "\n## `design.md` 固定 6 章骨架与 Mermaid 图表规范（若仓库规范另有约定以仓库规范优先）\n\
+     1. `## 1. 背景与约束`：先阅读仓内 `docs/architecture.md`（若存在）与 `openspec/config.yaml`，明确声明本方案与既有架构的一致性或冲突点；\n\
+     2. `## 2. 目标与非目标`：清晰界定技术目标与 Non-Goals；\n\
+     3. `## 3. 核心流程与架构图`（进入设计决策前**必含**）：\n\
+        - 业务/处理流程图 `flowchart TD`；\n\
+        - 系统时序图 `sequenceDiagram`（覆盖正常、异常与异步消费链路）；\n\
+        - 涉及状态变更时必附 `stateDiagram-v2`；\n\
+     4. `## 4. 关键设计决策`：按需包含完整 DDL + `erDiagram`、接口字段定义表（`字段名 | 类型 | 必填 | 默认值 | 说明`）、查询 WHERE/排序伪代码、外部对接字段映射表 + 示例 JSON、缓存/MQ 契约；不涉及的子项明确写「无」；\n\
+     5. `## 5. 边界条件与风险降级`：空值 / 0 值 / 特殊状态、存量兼容与回滚策略；\n\
+     6. `## 6. 待确认问题`：无待确认问题则省略本章。"
+}
+
+fn openspec_overall_design_skeleton_section() -> &'static str {
+    "\n## 多仓主仓 `overall-design.md` 固定 5 章骨架（严禁简单拼凑各子仓内容）\n\
+     1. `## 1. 系统边界与各子仓职责划分矩阵`\n\
+     2. `## 2. 跨仓调用时序图与完整数据流`（必含 Mermaid `sequenceDiagram`）\n\
+     3. `## 3. 跨仓协议对齐索引`（列出每个涉及仓 `specs/` 契约链接）\n\
+     4. `## 4. 分布式事务、状态机对齐、错误码与降级兜底策略`\n\
+     5. `## 5. 跨仓上线依赖顺序与灰度回滚方案`"
+}
+
+fn openspec_tasks_format_rules_section() -> &'static str {
+    "\n## `tasks.md` 任务格式与验证绑定规范（必须遵守）\n\
+     - 每条 `- [ ]` 任务必须写清：**「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（测试/命令/可观察行为）」**；\n\
+     - **前置阻塞分组**：数据库 DDL 与跨仓接口契约必须独立作为第一组（如 `## 1. DDL 与跨仓接口契约`）并阻塞后续依赖实现组；\n\
+     - 按依赖分层分组，**组间串行、组内按文件边界可并行**；区分本仓代码开发任务与外部联调/人工验收任务。"
 }
 
 /// 支持多仓 + SpecHub 分层约束的 OpenSpec 阶段指令生成
@@ -1820,6 +1923,20 @@ pub fn prepare_openspec_stage_dispatch_ex(
             "\n## 阶段说明\n\n{}",
             fetch_openspec_instructions(spec_root, change, stage)
         ));
+    }
+
+    md_sections.extend(load_repo_openspec_context_sections(
+        Some(spec_root),
+        business_repos,
+    ));
+    match stage {
+        "proposal" => md_sections.push(openspec_proposal_skeleton_section().to_string()),
+        "overall-design" => {
+            md_sections.push(openspec_overall_design_skeleton_section().to_string())
+        }
+        "design" => md_sections.push(openspec_design_skeleton_section().to_string()),
+        "tasks" => md_sections.push(openspec_tasks_format_rules_section().to_string()),
+        _ => {}
     }
 
     let is_subrepo_stage = !business_repos.is_empty()
@@ -1985,14 +2102,10 @@ pub fn prepare_openspec_plan_bundle_dispatch(
     if let Some(brief) = user_brief.map(str::trim).filter(|s| !s.is_empty()) {
         md.push(format!("\n## 补充需求描述\n\n{brief}"));
     }
-    if let Ok(cfg_raw) = fs::read_to_string(spec_root.join("openspec").join("config.yaml"))
-        && !cfg_raw.trim().is_empty()
-    {
-        md.push(format!(
-            "\n## 项目规范上下文 (openspec/config.yaml)\n\n{}",
-            truncate_chars(cfg_raw.trim(), 1200)
-        ));
-    }
+    md.extend(load_repo_openspec_context_sections(
+        Some(spec_root),
+        business_repos,
+    ));
 
     if !ref_repos.is_empty() {
         md.push(
@@ -2006,15 +2119,20 @@ pub fn prepare_openspec_plan_bundle_dispatch(
 
     md.push(
         "\n## 两段式规划流程与一体化要求（本次一次出齐，禁止分步等待或漏项）\n\
-         1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓，如有）的关键代码、既有业务规则文档与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
-         2. **Phase 2 并行产出全套规划工件**：基于统一对齐后的结论，在**本次执行中一次性同步生成**：\n\
-            - **技术方案（`design.md`）**：模块设计、核心数据结构、状态流转、调用链、存量兼容与降级策略；\n\
+         1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓，如有）的关键代码、既有业务规则文档（如 `docs/architecture.md`）与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
+         2. **Phase 2 并行产出全套规划工件**：基于统一对齐后的结论，在**本次执行中一次性同步生成**（仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）：\n\
+            - **技术方案（`design.md`）**：严格遵循下方 6 章标准骨架与 Mermaid 图表规范；\n\
             - **协议与增量规范（`specs/<capability>/spec.md`）**：涉及 HTTP API、RPC/Thrift/Proto、MQ 事件、配置 Schema 或 DB DDL 等协议变更时，一并定义完整接口契约与 delta spec 场景，并放在**涉及该协议的业务子仓目录下（不要全部堆在单一仓库）**；\n\
-            - **实施任务清单（`tasks.md`）**：按依赖分层分组，**组间串行、组内可并行**；DDL 变更与跨仓协议/契约变更放最前分组阻塞后续；每条 `- [ ]` 写清「动词 + 目标对象 + 涉及文件路径/模块 + 可观察结果」，并区分**本仓代码开发任务**与**外部联调/人工验收任务**，方便后续主 Agent 拉起 Subagent 并发编码；\n\
+            - **实施任务清单（`tasks.md`）**：严格遵循下方任务格式与验证绑定规范（含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式」，DDL 与跨仓契约独立作第一组阻塞后续组），方便后续主 Agent 拉起 Subagent 并发编码；\n\
             - **自测计划（`test-plan.md`）**：覆盖主流程、异常边界、幂等并发、存量回归用例及可直接执行的编译/单测/自测命令；\n\
             - **按需提取交付辅助文件（无变更则跳过）**：若 `design.md` 涉及建表或 DDL 变更，同步提取至 `changes.sql`；若涉及配置变更（无论使用何种配置中心或本地配置），同步提取至 `config-changes.properties`（或按项目配置格式用 `config-changes.yaml`，**文件名统一为 `config-changes.*`，不要加 `apollo-` / `nacos-` 等配置中心前缀**）。"
             .to_string(),
     );
+    md.push(openspec_design_skeleton_section().to_string());
+    if is_multi_repo {
+        md.push(openspec_overall_design_skeleton_section().to_string());
+    }
+    md.push(openspec_tasks_format_rules_section().to_string());
     md.push(openspec_chinese_doc_constraints_section().to_string());
 
     if is_multi_repo {
@@ -2168,9 +2286,12 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
         "# OpenSpec 一键并行开发指令（主 Agent + 内置 Subagent 并发与质量闭环）· {change}\n"
     )];
     md.push(
-        "## 执行模型与强制并发要求\n\
+        "## 执行模型、分级节奏与写边界控制\n\
          - **你当前是唯一主 Agent（Orchestrator）**，严禁逐条串行亲自写完所有任务！\n\
-         - **保护既有现场与严格边界**：进入实现前先识别工作区已有的未提交改动，仅关注和修改本次需求相关文件；严禁执行 `git stash`、`git commit`、`git push`、`git merge` 或 `openspec archive`。\n\
+         - **分级执行节奏**：\n\
+           - **轻量节奏**（小改动/单模块聚焦任务）：划分聚焦 Subagent 并行实施后，执行对应编译与单测即可推进；\n\
+           - **标准节奏**（跨模块/多仓/涉及状态机或 DDL 契约）：严格分波次并发、全量构建/测试验证与独立只读复核；\n\
+         - **保护既有现场与严格写边界**：进入实现前先识别工作区已有的未提交改动，为每个并发 Subagent 明确划定文件/模块写边界（严禁越界修改无关文件或并发编辑同一文件；共享接口与配置由主 Agent 先对齐或放在前置波次）；严禁执行 `git stash`、`git commit`、`git push`、`git merge` 或 `openspec archive`。\n\
          - 请根据下方子仓与任务波次，**调用你自身的 Subagent 工具并行分派编码任务**，你在主会话统筹：对齐接口契约、划清并发 Subagent 的文件写边界避免覆盖冲突、统筹验证与独立审查闭环。"
             .to_string(),
     );
@@ -2276,17 +2397,18 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
     }
 
     let review_and_close_clause = if has_external_reviewer {
-        "3. **有外部 Reviewer · 逐项提交审查与实测闭环**：单任务完成轻量自检并由主 Agent 单点顺序勾选 `- [x]` 后，逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；全部实现完成后，主 Agent 对照各子仓 `test-plan.md` 跑通构建/测试验证，若被外部 Reviewer 退回/重开则批量修复并重新提交审查；"
+        "3. **机器校验先于语义审查（有外部 Reviewer 模式）**：所有实现完成后，必须先跑通各子仓编译、静态检查与单元测试（机器校验未通过不得进入审查或提交）；单任务完成机器校验并由主 Agent 单点顺序勾选 `- [x]` 后，逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；站内波次修复或被外部 Reviewer 退回/重开后，**严禁 Fixer 自证关闭**，必须重新跑通机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核后再重新提交外部审批；"
     } else {
-        "3. **无外部 Reviewer · 独立只读审查与重开返工闭环**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，主 Agent 对照各子仓 `test-plan.md` 跑通构建/测试验证，并拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接，以及并发状态/SQL/缓存/异步消息/定时任务等实际风险点，只阻塞真实缺陷与漏实现，纯风格优化建议仅作说明不阻塞）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，批量修复并经独立只读 Reviewer 与实测验证复核通过后再重勾 `- [x]`；"
+        "3. **机器校验先于语义审查 + 独立只读 Reviewer 复核（无外部 Reviewer 模式）**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，**必须先跑通各子仓编译、静态检查与单元测试（机器校验未通过不得进入语义审查）**，对照 `test-plan.md` 验证通过后，再拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）基于最新磁盘源码全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接及并发/SQL/缓存/异步/定时任务实际风险，只阻塞真实缺陷与漏实现）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，**严禁 Fixer 自证关闭**，修复后必须重跑机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核通过后再重勾 `- [x]`；"
     };
 
     md.push(format!(
-        "\n## 质量闭环、独立审查与收尾要求\n\
+        "\n## 质量闭环、止损熔断与收尾要求\n\
          1. **单任务完成即由主 Agent 单点顺序勾选**：每个实现 Subagent 完成后执行必要的编译/静态/单测自检并向主 Agent 汇报；由**主 Agent 单点顺序勾选**对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`**）；\n\
          2. **后续波次依赖解锁推进**：后续波次依赖解锁后，主 Agent 先执行 `arbiter-ctl spec claim <task-key>` 将任务推入 `Doing` 再并发派发 Subagent；\n\
          {review_and_close_clause}\n\
-         4. **收尾清爽**：全部通过后清理临时过程文件，执行 `arbiter-ctl spec status` 确认最终进度，向用户汇报改动文件清单、实测结果与剩余人工/联调项。"
+         4. **修复轮次上限与连续失败熔断止损**：闭环修复**最大轮次上限默认 5 轮**；若**同一问题连续 2 次修复失败，必须立即停止循环熔断**，整理已尝试方案、失败报错与当前磁盘现场，**交由人工介入决策**（严禁无限重试空耗）；\n\
+         5. **收尾清爽**：全部通过后清理临时过程文件，执行 `arbiter-ctl spec status` 确认最终进度，向用户汇报改动文件清单、实测结果与剩余人工/联调项。"
     ));
 
     fs::write(&prompt_path, md.join("\n"))?;
@@ -2297,9 +2419,9 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
         "单仓多任务并发".to_string()
     };
     let short_mode_hint = if has_external_reviewer {
-        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`），随后逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发。"
+        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`），随后逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发；严格遵循机器校验先于语义审查、严禁 Fixer 自证关闭、修复上限 5 轮及同问题连续 2 次失败熔断交人。"
     } else {
-        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后统一跑通测试并拉起独立只读 Reviewer Subagent 全量复核，发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并修复重勾。"
+        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后先跑通编译/单测/静态校验再拉起独立只读 Reviewer Subagent 基于最新源码复核，发现缺陷执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 返工（严禁 Fixer 自证关闭，修复上限 5 轮，同问题连续 2 次失败立即熔断交人）。"
     };
     let short_msg = format!(
         "[OpenSpec 一键并行开发 · Change: {change} · {scope_desc}]\n\
@@ -2395,16 +2517,28 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
     } else {
         format!("{clean_summary}（{clean_date}）")
     };
+    let table_date = if clean_date.is_empty() {
+        "YYYY-MM-DD"
+    } else {
+        clean_date
+    };
+    let table_summary = if clean_summary.is_empty() {
+        "初始需求定型"
+    } else {
+        clean_summary
+    };
 
     let mut md = vec![format!("# OpenSpec 拍板生成完整需求文档 · {change}\n")];
     md.push(format!("- 选定规范根目录: `{}`", target_spec_root.display()));
     md.push(format!("- 目标需求文件: `{}`", proposal_path.display()));
+    let mut extra_context_repos: Vec<(String, PathBuf)> = Vec::new();
     if let Some(sr) = resolve_effective_spec_root(spec_root)
         && !same_dir_path(sr, target_spec_root)
     {
         md.push(format!("- 关联规范上下文根目录: `{}`", sr.display()));
+        extra_context_repos.push(("关联规范根仓".to_string(), sr.to_path_buf()));
     }
-    md.push(format!("- 目标版本: `v{next_version}`"));
+    md.push(format!("- 目标内部修订序号: `v{next_version}`"));
     if !version_entry.is_empty() {
         md.push(format!("- 本轮变更简述: {version_entry}"));
     }
@@ -2416,24 +2550,30 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
         ));
     }
 
-    md.push(format!(
-        "\n## 必须遵守的版本头格式（写入 `{}` 顶部）\n\n\
-         ```markdown\n\
-         <!-- arbiter:proposal-version: v{next_version} -->\n\
-         ## 版本与变更记录\n\
-         - **当前版本**: `v{next_version}`\n\
-         - **变更简述**:\n\
-           - `v{next_version}`: {version_entry}\n\
-         ```\n\n\
-         > 若 `{}` 已存在历史 `- `vK`: ...` 记录，请完整保留历史条目并追加/更新 `v{next_version}` 条目。",
-        proposal_path.display(),
-        proposal_path.display()
+    md.extend(load_repo_openspec_context_sections(
+        Some(target_spec_root),
+        &extra_context_repos,
     ));
 
     let suggested_title = extract_chinese_proposal_title(discussion_context, change);
     md.push(format!(
+        "\n## 文档格式与零私有头要求（写入 `{}`）\n\
+         - **首行直接输出 `# 需求标题`**（H1 须为简洁中文标题，可参考 `# {suggested_title}`）；**严禁在首行注入 `arbiter:proposal-version` 私有 HTML 注释头或私有版本与变更记录块**。\n\
+         - **尊重外部规范仓原生格式**：若目标仓库已有原生 `proposal.md` 模板或既有章节结构，保持尊重不强行改写风格。\n\
+         - **可选通用变更记录**：如需在文末记录版本历史，仅可使用标准 Markdown 表格 `## 变更记录`（若已有历史行请保留并追加）：\n\n\
+         ```markdown\n\
+         ## 变更记录\n\n\
+         | 版本 | 日期 | 变更说明 |\n\
+         | --- | --- | --- |\n\
+         | v{next_version} | {table_date} | {table_summary} |\n\
+         ```",
+        proposal_path.display()
+    ));
+    md.push(openspec_proposal_skeleton_section().to_string());
+
+    md.push(format!(
         "\n## 执行范围与严格禁令\n\
-         1. 仅在 `{}` 生成或更新完整的产品需求文档 `proposal.md`（H1 须为简洁中文标题，可参考 `# {suggested_title}`；覆盖背景与目标 `## Why`、需求变更范围 `## What Changes`、核心业务规则与边界场景、Non-Goals 与验收标准）。\n\
+         1. 仅在 `{}` 生成或更新完整的产品需求文档 `proposal.md`。\n\
          2. **严禁生成或修改 `design.md`、`overall-design.md`、`specs/`、`tasks.md`、`test-plan.md` 或任何业务代码！**\n\
          3. 完成后请执行 `arbiter-ctl spec status` 确认状态并汇报摘要。",
         proposal_path.display()
@@ -2444,12 +2584,21 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
 
     let short_msg = format!(
         "[OpenSpec 拍板生成纯需求 · Change: {change} · v{next_version}]\n\
-         请阅读完整指令 `{}`，仅在 `{}` 生成或更新带版本头的完整需求文档 `proposal.md`（严禁生成或修改 `design.md`、`specs/`、`tasks.md`、`test-plan.md`）。\n\
+         请阅读完整指令 `{}`，仅在 `{}` 生成或更新完整需求文档 `proposal.md`（首行直接 `# 需求标题`，不写入私有版本注释头；严禁生成或修改 `design.md`、`specs/`、`tasks.md`、`test-plan.md`）。\n\
          完成后请汇报摘要并执行 `arbiter-ctl spec status`。",
         prompt_path.display(),
         proposal_path.display()
     );
     Ok((prompt_path, short_msg))
+}
+
+/// 返回两段式需求变更阶段一探索结论草稿文件的约定路径
+pub fn amend_explore_summary_file_path(
+    ws_prompts_dir: &Path,
+    change: &str,
+    revision: u32,
+) -> PathBuf {
+    ws_prompts_dir.join(format!("amend-explore-{change}-rev{revision}-summary.md"))
 }
 
 /// 两段式需求变更阶段一：生成只读影响探索指令（严禁改业务代码或直接改写 design/tasks）
@@ -2467,6 +2616,7 @@ pub fn prepare_openspec_amend_explore_dispatch(
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("amend-explore-{change}-rev{revision}.md"));
+    let summary_path = amend_explore_summary_file_path(&prompt_dir, change, revision);
 
     let mut md = vec![format!(
         "# OpenSpec 两段式需求变更 · 阶段一：只读影响探索 · {change} (rev {revision})\n"
@@ -2476,6 +2626,10 @@ pub fn prepare_openspec_amend_explore_dispatch(
         md.push(format!("- 规范根目录: `{}`", sr.display()));
         md.push(format!("- 变更目录: `{}`", change_dir.display()));
     }
+    md.push(format!(
+        "- 探索结论草稿落盘路径（探索确认后仅允许写入此文件）: `{}`",
+        summary_path.display()
+    ));
     md.push(format!(
         "\n## 需求变更说明\n\n{}",
         if amend_reason.trim().is_empty() {
@@ -2512,22 +2666,23 @@ pub fn prepare_openspec_amend_explore_dispatch(
         md.push(format!("\n## 外部变更基线 Diff\n\n```diff\n{ext}\n```"));
     }
 
-    md.push(
+    md.push(format!(
         "\n## 只读探索要求与严格禁令\n\
          1. **严格只读探索**：结合现有业务代码、已完成/进行中任务及既有规范，梳理本次变更的受影响范围、受波及的 `[x]`/`Doing`/`Review` 任务与建议修订项；\n\
-         2. **明确输出结构**：按「需求文档建议修订点」「受影响代码/接口/任务清单」「待拍板确认问题」结构化汇报，供人工拍板后再修订 `proposal.md`；\n\
+         2. **明确输出结构并同步落盘探索结论**：按「需求文档建议修订点」「受影响代码/接口/任务清单」「待拍板确认问题」结构化汇报；并在探索确认后同步将最终探索结论写入 `{}`（供人工拍板时自动回填，除该结论草稿外严禁写入任何其他文件）；\n\
          3. **严禁修改业务代码！**\n\
-         4. **严禁直接改写 `design.md`、`overall-design.md`、`specs/`、`tasks.md` 或 `test-plan.md`！**"
-            .to_string(),
-    );
+         4. **严禁直接改写 `design.md`、`overall-design.md`、`specs/`、`tasks.md` 或 `test-plan.md`！**",
+        summary_path.display()
+    ));
 
     fs::write(&prompt_path, md.join("\n"))?;
 
     let short_msg = format!(
         "[OpenSpec 需求变更只读探索 · Change: {change} · rev{revision}]\n\
          请阅读完整探索指令 `{}`，保持只读梳理受影响范围与建议修订项（严禁修改业务代码，严禁改写 `design.md` / `tasks.md`）。\n\
-         完成后请输出受影响范围与建议修订清单等待拍板。",
-        prompt_path.display()
+         探索确认后请将结论同步写入 `{}` 并输出摘要等待拍板。",
+        prompt_path.display(),
+        summary_path.display()
     );
     Ok((prompt_path, short_msg))
 }
@@ -2591,6 +2746,11 @@ pub fn prepare_openspec_incremental_recompute_dispatch(
         }
     ));
 
+    md.extend(load_repo_openspec_context_sections(
+        resolve_effective_spec_root(spec_root),
+        business_repos,
+    ));
+
     if !business_repos.is_empty() {
         let is_multi_repo = business_repos.len() >= 2;
         let primary_name = primary_repo
@@ -2616,16 +2776,20 @@ pub fn prepare_openspec_incremental_recompute_dispatch(
     }
 
     md.push(
-        "\n## 增量重算防坑守卫要求（必须严格遵守）\n\
+        "\n## 增量重算防坑守卫与原地修订要求（必须严格遵守）\n\
          1. **严禁覆盖式重写 `tasks.md`**：未受本次需求变更影响的 `[x]` 已完成任务必须原样保留 `[x]`，禁止抹除已有完成进度；\n\
-         2. **并发写防护守卫（开发与规划并行推进期间）**：新增任务优先通过 `arbiter-ctl spec add` 原子追加；若需直接编辑 `tasks.md`，写前必须二次读取磁盘最新 `tasks.md` 并**仅在文件末尾追加**新分组/新条目，严禁基于旧快照整文件覆写冲掉并行开发刚勾选的 `[x]`；\n\
+         2. **并发写防护守卫（开发与规划并行推进期间）**：新增任务优先通过 `arbiter-ctl spec add` 原子追加；若需直接编辑 `tasks.md`，写前必须二次读取磁盘最新 `tasks.md` 并**仅在文件末尾追加**新分组/新条目，严禁基于旧快照整文件覆写冲掉并行开发刚勾选的 `[x]`；新任务继续保持「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式」；\n\
          3. **受影响已完成任务显式重开**：确实因需求变更需要返工的 `[x]` 任务，必须执行 `arbiter-ctl spec reopen <task-key> \"变更原因\"` 将其重开回待办并保留原因链；\n\
          4. **谨慎处理进行中/待审任务**：结合现网已改动代码评估受波及任务，避免按旧需求继续推进或漏改；\n\
          5. **新任务按新编号向后追加**：新增实施任务必须追加在已有最大编号之后或新建分组中，禁止复用或顶替原有任务编号；\n\
-         6. **同步增量更新关联工件**：同步修订受影响的 `design.md`（多仓含主仓 `overall-design.md`）、`specs/` 协议、`test-plan.md` 及按需 `changes.sql` / `config-changes.*`；\n\
+         6. **原地修订受影响章节与 Mermaid 图表（防腐铁律）**：同步修订受影响的 `design.md`（多仓含主仓 `overall-design.md`）、`specs/` 协议、`test-plan.md` 及按需 `changes.sql` / `config-changes.*` 时，**必须对受影响章节与对应 Mermaid 图表（`flowchart TD` / `sequenceDiagram` / `stateDiagram-v2` / `erDiagram`）执行原地修订，严禁仅在文档末尾追加补丁段落导致图与文脱节**（仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）；\n\
          7. **完成后必须校验并闭合同步**：更新完 `design.md`、`specs/`、`tasks.md` 与 `test-plan.md` 后，依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec status`；校验通过后**必须执行 `arbiter-ctl spec sync-design`** 闭合方案同步状态、刷新需求基线并解除受影响任务的陈旧标记。"
             .to_string(),
     );
+    md.push(openspec_design_skeleton_section().to_string());
+    if business_repos.len() >= 2 {
+        md.push(openspec_overall_design_skeleton_section().to_string());
+    }
     md.push(openspec_chinese_doc_constraints_section().to_string());
 
     fs::write(&prompt_path, md.join("\n"))?;
@@ -2897,12 +3061,59 @@ pub fn create_openspec_change(spec_root: &Path, slug: &str) -> Result<String> {
     Ok(clean.to_string())
 }
 
+const DEFAULT_OPENSPEC_CONFIG_YAML: &str = "\
+schema: spec-driven
+
+context: |
+  所有 artifact（除 OpenSpec 强制英文结构锚点外）请使用中文撰写，并优先查阅目标仓库已有源码与 `docs/architecture.md`。
+
+rules:
+  proposal:
+    - 首行直接输出 `# 需求标题`，禁止注入私有版本注释头。
+    - 坚持需求描述与技术实现分离，按标准骨架包含 `## Why`、`## What Changes`、`## Capabilities`、`## 验收标准` 表格与 `## Impact`（可选文末 `## 变更记录` 表格）。
+    - 条件化 Mermaid 图表：存在多步分支/流转时附 `flowchart TD`；存在状态枚举流转时附 `stateDiagram-v2` + 状态说明表；纯配置/纯字段类显式注明「不涉及流程/状态流转」。
+  design:
+    - 先读取仓库 `docs/architecture.md`（若存在）并声明一致性或冲突点。
+    - 采用固定 6 章骨架：1. 背景与约束 / 2. 目标与非目标 / 3. 核心流程与架构图 / 4. 关键设计决策 / 5. 边界条件与风险降级 / 6. 待确认问题（无则省略）。
+    - 第 3 章必含 `flowchart TD` 与 `sequenceDiagram`（覆盖正常/异常/异步链路），涉及状态变更时必附 `stateDiagram-v2`；涉及表结构变更时第 4 章附完整 DDL 与 `erDiagram`。
+    - 增量更新时对受影响章节与对应 Mermaid 图表执行原地修订，禁止仅在末尾追加补丁段落。
+  tasks:
+    - 每条任务包含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（测试/命令/可观察行为）」。
+    - 数据库 DDL 与跨仓接口契约独立作为第一组阻塞后续依赖实现组。
+  specs:
+    - 保留 `## Purpose`、`## ADDED|MODIFIED|REMOVED|RENAMED Requirements`、`### Requirement:`、`#### Scenario:`、`WHEN`、`THEN` 英文锚点，Requirement 与 Scenario 标题使用中文。
+";
+
+fn should_populate_default_openspec_config(cfg_path: &Path) -> bool {
+    let Ok(existing) = fs::read_to_string(cfg_path) else {
+        return true;
+    };
+    let uncommented: Vec<&str> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if uncommented
+        .iter()
+        .any(|l| l.starts_with("rules:") || l.starts_with("context:"))
+    {
+        return false;
+    }
+    uncommented.len() <= 1
+}
+
 /// 在目标目录初始化 OpenSpec
 pub fn init_openspec_repo(target_dir: &Path) -> Result<String> {
+    let os_dir = target_dir.join("openspec");
+    let cfg_path = os_dir.join("config.yaml");
     if resolve_executable_in_env("openspec").is_some() {
         let out = run_openspec_cmd(target_dir, &["init", "--tools", "none", "--no-color"])?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if out.status.success() {
+            if should_populate_default_openspec_config(&cfg_path) {
+                fs::create_dir_all(&os_dir)?;
+                fs::write(&cfg_path, DEFAULT_OPENSPEC_CONFIG_YAML)?;
+            }
             return Ok(if text.is_empty() {
                 "OpenSpec 初始化成功".to_string()
             } else {
@@ -2910,15 +3121,10 @@ pub fn init_openspec_repo(target_dir: &Path) -> Result<String> {
             });
         }
     }
-    let os_dir = target_dir.join("openspec");
     fs::create_dir_all(os_dir.join("changes"))?;
     fs::create_dir_all(os_dir.join("specs"))?;
-    let cfg_path = os_dir.join("config.yaml");
-    if !cfg_path.exists() {
-        fs::write(
-            &cfg_path,
-            "schema: spec-driven\n\ncontext: |\n  所有 artifact 请使用中文撰写。\n",
-        )?;
+    if should_populate_default_openspec_config(&cfg_path) {
+        fs::write(&cfg_path, DEFAULT_OPENSPEC_CONFIG_YAML)?;
     }
     Ok(format!("已初始化 OpenSpec 目录: {}", os_dir.display()))
 }
@@ -4791,6 +4997,7 @@ pub fn extract_chinese_proposal_title(input: &str, fallback_slug: &str) -> Strin
                     | "background"
                     | "change proposal"
                     | "版本与变更记录"
+                    | "变更记录"
                     | "变更简述"
             )
         {
@@ -5238,8 +5445,162 @@ fn is_version_block_metadata_line(line: &str) -> bool {
     parse_version_history_item(trimmed).is_some()
 }
 
-/// 解析 `proposal.md` 顶部标准化版本头与 `## 版本与变更记录` 历史条目
+fn parse_markdown_table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|')?.strip_suffix('|').unwrap_or(trimmed.strip_prefix('|')?);
+    let cells: Vec<String> = inner.split('|').map(|c| c.trim().to_string()).collect();
+    if cells.len() < 2 {
+        return None;
+    }
+    Some(cells)
+}
+
+fn is_markdown_table_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let s = c.trim();
+            !s.is_empty() && s.contains('-') && s.chars().all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
+        })
+}
+
+fn parse_table_version_number(cell: &str) -> Option<u32> {
+    let clean = cell.trim().trim_matches('`').trim();
+    let digits = clean
+        .strip_prefix('v')
+        .or_else(|| clean.strip_prefix('V'))
+        .unwrap_or(clean)
+        .trim();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// 只读解析通用 Markdown 表格 `## 变更记录`（如 `| 版本 | 日期 | 变更说明 |`）
+fn parse_changelog_table_history(content: &str) -> Vec<(u32, String)> {
+    let mut in_code_fence = false;
+    let mut in_section = false;
+    let mut col_indices: Option<(usize, Option<usize>, usize)> = None;
+    let mut history: Vec<(u32, String)> = Vec::new();
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let heading = rest.trim();
+            if heading == "变更记录" || heading == "版本与变更记录" {
+                in_section = true;
+                col_indices = None;
+                continue;
+            } else if in_section {
+                break;
+            }
+        } else if in_section && trimmed.starts_with("# ") {
+            break;
+        }
+
+        if !in_section {
+            continue;
+        }
+
+        let Some(cells) = parse_markdown_table_cells(trimmed) else {
+            continue;
+        };
+        if is_markdown_table_separator(&cells) {
+            continue;
+        }
+
+        if let Some((ver_idx, date_idx, desc_idx)) = col_indices {
+            let Some(ver) = cells.get(ver_idx).and_then(|c| parse_table_version_number(c)) else {
+                continue;
+            };
+            let date = date_idx
+                .and_then(|i| cells.get(i))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let desc = cells
+                .get(desc_idx)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let entry_text = match (desc.is_empty(), date.is_empty()) {
+                (false, false) => format!("{desc}（{date}）"),
+                (false, true) => desc.to_string(),
+                (true, false) => date.to_string(),
+                (true, true) => String::new(),
+            };
+            if !history.iter().any(|(v, _)| *v == ver) {
+                history.push((ver, entry_text));
+            }
+        } else {
+            let mut ver_idx = None;
+            let mut date_idx = None;
+            let mut desc_idx = None;
+            for (idx, h) in cells.iter().enumerate() {
+                let lower = h.to_ascii_lowercase();
+                if ver_idx.is_none() && (h.contains("版本") || lower.contains("version")) {
+                    ver_idx = Some(idx);
+                } else if date_idx.is_none()
+                    && (h.contains("日期") || h.contains("时间") || lower.contains("date"))
+                {
+                    date_idx = Some(idx);
+                } else if desc_idx.is_none()
+                    && (h.contains("说明")
+                        || h.contains("摘要")
+                        || h.contains("描述")
+                        || h.contains("变更")
+                        || lower.contains("summary")
+                        || lower.contains("note")
+                        || lower.contains("desc"))
+                {
+                    desc_idx = Some(idx);
+                }
+            }
+            let v_i = ver_idx.unwrap_or(0);
+            let d_i = desc_idx.unwrap_or_else(|| {
+                (0..cells.len())
+                    .rev()
+                    .find(|&i| i != v_i && Some(i) != date_idx)
+                    .unwrap_or(cells.len() - 1)
+            });
+            // 若首行本身就是数据行（极少数无表头场景），也兼容直接解析；否则记录表头映射
+            if let Some(ver) = cells.get(v_i).and_then(|c| parse_table_version_number(c)) {
+                let default_date = if cells.len() >= 3 { Some(1usize) } else { None };
+                let default_desc = cells.len() - 1;
+                let date = default_date
+                    .and_then(|i| cells.get(i))
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                let desc = cells.get(default_desc).map(|s| s.trim()).unwrap_or("");
+                let entry_text = match (desc.is_empty(), date.is_empty()) {
+                    (false, false) => format!("{desc}（{date}）"),
+                    (false, true) => desc.to_string(),
+                    (true, false) => date.to_string(),
+                    (true, true) => String::new(),
+                };
+                col_indices = Some((0, default_date, default_desc));
+                history.push((ver, entry_text));
+            } else {
+                col_indices = Some((v_i, date_idx, d_i));
+            }
+        }
+    }
+
+    history
+}
+
+/// 只读解析 `proposal.md` 版本信息（兼容存量顶部注释头与通用 `## 变更记录` Markdown 表格，严禁写回）
 pub fn parse_proposal_version_header(content: &str) -> ProposalVersionInfo {
+    let table_history = parse_changelog_table_history(content);
     let mut lines = content.lines().peekable();
     while let Some(line) = lines.peek() {
         if line.trim().is_empty() {
@@ -5248,18 +5609,13 @@ pub fn parse_proposal_version_header(content: &str) -> ProposalVersionInfo {
             break;
         }
     }
-    let Some(first_line) = lines.next() else {
+    let legacy_version = lines.next().and_then(parse_proposal_version_comment);
+    let Some(mut version) = legacy_version else {
+        let inferred_ver = table_history.iter().map(|(v, _)| *v).max().unwrap_or(1);
         return ProposalVersionInfo {
-            version: 1,
+            version: inferred_ver,
             has_header: false,
-            history: Vec::new(),
-        };
-    };
-    let Some(version) = parse_proposal_version_comment(first_line) else {
-        return ProposalVersionInfo {
-            version: 1,
-            has_header: false,
-            history: Vec::new(),
+            history: table_history,
         };
     };
 
@@ -5282,6 +5638,14 @@ pub fn parse_proposal_version_header(content: &str) -> ProposalVersionInfo {
                 history.push(item);
             }
         }
+    }
+    for (ver, desc) in table_history {
+        if !history.iter().any(|(v, _)| *v == ver) {
+            history.push((ver, desc));
+        }
+    }
+    if let Some(max_hist_ver) = history.iter().map(|(v, _)| *v).max() {
+        version = version.max(max_hist_ver);
     }
 
     ProposalVersionInfo {
@@ -5342,6 +5706,8 @@ fn strip_proposal_version_header(content: &str) -> &str {
 }
 
 /// 幂等插入或更新 `proposal.md` 顶部版本头与 `## 版本与变更记录`，完整保留正文
+///
+/// TODO(wave1-cleanup): 待 `arbiter-app` 移除旧写盘调用后废弃移除
 pub fn upsert_proposal_version_header(
     content: &str,
     next_version: u32,
@@ -6303,7 +6669,10 @@ mod tests {
         assert!(!msg_f.contains("讨论上下文秘密片段"));
         assert!(msg_f.contains(&pf.display().to_string()));
         let pf_body = fs::read_to_string(&pf).unwrap();
-        assert!(pf_body.contains("<!-- arbiter:proposal-version: v1 -->"));
+        assert!(!pf_body.contains("<!-- arbiter:proposal-version:"));
+        assert!(!pf_body.contains("## 版本与变更记录"));
+        assert!(pf_body.contains("## 变更记录"));
+        assert!(pf_body.contains("## 验收标准"));
         assert!(pf_body.contains("严禁生成或修改 `design.md`"));
 
         let (pe, msg_e) = prepare_openspec_amend_explore_dispatch(
@@ -6318,10 +6687,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pe, prompt_dir.join("amend-explore-concise-test-rev2.md"));
+        let expected_summary =
+            amend_explore_summary_file_path(&prompt_dir, "concise-test", 2);
+        assert_eq!(
+            expected_summary,
+            prompt_dir.join("amend-explore-concise-test-rev2-summary.md")
+        );
         assert!(!msg_e.contains("新增只读探索原因ABC"));
         assert!(msg_e.contains(&pe.display().to_string()));
+        assert!(msg_e.contains(&expected_summary.display().to_string()));
         let pe_body = fs::read_to_string(&pe).unwrap();
         assert!(pe_body.contains("新增只读探索原因ABC"));
+        assert!(pe_body.contains(&expected_summary.display().to_string()));
         assert!(pe_body.contains("严禁修改业务代码"));
 
         let (pb, msg_b) = prepare_openspec_plan_bundle_dispatch(
@@ -6887,6 +7264,311 @@ mod tests {
         assert_eq!(solo_prop.file_metas.len(), 1);
         assert_eq!(solo_prop.file_metas[0].repo_name, None);
         assert_eq!(solo_prop.file_metas[0].rel_path, "proposal.md");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_proposal_version_header_supports_markdown_changelog_table_readonly() {
+        let md = "\
+# 异步多语言 LSP 升级
+
+## Why
+提升并发稳定性。
+
+## 变更记录
+
+| 版本 | 日期 | 变更说明 |
+| --- | --- | --- |
+| v1 | 2026-12-03 | 初始需求定型 |
+| `v2` | 2026-12-04 | 补充两段式探索与拍板 |
+";
+        let info = parse_proposal_version_header(md);
+        assert!(!info.has_header);
+        assert_eq!(info.version, 2);
+        assert_eq!(
+            info.history,
+            vec![
+                (1, "初始需求定型（2026-12-03）".to_string()),
+                (2, "补充两段式探索与拍板（2026-12-04）".to_string()),
+            ]
+        );
+
+        // 2 列表格 & 代码块内的假标题不干扰
+        let two_col = "\
+# 简单提案
+
+```markdown
+## 变更记录
+| 版本 | 变更说明 |
+| v99 | 代码块内示例 |
+```
+
+## 变更记录
+
+| 版本 | 变更说明 |
+| --- | --- |
+| v1 | 首版 |
+| V3 | 跳过 v2 直接发布 v3 |
+";
+        let info2 = parse_proposal_version_header(two_col);
+        assert!(!info2.has_header);
+        assert_eq!(info2.version, 3);
+        assert_eq!(
+            info2.history,
+            vec![(1, "首版".to_string()), (3, "跳过 v2 直接发布 v3".to_string())]
+        );
+    }
+
+    #[test]
+    fn repo_openspec_context_untruncated_and_priority_declared_across_dispatches() {
+        let base = std::env::temp_dir().join(format!("arbiter-ctx-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let sub = base.join("sub");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/ctx-full")).unwrap();
+        fs::create_dir_all(hub.join("docs")).unwrap();
+        fs::create_dir_all(sub.join("openspec")).unwrap();
+        fs::create_dir_all(sub.join("docs")).unwrap();
+
+        let padding = "x".repeat(1500);
+        let hub_cfg = format!(
+            "schema: spec-driven\ncontext: |\n  {padding}\nrules:\n  design:\n    - HUB_TAIL_RULE_AFTER_1500\n"
+        );
+        let sub_cfg = format!(
+            "schema: spec-driven\ncontext: |\n  {padding}\nrules:\n  tasks:\n    - SUB_TAIL_RULE_AFTER_1500\n"
+        );
+        fs::write(hub.join("openspec/config.yaml"), &hub_cfg).unwrap();
+        fs::write(hub.join("docs/architecture.md"), "# 架构\nHUB_ARCH_MARKER\n").unwrap();
+        fs::write(sub.join("openspec/config.yaml"), &sub_cfg).unwrap();
+        fs::write(sub.join("docs/architecture.md"), "# 子仓架构\nSUB_ARCH_MARKER\n").unwrap();
+
+        let (pf, _) = prepare_openspec_proposal_finalize_dispatch(
+            Some(&prompt_dir),
+            "ctx-full",
+            "讨论上下文",
+            &hub,
+            1,
+            "定型",
+            "2026-12-05",
+        )
+        .unwrap();
+        let (ps, _) = prepare_openspec_stage_dispatch_ex(
+            &hub,
+            "ctx-full",
+            "design",
+            &prompt_dir,
+            None,
+            &[("sub".to_string(), sub.clone())],
+            None,
+        )
+        .unwrap();
+        let (pb, _) = prepare_openspec_plan_bundle_dispatch(
+            &hub,
+            "ctx-full",
+            &prompt_dir,
+            None,
+            &[("sub".to_string(), sub.clone())],
+            &[],
+            Some("sub"),
+            None,
+        )
+        .unwrap();
+        let (pi, _) = prepare_openspec_incremental_recompute_dispatch(
+            Some(&hub),
+            "ctx-full",
+            1,
+            2,
+            "-old\n+new",
+            "",
+            "1.1 [x] done",
+            &[("sub".to_string(), sub.clone())],
+            Some("sub"),
+            None,
+        )
+        .unwrap();
+
+        for p in [&ps, &pb, &pi] {
+            let body = fs::read_to_string(p).unwrap();
+            assert!(
+                body.contains("HUB_TAIL_RULE_AFTER_1500"),
+                "truncated hub config.yaml in {}",
+                p.display()
+            );
+            assert!(
+                body.contains("SUB_TAIL_RULE_AFTER_1500"),
+                "missing sub config.yaml in {}",
+                p.display()
+            );
+            assert!(body.contains("HUB_ARCH_MARKER"));
+            assert!(body.contains("SUB_ARCH_MARKER"));
+            assert!(body.contains("优先级高于 Arbiter 内置通用默认模板"));
+        }
+
+        let pf_body = fs::read_to_string(&pf).unwrap();
+        assert!(pf_body.contains("HUB_TAIL_RULE_AFTER_1500"));
+        assert!(pf_body.contains("HUB_ARCH_MARKER"));
+        assert!(pf_body.contains("优先级高于 Arbiter 内置通用默认模板"));
+
+        // fetch_openspec_instructions 回退路径（不存在的 change 触发回退读取 config.yaml）也不截断 1200 字
+        let fallback_inst =
+            fetch_openspec_instructions(&hub, "nonexistent-fallback-change", "apply");
+        assert!(fallback_inst.contains("HUB_TAIL_RULE_AFTER_1500"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skeletons_mermaid_in_place_recompute_tasks_binding_and_init_rules() {
+        let base = std::env::temp_dir().join(format!("arbiter-skel-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let sub_a = base.join("sub-a");
+        let sub_b = base.join("sub-b");
+        let fresh_repo = base.join("fresh-init");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/skel-demo")).unwrap();
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::create_dir_all(&fresh_repo).unwrap();
+
+        // init_openspec_repo 生成通用骨架与 Mermaid 规则且不含任何特定公司私规
+        init_openspec_repo(&fresh_repo).unwrap();
+        let init_cfg = fs::read_to_string(fresh_repo.join("openspec/config.yaml")).unwrap();
+        assert!(init_cfg.contains("rules:"));
+        assert!(init_cfg.contains("flowchart TD"));
+        assert!(init_cfg.contains("sequenceDiagram"));
+        assert!(init_cfg.contains("stateDiagram-v2"));
+        assert!(init_cfg.contains("erDiagram"));
+        assert!(init_cfg.contains("验收标准"));
+        let lower_cfg = init_cfg.to_ascii_lowercase();
+        for forbidden in ["ying", "apollo", "nacos", "tapd", "yapi", "xcollection"] {
+            assert!(
+                !lower_cfg.contains(forbidden),
+                "init config.yaml should not contain {forbidden}"
+            );
+        }
+
+        // 已有自定义 rules: 的 config.yaml 不会被 init_openspec_repo 覆盖
+        let custom_repo = base.join("custom-init");
+        fs::create_dir_all(custom_repo.join("openspec")).unwrap();
+        let custom_cfg = "schema: spec-driven\nrules:\n  proposal:\n    - KEEP_MY_CUSTOM_RULE\n";
+        fs::write(custom_repo.join("openspec/config.yaml"), custom_cfg).unwrap();
+        init_openspec_repo(&custom_repo).unwrap();
+        assert_eq!(
+            fs::read_to_string(custom_repo.join("openspec/config.yaml")).unwrap(),
+            custom_cfg
+        );
+
+        // 多仓 plan_bundle + design/tasks stage + 增量原地修订
+        let (pb, _) = prepare_openspec_plan_bundle_dispatch(
+            &hub,
+            "skel-demo",
+            &prompt_dir,
+            None,
+            &[
+                ("sub-a".to_string(), sub_a.clone()),
+                ("sub-b".to_string(), sub_b.clone()),
+            ],
+            &[],
+            Some("sub-a"),
+            None,
+        )
+        .unwrap();
+        let pb_body = fs::read_to_string(&pb).unwrap();
+        assert!(pb_body.contains("## 1. 背景与约束"));
+        assert!(pb_body.contains("docs/architecture.md"));
+        assert!(pb_body.contains("## 3. 核心流程与架构图"));
+        assert!(pb_body.contains("flowchart TD"));
+        assert!(pb_body.contains("sequenceDiagram"));
+        assert!(pb_body.contains("stateDiagram-v2"));
+        assert!(pb_body.contains("erDiagram"));
+        assert!(pb_body.contains("## 5. 边界条件与风险降级"));
+        assert!(pb_body.contains("## 6. 待确认问题"));
+        assert!(pb_body.contains("关联 `design.md` 章节"));
+        assert!(pb_body.contains("完成验证方式"));
+        assert!(pb_body.contains("数据库 DDL 与跨仓接口契约必须独立作为第一组"));
+        assert!(pb_body.contains("## 1. 系统边界与各子仓职责划分矩阵"));
+
+        let (pt, _) = prepare_openspec_stage_dispatch_ex(
+            &hub,
+            "skel-demo",
+            "tasks",
+            &prompt_dir,
+            None,
+            &[("sub-a".to_string(), sub_a.clone())],
+            None,
+        )
+        .unwrap();
+        let pt_body = fs::read_to_string(&pt).unwrap();
+        assert!(pt_body.contains("关联 `design.md` 章节"));
+        assert!(pt_body.contains("完成验证方式"));
+
+        let (pi, _) = prepare_openspec_incremental_recompute_dispatch(
+            Some(&prompt_dir),
+            "skel-demo",
+            1,
+            2,
+            "-old\n+new",
+            "",
+            "1.1 [x] done",
+            &[("sub-a".to_string(), sub_a)],
+            Some("sub-a"),
+            None,
+        )
+        .unwrap();
+        let pi_body = fs::read_to_string(&pi).unwrap();
+        assert!(pi_body.contains("原地修订"));
+        assert!(pi_body.contains("严禁仅在文档末尾追加补丁段落"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_apply_dispatch_includes_opsx_apply_loop_stop_loss_rules() {
+        let base = std::env::temp_dir().join(format!("arbiter-opsx-loop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = base.join("hub");
+        let repo_a = base.join("repo-a");
+        let prompt_dir = base.join("prompts");
+        fs::create_dir_all(hub.join("openspec/changes/loop-demo")).unwrap();
+        fs::create_dir_all(&repo_a).unwrap();
+
+        let tasks = vec![ParallelApplyTask {
+            key: "1.1".to_string(),
+            group: "1. 核心实现".to_string(),
+            title: "实现模块 A".to_string(),
+            repo_name: Some("repo-a".to_string()),
+            depends_on: Vec::new(),
+            ready: true,
+        }];
+
+        for has_ext in [false, true] {
+            let (p, msg) = prepare_openspec_parallel_apply_dispatch_ex(
+                &hub,
+                "loop-demo",
+                &prompt_dir,
+                &[("repo-a".to_string(), repo_a.clone())],
+                Some("repo-a"),
+                None,
+                &tasks,
+                has_ext,
+            )
+            .unwrap();
+            let body = fs::read_to_string(&p).unwrap();
+            assert!(body.contains("轻量节奏"));
+            assert!(body.contains("标准节奏"));
+            assert!(body.contains("文件/模块写边界"));
+            assert!(body.contains("机器校验未通过不得进入"));
+            assert!(body.contains("严禁 Fixer 自证关闭"));
+            assert!(body.contains("独立只读 Reviewer Subagent 基于最新磁盘源码复核"));
+            assert!(body.contains("最大轮次上限默认 5 轮"));
+            assert!(body.contains("同一问题连续 2 次修复失败"));
+            assert!(body.contains("交由人工介入决策"));
+            assert!(msg.contains("严禁 Fixer 自证关闭"));
+            assert!(msg.contains("连续 2 次失败"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

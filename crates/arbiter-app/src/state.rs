@@ -65,14 +65,15 @@ use arbiter_plugin::{
     run_provider_shell_task, safe_ff_pull_spec_repo, save_openspec_cli_config,
     scan_pending_hub_changes_ex, scan_unmerged_branch_changes_for_root,
     scan_worktree_spec_units_ex, suggest_change_slug,
-    sync_proposal_from_git_ref, sync_proposal_to_target_repos, upsert_proposal_version_header,
-    validate_openspec_workspace,
+    sync_proposal_from_git_ref, sync_proposal_to_target_repos,
+    amend_explore_summary_file_path, validate_openspec_workspace,
     workspace_session_match_score,
 };
 use arbiter_swarm::{
     AgentRole, AgentState, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask,
-    IpcServer, ManagedTerminal, ProposalBaseline, ReviewFinding, SwarmHub, SwarmTaskStatus,
-    WorkspaceSessionRecord, is_task_blocked, resolve_effective_role_agent,
+    IpcServer, ManagedTerminal, ProposalBaseline, ReviewFinding, StageFlowEvent, StageFlowKind,
+    SwarmHub, SwarmTaskStatus, WorkspaceSessionRecord, is_task_blocked,
+    resolve_effective_role_agent,
 };
 use arbiter_workspace::{
     BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RepoMountPlan, RootProject,
@@ -190,14 +191,80 @@ pub enum TerminalLayout {
     Dual,
 }
 
-/// 看板四步角色分离主流程子视图
+/// 看板三主流程子视图（交付与归档解耦为横切阶段交付弹窗与独立归档收尾弹窗）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoardSubView {
     #[default]
     Requirement, // ① 需求（产品/业务/开发共用）
     Design,      // ② 方案（仅开发）
     Tasks,       // ③ 任务
-    Ship,        // ④ 交付
+}
+
+/// 横切「阶段交付弹窗」作用域（按阶段上下文自动预选变动仓库与默认提交模板）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeliverScope {
+    Requirement,
+    Design,
+    Tasks,
+    #[default]
+    All,
+}
+
+impl DeliverScope {
+    /// 从当前看板主 Tab 推导对应的阶段交付作用域
+    pub fn from_board_sub_view(view: BoardSubView) -> Self {
+        match view {
+            BoardSubView::Requirement => Self::Requirement,
+            BoardSubView::Design => Self::Design,
+            BoardSubView::Tasks => Self::Tasks,
+        }
+    }
+
+    /// 返回阶段交付作用域的中文展示标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Requirement => "① 需求提案",
+            Self::Design => "② 方案文档",
+            Self::Tasks => "③ 代码实现",
+            Self::All => "全部变动",
+        }
+    }
+}
+
+/// 独立「归档收尾弹窗」步骤与不可逆物理边界阶段
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArchiveConfirmStep {
+    /// 归档前完结总览与确认（允许退回 ③ 任务继续修改）
+    #[default]
+    Overview,
+    /// 已执行 OpenSpec 归档 / 推送归档分支 / 创建 MR 等外部不可逆动作
+    ArchivedPushed,
+}
+
+/// Proposal 基线快照恢复二次确认预览信息
+#[derive(Debug, Clone, Default)]
+pub struct BaselineRestorePreview {
+    pub change_slug: String,
+    pub baseline_version: u32,
+    pub current_version: u32,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub diff_unified: String,
+}
+
+/// 阶段交付弹窗与顶栏角标复用的单仓变动摘要
+#[derive(Debug, Clone)]
+pub struct DeliverRepoSummary {
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    pub branch: String,
+    pub is_spec_hub: bool,
+    pub dirty_cnt: usize,
+    pub ahead: usize,
+    pub behind: usize,
+    pub changed_files: Vec<String>,
+    pub spec_change_dir_name: Option<String>,
+    pub recommended_for_scope: bool,
 }
 
 /// 外部 OpenSpec 规范仓与本地基线 `proposal.md` 漂移检测状态
@@ -223,6 +290,9 @@ pub struct OpenSpecDispatchState {
     pub target_agent: Option<String>,
     #[allow(dead_code)]
     pub dispatched_at: i64,
+    pub explore_proposal_version: Option<u32>,
+    pub explore_proposal_sha256: Option<String>,
+    pub explore_summary_path: Option<PathBuf>,
 }
 
 /// OpenSpec 校验报告缓存状态（包含目录指纹与过期标记）
@@ -529,6 +599,32 @@ fn discovery_history_path(ws_id: WorkspaceId) -> PathBuf {
 fn discovery_dir_name_for_id(id: &str) -> String {
     let suffix = id.strip_prefix("disc-").unwrap_or(id);
     format!("discovery-{suffix}")
+}
+
+fn remove_amend_dir_checked(prompts_root: &Path, dir: &Path) {
+    let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if !name.starts_with("amend-") {
+        return;
+    }
+    let Ok(canon_root) = fs::canonicalize(prompts_root) else {
+        return;
+    };
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    if fs::canonicalize(parent).ok().as_ref() != Some(&canon_root) {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        let _ = fs::remove_file(dir);
+    } else if meta.is_dir() {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 fn remove_discovery_dir_checked(prompts_root: &Path, dir: &Path) {
@@ -1000,7 +1096,20 @@ pub struct ArbiterApp {
     pub board_apply_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
     pub board_sub_view: BoardSubView,
-    pub board_verify_expanded: bool,
+    pub tasks_checks_expanded: bool,
+    pub stage_history_expanded: bool,
+    pub stage_action_menu_open: bool,
+    pub show_deliver_modal: bool,
+    pub deliver_modal_scope: DeliverScope,
+    pub deliver_modal_checks_expanded: bool,
+    pub deliver_selected_repos: HashSet<String>,
+    deliver_pending_commit_prefill: HashMap<String, String>,
+    deliver_last_auto_commit_msgs: HashMap<String, String>,
+    pub show_archive_modal: bool,
+    pub archive_modal_confirm_step: ArchiveConfirmStep,
+    pub archive_irreversible_executed: bool,
+    pub show_baseline_restore_confirm: bool,
+    pub baseline_restore_preview: Option<BaselineRestorePreview>,
     pub board_group_filter: Option<String>,
     pub board_assignee_filter: Option<String>,
     pub board_selected_task_key: Option<String>,
@@ -1020,9 +1129,14 @@ pub struct ArbiterApp {
     pub board_selected_artifact_file: Option<PathBuf>,
     pub board_overview_changes: Vec<OpenSpecChangeSummary>,
     pub show_amend_modal: bool,
-    pub amend_modal_input: Entity<TextareaState>,
+    pub amend_modal_input: Entity<EditorState>,
+    pub amend_draft_has_text: bool,
     pub amend_modal_attachments: Vec<PathBuf>,
+    pub amend_modal_view_mode: DiscoveryEditorViewMode,
+    pub active_amend_draft_id: Option<String>,
     pub amend_modal_two_phase: bool,
+    pub attachment_image_preview: Option<PathBuf>,
+    last_brief_paste_at: Option<std::time::Instant>,
     pub external_proposal_drift: Option<ExternalProposalDriftState>,
     pub external_drift_probing: bool,
     pub show_external_drift_diff_modal: bool,
@@ -1414,8 +1528,15 @@ impl ArbiterApp {
             s
         });
         let amend_modal_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("描述需求变更内容（如：新增重试次数上限配置并调整接口入参）...")
+            let mut s = EditorState::new(window, cx)
+                .language("markdown")
+                .line_number(false)
+                .searchable(false)
+                .folding(false)
+                .soft_wrap(true)
+                .placeholder("描述需求变更内容（如：新增重试次数上限配置并调整接口入参）...\n支持直接粘贴截图 / 拖入文件插路径，⌘+Enter 快捷提交");
+            s.set_readonly(false, cx);
+            s
         });
         let board_discovery_input = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
@@ -1800,6 +1921,33 @@ impl ArbiterApp {
                 },
             ),
             cx.subscribe_in(
+                &amend_modal_input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => {
+                        this.amend_draft_has_text = !this
+                            .amend_modal_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .is_empty();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => {
+                        if this.show_amend_modal {
+                            if this.amend_modal_two_phase {
+                                this.submit_amend_explore(window, cx);
+                            } else {
+                                this.submit_amend_proposal_only(window, cx);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
                 &ws_search_query_input,
                 window,
                 |this, _, ev: &InputEvent, _window, cx| {
@@ -2119,7 +2267,20 @@ impl ArbiterApp {
             board_apply_dispatch_state: HashMap::new(),
             last_tasks_poll_hash: HashMap::new(),
             board_sub_view: BoardSubView::default(),
-            board_verify_expanded: false,
+            tasks_checks_expanded: false,
+            stage_history_expanded: false,
+            stage_action_menu_open: false,
+            show_deliver_modal: false,
+            deliver_modal_scope: DeliverScope::default(),
+            deliver_modal_checks_expanded: false,
+            deliver_selected_repos: HashSet::new(),
+            deliver_pending_commit_prefill: HashMap::new(),
+            deliver_last_auto_commit_msgs: HashMap::new(),
+            show_archive_modal: false,
+            archive_modal_confirm_step: ArchiveConfirmStep::default(),
+            archive_irreversible_executed: false,
+            show_baseline_restore_confirm: false,
+            baseline_restore_preview: None,
             board_group_filter: None,
             board_assignee_filter: None,
             board_selected_task_key: None,
@@ -2140,8 +2301,13 @@ impl ArbiterApp {
             board_overview_changes: Vec::new(),
             show_amend_modal: false,
             amend_modal_input,
+            amend_draft_has_text: false,
             amend_modal_attachments: Vec::new(),
+            amend_modal_view_mode: DiscoveryEditorViewMode::default(),
+            active_amend_draft_id: None,
             amend_modal_two_phase: true,
+            attachment_image_preview: None,
+            last_brief_paste_at: None,
             external_proposal_drift: None,
             external_drift_probing: false,
             show_external_drift_diff_modal: false,
@@ -2884,6 +3050,7 @@ impl ArbiterApp {
             self.ws_open_files_cache
                 .insert(prev_ws, (prev_tabs, prev_active));
             self.discard_uncommitted_discovery_draft_dir();
+            self.discard_uncommitted_amend_draft_dir();
             self.confirming_delete_discovery_id = None;
             self.confirming_clear_discovery_history = false;
             self.confirming_manual_complete_task = None;
@@ -2965,6 +3132,20 @@ impl ArbiterApp {
             self.openspec_selected_change = flow_cfg.active_change.clone();
             self.new_req_selected_spec_root = None;
             self.last_archive_report = None;
+            self.tasks_checks_expanded = false;
+            self.stage_history_expanded = false;
+            self.stage_action_menu_open = false;
+            self.show_deliver_modal = false;
+            self.deliver_modal_scope = DeliverScope::default();
+            self.deliver_modal_checks_expanded = false;
+            self.deliver_selected_repos.clear();
+            self.deliver_pending_commit_prefill.clear();
+            self.deliver_last_auto_commit_msgs.clear();
+            self.show_archive_modal = false;
+            self.archive_modal_confirm_step = ArchiveConfirmStep::default();
+            self.archive_irreversible_executed = false;
+            self.show_baseline_restore_confirm = false;
+            self.baseline_restore_preview = None;
             self.board_selected_task_key = None;
             self.board_editing_task_key = None;
             self.board_group_filter = None;
@@ -2973,6 +3154,8 @@ impl ArbiterApp {
             self.board_selected_artifact_file = None;
             self.show_amend_modal = false;
             self.amend_modal_attachments.clear();
+            self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+            self.attachment_image_preview = None;
             self.external_proposal_drift = None;
             self.external_drift_probing = false;
             self.show_external_drift_diff_modal = false;
@@ -3577,6 +3760,9 @@ impl ArbiterApp {
                                 app.pending_ws_file_restore = Some(None);
                                 app.diff_groups.clear();
                                 app.current_diff = None;
+                                app.show_archive_modal = false;
+                                app.archive_modal_confirm_step = ArchiveConfirmStep::default();
+                                app.archive_irreversible_executed = false;
                                 cx.notify();
                             }
                         }
@@ -4315,8 +4501,17 @@ impl ArbiterApp {
     }
 
     pub fn close_all_modals(&mut self) {
-        if !self.discovery_draft_has_text && self.board_discovery_attachments.is_empty() {
+        if should_discard_draft_dir(
+            self.discovery_draft_has_text,
+            self.board_discovery_attachments.is_empty(),
+        ) {
             self.discard_uncommitted_discovery_draft_dir();
+        }
+        if should_discard_draft_dir(
+            self.amend_draft_has_text,
+            self.amend_modal_attachments.is_empty(),
+        ) {
+            self.discard_uncommitted_amend_draft_dir();
         }
         self.show_add_project = false;
         self.show_new_workspace = false;
@@ -4325,10 +4520,17 @@ impl ArbiterApp {
         self.promoting_discovery_id = None;
         self.force_delete_ws_confirm = None;
         self.show_amend_modal = false;
+        self.attachment_image_preview = None;
         self.show_external_drift_diff_modal = false;
         self.show_full_regenerate_confirm_modal = false;
         self.board_design_regen_menu_open = false;
         self.board_tasks_group_dropdown_open = false;
+        self.stage_action_menu_open = false;
+        self.show_deliver_modal = false;
+        self.deliver_modal_checks_expanded = false;
+        self.show_archive_modal = false;
+        self.show_baseline_restore_confirm = false;
+        self.baseline_restore_preview = None;
         self.show_project_spec_settings = false;
         self.pending_delete_fs_target = None;
         self.confirming_delete_discovery_id = None;
@@ -9769,7 +9971,8 @@ impl ArbiterApp {
                                     snap.is_planning_complete && !overlay.design_sync_in_progress
                                 }
                                 "incremental_recompute" => !overlay.design_sync_in_progress,
-                                "amend_explore" | "critic" => agent_exited,
+                                "amend_explore" => false,
+                                "critic" => agent_exited,
                                 "design" | "specs" | "tasks" | "test-plan" | "overall-design" => {
                                     !overlay.design_sync_in_progress
                                         && snap.artifacts.iter().any(|a| {
@@ -9862,15 +10065,13 @@ impl ArbiterApp {
         self.board_apply_dispatch_state.get(&ws_id)
     }
 
-    /// 判断指定工作区是否存在活跃的并行开发（处于 `"apply"` 派发中或仍有 `Doing` 任务）
+    /// 判断指定工作区是否存在活跃的并行开发（处于 `"apply"` 派发中或仍有非 `[人工验收]` 的 `Doing` 任务）
     pub fn has_active_parallel_dev(&self, ws_id: WorkspaceId) -> bool {
-        self.board_apply_dispatch_state
-            .get(&ws_id)
-            .is_some_and(|ds| ds.active_phase.is_some())
-            || self
-                .active_flow_tasks(ws_id)
-                .iter()
-                .any(|t| t.status == SwarmTaskStatus::Doing)
+        if has_active_parallel_dev_state(self.board_apply_dispatch_state.get(&ws_id), &[]) {
+            return true;
+        }
+        let tasks = self.active_flow_tasks(ws_id);
+        has_active_parallel_dev_state(None, &tasks)
     }
 
     /// 解析变更的中文显示标题（优先已加载摘要，其次读取 `proposal.md`，最后回退 `slug`）
@@ -10016,6 +10217,15 @@ impl ArbiterApp {
         self.external_proposal_drift = None;
         self.external_drift_probing = false;
         self.show_external_drift_diff_modal = false;
+        self.stage_history_expanded = false;
+        self.stage_action_menu_open = false;
+        self.show_deliver_modal = false;
+        self.show_archive_modal = false;
+        self.archive_modal_confirm_step = ArchiveConfirmStep::default();
+        self.archive_irreversible_executed = false;
+        self.last_archive_report = None;
+        self.show_baseline_restore_confirm = false;
+        self.baseline_restore_preview = None;
         self.board_sub_view = BoardSubView::Tasks;
         self.set_notice(false, "已切换至「临时任务 (Scratch)」模式", cx);
         cx.notify();
@@ -10064,6 +10274,15 @@ impl ArbiterApp {
         self.external_proposal_drift = None;
         self.external_drift_probing = false;
         self.show_external_drift_diff_modal = false;
+        self.stage_history_expanded = false;
+        self.stage_action_menu_open = false;
+        self.show_deliver_modal = false;
+        self.show_archive_modal = false;
+        self.archive_modal_confirm_step = ArchiveConfirmStep::default();
+        self.archive_irreversible_executed = false;
+        self.last_archive_report = None;
+        self.show_baseline_restore_confirm = false;
+        self.baseline_restore_preview = None;
         self.refresh_openspec_snapshot(cx);
         self.set_notice(false, format!("已切换至 OpenSpec 变更: {change}"), cx);
     }
@@ -10242,6 +10461,15 @@ impl ArbiterApp {
         self.show_full_regenerate_confirm_modal = false;
         self.board_design_regen_menu_open = false;
         self.board_tasks_group_dropdown_open = false;
+        self.stage_history_expanded = false;
+        self.stage_action_menu_open = false;
+        self.show_deliver_modal = false;
+        self.show_archive_modal = false;
+        self.archive_modal_confirm_step = ArchiveConfirmStep::default();
+        self.archive_irreversible_executed = false;
+        self.last_archive_report = None;
+        self.show_baseline_restore_confirm = false;
+        self.baseline_restore_preview = None;
         if let Some(ws_id) = self.active_workspace_id {
             self.board_validate_reports.remove(&ws_id);
             self.board_dispatch_state.remove(&ws_id);
@@ -10556,13 +10784,18 @@ impl ArbiterApp {
                 "# {zh_title}\n\n## Why\n\n待补充需求背景与目标。\n\n## What Changes\n\n- 待补充需求范围。\n"
             )
         };
-        let versioned_md = upsert_proposal_version_header(&raw_md, 1, "初始需求定型", &today_ymd());
-        if let Some(parent) = prop_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&prop_path, &versioned_md);
+        let clean_md = if prop_path.is_file() {
+            raw_md
+        } else {
+            let md = raw_md.trim_start_matches(['\r', '\n']).to_string();
+            if let Some(parent) = prop_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&prop_path, &md);
+            md
+        };
         let baseline = ProposalBaseline {
-            content_sha256: compute_sha256_hex(&versioned_md),
+            content_sha256: compute_sha256_hex(&clean_md),
             version: 1,
             git_commit: read_git_head_short(&root),
             recorded_at: now_unix_i64(),
@@ -10570,7 +10803,7 @@ impl ArbiterApp {
         };
         let _ = self
             .hub
-            .flow_set_proposal_baseline(target_ws_id, baseline, &versioned_md);
+            .flow_set_proposal_baseline(target_ws_id, baseline, &clean_md);
 
         if let Some(disc_id) = self.promoting_discovery_id.take() {
             self.ensure_discovery_history_loaded(ws_id);
@@ -10679,6 +10912,7 @@ impl ArbiterApp {
                                         active_phase: Some("proposal".to_string()),
                                         target_agent: Some(planner.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        ..Default::default()
                                     },
                                 );
                                 let zh_title = app.resolve_change_display_title(
@@ -10891,12 +11125,8 @@ impl ArbiterApp {
         let existing_prop = fs::read_to_string(&prop_path).unwrap_or_default();
         let parsed = parse_proposal_version_header(&existing_prop);
         let overlay = self.hub.flow_get_overlay(target_ws_id);
-        let next_version = if parsed.has_header {
-            parsed.version.max(overlay.proposal_version).max(1)
-        } else {
-            overlay.proposal_version.max(1)
-        };
-        let summary_text = if existing_prop.trim().is_empty() || !parsed.has_header {
+        let next_version = overlay.proposal_version.max(parsed.version).max(1);
+        let summary_text = if existing_prop.trim().is_empty() || next_version <= 1 {
             "初始需求定型"
         } else {
             "拍板定型需求文档"
@@ -10914,21 +11144,19 @@ impl ArbiterApp {
                 })
                 .unwrap_or(discussion_context.as_str());
             let zh_title = extract_chinese_proposal_title(title_src, &slug);
-            let body = if discussion_context.trim().is_empty() {
+            let md = if discussion_context.trim().is_empty() {
                 format!("# {zh_title}\n\n## Why\n\n待完善业务背景与需求目标。\n")
             } else {
                 format!("# {zh_title}\n\n## Why\n\n{}\n", discussion_context.trim())
             };
-            upsert_proposal_version_header(&body, next_version, summary_text, &date_str)
-        } else if !parsed.has_header {
-            upsert_proposal_version_header(&existing_prop, next_version, summary_text, &date_str)
+            if let Some(parent) = prop_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&prop_path, &md);
+            md
         } else {
             existing_prop
         };
-        if let Some(parent) = prop_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&prop_path, &seeded_prop);
 
         if overlay.proposal_baseline.is_none() {
             let baseline = ProposalBaseline {
@@ -11042,6 +11270,7 @@ impl ArbiterApp {
                                         active_phase: Some("proposal".to_string()),
                                         target_agent: Some(planner.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        ..Default::default()
                                     },
                                 );
                                 let zh_title = app.resolve_change_display_title(
@@ -11429,6 +11658,7 @@ impl ArbiterApp {
                                         active_phase: Some("apply".to_string()),
                                         target_agent: Some(target_agent.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        ..Default::default()
                                     },
                                 );
                                 let zh_title = app.resolve_change_display_title(
@@ -11741,8 +11971,96 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 检查工作区是否处于两段式需求变更探索态且拍板目标仍为在线的原探索会话
+    pub fn is_amend_finalize_targeting_online_explore(&self, ws_id: WorkspaceId) -> bool {
+        let Some(ds) = self.board_dispatch_state.get(&ws_id) else {
+            return false;
+        };
+        if ds.active_phase.as_deref() != Some("amend_explore") {
+            return false;
+        }
+        let Some(explore_agent) = ds.target_agent.as_deref() else {
+            return false;
+        };
+        if !matches!(
+            self.amend_explore_session_choice_for(ws_id),
+            BoardSessionChoice::Existing(ref chosen) if chosen == explore_agent
+        ) {
+            return false;
+        }
+        self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
+            t.is_alive() && t.provider_id != "shell" && t.agent_name == explore_agent
+        })
+    }
+
+    /// 手动结束/关闭两段式需求变更的只读探索状态横幅
+    pub fn dismiss_amend_explore_banner(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        if self
+            .board_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.active_phase.as_deref())
+            == Some("amend_explore")
+        {
+            self.board_dispatch_state.remove(&ws_id);
+            self.amend_explore_session_choice = None;
+            cx.notify();
+        }
+    }
+
+    fn maybe_clear_amend_explore_on_proposal_update(
+        &mut self,
+        ws_id: WorkspaceId,
+        disk_version: u32,
+        disk_sha256: Option<&str>,
+        overlay: &arbiter_swarm::FlowRuntimeOverlay,
+    ) {
+        let Some(ds) = self.board_dispatch_state.get(&ws_id) else {
+            return;
+        };
+        let cur_ver = overlay.proposal_version.max(disk_version).max(1);
+        if amend_explore_proposal_updated(ds, cur_ver, disk_sha256) {
+            self.board_dispatch_state.remove(&ws_id);
+            if self.active_workspace_id == Some(ws_id) {
+                self.amend_explore_session_choice = None;
+            }
+        }
+    }
+
     pub fn open_amend_requirement_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
+        self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+        if let Some(ws_id) = self.active_workspace_id
+            && let Some(ds) = self.board_dispatch_state.get(&ws_id).cloned()
+            && ds.active_phase.as_deref() == Some("amend_explore")
+        {
+            self.amend_modal_two_phase = true;
+            if let Some(summary_path) = ds.explore_summary_path.as_ref()
+                && let Ok(summary_content) = fs::read_to_string(summary_path)
+                && !summary_content.trim().is_empty()
+            {
+                let trimmed = summary_content.trim().to_string();
+                self.amend_modal_input
+                    .update(cx, |i, cx| i.set_value(&trimmed, window, cx));
+            }
+            if let Some(target_agent) = ds.target_agent.as_deref() {
+                let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
+                    t.is_alive() && t.provider_id != "shell" && t.agent_name == target_agent
+                });
+                if alive {
+                    self.amend_explore_session_choice =
+                        Some(BoardSessionChoice::Existing(target_agent.to_string()));
+                }
+            }
+        }
+        self.amend_draft_has_text = !self
+            .amend_modal_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
         self.show_amend_modal = true;
         self.amend_modal_input
             .update(cx, |i, cx| i.focus(window, cx));
@@ -11772,6 +12090,12 @@ impl ArbiterApp {
             .join(&change)
             .join("proposal.md");
         let proposal_content = fs::read_to_string(&prop_path).unwrap_or_default();
+        let explore_proposal_sha256 = compute_sha256_hex(&proposal_content);
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let explore_proposal_version = overlay
+            .proposal_version
+            .max(parse_proposal_version_header(&proposal_content).version)
+            .max(1);
         let git_diff_stat = self.collect_workspace_git_diff_stat(ws_id);
         let tasks_summary = self.format_tasks_status_summary(ws_id);
         let rev = self.hub.workspace_flow_config(ws_id).revision.max(1);
@@ -11806,7 +12130,10 @@ impl ArbiterApp {
                 .await;
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
-                    Ok((_, short_msg)) => {
+                    Ok((prompt_path, short_msg)) => {
+                        let explore_summary_path = prompt_path
+                            .parent()
+                            .map(|dir| amend_explore_summary_file_path(dir, &change_for_title, rev));
                         let Some((target_agent, _newly_spawned)) = app
                             .resolve_planner_or_active_non_shell(ws_id, &choice, window, cx)
                         else {
@@ -11827,8 +12154,15 @@ impl ArbiterApp {
                                         active_phase: Some("amend_explore".to_string()),
                                         target_agent: Some(target_agent.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        explore_proposal_version: Some(explore_proposal_version),
+                                        explore_proposal_sha256: Some(
+                                            explore_proposal_sha256.clone(),
+                                        ),
+                                        explore_summary_path,
                                     },
                                 );
+                                app.amend_explore_session_choice =
+                                    Some(BoardSessionChoice::Existing(target_agent.clone()));
                                 let zh_title = app.resolve_change_display_title(
                                     Some(&root_for_title),
                                     &change_for_title,
@@ -11874,7 +12208,7 @@ impl ArbiterApp {
         self.dispatch_amend_explore_internal(full_reason, ext_diff, false, None, window, cx);
     }
 
-    /// 两段式需求变更 · 阶段二：仅递增版本头并落盘更新 `proposal.md`（激活 stale 与全员告警，不覆写方案与任务）
+    /// 两段式需求变更 · 阶段二：记录内部修订号并派发修订 `proposal.md`（不注入私有注释头，激活 stale 与全员告警，不覆写方案与任务）
     pub fn submit_amend_proposal_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             self.set_notice(true, "请先选择工作区", cx);
@@ -11884,13 +12218,65 @@ impl ArbiterApp {
             self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更", cx);
             return;
         };
+        let active_explore = self
+            .board_dispatch_state
+            .get(&ws_id)
+            .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
+            .cloned();
+        let online_explore_target =
+            self.amend_modal_two_phase && self.is_amend_finalize_targeting_online_explore(ws_id);
+        let explore_summary = active_explore
+            .as_ref()
+            .and_then(|ds| ds.explore_summary_path.as_ref())
+            .and_then(|p| {
+                fs::read_to_string(p)
+                    .ok()
+                    .map(|s| (p.clone(), s.trim().to_string()))
+            })
+            .filter(|(_, s)| !s.is_empty());
+
         let reason_raw = self.amend_modal_input.read(cx).value().trim().to_string();
-        let full_reason =
+        let mut full_reason =
             compose_brief_with_attachments(&reason_raw, &self.amend_modal_attachments);
         if full_reason.is_empty() {
-            self.set_notice(true, "请先填写需求变更说明", cx);
-            return;
+            if online_explore_target {
+                full_reason =
+                    "沿用当前探索会话已达成共识的变更方案修订 proposal.md".to_string();
+            } else {
+                self.set_notice(true, "请先填写需求变更说明", cx);
+                return;
+            }
         }
+
+        let raw_choice = if active_explore.is_some() || self.amend_modal_two_phase {
+            self.amend_explore_session_choice_for(ws_id)
+        } else {
+            self.board_dispatch_session_for(ws_id)
+        };
+        let choice = match raw_choice {
+            BoardSessionChoice::Existing(ref agent_name) => {
+                let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
+                    t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent_name
+                });
+                if alive {
+                    BoardSessionChoice::Existing(agent_name.clone())
+                } else {
+                    BoardSessionChoice::NewSession(None)
+                }
+            }
+            other => other,
+        };
+        let dispatch_context = if let Some((summary_path, summary_text)) = &explore_summary
+            && !full_reason.contains(summary_text.as_str())
+        {
+            format!(
+                "{full_reason}\n\n## 阶段一探索结论（{}）\n\n{summary_text}",
+                summary_path.display()
+            )
+        } else {
+            full_reason.clone()
+        };
+
         let prop_path = root
             .join("openspec")
             .join("changes")
@@ -11899,29 +12285,27 @@ impl ArbiterApp {
         let existing_prop = fs::read_to_string(&prop_path).unwrap_or_default();
         let parsed = parse_proposal_version_header(&existing_prop);
         let overlay = self.hub.flow_get_overlay(ws_id);
-        let old_ver = parsed.version.max(overlay.proposal_version).max(1);
+        let old_ver = overlay.proposal_version.max(parsed.version).max(1);
         let next_ver = old_ver + 1;
-        let short_summary: String = reason_raw
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("需求变更修订")
-            .chars()
-            .take(120)
-            .collect();
+        let short_summary = extract_amend_short_summary(&full_reason);
         let date_str = today_ymd();
-        let updated_prop =
-            upsert_proposal_version_header(&existing_prop, next_ver, &short_summary, &date_str);
-        if let Some(parent) = prop_path.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            self.set_notice(true, format!("创建变更目录失败: {e}"), cx);
-            return;
-        }
-        if let Err(e) = fs::write(&prop_path, &updated_prop) {
-            self.set_notice(true, format!("写入 proposal.md 失败: {e}"), cx);
-            return;
-        }
+        let current_prop = if existing_prop.trim().is_empty() {
+            let zh_title = extract_chinese_proposal_title(&full_reason, &change);
+            let seeded = format!("# {zh_title}\n\n## Why\n\n{full_reason}\n");
+            if let Some(parent) = prop_path.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                self.set_notice(true, format!("创建变更目录失败: {e}"), cx);
+                return;
+            }
+            if let Err(e) = fs::write(&prop_path, &seeded) {
+                self.set_notice(true, format!("写入 proposal.md 失败: {e}"), cx);
+                return;
+            }
+            seeded
+        } else {
+            existing_prop.clone()
+        };
 
         let rev = match self.hub.flow_amend_requirement_ex(
             ws_id,
@@ -11950,7 +12334,7 @@ impl ArbiterApp {
                 });
             if !has_design_artifacts {
                 let new_baseline = ProposalBaseline {
-                    content_sha256: compute_sha256_hex(&updated_prop),
+                    content_sha256: compute_sha256_hex(&current_prop),
                     version: next_ver,
                     git_commit: read_git_head_short(&root),
                     recorded_at: now_unix_i64(),
@@ -11958,7 +12342,7 @@ impl ArbiterApp {
                 };
                 let _ = self
                     .hub
-                    .flow_set_proposal_baseline(ws_id, new_baseline, &updated_prop);
+                    .flow_set_proposal_baseline(ws_id, new_baseline, &current_prop);
             } else if !existing_prop.trim().is_empty() {
                 let old_baseline = ProposalBaseline {
                     content_sha256: compute_sha256_hex(&existing_prop),
@@ -11973,23 +12357,26 @@ impl ArbiterApp {
             }
         }
 
-        if self
-            .board_dispatch_state
-            .get(&ws_id)
-            .and_then(|ds| ds.active_phase.as_deref())
-            == Some("amend_explore")
-        {
+        if active_explore.is_some() {
             self.board_dispatch_state.remove(&ws_id);
         }
+        self.amend_explore_session_choice = None;
         self.show_amend_modal = false;
+        if self.amend_modal_attachments.is_empty() {
+            self.discard_uncommitted_amend_draft_dir();
+        } else {
+            self.active_amend_draft_id = None;
+        }
         self.amend_modal_attachments.clear();
+        self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+        self.attachment_image_preview = None;
         self.amend_modal_input
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.amend_draft_has_text = false;
         self.check_external_proposal_drift(false, cx);
         self.refresh_openspec_snapshot(cx);
         self.refresh_rail_spec_overview(cx);
 
-        let choice = self.board_dispatch_session_for(ws_id);
         let change_clone = change.clone();
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -12001,7 +12388,7 @@ impl ArbiterApp {
                     prepare_openspec_proposal_finalize_dispatch(
                         Some(&root),
                         &change_clone,
-                        &full_reason,
+                        &dispatch_context,
                         &root,
                         next_ver,
                         &short_summary,
@@ -12031,6 +12418,7 @@ impl ArbiterApp {
                                     active_phase: Some("proposal".to_string()),
                                     target_agent: Some(target_agent.clone()),
                                     dispatched_at: now_unix_i64(),
+                                    ..Default::default()
                                 },
                             );
                             let zh_title = app.resolve_change_display_title(
@@ -12114,6 +12502,12 @@ impl ArbiterApp {
             let sha = compute_sha256_hex(&content);
             let vinfo = parse_proposal_version_header(&content);
             let overlay = self.hub.flow_get_overlay(ws_id);
+            self.maybe_clear_amend_explore_on_proposal_update(
+                ws_id,
+                vinfo.version,
+                Some(&sha),
+                &overlay,
+            );
             if let Some(baseline) = overlay.proposal_baseline {
                 if baseline.content_sha256 != sha {
                     let old_snap = self
@@ -12121,11 +12515,21 @@ impl ArbiterApp {
                         .flow_read_proposal_baseline_snapshot(ws_id)
                         .unwrap_or_default();
                     let diff = compute_proposal_line_diff(&old_snap, &content);
-                    let cur_ver = vinfo.version.max(baseline.version).max(overlay.proposal_version);
-                    let summary = format!(
-                        "规范仓 proposal.md 与基线不一致（v{} → v{}，+{} / -{} 行）",
-                        baseline.version, cur_ver, diff.added, diff.removed
-                    );
+                    let cur_ver = overlay
+                        .proposal_version
+                        .max(vinfo.version)
+                        .max(baseline.version);
+                    let summary = if cur_ver > baseline.version {
+                        format!(
+                            "规范仓 proposal.md 与基线不一致（v{} → v{}，+{} / -{} 行）",
+                            baseline.version, cur_ver, diff.added, diff.removed
+                        )
+                    } else {
+                        format!(
+                            "规范仓 proposal.md 与基线不一致（+{} / -{} 行）",
+                            diff.added, diff.removed
+                        )
+                    };
                     if let Ok(newly_alerted) = self.hub.flow_mark_proposal_content_drifted(
                         ws_id,
                         &sha,
@@ -12152,7 +12556,11 @@ impl ArbiterApp {
                         "SpecHub 基线".to_string(),
                     )
                 } else {
-                    let ver = vinfo.version.max(baseline.version);
+                    let ver = overlay
+                        .proposal_version
+                        .max(baseline.version)
+                        .max(vinfo.version)
+                        .max(1);
                     if overlay.design_sync_in_progress {
                         let prev_drifted = prev_drift
                             .as_ref()
@@ -12225,7 +12633,10 @@ impl ArbiterApp {
                     && (dir_has_plan(&spec_change_dir) || dir_has_plan(&sub_dir))
                 {
                     let sub_sha = compute_sha256_hex(&sub_content);
-                    let sub_ver = parse_proposal_version_header(&sub_content).version.max(1);
+                    let sub_ver = overlay
+                        .proposal_version
+                        .max(parse_proposal_version_header(&sub_content).version)
+                        .max(1);
                     let bl = ProposalBaseline {
                         content_sha256: sub_sha.clone(),
                         version: sub_ver,
@@ -12236,7 +12647,7 @@ impl ArbiterApp {
                     let _ = self.hub.flow_set_proposal_baseline(ws_id, bl, &sub_content);
                     if sub_sha != sha {
                         let diff = compute_proposal_line_diff(&sub_content, &content);
-                        let cur_ver = vinfo.version.max(sub_ver).max(overlay.proposal_version);
+                        let cur_ver = overlay.proposal_version.max(vinfo.version).max(sub_ver);
                         let summary = format!(
                             "规范仓 proposal.md 与业务仓副本不一致（v{sub_ver} → v{cur_ver}，+{} / -{} 行）",
                             diff.added, diff.removed
@@ -12269,7 +12680,7 @@ impl ArbiterApp {
                         (
                             overlay.proposal_content_drifted,
                             sub_ver,
-                            vinfo.version.max(sub_ver),
+                            overlay.proposal_version.max(vinfo.version).max(sub_ver),
                             String::new(),
                             0,
                             0,
@@ -12277,7 +12688,7 @@ impl ArbiterApp {
                         )
                     }
                 } else {
-                    let init_ver = vinfo.version.max(1);
+                    let init_ver = overlay.proposal_version.max(vinfo.version).max(1);
                     let bl = ProposalBaseline {
                         content_sha256: sha,
                         version: init_ver,
@@ -12298,6 +12709,8 @@ impl ArbiterApp {
                 }
             }
         } else {
+            let overlay = self.hub.flow_get_overlay(ws_id);
+            self.maybe_clear_amend_explore_on_proposal_update(ws_id, 1, None, &overlay);
             (
                 false,
                 1,
@@ -12536,6 +12949,287 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 记录看板阶段流转事件至 `FlowRuntimeOverlay.stage_history`
+    pub fn record_stage_flow_event(
+        &mut self,
+        stage: &str,
+        from_step: u8,
+        to_step: u8,
+        kind: StageFlowKind,
+        note: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        let event = StageFlowEvent {
+            timestamp: 0,
+            stage: stage.to_string(),
+            from_step,
+            to_step,
+            kind,
+            actor: "user".to_string(),
+            note: note.into(),
+        };
+        if let Err(e) = self.hub.flow_record_stage_event(ws_id, event) {
+            self.set_notice(true, format!("记录阶段流转事件失败: {e:#}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// 非破坏性软回退（② 方案）：撤销「已同步」状态并重新标脏退回「① 对齐需求基线」
+    pub fn rollback_design_mark_dirty(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        match self.hub.flow_mark_design_dirty_rollback(ws_id, "user", None) {
+            Ok(()) => {
+                self.stage_action_menu_open = false;
+                self.board_design_regen_menu_open = false;
+                if let Some(ds) = self.board_dispatch_state.get_mut(&ws_id)
+                    && matches!(
+                        ds.active_phase.as_deref(),
+                        Some(
+                            "incremental_recompute"
+                                | "plan_bundle"
+                                | "design"
+                                | "specs"
+                                | "tasks"
+                                | "test-plan"
+                                | "overall-design"
+                        )
+                    )
+                {
+                    ds.active_phase = None;
+                }
+                self.refresh_openspec_snapshot(cx);
+                self.refresh_rail_spec_overview(cx);
+                self.set_notice(false, "已撤销方案同步状态并重新标脏，退回对齐需求基线", cx);
+            }
+            Err(e) => {
+                self.set_notice(true, format!("撤销方案同步状态失败: {e:#}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 设置或清除「② 方案」挑刺审查版本号（`None` 时退回重新挑刺审查）
+    pub fn set_design_critic_reviewed(&mut self, version: Option<u32>, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        match self
+            .hub
+            .flow_set_design_critic_reviewed(ws_id, version, "user", None)
+        {
+            Ok(()) => {
+                self.stage_action_menu_open = false;
+                if version.is_none()
+                    && self
+                        .board_dispatch_state
+                        .get(&ws_id)
+                        .and_then(|ds| ds.active_phase.as_deref())
+                        == Some("critic")
+                {
+                    self.board_dispatch_state.remove(&ws_id);
+                }
+                self.refresh_openspec_snapshot(cx);
+                self.refresh_rail_spec_overview(cx);
+                let msg = match version {
+                    Some(v) => format!("已确认方案挑刺审查通过（v{v}）"),
+                    None => "已清除挑刺审查标记，退回重新挑刺审查".to_string(),
+                };
+                self.set_notice(false, msg, cx);
+            }
+            Err(e) => {
+                self.set_notice(true, format!("更新挑刺审查状态失败: {e:#}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 非破坏性软回退（② 方案）：中止卡住的方案同步/生成状态标记
+    pub fn abort_design_sync_in_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        match self.hub.flow_set_design_sync_in_progress(ws_id, false) {
+            Ok(()) => {
+                self.stage_action_menu_open = false;
+                if let Some(ds) = self.board_dispatch_state.get_mut(&ws_id)
+                    && matches!(
+                        ds.active_phase.as_deref(),
+                        Some(
+                            "incremental_recompute"
+                                | "plan_bundle"
+                                | "design"
+                                | "specs"
+                                | "tasks"
+                                | "test-plan"
+                                | "overall-design"
+                                | "critic"
+                        )
+                    )
+                {
+                    ds.active_phase = None;
+                }
+                let _ = self.hub.flow_record_stage_event(
+                    ws_id,
+                    StageFlowEvent {
+                        timestamp: 0,
+                        stage: "design".to_string(),
+                        from_step: 2,
+                        to_step: 1,
+                        kind: StageFlowKind::Rollback,
+                        actor: "user".to_string(),
+                        note: "中止卡住的方案同步/生成状态".to_string(),
+                    },
+                );
+                self.refresh_openspec_snapshot(cx);
+                self.refresh_rail_spec_overview(cx);
+                self.set_notice(false, "已中止方案同步进行中状态", cx);
+            }
+            Err(e) => {
+                self.set_notice(true, format!("中止方案同步状态失败: {e:#}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开「Proposal 基线快照恢复」二次确认框，计算与当前磁盘 `proposal.md` 的行级差异
+    pub fn open_baseline_restore_confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let Some(baseline) = overlay.proposal_baseline.as_ref() else {
+            self.set_notice(true, "当前变更尚未记录 Proposal 基线快照", cx);
+            return;
+        };
+        let Some(snapshot_content) = self.hub.flow_read_proposal_baseline_snapshot(ws_id) else {
+            self.set_notice(true, "未找到可用的 Proposal 基线快照文件", cx);
+            return;
+        };
+        let Some((root, change)) = self.resolve_active_spec_root_and_change(ws_id) else {
+            self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更", cx);
+            return;
+        };
+        let prop_path = root
+            .join("openspec")
+            .join("changes")
+            .join(&change)
+            .join("proposal.md");
+        let current_content = fs::read_to_string(&prop_path).unwrap_or_default();
+        let diff = compute_proposal_line_diff(&snapshot_content, &current_content);
+        let current_ver = overlay
+            .proposal_version
+            .max(parse_proposal_version_header(&current_content).version)
+            .max(1);
+        let preview = BaselineRestorePreview {
+            change_slug: change,
+            baseline_version: baseline.version.max(1),
+            current_version: current_ver,
+            added_lines: diff.added,
+            removed_lines: diff.removed,
+            diff_unified: diff.unified,
+        };
+        self.close_all_modals();
+        self.baseline_restore_preview = Some(preview);
+        self.show_baseline_restore_confirm = true;
+        cx.notify();
+    }
+
+    /// 关闭「Proposal 基线快照恢复」二次确认框
+    pub fn close_baseline_restore_confirm(&mut self, cx: &mut Context<Self>) {
+        self.show_baseline_restore_confirm = false;
+        self.baseline_restore_preview = None;
+        cx.notify();
+    }
+
+    /// 确认恢复 Proposal 基线快照至磁盘 `proposal.md` 并对齐基线/清除漂移
+    pub fn confirm_restore_proposal_baseline_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        match self
+            .hub
+            .flow_restore_proposal_baseline_snapshot(ws_id, "user", None)
+        {
+            Ok(ver) => {
+                self.show_baseline_restore_confirm = false;
+                self.baseline_restore_preview = None;
+                self.external_proposal_drift = None;
+                self.show_external_drift_diff_modal = false;
+                self.stage_action_menu_open = false;
+                if self
+                    .board_dispatch_state
+                    .get(&ws_id)
+                    .and_then(|ds| ds.active_phase.as_deref())
+                    == Some("amend_explore")
+                {
+                    self.board_dispatch_state.remove(&ws_id);
+                    self.amend_explore_session_choice = None;
+                }
+                self.refresh_openspec_snapshot(cx);
+                self.refresh_rail_spec_overview(cx);
+                self.refresh_diffs(cx);
+                self.set_notice(false, format!("已恢复 proposal.md 至基线快照 v{ver}"), cx);
+            }
+            Err(e) => {
+                self.set_notice(true, format!("恢复基线快照失败: {e:#}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 非破坏性软回退（① 需求）：取消进行中的需求探索/提案派发态并记录流转历史
+    pub fn cancel_requirement_explore(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        let active_phase = self
+            .board_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.active_phase.clone());
+        if matches!(
+            active_phase.as_deref(),
+            Some("amend_explore" | "proposal_finalize")
+        ) {
+            self.board_dispatch_state.remove(&ws_id);
+            self.amend_explore_session_choice = None;
+            self.stage_action_menu_open = false;
+            let _ = self.hub.flow_record_stage_event(
+                ws_id,
+                StageFlowEvent {
+                    timestamp: 0,
+                    stage: "requirement".to_string(),
+                    from_step: 1,
+                    to_step: 2,
+                    kind: StageFlowKind::Rollback,
+                    actor: "user".to_string(),
+                    note: "取消进行中的需求探索/定稿派发".to_string(),
+                },
+            );
+            self.set_notice(false, "已取消进行中的需求探索状态", cx);
+        } else {
+            self.stage_action_menu_open = false;
+        }
+        cx.notify();
+    }
+
+    /// 非破坏性软回退（① 需求）：从已定稿退回修改或发起需求变更修订
+    pub fn reopen_requirement_for_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stage_action_menu_open = false;
+        self.open_amend_requirement_modal(window, cx);
+    }
+
     /// 从远端默认分支安全同步最新 `proposal.md` 单文件至本地规范仓，并可选紧接增量重算方案与任务
     pub fn sync_proposal_from_default_branch_and_recompute(
         &mut self,
@@ -12689,8 +13383,57 @@ impl ArbiterApp {
         remove_discovery_dir_checked(&root, &candidate);
     }
 
-    pub fn copy_or_link_discovery_attachment(
+    pub fn ensure_active_amend_draft_dir(&mut self, ws_id: WorkspaceId) -> Option<PathBuf> {
+        let root = Self::discovery_prompts_root(ws_id);
+        if let Some(ref id) = self.active_amend_draft_id {
+            let dir = root.join(id);
+            if fs::create_dir_all(&dir).is_ok() {
+                return Some(dir);
+            }
+            return None;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut candidate_id = format!("amend-{ts}");
+        let mut dir = root.join(&candidate_id);
+        let mut seq = 1u32;
+        while dir.symlink_metadata().is_ok() {
+            candidate_id = format!("amend-{ts}-{seq}");
+            dir = root.join(&candidate_id);
+            seq += 1;
+        }
+        if fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        self.active_amend_draft_id = Some(candidate_id);
+        Some(dir)
+    }
+
+    pub fn discard_uncommitted_amend_draft_dir(&mut self) {
+        let Some(draft_id) = self.active_amend_draft_id.take() else {
+            return;
+        };
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let root = Self::discovery_prompts_root(ws_id);
+        let candidate = root.join(&draft_id);
+        remove_amend_dir_checked(&root, &candidate);
+    }
+
+    fn ensure_brief_draft_dir(&mut self, is_discovery: bool, ws_id: WorkspaceId) -> Option<PathBuf> {
+        if is_discovery {
+            self.ensure_active_discovery_draft_dir(ws_id)
+        } else {
+            self.ensure_active_amend_draft_dir(ws_id)
+        }
+    }
+
+    pub fn copy_or_link_brief_attachment(
         &mut self,
+        is_discovery: bool,
         src: &Path,
     ) -> anyhow::Result<(PathBuf, bool)> {
         const MAX_COPY_BYTES: u64 = 20 * 1024 * 1024;
@@ -12702,8 +13445,8 @@ impl ArbiterApp {
         let Some(ws_id) = self.active_workspace_id else {
             return Ok((src.to_path_buf(), false));
         };
-        let Some(draft_dir) = self.ensure_active_discovery_draft_dir(ws_id) else {
-            return Err(anyhow::anyhow!("创建孵化草稿目录失败"));
+        let Some(draft_dir) = self.ensure_brief_draft_dir(is_discovery, ws_id) else {
+            return Err(anyhow::anyhow!("创建草稿附件目录失败"));
         };
         if src.parent() == Some(draft_dir.as_path()) {
             return Ok((src.to_path_buf(), false));
@@ -12714,6 +13457,32 @@ impl ArbiterApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("attachment");
         let ext = src.extension().and_then(|s| s.to_str());
+        let needs_sips_png = cfg!(target_os = "macos")
+            && ext.is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "heic" | "heif" | "tiff" | "tif"
+                )
+            });
+        if needs_sips_png {
+            let mut dst_png = draft_dir.join(format!("{stem}.png"));
+            let mut idx = 1usize;
+            while dst_png.symlink_metadata().is_ok() {
+                dst_png = draft_dir.join(format!("{stem}-{idx}.png"));
+                idx += 1;
+            }
+            if let Ok(out) = Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png"])
+                .arg(src)
+                .arg("--out")
+                .arg(&dst_png)
+                .output()
+                && out.status.success()
+                && dst_png.is_file()
+            {
+                return Ok((dst_png, true));
+            }
+        }
         let make_name = |idx: Option<usize>| -> String {
             match (idx, ext) {
                 (None, Some(e)) => format!("{stem}.{e}"),
@@ -12733,8 +13502,9 @@ impl ArbiterApp {
         Ok((dst, true))
     }
 
-    pub fn save_discovery_clipboard_image(
+    pub fn save_brief_clipboard_image(
         &mut self,
+        is_discovery: bool,
         image: &Image,
     ) -> anyhow::Result<PathBuf> {
         if image.bytes.is_empty() {
@@ -12743,8 +13513,8 @@ impl ArbiterApp {
         let Some(ws_id) = self.active_workspace_id else {
             return Err(anyhow::anyhow!("请先选择工作区"));
         };
-        let Some(draft_dir) = self.ensure_active_discovery_draft_dir(ws_id) else {
-            return Err(anyhow::anyhow!("创建孵化草稿目录失败"));
+        let Some(draft_dir) = self.ensure_brief_draft_dir(is_discovery, ws_id) else {
+            return Err(anyhow::anyhow!("创建草稿附件目录失败"));
         };
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -12790,83 +13560,224 @@ impl ArbiterApp {
         Ok(raw_path)
     }
 
-    pub fn insert_discovery_markdown_ref(
+    #[cfg(target_os = "macos")]
+    fn try_extract_macos_pasteboard_image(
         &mut self,
-        path: &Path,
-        is_image: bool,
+        is_discovery: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(ws_id) = self.active_workspace_id else {
+            return Ok(None);
+        };
+        let Some(draft_dir) = self.ensure_brief_draft_dir(is_discovery, ws_id) else {
+            return Err(anyhow::anyhow!("创建草稿附件目录失败"));
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut idx = 1usize;
+        let mut dst_png = draft_dir.join(format!("paste-{ts}-{idx}.png"));
+        let mut raw_tiff = draft_dir.join(format!("paste-{ts}-{idx}.tiff"));
+        while dst_png.symlink_metadata().is_ok() || raw_tiff.symlink_metadata().is_ok() {
+            idx += 1;
+            dst_png = draft_dir.join(format!("paste-{ts}-{idx}.png"));
+            raw_tiff = draft_dir.join(format!("paste-{ts}-{idx}.tiff"));
+        }
+        const JXA_PASTEBOARD_IMAGE: &str = r#"function run(argv) {
+  ObjC.import("AppKit");
+  var pb = $.NSPasteboard.generalPasteboard;
+  var png = pb.dataForType("public.png");
+  if (png && !png.isNil() && png.length > 0) {
+    png.writeToFileAtomically($(argv[0]), true);
+    return "png";
+  }
+  var tiff = pb.dataForType("public.tiff");
+  if (tiff && !tiff.isNil() && tiff.length > 0) {
+    tiff.writeToFileAtomically($(argv[1]), true);
+    return "tiff";
+  }
+  return "none";
+}"#;
+        let out = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", JXA_PASTEBOARD_IMAGE])
+            .arg(&dst_png)
+            .arg(&raw_tiff)
+            .output()
+            .map_err(|e| anyhow::anyhow!("读取 macOS 剪贴板图片失败: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&dst_png);
+            let _ = fs::remove_file(&raw_tiff);
+            return Ok(None);
+        }
+        let kind = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        match kind.as_str() {
+            "png" if dst_png.is_file() => Ok(Some(dst_png)),
+            "tiff" if raw_tiff.is_file() => {
+                if let Ok(sips_out) = Command::new("/usr/bin/sips")
+                    .args(["-s", "format", "png"])
+                    .arg(&raw_tiff)
+                    .arg("--out")
+                    .arg(&dst_png)
+                    .output()
+                    && sips_out.status.success()
+                    && dst_png.is_file()
+                {
+                    let _ = fs::remove_file(&raw_tiff);
+                    return Ok(Some(dst_png));
+                }
+                Ok(Some(raw_tiff))
+            }
+            _ => {
+                let _ = fs::remove_file(&dst_png);
+                let _ = fs::remove_file(&raw_tiff);
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_extract_macos_pasteboard_image(
+        &mut self,
+        _is_discovery: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    pub fn insert_brief_markdown_refs(
+        &mut self,
+        is_discovery: bool,
+        items: &[(PathBuf, bool)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("attachment");
-        let path_str = path.to_string_lossy().replace('\\', "/");
-        let snippet = if is_image {
-            format!("![{name}]({path_str})")
+        if items.is_empty() {
+            return;
+        }
+        let snippets: Vec<String> = items
+            .iter()
+            .map(|(p, is_img)| format_markdown_attachment_ref(p, *is_img))
+            .collect();
+        let joined = snippets.join("\n");
+        let (input, attachments) = if is_discovery {
+            (&self.board_discovery_input, &mut self.board_discovery_attachments)
         } else {
-            format!("[{name}]({path_str})")
+            (&self.amend_modal_input, &mut self.amend_modal_attachments)
         };
-        self.board_discovery_input.update(cx, |ed, cx| {
-            ed.replace(snippet, window, cx);
+        input.update(cx, |ed, cx| {
+            ed.replace(joined, window, cx);
         });
-        let pb = path.to_path_buf();
-        if !self.board_discovery_attachments.contains(&pb) {
-            self.board_discovery_attachments.push(pb);
+        for (p, _) in items {
+            if !attachments.contains(p) {
+                attachments.push(p.clone());
+            }
+        }
+        if is_discovery {
+            self.discovery_draft_has_text = !self
+                .board_discovery_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty();
+        } else {
+            self.amend_draft_has_text = !self
+                .amend_modal_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty();
         }
         cx.notify();
     }
 
-    pub fn handle_discovery_clipboard_paste(
+    pub fn record_brief_editor_paste_event(&mut self) {
+        self.last_brief_paste_at = Some(std::time::Instant::now());
+    }
+
+    pub fn consume_recent_brief_editor_paste_event(&mut self) -> bool {
+        self.last_brief_paste_at
+            .take()
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(80))
+    }
+
+    pub fn handle_brief_clipboard_paste(
         &mut self,
+        is_discovery: bool,
         item: &ClipboardItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let has_non_empty_text = item.entries.iter().any(|entry| match entry {
-            ClipboardEntry::String(s) => !s.text.is_empty(),
-            _ => false,
-        });
-        if has_non_empty_text {
+        // 1. ExternalPaths 严格优先于 String，避免 Finder 复制文件附带文件名纯文本被拦截
+        let mut ext_paths: Vec<PathBuf> = Vec::new();
+        for entry in &item.entries {
+            if let ClipboardEntry::ExternalPaths(ext) = entry {
+                for p in ext.paths() {
+                    if !p.as_os_str().is_empty() {
+                        ext_paths.push(p.clone());
+                    }
+                }
+            }
+        }
+        if !ext_paths.is_empty() {
+            let mut added_refs: Vec<(PathBuf, bool)> = Vec::new();
+            for p in ext_paths {
+                match self.copy_or_link_brief_attachment(is_discovery, &p) {
+                    Ok((resolved, _)) => {
+                        let is_img = is_image_preview_file(&resolved);
+                        added_refs.push((resolved, is_img));
+                    }
+                    Err(e) => {
+                        self.set_notice(true, format!("添加粘贴文件失败: {e}"), cx);
+                    }
+                }
+            }
+            if !added_refs.is_empty() {
+                self.insert_brief_markdown_refs(is_discovery, &added_refs, window, cx);
+                return true;
+            }
             return false;
         }
 
-        let mut handled = false;
+        let mut clipboard_text = String::new();
         for entry in &item.entries {
-            match entry {
-                ClipboardEntry::Image(img) if !img.bytes.is_empty() => {
-                    match self.save_discovery_clipboard_image(img) {
-                        Ok(saved) => {
-                            self.insert_discovery_markdown_ref(&saved, true, window, cx);
-                            handled = true;
-                        }
-                        Err(e) => {
-                            self.set_notice(true, format!("保存剪贴板图片失败: {e}"), cx);
-                        }
-                    }
-                }
-                ClipboardEntry::ExternalPaths(ext) => {
-                    for p in ext.paths() {
-                        if p.as_os_str().is_empty() {
-                            continue;
-                        }
-                        match self.copy_or_link_discovery_attachment(p) {
-                            Ok((resolved, _)) => {
-                                let is_img = is_image_preview_file(&resolved);
-                                self.insert_discovery_markdown_ref(&resolved, is_img, window, cx);
-                                handled = true;
-                            }
-                            Err(e) => {
-                                self.set_notice(true, format!("添加粘贴文件失败: {e}"), cx);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            if let ClipboardEntry::String(s) = entry {
+                clipboard_text.push_str(&s.text);
             }
         }
-        handled
+        if !should_trigger_macos_pasteboard_image_fallback(&clipboard_text) {
+            return false;
+        }
+
+        // 2. gpui 剪贴板 Image
+        let mut image_refs: Vec<(PathBuf, bool)> = Vec::new();
+        for entry in &item.entries {
+            if let ClipboardEntry::Image(img) = entry
+                && !img.bytes.is_empty()
+            {
+                match self.save_brief_clipboard_image(is_discovery, img) {
+                    Ok(saved) => image_refs.push((saved, true)),
+                    Err(e) => {
+                        self.set_notice(true, format!("保存剪贴板图片失败: {e}"), cx);
+                    }
+                }
+            }
+        }
+        if !image_refs.is_empty() {
+            self.insert_brief_markdown_refs(is_discovery, &image_refs, window, cx);
+            return true;
+        }
+
+        // 3. macOS NSPasteboard (public.png / public.tiff) 兜底
+        match self.try_extract_macos_pasteboard_image(is_discovery) {
+            Ok(Some(saved)) => {
+                self.insert_brief_markdown_refs(is_discovery, &[(saved, true)], window, cx);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.set_notice(true, format!("保存剪贴板图片失败: {e}"), cx);
+                false
+            }
+        }
     }
 
     pub fn clear_discovery_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12877,7 +13788,19 @@ impl ArbiterApp {
         self.promoting_discovery_id = None;
         self.board_discovery_selected_id = None;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
+        self.attachment_image_preview = None;
         self.discard_uncommitted_discovery_draft_dir();
+        cx.notify();
+    }
+
+    pub fn clear_amend_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.amend_modal_input
+            .update(cx, |ed, cx| ed.set_value("", window, cx));
+        self.amend_draft_has_text = false;
+        self.amend_modal_attachments.clear();
+        self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+        self.attachment_image_preview = None;
+        self.discard_uncommitted_amend_draft_dir();
         cx.notify();
     }
 
@@ -13040,18 +13963,74 @@ impl ArbiterApp {
 
     pub fn remove_modal_attachment(
         &mut self,
-        _is_discovery: bool,
+        is_discovery: bool,
         idx: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if idx < self.board_discovery_attachments.len() {
-            self.board_discovery_attachments.remove(idx);
+        let removed_opt = if is_discovery {
+            (idx < self.board_discovery_attachments.len())
+                .then(|| self.board_discovery_attachments.remove(idx))
+        } else {
+            (idx < self.amend_modal_attachments.len())
+                .then(|| self.amend_modal_attachments.remove(idx))
+        };
+        if let Some(removed) = removed_opt {
+            if self.attachment_image_preview.as_ref() == Some(&removed) {
+                self.attachment_image_preview = None;
+            }
+            let input = if is_discovery {
+                &self.board_discovery_input
+            } else {
+                &self.amend_modal_input
+            };
+            let cur_body = input.read(cx).value().to_string();
+            let updated_body = remove_attachment_markdown_refs(&cur_body, &[removed]);
+            if updated_body != cur_body {
+                input.update(cx, |ed, cx| ed.set_value(&updated_body, window, cx));
+                if is_discovery {
+                    self.discovery_draft_has_text = !updated_body.trim().is_empty();
+                } else {
+                    self.amend_draft_has_text = !updated_body.trim().is_empty();
+                }
+            }
             cx.notify();
         }
     }
 
-    pub fn clear_modal_attachments(&mut self, _is_discovery: bool, cx: &mut Context<Self>) {
-        self.board_discovery_attachments.clear();
+    pub fn clear_modal_attachments(
+        &mut self,
+        is_discovery: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed_all = if is_discovery {
+            std::mem::take(&mut self.board_discovery_attachments)
+        } else {
+            std::mem::take(&mut self.amend_modal_attachments)
+        };
+        if let Some(preview_p) = &self.attachment_image_preview
+            && removed_all.contains(preview_p)
+        {
+            self.attachment_image_preview = None;
+        }
+        if !removed_all.is_empty() {
+            let input = if is_discovery {
+                &self.board_discovery_input
+            } else {
+                &self.amend_modal_input
+            };
+            let cur_body = input.read(cx).value().to_string();
+            let updated_body = remove_attachment_markdown_refs(&cur_body, &removed_all);
+            if updated_body != cur_body {
+                input.update(cx, |ed, cx| ed.set_value(&updated_body, window, cx));
+                if is_discovery {
+                    self.discovery_draft_has_text = !updated_body.trim().is_empty();
+                } else {
+                    self.amend_draft_has_text = !updated_body.trim().is_empty();
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -13181,13 +14160,18 @@ impl ArbiterApp {
                 "# {zh_title}\n\n## Why\n\n{full_brief}\n\n## What Changes\n\n- 待补充或由规划终端细化\n"
             )
         };
-        let versioned_md = upsert_proposal_version_header(&raw_md, 1, "初始需求定型", &today_ymd());
-        if let Some(parent) = prop_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&prop_path, &versioned_md);
+        let clean_md = if prop_path.is_file() {
+            raw_md
+        } else {
+            let md = raw_md.trim_start_matches(['\r', '\n']).to_string();
+            if let Some(parent) = prop_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&prop_path, &md);
+            md
+        };
         let baseline = ProposalBaseline {
-            content_sha256: compute_sha256_hex(&versioned_md),
+            content_sha256: compute_sha256_hex(&clean_md),
             version: 1,
             git_commit: read_git_head_short(&root),
             recorded_at: now_unix_i64(),
@@ -13195,7 +14179,7 @@ impl ArbiterApp {
         };
         let _ = self
             .hub
-            .flow_set_proposal_baseline(target_ws_id, baseline, &versioned_md);
+            .flow_set_proposal_baseline(target_ws_id, baseline, &clean_md);
 
         if let Some(list) = self.board_discovery_history.get_mut(&ws_id)
             && let Some(item) = list.iter_mut().find(|r| r.id == discovery_id)
@@ -13627,6 +14611,7 @@ impl ArbiterApp {
                         active_phase: Some("critic".to_string()),
                         target_agent: Some(critic.clone()),
                         dispatched_at: now_unix_i64(),
+                        ..Default::default()
                     },
                 );
                 let zh_title = self.resolve_change_display_title(Some(&root), &change);
@@ -13885,6 +14870,371 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 统计当前工作区未提交或待推送的仓库数（用于顶栏「交付 (N)」角标）
+    pub fn deliver_pending_repo_count(&self) -> usize {
+        self.collect_deliver_repo_summaries(DeliverScope::All)
+            .into_iter()
+            .filter(|r| r.dirty_cnt > 0 || r.ahead > 0)
+            .count()
+    }
+
+    /// 收集当前工作区全部仓库变动摘要，并按 `DeliverScope` 计算推荐预选标记
+    pub fn collect_deliver_repo_summaries(&self, scope: DeliverScope) -> Vec<DeliverRepoSummary> {
+        let Some(ws) = self.active_workspace() else {
+            return Vec::new();
+        };
+        let cfg = self.hub.workspace_flow_config(ws.id);
+        let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+        let slug = if has_active_change {
+            cfg.active_change
+                .clone()
+                .or_else(|| ws.worktree_spec().and_then(|s| s.change_slug.clone()))
+        } else {
+            None
+        };
+        let change_id = ws
+            .worktree_spec()
+            .and_then(|s| s.change_id.clone())
+            .or(cfg.change_id);
+
+        let resolve_repo_change_dir = |repo_path: &PathBuf| -> Option<String> {
+            slug.as_deref().and_then(|s| {
+                if dir_has_openspec(repo_path) {
+                    find_subrepo_change_dir(repo_path, s, change_id.as_deref())
+                        .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let mut rows: Vec<DeliverRepoSummary> = Vec::new();
+        if let Some(spec) = ws.worktree_spec() {
+            for r in &spec.mounted_repos {
+                let st = self
+                    .repo_git_statuses
+                    .iter()
+                    .find(|s| s.repo_name == r.repo_name);
+                let dg = self
+                    .diff_groups
+                    .iter()
+                    .find(|g| g.repo_name == r.repo_name);
+                let dirty_files: Vec<String> = dg
+                    .map(|g| g.files.iter().map(|f| f.rel_path.clone()).collect())
+                    .or_else(|| st.map(|s| s.files.iter().map(|f| f.rel_path.clone()).collect()))
+                    .unwrap_or_default();
+                let dirty_cnt = dirty_files.len();
+                let ahead = st.map(|x| x.ahead).unwrap_or(0);
+                let behind = st.map(|x| x.behind).unwrap_or(0);
+                let mut changed_files = dirty_files;
+                if changed_files.is_empty()
+                    && ahead > 0
+                    && let Some(s) = st
+                {
+                    changed_files = s
+                        .unpushed_files
+                        .iter()
+                        .map(|f| f.rel_path.clone())
+                        .collect();
+                }
+                rows.push(DeliverRepoSummary {
+                    repo_name: r.repo_name.clone(),
+                    repo_path: r.worktree_path.clone(),
+                    branch: r.branch.clone(),
+                    is_spec_hub: r.is_spec_hub,
+                    dirty_cnt,
+                    ahead,
+                    behind,
+                    changed_files,
+                    spec_change_dir_name: resolve_repo_change_dir(&r.worktree_path),
+                    recommended_for_scope: false,
+                });
+            }
+            rows.sort_by_key(|r| r.is_spec_hub);
+        } else {
+            for st in &self.repo_git_statuses {
+                let dg = self
+                    .diff_groups
+                    .iter()
+                    .find(|g| g.repo_name == st.repo_name);
+                let dirty_files: Vec<String> = dg
+                    .map(|g| g.files.iter().map(|f| f.rel_path.clone()).collect())
+                    .unwrap_or_else(|| st.files.iter().map(|f| f.rel_path.clone()).collect());
+                let dirty_cnt = dirty_files.len();
+                let mut changed_files = dirty_files;
+                if changed_files.is_empty() && st.ahead > 0 {
+                    changed_files = st
+                        .unpushed_files
+                        .iter()
+                        .map(|f| f.rel_path.clone())
+                        .collect();
+                }
+                rows.push(DeliverRepoSummary {
+                    repo_name: st.repo_name.clone(),
+                    repo_path: st.repo_path.clone(),
+                    branch: st.branch.clone(),
+                    is_spec_hub: false,
+                    dirty_cnt,
+                    ahead: st.ahead,
+                    behind: st.behind,
+                    changed_files,
+                    spec_change_dir_name: resolve_repo_change_dir(&st.repo_path),
+                    recommended_for_scope: false,
+                });
+            }
+            for g in &self.diff_groups {
+                if rows.iter().any(|r| r.repo_name == g.repo_name) {
+                    continue;
+                }
+                let changed_files: Vec<String> =
+                    g.files.iter().map(|f| f.rel_path.clone()).collect();
+                let dirty_cnt = changed_files.len();
+                rows.push(DeliverRepoSummary {
+                    repo_name: g.repo_name.clone(),
+                    repo_path: g.repo_path.clone(),
+                    branch: g.branch.clone(),
+                    is_spec_hub: false,
+                    dirty_cnt,
+                    ahead: 0,
+                    behind: 0,
+                    changed_files,
+                    spec_change_dir_name: resolve_repo_change_dir(&g.repo_path),
+                    recommended_for_scope: false,
+                });
+            }
+        }
+
+        let total_repos = rows.len();
+        let is_design_doc = |p: &str| -> bool {
+            p.ends_with("design.md")
+                || p.ends_with("overall-design.md")
+                || p.ends_with("tasks.md")
+                || p.ends_with("test-plan.md")
+                || p.contains("/specs/")
+                || p.starts_with("specs/")
+        };
+        for r in &mut rows {
+            r.recommended_for_scope = match scope {
+                DeliverScope::Requirement => {
+                    r.is_spec_hub
+                        || r.changed_files.iter().any(|p| p.ends_with("proposal.md"))
+                        || (total_repos == 1 && r.spec_change_dir_name.is_some())
+                }
+                DeliverScope::Design => {
+                    (!r.is_spec_hub
+                        && (r.spec_change_dir_name.is_some()
+                            || r.changed_files.iter().any(|p| is_design_doc(p))))
+                        || (r.is_spec_hub && r.changed_files.iter().any(|p| is_design_doc(p)))
+                }
+                DeliverScope::Tasks => {
+                    (total_repos == 1 || !r.is_spec_hub) && (r.dirty_cnt > 0 || r.ahead > 0)
+                }
+                DeliverScope::All => r.dirty_cnt > 0 || r.ahead > 0,
+            };
+        }
+        rows
+    }
+
+    /// 生成指定作用域与仓库的默认提交说明模板
+    pub fn default_deliver_commit_msg(&self, scope: DeliverScope, repo_name: &str) -> String {
+        let Some(ws_id) = self.active_workspace_id else {
+            return format!("feat({repo_name}): 阶段交付");
+        };
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        let slug = cfg.active_change.as_deref().unwrap_or("").trim().to_string();
+        let spec_root = cfg.spec_root.clone().or_else(|| {
+            self.openspec_snapshot
+                .as_ref()
+                .and_then(|s| s.spec_root.clone())
+        });
+        let zh_title = if slug.is_empty() {
+            String::new()
+        } else {
+            self.resolve_change_display_title(spec_root.as_deref(), &slug)
+        };
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let proposal_ver = overlay.proposal_version.max(1);
+
+        match scope {
+            DeliverScope::Requirement => {
+                if !zh_title.is_empty() && zh_title != slug {
+                    format!("docs(openspec): 提案定稿 v{proposal_ver} - {zh_title}")
+                } else if !slug.is_empty() {
+                    format!("docs(openspec): 提案定稿 v{proposal_ver} ({slug})")
+                } else {
+                    format!("docs(openspec): 提案定稿 v{proposal_ver}")
+                }
+            }
+            DeliverScope::Design => {
+                if !zh_title.is_empty() && zh_title != slug {
+                    format!("docs(design): 同步方案与任务 - {zh_title}")
+                } else if !slug.is_empty() {
+                    format!("docs(design): 同步方案与任务 ({slug})")
+                } else {
+                    "docs(design): 同步方案与任务".to_string()
+                }
+            }
+            DeliverScope::Tasks | DeliverScope::All => {
+                let effective_slug = if slug.is_empty() {
+                    "worktree".to_string()
+                } else {
+                    slug
+                };
+                let effective_title = if zh_title.is_empty() {
+                    effective_slug.clone()
+                } else {
+                    zh_title
+                };
+                let change_id = cfg.change_id.clone().unwrap_or_default();
+                let done_titles: Vec<String> = self
+                    .active_flow_tasks(ws_id)
+                    .into_iter()
+                    .filter(|t| t.status == SwarmTaskStatus::Done)
+                    .take(5)
+                    .map(|t| format!("- {}", t.title))
+                    .collect();
+                let tpl = self
+                    .active_project()
+                    .and_then(|p| p.commit_template)
+                    .filter(|s| !s.trim().is_empty());
+                let header = if let Some(t) = tpl {
+                    t.replace("{slug}", &effective_slug)
+                        .replace("{title}", &effective_title)
+                        .replace("{change_id}", &change_id)
+                        .replace("{repo}", repo_name)
+                } else if change_id.is_empty() {
+                    format!("feat({repo_name}): 阶段交付 - {effective_title}")
+                } else {
+                    format!("feat({repo_name}): #{change_id} 阶段交付 - {effective_title}")
+                };
+                if done_titles.is_empty() {
+                    header
+                } else {
+                    format!("{header}\n\n{}", done_titles.join("\n"))
+                }
+            }
+        }
+    }
+
+    fn apply_deliver_scope_selection(&mut self, scope: DeliverScope) {
+        self.deliver_modal_scope = scope;
+        let summaries = self.collect_deliver_repo_summaries(scope);
+        self.deliver_selected_repos = summaries
+            .iter()
+            .filter(|r| r.recommended_for_scope && (r.dirty_cnt > 0 || r.ahead > 0))
+            .map(|r| r.repo_name.clone())
+            .collect();
+        self.deliver_pending_commit_prefill.clear();
+        for r in &summaries {
+            self.deliver_pending_commit_prefill.insert(
+                r.repo_name.clone(),
+                self.default_deliver_commit_msg(scope, &r.repo_name),
+            );
+        }
+    }
+
+    /// 打开横切「阶段交付弹窗」，按传入作用域预选仓库变动与提交模板
+    pub fn open_deliver_modal(&mut self, scope: DeliverScope, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.show_deliver_modal = true;
+        self.deliver_modal_checks_expanded = false;
+        self.apply_deliver_scope_selection(scope);
+        self.refresh_diffs(cx);
+        cx.notify();
+    }
+
+    /// 关闭横切「阶段交付弹窗」
+    pub fn close_deliver_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_deliver_modal = false;
+        self.deliver_modal_checks_expanded = false;
+        cx.notify();
+    }
+
+    /// 在阶段交付弹窗内切换作用域并刷新推荐仓库与默认提交模板
+    pub fn set_deliver_modal_scope(&mut self, scope: DeliverScope, cx: &mut Context<Self>) {
+        self.apply_deliver_scope_selection(scope);
+        cx.notify();
+    }
+
+    /// 切换阶段交付弹窗内某仓库的选中状态
+    pub fn toggle_deliver_repo_selected(&mut self, repo_name: &str, cx: &mut Context<Self>) {
+        if !self.deliver_selected_repos.remove(repo_name) {
+            self.deliver_selected_repos.insert(repo_name.to_string());
+        }
+        cx.notify();
+    }
+
+    /// 判断当前工作区变更是否已执行不可逆外部归档动作（归档分支/推送/MR）
+    pub fn has_executed_irreversible_archive_action(&self) -> bool {
+        self.archive_irreversible_executed
+            || self.last_archive_report.as_ref().is_some_and(|r| {
+                r.all_ok
+                    || r.results
+                        .iter()
+                        .any(|x| x.ok && (x.archive_branch.is_some() || x.mr_url.is_some()))
+            })
+    }
+
+    /// 打开独立「归档收尾弹窗」
+    pub fn open_archive_modal(&mut self, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.archive_modal_confirm_step = if self.has_executed_irreversible_archive_action() {
+            ArchiveConfirmStep::ArchivedPushed
+        } else {
+            ArchiveConfirmStep::Overview
+        };
+        self.show_archive_modal = true;
+        self.refresh_diffs(cx);
+        self.refresh_openspec_snapshot(cx);
+        cx.notify();
+    }
+
+    /// 关闭独立「归档收尾弹窗」
+    pub fn close_archive_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_archive_modal = false;
+        cx.notify();
+    }
+
+    /// 获取并按需预填指定仓库的阶段交付提交输入框
+    pub fn ensure_deliver_commit_input(
+        &mut self,
+        repo_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let ent = self.ensure_ship_commit_input(repo_name, window, cx);
+        if let Some(tpl) = self.deliver_pending_commit_prefill.remove(repo_name) {
+            let cur = ent.read(cx).value().trim().to_string();
+            let matches_last_auto = self
+                .deliver_last_auto_commit_msgs
+                .get(repo_name)
+                .is_some_and(|prev| prev.trim() == cur);
+            if cur.is_empty() || matches_last_auto {
+                ent.update(cx, |i, cx| i.set_value(&tpl, window, cx));
+                self.deliver_last_auto_commit_msgs
+                    .insert(repo_name.to_string(), tpl);
+            }
+        }
+        ent
+    }
+
+    /// 按指定阶段作用域为仓库填充默认提交说明
+    pub fn generate_deliver_commit_msg(
+        &mut self,
+        repo_name: &str,
+        scope: DeliverScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let full = self.default_deliver_commit_msg(scope, repo_name);
+        let input = self.ensure_ship_commit_input(repo_name, window, cx);
+        input.update(cx, |i, cx| i.set_value(&full, window, cx));
+        self.deliver_pending_commit_prefill.remove(repo_name);
+        self.deliver_last_auto_commit_msgs
+            .insert(repo_name.to_string(), full);
+        cx.notify();
+    }
+
     pub fn ensure_ship_commit_input(
         &mut self,
         repo_name: &str,
@@ -13907,51 +15257,12 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let cfg = self.hub.workspace_flow_config(ws_id);
-        let slug = cfg
-            .active_change
-            .as_deref()
-            .unwrap_or("worktree")
-            .to_string();
-        let spec_root = cfg.spec_root.clone().or_else(|| {
-            self.openspec_snapshot
-                .as_ref()
-                .and_then(|s| s.spec_root.clone())
-        });
-        let zh_title = self.resolve_change_display_title(spec_root.as_deref(), &slug);
-        let change_id = cfg.change_id.clone().unwrap_or_default();
-        let done_titles: Vec<String> = self
-            .active_flow_tasks(ws_id)
-            .into_iter()
-            .filter(|t| t.status == arbiter_swarm::SwarmTaskStatus::Done)
-            .take(5)
-            .map(|t| format!("- {}", t.title))
-            .collect();
-        let tpl = self
-            .active_project()
-            .and_then(|p| p.commit_template)
-            .filter(|s| !s.trim().is_empty());
-        let header = if let Some(t) = tpl {
-            t.replace("{slug}", &slug)
-                .replace("{title}", &zh_title)
-                .replace("{change_id}", &change_id)
-                .replace("{repo}", repo_name)
-        } else if change_id.is_empty() {
-            format!("feat({repo_name}): {zh_title}")
+        let scope = if self.show_deliver_modal {
+            self.deliver_modal_scope
         } else {
-            format!("feat({repo_name}): #{change_id} {zh_title}")
+            DeliverScope::Tasks
         };
-        let full = if done_titles.is_empty() {
-            header
-        } else {
-            format!("{header}\n\n{}", done_titles.join("\n"))
-        };
-        let input = self.ensure_ship_commit_input(repo_name, window, cx);
-        input.update(cx, |i, cx| i.set_value(&full, window, cx));
-        cx.notify();
+        self.generate_deliver_commit_msg(repo_name, scope, window, cx);
     }
 
     /// 单仓 OpenSpec 异步归档（自动拉取合并主分支、生成归档分支与知识沉淀、推送并创建 MR）
@@ -13991,10 +15302,15 @@ impl ArbiterApp {
                 match res {
                     Ok(item) => {
                         let summary = item.message.clone();
+                        let item_ok = item.ok;
                         app.last_archive_report = Some(WorkspaceArchiveReport {
-                            all_ok: item.ok,
+                            all_ok: item_ok,
                             results: vec![item],
                         });
+                        if item_ok {
+                            app.archive_irreversible_executed = true;
+                            app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                        }
                         app.refresh_openspec_snapshot(cx);
                         app.refresh_rail_spec_overview(cx);
                         app.refresh_diffs(cx);
@@ -14051,10 +15367,42 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| match outcome {
                 Ok((rn, summary, push_opt)) => {
                     app.busy_git_repos.remove(&rn);
+                    app.deliver_last_auto_commit_msgs.remove(&rn);
                     let _ = wh.update(cx, |_, window, cx| {
                         input.update(cx, |i, cx| i.set_value("", window, cx));
                     });
                     app.refresh_diffs(cx);
+                    let push_ok = push_opt.as_ref().is_some_and(|p| p.success);
+                    if app.show_deliver_modal
+                        && let Some(ws_id) = app.active_workspace_id
+                    {
+                        let stage = match app.deliver_modal_scope {
+                            DeliverScope::Requirement => "requirement",
+                            DeliverScope::Design => "design",
+                            DeliverScope::Tasks | DeliverScope::All => "tasks",
+                        };
+                        let note = if push_ok {
+                            format!("[{rn}] 提交并推送阶段交付")
+                        } else {
+                            format!("[{rn}] 提交阶段交付")
+                        };
+                        let _ = app.hub.flow_record_stage_event(
+                            ws_id,
+                            StageFlowEvent {
+                                timestamp: 0,
+                                stage: stage.to_string(),
+                                from_step: 3,
+                                to_step: 4,
+                                kind: StageFlowKind::StageDeliver,
+                                actor: "user".to_string(),
+                                note,
+                            },
+                        );
+                    }
+                    if push_ok && app.show_archive_modal {
+                        app.archive_irreversible_executed = true;
+                        app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                    }
                     if let Some(push_res) = push_opt {
                         app.set_notice(
                             !push_res.success,
@@ -14324,6 +15672,23 @@ impl ArbiterApp {
                 let all_ok = report.all_ok;
                 app.last_archive_report = Some(report.clone());
                 if all_ok {
+                    app.archive_irreversible_executed = true;
+                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                    let _ = app.hub.flow_record_stage_event(
+                        ws_id,
+                        StageFlowEvent {
+                            timestamp: 0,
+                            stage: "archive".to_string(),
+                            from_step: 1,
+                            to_step: 2,
+                            kind: StageFlowKind::Advance,
+                            actor: "user".to_string(),
+                            note: format!(
+                                "完成 {} 个仓库 OpenSpec 归档与知识沉淀",
+                                report.results.len()
+                            ),
+                        },
+                    );
                     // 非 Git 目录原地归档已移走 changes/<slug> 时重置为 Scratch；Git 分支归档保留原分支上下文
                     if !main_change_dir_check.is_dir() {
                         app.openspec_selected_change = None;
@@ -14693,6 +16058,7 @@ impl ArbiterApp {
                                     active_phase: Some(phase_for_state.clone()),
                                     target_agent: Some(target_agent.clone()),
                                     dispatched_at: now_unix_i64(),
+                                    ..Default::default()
                                 };
                                 if phase_for_state == "apply" {
                                     app.board_apply_dispatch_state.insert(ws_id, state);
@@ -14859,6 +16225,7 @@ impl ArbiterApp {
                                         active_phase: Some("plan_bundle".to_string()),
                                         target_agent: Some(target_agent.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        ..Default::default()
                                     },
                                 );
                                 let zh_title = app.resolve_change_display_title(
@@ -15028,6 +16395,7 @@ impl ArbiterApp {
                                         active_phase: Some("incremental_recompute".to_string()),
                                         target_agent: Some(target_agent.clone()),
                                         dispatched_at: now_unix_i64(),
+                                        ..Default::default()
                                     },
                                 );
                                 let zh_title = app.resolve_change_display_title(
@@ -15617,6 +16985,7 @@ impl ArbiterApp {
         }
 
         self.board_design_regen_menu_open = false;
+        self.stage_action_menu_open = false;
         self.active_tab = next;
     }
 
@@ -17135,9 +18504,15 @@ impl ArbiterApp {
         Some((proj, list))
     }
 
-    fn run_git_batch_async<F>(&mut self, label: String, task_fn: F, cx: &mut Context<Self>)
-    where
-        F: FnOnce() -> (bool, String, String) + Send + 'static,
+    fn run_git_batch_async<F, C>(
+        &mut self,
+        label: String,
+        task_fn: F,
+        on_done: C,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> (bool, usize, String, String) + Send + 'static,
+        C: FnOnce(&mut Self, usize) + 'static,
     {
         if self.git_busy_label.is_some() {
             self.set_notice(true, "已有 Git 操作正在执行，请稍候完成", cx);
@@ -17146,13 +18521,16 @@ impl ArbiterApp {
         self.git_busy_label = Some(label.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (ok, summary, detail) = cx
+            let (ok, ok_cnt, summary, detail) = cx
                 .background_executor()
                 .spawn(async move { task_fn() })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.git_busy_label = None;
                 app.git_last_report = Some((ok, summary.clone(), detail));
+                if ok_cnt > 0 {
+                    on_done(app, ok_cnt);
+                }
                 app.refresh_diffs(cx);
                 app.set_notice(!ok, summary, cx);
             });
@@ -17200,8 +18578,9 @@ impl ArbiterApp {
                 } else {
                     format!("拉取完成：成功 {ok_cnt} 个，失败 {fail_cnt} 个（详情见 Git 输出）")
                 };
-                (ok, summary, details.join("\n\n"))
+                (ok, ok_cnt, summary, details.join("\n\n"))
             },
+            |_, _| {},
             cx,
         );
     }
@@ -17215,6 +18594,7 @@ impl ArbiterApp {
             self.set_notice(true, "当前工作区暂无可推送的 Git 仓库", cx);
             return;
         }
+        let target_ws_id = self.active_workspace_id;
         let label = match repo_filter.as_deref() {
             Some(r) => format!("正在推送 {r}..."),
             None => format!("正在推送 {} 个仓库...", targets.len()),
@@ -17246,7 +18626,53 @@ impl ArbiterApp {
                 } else {
                     format!("推送结果：成功 {ok_cnt} 个，失败 {fail_cnt} 个")
                 };
-                (ok, summary, details.join("\n\n"))
+                (ok, ok_cnt, summary, details.join("\n\n"))
+            },
+            move |app, ok_cnt| {
+                let Some(ws_id) = target_ws_id else {
+                    return;
+                };
+                if app.active_workspace_id != Some(ws_id) {
+                    return;
+                }
+                let target_label = repo_filter
+                    .as_deref()
+                    .map(|r| format!("[{r}] "))
+                    .unwrap_or_default();
+                if app.show_archive_modal {
+                    app.archive_irreversible_executed = true;
+                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                    let _ = app.hub.flow_record_stage_event(
+                        ws_id,
+                        StageFlowEvent {
+                            timestamp: 0,
+                            stage: "archive".to_string(),
+                            from_step: 3,
+                            to_step: 4,
+                            kind: StageFlowKind::StageDeliver,
+                            actor: "user".to_string(),
+                            note: format!("{target_label}推送 {ok_cnt} 个归档仓库至远端"),
+                        },
+                    );
+                } else if app.show_deliver_modal {
+                    let stage = match app.deliver_modal_scope {
+                        DeliverScope::Requirement => "requirement",
+                        DeliverScope::Design => "design",
+                        DeliverScope::Tasks | DeliverScope::All => "tasks",
+                    };
+                    let _ = app.hub.flow_record_stage_event(
+                        ws_id,
+                        StageFlowEvent {
+                            timestamp: 0,
+                            stage: stage.to_string(),
+                            from_step: 3,
+                            to_step: 4,
+                            kind: StageFlowKind::StageDeliver,
+                            actor: "user".to_string(),
+                            note: format!("{target_label}推送 {ok_cnt} 个仓库至远端"),
+                        },
+                    );
+                }
             },
             cx,
         );
@@ -20389,4 +21815,627 @@ fn now_unix_i64() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// 判断任务是否为纯 `[人工验收]` 任务
+pub(crate) fn is_manual_acceptance_task(task: &FlowTask) -> bool {
+    task.title.contains("[人工验收]") || task.group.contains("[人工验收]")
+}
+
+/// 判断给定派发态与任务列表是否存在活跃并行开发
+pub(crate) fn has_active_parallel_dev_state(
+    apply_ds: Option<&OpenSpecDispatchState>,
+    tasks: &[FlowTask],
+) -> bool {
+    apply_ds.is_some_and(|ds| ds.active_phase.as_deref() == Some("apply"))
+        || tasks
+            .iter()
+            .any(|t| t.status == SwarmTaskStatus::Doing && !is_manual_acceptance_task(t))
+}
+
+/// 格式化 Markdown 附件引用（含空格、括号或非 ASCII 字符的路径统一使用尖括号包裹）
+pub(crate) fn format_markdown_attachment_ref(path: &Path, is_image: bool) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let path_str = path.to_string_lossy().replace('\\', "/");
+    let needs_angles = path_str
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '#' | '?') || !c.is_ascii());
+    let target = if needs_angles {
+        let escaped = path_str.replace('>', "%3E");
+        format!("<{escaped}>")
+    } else {
+        path_str
+    };
+    if is_image {
+        format!("![{name}]({target})")
+    } else {
+        format!("[{name}]({target})")
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// UTF-8 感知的 URL percent-decode（保留 `+` 原义以兼容文件名）
+pub(crate) fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 解码 Markdown 图片 URI（剥离外层 `<>`、处理 `file://` 与 percent-decode），远端/data URI 返回 `None`
+pub(crate) fn decode_markdown_image_local_path(
+    raw: &str,
+    base_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unwrapped.is_empty() {
+        return None;
+    }
+    let lower = unwrapped.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
+        return None;
+    }
+    let without_scheme = unwrapped
+        .strip_prefix("file://localhost")
+        .or_else(|| unwrapped.strip_prefix("file://"))
+        .unwrap_or(unwrapped);
+    let resolve = |s: &str| -> PathBuf {
+        let p = Path::new(s);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = base_dir {
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let decoded_full = percent_decode_utf8(without_scheme);
+    let cand_full = resolve(&decoded_full);
+    let clean_raw = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let decoded_clean = percent_decode_utf8(clean_raw);
+    let cand_clean = resolve(&decoded_clean);
+    if cand_full != cand_clean && cand_full.exists() {
+        Some(cand_full)
+    } else {
+        Some(cand_clean)
+    }
+}
+
+/// 统一 Markdown 预览 `image_source` 解析回调 helper
+pub(crate) fn resolve_markdown_image_source(raw: &str, base_dir: Option<&Path>) -> ImageSource {
+    if let Some(local) = decode_markdown_image_local_path(raw, base_dir)
+        && local.exists()
+    {
+        return ImageSource::from(local);
+    }
+    ImageSource::from(SharedString::from(raw.to_string()))
+}
+
+/// 在 `line` 的字节偏移 `start` 处解析 `![...](...)` 或 `[...](...)`，返回 `(end_byte, target_raw)`
+fn parse_markdown_link_at(line: &str, start: usize) -> Option<(usize, &str)> {
+    let bytes = line.as_bytes();
+    let bracket_open = if line[start..].starts_with("![") {
+        start + 1
+    } else if bytes.get(start) == Some(&b'[') {
+        start
+    } else {
+        return None;
+    };
+    let mut i = bracket_open + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || bytes.get(i + 1) != Some(&b'(') {
+        return None;
+    }
+    let target_start = i + 2;
+    if bytes.get(target_start) == Some(&b'<') {
+        let mut j = target_start + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'>' && bytes.get(j + 1) == Some(&b')') {
+                return Some((j + 2, &line[target_start..=j]));
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = target_start;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((j + 1, &line[target_start..j]));
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn target_matches_removed_path(target_raw: &str, removed_norm: &[String]) -> bool {
+    let trimmed = target_raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    let without_scheme = unwrapped
+        .strip_prefix("file://localhost")
+        .or_else(|| unwrapped.strip_prefix("file://"))
+        .unwrap_or(unwrapped);
+    let decoded = percent_decode_utf8(without_scheme).replace('\\', "/");
+    let raw_slash = without_scheme.replace('\\', "/");
+    removed_norm
+        .iter()
+        .any(|p| p == &raw_slash || p == &decoded)
+}
+
+/// 删除附件时同步从编辑器正文中移除对应 Markdown 引用
+pub(crate) fn remove_attachment_markdown_refs(body: &str, removed_paths: &[PathBuf]) -> String {
+    if removed_paths.is_empty() || body.is_empty() {
+        return body.to_string();
+    }
+    let removed_norm: Vec<String> = removed_paths
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if removed_norm.is_empty() {
+        return body.to_string();
+    }
+
+    let had_trailing_nl = body.ends_with('\n');
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut changed = false;
+
+    for line in body.lines() {
+        let mut new_line = String::with_capacity(line.len());
+        let mut line_removed = false;
+        let mut i = 0usize;
+        while i < line.len() {
+            if let Some((end, target)) = parse_markdown_link_at(line, i)
+                && target_matches_removed_path(target, &removed_norm)
+            {
+                line_removed = true;
+                changed = true;
+                i = end;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            new_line.push(ch);
+            i += ch.len_utf8();
+        }
+        if line_removed {
+            let trimmed = new_line.trim();
+            if trimmed.is_empty() || trimmed == "-" || trimmed == "*" {
+                continue;
+            }
+            out_lines.push(new_line.trim_end().to_string());
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !changed {
+        return body.to_string();
+    }
+    let mut res = out_lines.join("\n");
+    if had_trailing_nl && !res.is_empty() {
+        res.push('\n');
+    }
+    res
+}
+
+fn line_has_only_markdown_attachments(s: &str) -> bool {
+    let mut rest = String::with_capacity(s.len());
+    let mut saw_ref = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        if let Some((end, _)) = parse_markdown_link_at(s, i) {
+            saw_ref = true;
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        rest.push(ch);
+        i += ch.len_utf8();
+    }
+    saw_ref && rest.trim().trim_matches(['-', '*', '•']).trim().is_empty()
+}
+
+/// 判断当前 `amend_explore` 进行态对应的 `proposal.md` 是否已相对探索起点更新（版本递增或内容摘要变化）
+pub(crate) fn amend_explore_proposal_updated(
+    ds: &OpenSpecDispatchState,
+    current_version: u32,
+    current_sha256: Option<&str>,
+) -> bool {
+    if ds.active_phase.as_deref() != Some("amend_explore") {
+        return false;
+    }
+    let version_bumped = ds
+        .explore_proposal_version
+        .is_some_and(|base_ver| current_version > base_ver);
+    let sha_changed = current_sha256.is_some_and(|cur_sha| {
+        ds.explore_proposal_sha256
+            .as_deref()
+            .is_some_and(|base_sha| base_sha != cur_sha)
+    });
+    version_bumped || sha_changed
+}
+
+/// 从需求变更正文提取首行简述（清洗 `#` 标题前缀，纯图片/附件无正文时兜底「需求变更修订」）
+pub(crate) fn extract_amend_short_summary(reason_raw: &str) -> String {
+    for raw_line in reason_raw.lines() {
+        let cleaned = raw_line.trim().trim_start_matches('#').trim();
+        if cleaned.is_empty() || line_has_only_markdown_attachments(cleaned) {
+            continue;
+        }
+        return cleaned.chars().take(120).collect();
+    }
+    "需求变更修订".to_string()
+}
+
+fn has_image_ext(s: &str) -> bool {
+    let Some((_, ext)) = s.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tiff" | "tif" | "heic"
+            | "heif"
+    )
+}
+
+pub(crate) fn should_discard_draft_dir(has_text: bool, attachments_empty: bool) -> bool {
+    !has_text && attachments_empty
+}
+
+/// 判定纯文本剪贴板内容是否允许触发 macOS `NSPasteboard` 图片兜底（严禁误伤普通文本与多行代码）
+pub(crate) fn should_trigger_macos_pasteboard_image_fallback(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return false;
+    }
+    if trimmed.chars().all(|c| c == '\u{FFFC}' || c.is_whitespace()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/") && !trimmed.chars().any(char::is_whitespace) {
+        return true;
+    }
+    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://"))
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        return has_image_ext(path_part);
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\t') {
+        return false;
+    }
+    if let Some((stem, _)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && !stem.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '{' | '}' | '(' | ')' | '=' | '<' | '>' | '"' | '\''
+            )
+        })
+        && has_image_ext(trimmed)
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_flow_task(key: &str, title: &str, status: SwarmTaskStatus) -> FlowTask {
+        FlowTask {
+            key: key.to_string(),
+            group: String::new(),
+            title: title.to_string(),
+            status,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_format_markdown_attachment_ref_special_paths() {
+        let p_space = Path::new("/Users/test/Screenshot 2026-12-05 at 10.20.30.png");
+        assert_eq!(
+            format_markdown_attachment_ref(p_space, true),
+            "![Screenshot 2026-12-05 at 10.20.30.png](</Users/test/Screenshot 2026-12-05 at 10.20.30.png>)"
+        );
+
+        let p_paren_zh = Path::new("/Users/test/截屏 (1).png");
+        assert_eq!(
+            format_markdown_attachment_ref(p_paren_zh, true),
+            "![截屏 (1).png](</Users/test/截屏 (1).png>)"
+        );
+
+        let p_doc = Path::new("/Users/test/设计 文档(v2).pdf");
+        assert_eq!(
+            format_markdown_attachment_ref(p_doc, false),
+            "[设计 文档(v2).pdf](</Users/test/设计 文档(v2).pdf>)"
+        );
+
+        let p_plain = Path::new("/tmp/paste-1.png");
+        assert_eq!(
+            format_markdown_attachment_ref(p_plain, true),
+            "![paste-1.png](/tmp/paste-1.png)"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_decode_markdown_image_local_path() {
+        assert_eq!(
+            decode_markdown_image_local_path(
+                "</Users/test/Screenshot 2026-12-05 (1).png>",
+                None
+            ),
+            Some(PathBuf::from("/Users/test/Screenshot 2026-12-05 (1).png"))
+        );
+        assert_eq!(
+            decode_markdown_image_local_path(
+                "</Users/test/Screenshot%202026-12-05%20%281%29.png>",
+                None
+            ),
+            Some(PathBuf::from("/Users/test/Screenshot 2026-12-05 (1).png"))
+        );
+        assert_eq!(
+            decode_markdown_image_local_path(
+                "file:///Users/test/%E6%88%AA%E5%B1%8F%201.png",
+                None
+            ),
+            Some(PathBuf::from("/Users/test/截屏 1.png"))
+        );
+        assert_eq!(
+            decode_markdown_image_local_path(
+                "assets/my%20img.png?v=2#top",
+                Some(Path::new("/repo/docs"))
+            ),
+            Some(PathBuf::from("/repo/docs/assets/my img.png"))
+        );
+        assert_eq!(
+            decode_markdown_image_local_path("https://example.com/a.png", None),
+            None
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_extract_amend_short_summary_cleans_headers_and_falls_back() {
+        assert_eq!(
+            extract_amend_short_summary("### 新增异步 LSP 诊断开关\n详细描述"),
+            "新增异步 LSP 诊断开关"
+        );
+        assert_eq!(
+            extract_amend_short_summary("#   调整需求范围  \n"),
+            "调整需求范围"
+        );
+        assert_eq!(
+            extract_amend_short_summary("###\n![paste-1.png](</tmp/amend-1/paste-1.png>)\n正文需求"),
+            "正文需求"
+        );
+        assert_eq!(
+            extract_amend_short_summary("![paste-1.png](</tmp/amend-1/paste-1.png>)"),
+            "需求变更修订"
+        );
+        assert_eq!(
+            extract_amend_short_summary("[spec.pdf](</tmp/amend-1/spec (1).pdf>)\n![a.png](/tmp/a.png)"),
+            "需求变更修订"
+        );
+        assert_eq!(extract_amend_short_summary("   \n  "), "需求变更修订");
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_remove_attachment_markdown_refs_syncs_editor_body() {
+        let p1 = PathBuf::from("/Users/test/Screenshot (1).png");
+        let p2 = PathBuf::from("/Users/test/设计 文档.pdf");
+        let body = "需求说明如下：\n![Screenshot (1).png](</Users/test/Screenshot (1).png>)\n[设计 文档.pdf](</Users/test/设计 文档.pdf>)\n补充文本";
+
+        let after_rm_p1 = remove_attachment_markdown_refs(body, std::slice::from_ref(&p1));
+        assert_eq!(
+            after_rm_p1,
+            "需求说明如下：\n[设计 文档.pdf](</Users/test/设计 文档.pdf>)\n补充文本"
+        );
+
+        let after_rm_all = remove_attachment_markdown_refs(body, &[p1, p2]);
+        assert_eq!(after_rm_all, "需求说明如下：\n补充文本");
+
+        assert_eq!(
+            remove_attachment_markdown_refs("![a.png](/tmp/a.png)", &[PathBuf::from("/tmp/a.png")]),
+            ""
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_should_trigger_macos_pasteboard_image_fallback() {
+        assert!(should_trigger_macos_pasteboard_image_fallback(""));
+        assert!(should_trigger_macos_pasteboard_image_fallback("   \t  "));
+        assert!(should_trigger_macos_pasteboard_image_fallback("\u{FFFC}"));
+        assert!(should_trigger_macos_pasteboard_image_fallback(
+            "https://cdn.example.com/pic.png?w=100"
+        ));
+        assert!(should_trigger_macos_pasteboard_image_fallback(
+            "Screenshot 2026-12-05 at 10.20.30.png"
+        ));
+        assert!(should_trigger_macos_pasteboard_image_fallback(
+            "截屏 2026-12-05 10.20.30.heic"
+        ));
+
+        // 普通纯文本与多行代码严禁误触发
+        assert!(!should_trigger_macos_pasteboard_image_fallback("新增异步 LSP 支持"));
+        assert!(!should_trigger_macos_pasteboard_image_fallback("self.value"));
+        assert!(!should_trigger_macos_pasteboard_image_fallback(
+            "https://example.com/docs/spec"
+        ));
+        assert!(!should_trigger_macos_pasteboard_image_fallback(
+            "fn main() {\n    println!(\"hello\");\n}"
+        ));
+        assert!(!should_trigger_macos_pasteboard_image_fallback(
+            "line 1\nimage.png"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_has_active_parallel_dev_state_filters_manual_acceptance() {
+        let manual_doing = make_flow_task(
+            "5.2",
+            "5.2 [人工验收] 启动 Arbiter 桌面端对照 test-plan.md 完成验收",
+            SwarmTaskStatus::Doing,
+        );
+        let dev_todo = make_flow_task("8.1", "8.1 [本仓开发] 弹窗改造", SwarmTaskStatus::Todo);
+        let dev_doing = make_flow_task("8.1", "8.1 [本仓开发] 弹窗改造", SwarmTaskStatus::Doing);
+
+        // 仅剩 [人工验收] Doing 且无 apply 派发时返回 false
+        assert!(!has_active_parallel_dev_state(
+            None,
+            &[manual_doing.clone(), dev_todo]
+        ));
+
+        // 存在普通开发 Doing 任务时返回 true
+        assert!(has_active_parallel_dev_state(
+            None,
+            &[manual_doing.clone(), dev_doing]
+        ));
+
+        // 存在活跃 "apply" 阶段派发时返回 true
+        let apply_ds = OpenSpecDispatchState {
+            active_phase: Some("apply".to_string()),
+            target_agent: Some("agy-1".to_string()),
+            dispatched_at: 100,
+            ..Default::default()
+        };
+        assert!(has_active_parallel_dev_state(
+            Some(&apply_ds),
+            &[manual_doing]
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_amend_explore_proposal_updated_detects_version_and_sha_changes() {
+        let ds = OpenSpecDispatchState {
+            active_phase: Some("amend_explore".to_string()),
+            target_agent: Some("agy-2".to_string()),
+            dispatched_at: 100,
+            explore_proposal_version: Some(1),
+            explore_proposal_sha256: Some("abc".to_string()),
+            explore_summary_path: Some(PathBuf::from("/tmp/amend-explore-chg-rev1-summary.md")),
+        };
+
+        assert!(!amend_explore_proposal_updated(&ds, 1, Some("abc")));
+        assert!(amend_explore_proposal_updated(&ds, 2, Some("abc")));
+        assert!(amend_explore_proposal_updated(&ds, 1, Some("def")));
+        assert!(amend_explore_proposal_updated(&ds, 2, None));
+
+        let non_explore = OpenSpecDispatchState {
+            active_phase: Some("proposal".to_string()),
+            ..ds
+        };
+        assert!(!amend_explore_proposal_updated(&non_explore, 2, Some("def")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_draft_dir_discard_guards_are_independent() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-draft-guard-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let disc_dir = base.join("discovery-100");
+        let amend_dir = base.join("amend-200");
+        fs::create_dir_all(&disc_dir).unwrap();
+        fs::create_dir_all(&amend_dir).unwrap();
+        fs::write(amend_dir.join("paste.png"), b"png").unwrap();
+
+        // 场景 A：discovery 为空草稿，amend 有文本或有附件 -> 仅清理 discovery，保留 amend 目录
+        assert!(should_discard_draft_dir(false, true));
+        assert!(!should_discard_draft_dir(true, true));
+        assert!(!should_discard_draft_dir(false, false));
+
+        if should_discard_draft_dir(false, true) {
+            remove_discovery_dir_checked(&base, &disc_dir);
+        }
+        if should_discard_draft_dir(false, false) {
+            remove_amend_dir_checked(&base, &amend_dir);
+        }
+        assert!(!disc_dir.exists(), "空 discovery 草稿目录应被清理");
+        assert!(amend_dir.exists(), "含附件的 amend 草稿目录不得被误清理");
+
+        // 场景 B：amend 有正文无附件同样保留
+        if should_discard_draft_dir(true, true) {
+            remove_amend_dir_checked(&base, &amend_dir);
+        }
+        assert!(amend_dir.exists(), "含正文的 amend 草稿目录不得被误清理");
+
+        // 场景 C：amend 也为空（无正文且无附件）时才会被清理
+        if should_discard_draft_dir(false, true) {
+            remove_amend_dir_checked(&base, &amend_dir);
+        }
+        assert!(!amend_dir.exists(), "双空 amend 草稿目录应被清理");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

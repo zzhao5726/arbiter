@@ -305,6 +305,30 @@ pub struct ProposalBaseline {
     pub snapshot_rel_path: String,
 }
 
+/// 阶段流转事件类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageFlowKind {
+    Advance,
+    Rollback,
+    Skip,
+    StageDeliver,
+}
+
+/// 阶段流转历史事件记录
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageFlowEvent {
+    pub timestamp: i64,
+    pub stage: String,
+    pub from_step: u8,
+    pub to_step: u8,
+    pub kind: StageFlowKind,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowRuntimeOverlay {
@@ -328,6 +352,10 @@ pub struct FlowRuntimeOverlay {
     pub design_sync_in_progress: bool,
     #[serde(default)]
     pub last_drift_alert_sha256: Option<String>,
+    #[serde(default)]
+    pub stage_history: Vec<StageFlowEvent>,
+    #[serde(default)]
+    pub design_critic_reviewed_version: Option<u32>,
 }
 
 fn default_next_id() -> u32 {
@@ -347,6 +375,8 @@ impl Default for FlowRuntimeOverlay {
             proposal_content_drifted: false,
             design_sync_in_progress: false,
             last_drift_alert_sha256: None,
+            stage_history: Vec::new(),
+            design_critic_reviewed_version: None,
         }
     }
 }
@@ -773,8 +803,29 @@ mod tests {
         assert!(!overlay.proposal_content_drifted);
         assert!(!overlay.design_sync_in_progress);
         assert!(overlay.last_drift_alert_sha256.is_none());
+        assert!(overlay.stage_history.is_empty());
+        assert!(overlay.design_critic_reviewed_version.is_none());
         assert!(!is_proposal_design_drifted(&overlay));
         assert!(!has_stale_or_drifted_state(&overlay));
+
+        // 含 stage_history 与 design_critic_reviewed_version 的往返序列化校验
+        let mut full_overlay = overlay.clone();
+        full_overlay.design_critic_reviewed_version = Some(3);
+        full_overlay.stage_history.push(StageFlowEvent {
+            timestamp: 1700000100,
+            stage: "design".to_string(),
+            from_step: 3,
+            to_step: 4,
+            kind: StageFlowKind::StageDeliver,
+            actor: "user".to_string(),
+            note: "交付方案".to_string(),
+        });
+        let raw = serde_json::to_string(&full_overlay).unwrap();
+        assert!(raw.contains("\"stage_deliver\""));
+        let decoded: FlowRuntimeOverlay = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.design_critic_reviewed_version, Some(3));
+        assert_eq!(decoded.stage_history.len(), 1);
+        assert_eq!(decoded.stage_history[0].kind, StageFlowKind::StageDeliver);
 
         let legacy_amend = r#"{
             "revision": 2,

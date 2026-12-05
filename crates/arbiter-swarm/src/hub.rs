@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -24,9 +24,10 @@ use uuid::Uuid;
 use crate::flow::{
     AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, ReviewFinding, SpecAmendment,
-    WorkspaceFlowConfig, check_claim_conflict, has_stale_or_drifted_state,
-    is_proposal_design_drifted, is_task_blocked, merge_openspec_tasks_with_revision, now_unix_ts,
-    overlay_storage_key, resolve_effective_role_agent, unblocked_next_todo,
+    StageFlowEvent, StageFlowKind, WorkspaceFlowConfig, check_claim_conflict,
+    has_stale_or_drifted_state, is_proposal_design_drifted, is_task_blocked,
+    merge_openspec_tasks_with_revision, now_unix_ts, overlay_storage_key,
+    resolve_effective_role_agent, unblocked_next_todo,
 };
 use crate::protocol::{
     AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
@@ -4565,26 +4566,52 @@ impl SwarmHub {
         Ok(next_rev)
     }
 
+    fn resolve_safe_baseline_snapshot_path(
+        ws_dir: &Path,
+        skey: &str,
+        snapshot_rel_path: &str,
+    ) -> Result<PathBuf> {
+        let rel = snapshot_rel_path.trim();
+        if rel.is_empty() {
+            return Ok(ws_dir.join(format!("flows/{skey}-proposal-baseline.md")));
+        }
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute() {
+            bail!("非法的基线快照相对路径: {rel}");
+        }
+        let mut clean = PathBuf::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(part) => clean.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!("非法的基线快照相对路径: {rel}");
+                }
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            bail!("非法的基线快照相对路径: {rel}");
+        }
+        Ok(ws_dir.join(clean))
+    }
+
     fn write_proposal_baseline_snapshot(
-        arbiter_home: &PathBuf,
+        arbiter_home: &Path,
         ws_id: Uuid,
         skey: &str,
         baseline: &mut ProposalBaseline,
         snapshot_content: &str,
     ) -> Result<()> {
-        let rel = format!("flows/{skey}-proposal-baseline.md");
         if baseline.snapshot_rel_path.trim().is_empty() {
-            baseline.snapshot_rel_path = rel;
+            baseline.snapshot_rel_path = format!("flows/{skey}-proposal-baseline.md");
         }
-        let flow_dir = arbiter_home
-            .join("workspaces")
-            .join(ws_id.to_string())
-            .join("flows");
-        fs::create_dir_all(&flow_dir)?;
-        fs::write(
-            flow_dir.join(format!("{skey}-proposal-baseline.md")),
-            snapshot_content,
-        )?;
+        let ws_dir = arbiter_home.join("workspaces").join(ws_id.to_string());
+        let snap_path =
+            Self::resolve_safe_baseline_snapshot_path(&ws_dir, skey, &baseline.snapshot_rel_path)?;
+        if let Some(parent) = snap_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&snap_path, snapshot_content)?;
         Ok(())
     }
 
@@ -4639,23 +4666,19 @@ impl SwarmHub {
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
-        let rel_opt = overlay
+        let rel = overlay
             .proposal_baseline
             .as_ref()
             .map(|b| b.snapshot_rel_path.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .unwrap_or_default();
         drop(map);
 
         let ws_dir = self
             .arbiter_home
             .join("workspaces")
             .join(workspace_id.to_string());
-        if let Some(rel) = rel_opt
-            && let Ok(content) = fs::read_to_string(ws_dir.join(rel))
-        {
-            return Some(content);
-        }
-        fs::read_to_string(ws_dir.join(format!("flows/{skey}-proposal-baseline.md"))).ok()
+        let snap_path = Self::resolve_safe_baseline_snapshot_path(&ws_dir, &skey, &rel).ok()?;
+        fs::read_to_string(&snap_path).ok()
     }
 
     /// 更新 Proposal 版本号，并在发生漂移时按需标脏任务与命令自检项
@@ -4825,6 +4848,9 @@ impl SwarmHub {
             )?;
         }
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        if overlay.proposal_version < synced_version {
+            overlay.proposal_version = synced_version;
+        }
         overlay.design_synced_version = synced_version;
         overlay.proposal_content_drifted = false;
         overlay.design_sync_in_progress = false;
@@ -4844,48 +4870,68 @@ impl SwarmHub {
         Ok(())
     }
 
-    /// 从磁盘当前 proposal.md 读取版本与 SHA-256，更新基线并闭合方案同步状态
-    pub fn flow_sync_design_from_disk(&self, workspace_id: Uuid, actor: &str) -> Result<u32> {
-        let cfg = self.workspace_flow_config(workspace_id);
+    fn resolve_active_proposal_path(
+        &self,
+        workspace_id: Uuid,
+        cfg: &WorkspaceFlowConfig,
+        allow_missing_file: bool,
+    ) -> Result<(String, PathBuf, PathBuf)> {
         if cfg.mode == FlowMode::Scratch {
-            bail!("临时任务模式无需执行方案同步");
+            bail!("临时任务模式无对应 OpenSpec Proposal 文档");
         }
-        let root = cfg.spec_root.as_ref().context("当前工作区未绑定规范根目录")?;
+        let root = cfg
+            .spec_root
+            .as_ref()
+            .context("当前工作区未绑定规范根目录")?
+            .clone();
         let chg = cfg
             .active_change
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("当前工作区未绑定 OpenSpec 变更")?;
+            .context("当前工作区未绑定 OpenSpec 变更")?
+            .to_string();
 
         let primary = root
             .join("openspec")
             .join("changes")
-            .join(chg)
+            .join(&chg)
             .join("proposal.md");
-        let proposal_path = if primary.is_file() {
-            primary
-        } else {
-            let (biz_repos, chg_id) = self.workspace_business_repos(workspace_id, &cfg);
-            biz_repos
-                .into_iter()
-                .find_map(|(_, rpath)| {
-                    find_subrepo_change_dir(&rpath, chg, chg_id.as_deref())
-                        .map(|d| d.join("proposal.md"))
-                        .filter(|p| p.is_file())
-                })
-                .with_context(|| {
-                    format!("未找到变更 `{chg}` 的 proposal.md: {}", primary.display())
-                })?
-        };
+        if primary.is_file() {
+            return Ok((chg, root, primary));
+        }
+
+        let (biz_repos, chg_id) = self.workspace_business_repos(workspace_id, cfg);
+        if let Some(sub_prop) = biz_repos.into_iter().find_map(|(_, rpath)| {
+            find_subrepo_change_dir(&rpath, &chg, chg_id.as_deref())
+                .map(|d| d.join("proposal.md"))
+                .filter(|p| p.is_file())
+        }) {
+            return Ok((chg, root, sub_prop));
+        }
+
+        if allow_missing_file && primary.parent().is_some_and(|p| p.is_dir()) {
+            return Ok((chg, root, primary));
+        }
+        bail!("未找到变更 `{chg}` 的 proposal.md: {}", primary.display())
+    }
+
+    /// 从磁盘当前 proposal.md 读取内容与 SHA-256，以 ProposalBaseline 为真相源维护版本、更新基线并闭合方案同步状态
+    pub fn flow_sync_design_from_disk(&self, workspace_id: Uuid, actor: &str) -> Result<u32> {
+        let cfg = self.workspace_flow_config(workspace_id);
+        if cfg.mode == FlowMode::Scratch {
+            bail!("临时任务模式无需执行方案同步");
+        }
+        let (chg, root, proposal_path) =
+            self.resolve_active_proposal_path(workspace_id, &cfg, false)?;
 
         let content = fs::read_to_string(&proposal_path)
             .with_context(|| format!("读取 proposal.md 失败: {}", proposal_path.display()))?;
-        let current_version = parse_proposal_version_header(&content).version.max(1);
+        let header_version = parse_proposal_version_header(&content).version.max(1);
         let sha256 = compute_sha256_hex(&content);
         let git_commit = std::process::Command::new("git")
             .arg("-C")
-            .arg(root)
+            .arg(&root)
             .args(["rev-parse", "--short", "HEAD"])
             .output()
             .ok()
@@ -4893,21 +4939,13 @@ impl SwarmHub {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let baseline = ProposalBaseline {
-            content_sha256: sha256,
-            version: current_version,
-            git_commit,
-            recorded_at: now_unix_ts(),
-            snapshot_rel_path: String::new(),
-        };
-        self.flow_mark_design_synced(workspace_id, current_version, Some((baseline, content)), true)?;
-
         let actor_clean = actor.trim().trim_start_matches('@');
         let actor_display = if actor_clean.is_empty() {
             "agent"
         } else {
             actor_clean
         };
+
         let mut map = self
             .workspaces
             .lock()
@@ -4915,12 +4953,61 @@ impl SwarmHub {
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
+
+        let current_version = {
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            let next_ver = if let Some(bl) = overlay.proposal_baseline.as_ref() {
+                let base_ver = overlay.proposal_version.max(bl.version).max(1);
+                if bl.content_sha256 != sha256 {
+                    if overlay.proposal_version > bl.version
+                        && overlay.proposal_version > overlay.design_synced_version
+                    {
+                        overlay.proposal_version
+                    } else {
+                        base_ver + 1
+                    }
+                } else {
+                    base_ver
+                }
+            } else if overlay.proposal_content_drifted
+                && overlay.design_synced_version > 0
+                && overlay.proposal_version <= overlay.design_synced_version
+            {
+                overlay.design_synced_version + 1
+            } else {
+                overlay.proposal_version.max(1)
+            };
+            next_ver.max(header_version)
+        };
+
+        let mut baseline = ProposalBaseline {
+            content_sha256: sha256,
+            version: current_version,
+            git_commit,
+            recorded_at: now_unix_ts(),
+            snapshot_rel_path: String::new(),
+        };
+        Self::write_proposal_baseline_snapshot(
+            &self.arbiter_home,
+            workspace_id,
+            &skey,
+            &mut baseline,
+            &content,
+        )?;
+
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
-        if overlay.proposal_version != current_version {
-            overlay.proposal_version = current_version;
-            let snap = overlay.clone();
-            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        overlay.proposal_version = current_version;
+        overlay.design_synced_version = current_version;
+        overlay.proposal_content_drifted = false;
+        overlay.design_sync_in_progress = false;
+        overlay.last_drift_alert_sha256 = None;
+        overlay.proposal_baseline = Some(baseline);
+        for t in &mut overlay.tasks {
+            t.stale = false;
         }
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
@@ -4936,6 +5023,257 @@ impl SwarmHub {
         drop(map);
         self.notify_ui();
         Ok(current_version)
+    }
+
+    /// 追加阶段流转事件至 stage_history 并持久化落盘
+    pub fn flow_record_stage_event(
+        &self,
+        workspace_id: Uuid,
+        mut event: StageFlowEvent,
+    ) -> Result<()> {
+        if event.timestamp <= 0 {
+            event.timestamp = now_unix_ts();
+        }
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        overlay.stage_history.push(event);
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        drop(map);
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// 撤销方案「已同步」状态并重新标脏退回基线对齐，同时记录 Rollback 事件至 stage_history
+    pub fn flow_mark_design_dirty_rollback(
+        &self,
+        workspace_id: Uuid,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let actor_clean = actor.trim().trim_start_matches('@');
+        let actor_display = if actor_clean.is_empty() {
+            "user"
+        } else {
+            actor_clean
+        };
+        let note_text = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "撤销已同步状态并重新标脏，退回对齐需求基线".to_string());
+
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        let from_step = if overlay.design_critic_reviewed_version.is_some() {
+            4
+        } else if overlay.design_synced_version > 0 && !overlay.proposal_content_drifted {
+            3
+        } else if overlay.design_sync_in_progress {
+            2
+        } else {
+            1
+        };
+        overlay.proposal_content_drifted = true;
+        overlay.design_synced_version = 0;
+        overlay.design_sync_in_progress = false;
+        overlay.stage_history.push(StageFlowEvent {
+            timestamp: now_unix_ts(),
+            stage: "design".to_string(),
+            from_step,
+            to_step: 1,
+            kind: StageFlowKind::Rollback,
+            actor: actor_display.to_string(),
+            note: note_text,
+        });
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        drop(map);
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// 设置或清除方案挑刺审查版本，并记录对应阶段流转事件至 stage_history
+    pub fn flow_set_design_critic_reviewed(
+        &self,
+        workspace_id: Uuid,
+        reviewed_version: Option<u32>,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let actor_clean = actor.trim().trim_start_matches('@');
+        let actor_display = if actor_clean.is_empty() {
+            "user"
+        } else {
+            actor_clean
+        };
+        let (from_step, to_step, kind, default_note) = match reviewed_version {
+            Some(v) => (
+                3,
+                4,
+                StageFlowKind::Advance,
+                format!("已完成方案挑刺审查（v{v}）"),
+            ),
+            None => (
+                4,
+                3,
+                StageFlowKind::Rollback,
+                "清除挑刺审查标记，退回重新挑刺审查".to_string(),
+            ),
+        };
+        let note_text = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_note);
+
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        overlay.design_critic_reviewed_version = reviewed_version;
+        overlay.stage_history.push(StageFlowEvent {
+            timestamp: now_unix_ts(),
+            stage: "design".to_string(),
+            from_step,
+            to_step,
+            kind,
+            actor: actor_display.to_string(),
+            note: note_text,
+        });
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        drop(map);
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// 根据当前 proposal_baseline.snapshot_rel_path 读取快照恢复写入磁盘 proposal.md，对齐基线/漂移标记并记录 Rollback 事件
+    pub fn flow_restore_proposal_baseline_snapshot(
+        &self,
+        workspace_id: Uuid,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<u32> {
+        let cfg_pre = self.workspace_flow_config(workspace_id);
+        let (chg, _, proposal_path) =
+            self.resolve_active_proposal_path(workspace_id, &cfg_pre, true)?;
+        let actor_clean = actor.trim().trim_start_matches('@');
+        let actor_display = if actor_clean.is_empty() {
+            "user"
+        } else {
+            actor_clean
+        };
+
+        let (snap_path, restored_ver) = {
+            let mut map = self
+                .workspaces
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+            let ws = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            let skey = active_overlay_key(&cfg);
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            let baseline = overlay
+                .proposal_baseline
+                .as_ref()
+                .context("当前变更尚未记录 Proposal 基线快照")?;
+            let ws_dir = self
+                .arbiter_home
+                .join("workspaces")
+                .join(workspace_id.to_string());
+            let path = Self::resolve_safe_baseline_snapshot_path(
+                &ws_dir,
+                &skey,
+                &baseline.snapshot_rel_path,
+            )?;
+            (path, baseline.version.max(1))
+        };
+
+        let snapshot_content = fs::read_to_string(&snap_path).with_context(|| {
+            format!("读取 Proposal 基线快照失败: {}", snap_path.display())
+        })?;
+        if let Some(parent) = proposal_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&proposal_path, &snapshot_content).with_context(|| {
+            format!("恢复写入 proposal.md 失败: {}", proposal_path.display())
+        })?;
+
+        let restored_sha = compute_sha256_hex(&snapshot_content);
+        let note_text = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("已恢复 proposal.md 至基线快照 v{restored_ver}（{chg}）"));
+
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        overlay.proposal_version = restored_ver;
+        if overlay.design_synced_version > restored_ver {
+            overlay.design_synced_version = restored_ver;
+        }
+        overlay.proposal_content_drifted = false;
+        overlay.design_sync_in_progress = false;
+        overlay.last_drift_alert_sha256 = None;
+        if let Some(ref mut bl) = overlay.proposal_baseline {
+            bl.content_sha256 = restored_sha;
+            bl.version = restored_ver;
+        }
+        if !is_proposal_design_drifted(overlay) {
+            for t in &mut overlay.tasks {
+                t.stale = false;
+            }
+        }
+        overlay.stage_history.push(StageFlowEvent {
+            timestamp: now_unix_ts(),
+            stage: "requirement".to_string(),
+            from_step: 2,
+            to_step: 3,
+            kind: StageFlowKind::Rollback,
+            actor: actor_display.to_string(),
+            note: note_text.clone(),
+        });
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        Self::append_timeline_disk(
+            &self.arbiter_home,
+            &mut ws.timeline,
+            TimelineEvent {
+                timestamp: now_unix_ts(),
+                workspace_id,
+                from: actor_display.to_string(),
+                to: "all".to_string(),
+                kind: "proposal_restored".to_string(),
+                summary: format!("@{actor_display} {note_text}"),
+            },
+        );
+        drop(map);
+        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.notify_ui();
+        Ok(restored_ver)
     }
 
     /// 重开已完成/待审查任务回待办（同步取消勾选 tasks.md）
@@ -5684,7 +6022,7 @@ impl SwarmHub {
             .and_then(|p| fs::read_to_string(p).ok());
 
         if title.is_some() || summary.is_some() || result_md.is_some() {
-            let mut content = String::from("<!-- arbiter:proposal-version: v1 -->\n\n");
+            let mut content = String::new();
             let heading = title
                 .as_deref()
                 .map(str::trim)
@@ -7275,6 +7613,286 @@ mod tests {
         let recs2 = hub.workspace_session_records(ws_id);
         let auto_rec2 = recs2.iter().find(|r| r.session_id == "sid-auto").unwrap();
         assert!(!auto_rec2.auto_titled);
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_flow_events_rollback_critic_and_baseline_restore_persist() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-hub-stage-flow-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let spec_root = base.join("spec_root");
+        let chg_dir = spec_root.join("openspec").join("changes").join("demo-flow");
+        fs::create_dir_all(&chg_dir).unwrap();
+        let prop_path = chg_dir.join("proposal.md");
+        let baseline_text = "# Demo Flow\n\n## Why\n原始基线正文\n";
+        fs::write(&prop_path, baseline_text).unwrap();
+
+        let home = base.join("home");
+        let bin = base.join("bin");
+        let hub = SwarmHub::new(home.clone(), bin.clone());
+        let ws_id = Uuid::new_v4();
+
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            let cfg = WorkspaceFlowConfig {
+                mode: FlowMode::SpecDriven,
+                spec_root: Some(spec_root.clone()),
+                active_change: Some("demo-flow".to_string()),
+                ..Default::default()
+            };
+            ws.flow_config = Some(cfg.clone());
+            hub.save_flow_config_disk(ws_id, &cfg);
+        }
+
+        // 1. 先通过 spec sync-design 建立 v1 基线快照
+        let v1 = hub.flow_sync_design_from_disk(ws_id, "planner-1").unwrap();
+        assert_eq!(v1, 1);
+
+        // 2. 记录显式阶段流转事件
+        hub.flow_record_stage_event(
+            ws_id,
+            StageFlowEvent {
+                timestamp: 0,
+                stage: "requirement".to_string(),
+                from_step: 2,
+                to_step: 3,
+                kind: StageFlowKind::Advance,
+                actor: "user".to_string(),
+                note: "需求定稿".to_string(),
+            },
+        )
+        .unwrap();
+
+        // 3. 设置与清除 design_critic_reviewed_version
+        hub.flow_set_design_critic_reviewed(ws_id, Some(1), "rev-1", None)
+            .unwrap();
+        let ov = hub.flow_get_overlay(ws_id);
+        assert_eq!(ov.design_critic_reviewed_version, Some(1));
+        assert_eq!(ov.stage_history.len(), 2);
+        assert_eq!(ov.stage_history[1].kind, StageFlowKind::Advance);
+
+        hub.flow_set_design_critic_reviewed(ws_id, None, "user", Some("重审方案"))
+            .unwrap();
+        let ov = hub.flow_get_overlay(ws_id);
+        assert_eq!(ov.design_critic_reviewed_version, None);
+        assert_eq!(ov.stage_history.len(), 3);
+        assert_eq!(ov.stage_history[2].kind, StageFlowKind::Rollback);
+        assert_eq!(ov.stage_history[2].note, "重审方案");
+
+        // 4. 撤销「已同步」状态重新标脏退回基线对齐
+        hub.flow_mark_design_dirty_rollback(ws_id, "user", None)
+            .unwrap();
+        let ov = hub.flow_get_overlay(ws_id);
+        assert!(ov.proposal_content_drifted);
+        assert_eq!(ov.design_synced_version, 0);
+        assert!(is_proposal_design_drifted(&ov));
+        assert_eq!(ov.stage_history.len(), 4);
+        assert_eq!(ov.stage_history[3].kind, StageFlowKind::Rollback);
+        assert_eq!(ov.stage_history[3].to_step, 1);
+
+        // 5. 修改磁盘 proposal.md 后恢复至基线快照
+        fs::write(&prop_path, "# Demo Flow\n\n## Why\n被外部误改的内容\n").unwrap();
+        let restored_ver = hub
+            .flow_restore_proposal_baseline_snapshot(ws_id, "user", None)
+            .unwrap();
+        assert_eq!(restored_ver, 1);
+        assert_eq!(fs::read_to_string(&prop_path).unwrap(), baseline_text);
+        let ov = hub.flow_get_overlay(ws_id);
+        assert!(!ov.proposal_content_drifted);
+        assert_eq!(ov.proposal_version, 1);
+        assert_eq!(ov.stage_history.len(), 5);
+        assert_eq!(ov.stage_history[4].kind, StageFlowKind::Rollback);
+        assert_eq!(ov.stage_history[4].stage, "requirement");
+
+        // 6. 新建 SwarmHub 实例验证磁盘持久化恢复完整
+        hub.shutdown_all();
+        let hub2 = SwarmHub::new(home, bin);
+        let ov_reloaded = hub2.flow_get_overlay(ws_id);
+        assert_eq!(ov_reloaded.stage_history.len(), 5);
+        assert_eq!(ov_reloaded.design_critic_reviewed_version, None);
+        assert!(!ov_reloaded.proposal_content_drifted);
+        hub2.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spec_promote_writes_clean_header_and_sync_design_tracks_sha256_without_comment() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-hub-promote-sha-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let spec_root = base.join("spec_root");
+        fs::create_dir_all(spec_root.join("openspec").join("changes")).unwrap();
+
+        let hub = SwarmHub::new(base.join("home"), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            let cfg = WorkspaceFlowConfig {
+                mode: FlowMode::Scratch,
+                spec_root: Some(spec_root.clone()),
+                ..Default::default()
+            };
+            ws.flow_config = Some(cfg.clone());
+            hub.save_flow_config_disk(ws_id, &cfg);
+        }
+
+        // 1. spec_promote 新建 proposal.md 首行直接为 # 标题，绝不注入私有版本注释头
+        let promote_resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::SpecPromote {
+                slug: "clean-prop".to_string(),
+                title: Some("无私有头提案".to_string()),
+                summary: Some("去除私有版本注释头".to_string()),
+                discovery_id: None,
+                result_file: None,
+                quick: false,
+            },
+        });
+        assert!(promote_resp.ok, "SpecPromote 失败: {}", promote_resp.message);
+        let prop_path = spec_root
+            .join("openspec")
+            .join("changes")
+            .join("clean-prop")
+            .join("proposal.md");
+        let promoted_md = fs::read_to_string(&prop_path).unwrap();
+        assert!(promoted_md.starts_with("# 无私有头提案\n"));
+        assert!(!promoted_md.contains("arbiter:proposal-version"));
+
+        // 2. 首次 spec_sync_design 建立 v1 基线
+        let sync1 = hub.flow_sync_design_from_disk(ws_id, "planner-1").unwrap();
+        assert_eq!(sync1, 1);
+
+        // 3. 外部直接修改 proposal.md（不含任何注释版本号），标记漂移后执行 spec_sync_design 自动升版至 v2 并闭合
+        let edited_md = "# 无私有头提案\n\n## Why\n外部工具新增内容\n";
+        fs::write(&prop_path, edited_md).unwrap();
+        let sha2 = compute_sha256_hex(edited_md);
+        assert!(
+            hub.flow_mark_proposal_content_drifted(ws_id, &sha2, 1, Some("外部修订"))
+                .unwrap()
+        );
+        let sync2 = hub.flow_sync_design_from_disk(ws_id, "planner-1").unwrap();
+        assert_eq!(sync2, 2);
+        let ov2 = hub.flow_get_overlay(ws_id);
+        assert_eq!(ov2.proposal_version, 2);
+        assert_eq!(ov2.design_synced_version, 2);
+        assert!(!ov2.proposal_content_drifted);
+        assert_eq!(
+            ov2.proposal_baseline
+                .as_ref()
+                .map(|b| b.content_sha256.as_str()),
+            Some(sha2.as_str())
+        );
+
+        // 4. 存量文件若带有更高注释版本号（如 v5），只读兼容且不降级
+        let legacy_v5 = "<!-- arbiter:proposal-version: v5 -->\n\n# 无私有头提案\n\n## Why\n存量高版本\n";
+        fs::write(&prop_path, legacy_v5).unwrap();
+        let sync5 = hub.flow_sync_design_from_disk(ws_id, "planner-1").unwrap();
+        assert_eq!(sync5, 5);
+        let ov5 = hub.flow_get_overlay(ws_id);
+        assert_eq!(ov5.proposal_version, 5);
+        assert_eq!(ov5.design_synced_version, 5);
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn baseline_snapshot_path_rejects_traversal_and_absolute_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-hub-baseline-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let spec_root = base.join("spec_root");
+        let chg_dir = spec_root.join("openspec").join("changes").join("demo-sec");
+        fs::create_dir_all(&chg_dir).unwrap();
+        let initial_proposal = "# Demo Security\n\n## Why\n原始合法内容\n";
+        let prop_path = chg_dir.join("proposal.md");
+        fs::write(&prop_path, initial_proposal).unwrap();
+
+        let hub = SwarmHub::new(home.clone(), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            let cfg = WorkspaceFlowConfig {
+                mode: FlowMode::SpecDriven,
+                active_change: Some("demo-sec".to_string()),
+                spec_root: Some(spec_root.clone()),
+                ..Default::default()
+            };
+            ws.flow_config = Some(cfg.clone());
+            hub.save_flow_config_disk(ws_id, &cfg);
+        }
+
+        // 先建立合法基线快照，并构造一个位于 ws_dir 外的真实文件
+        hub.flow_sync_design_from_disk(ws_id, "planner-1").unwrap();
+        assert_eq!(
+            hub.flow_read_proposal_baseline_snapshot(ws_id).as_deref(),
+            Some(initial_proposal)
+        );
+        let ws_dir = home.join("workspaces").join(ws_id.to_string());
+        let outside_file = home.join("workspaces").join("outside.md");
+        fs::write(&outside_file, "SECRET_OUTSIDE_CONTENT").unwrap();
+
+        // 写入入口也拒绝越界路径
+        let bad_bl = ProposalBaseline {
+            content_sha256: "bad".to_string(),
+            version: 2,
+            git_commit: None,
+            recorded_at: 100,
+            snapshot_rel_path: "../outside.md".to_string(),
+        };
+        let write_err = hub
+            .flow_set_proposal_baseline(ws_id, bad_bl, "bad")
+            .unwrap_err();
+        assert!(write_err.to_string().contains("非法的基线快照相对路径"));
+
+        for bad_rel in ["../outside.md", "/etc/passwd"] {
+            let helper_err =
+                SwarmHub::resolve_safe_baseline_snapshot_path(&ws_dir, "demo-sec", bad_rel)
+                    .unwrap_err();
+            assert!(
+                helper_err.to_string().contains("非法的基线快照相对路径"),
+                "预期拒绝 {bad_rel}，实际错误: {helper_err}"
+            );
+
+            {
+                let mut map = hub.workspaces.lock().unwrap();
+                let ws = map.entry(ws_id).or_default();
+                let cfg = SwarmHub::ensure_flow_config_locked(&home, ws_id, ws);
+                let skey = active_overlay_key(&cfg);
+                let overlay = SwarmHub::ensure_overlay_locked(&home, ws_id, ws, &skey);
+                overlay.proposal_baseline.as_mut().unwrap().snapshot_rel_path =
+                    bad_rel.to_string();
+            }
+
+            assert_eq!(
+                hub.flow_read_proposal_baseline_snapshot(ws_id),
+                None,
+                "路径 {bad_rel} 不应越界读取"
+            );
+            let restore_err = hub
+                .flow_restore_proposal_baseline_snapshot(ws_id, "user", None)
+                .unwrap_err();
+            assert!(
+                restore_err.to_string().contains("非法的基线快照相对路径"),
+                "路径 {bad_rel} 应返回非法路径错误，实际: {restore_err}"
+            );
+            assert_eq!(fs::read_to_string(&prop_path).unwrap(), initial_proposal);
+        }
 
         hub.shutdown_all();
         let _ = fs::remove_dir_all(&base);
