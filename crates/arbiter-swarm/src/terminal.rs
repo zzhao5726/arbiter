@@ -198,6 +198,9 @@ pub struct TerminalSpawnConfig {
     pub agent_name: String,
     pub role: String,
     pub provider_id: String,
+    pub provider_name: String,
+    pub model: Option<String>,
+    pub phase_tag: Option<String>,
     pub session_id: Option<String>,
     pub session_title: Option<String>,
     pub custom_title: Option<String>,
@@ -220,6 +223,9 @@ pub struct ManagedTerminal {
     pub agent_name: String,
     pub role: String,
     pub provider_id: String,
+    pub provider_name: String,
+    pub model: Option<String>,
+    phase_tag: Mutex<Option<String>>,
     pub cwd: PathBuf,
     pub spawned_unix: u64,
     pub use_first_message_hint: bool,
@@ -410,11 +416,31 @@ impl ManagedTerminal {
             });
         }
 
+        let clean_provider_name = {
+            let trimmed = cfg.provider_name.trim();
+            if trimmed.is_empty() {
+                cfg.provider_id.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let clean_model = cfg
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_phase_tag = cfg
+            .phase_tag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Arc::new(Self {
             workspace_id: cfg.workspace_id,
             agent_name: cfg.agent_name,
             role: cfg.role,
             provider_id: cfg.provider_id,
+            provider_name: clean_provider_name,
+            model: clean_model,
+            phase_tag: Mutex::new(clean_phase_tag),
             cwd: clean_cwd,
             spawned_unix,
             use_first_message_hint: cfg.use_first_message_hint,
@@ -434,6 +460,33 @@ impl ManagedTerminal {
 
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    pub fn model(&self) -> Option<String> {
+        self.model.clone()
+    }
+
+    pub fn phase_tag(&self) -> Option<String> {
+        self.phase_tag.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_phase_tag(&self, tag: Option<String>) -> bool {
+        let clean = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.phase_tag.lock()
+            && *g != clean
+        {
+            *g = clean;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub fn last_output_at(&self) -> Instant {
+        self.state
+            .lock()
+            .map(|g| g.last_output_at)
+            .unwrap_or_else(|_| Instant::now())
     }
 
     pub fn session_id(&self) -> Option<String> {

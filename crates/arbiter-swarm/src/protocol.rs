@@ -174,6 +174,12 @@ pub struct PeerInfo {
     #[serde(default)]
     pub role: String,
     pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub phase_tag: Option<String>,
     pub state: AgentState,
     pub queued_messages: usize,
     pub waiting_user_cooldown: bool,
@@ -374,6 +380,10 @@ pub struct TimelineEvent {
     pub workspace_id: Uuid,
     pub from: String,
     pub to: String,
+    #[serde(default)]
+    pub from_label: Option<String>,
+    #[serde(default)]
+    pub to_label: Option<String>,
     pub kind: String,
     pub summary: String,
 }

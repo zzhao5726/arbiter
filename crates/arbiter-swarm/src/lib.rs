@@ -10,9 +10,11 @@ pub use flow::{
     AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, RepoScopeSuggestion,
     RepoScopeSuggestionKind, RepoScopeSuggestionStatus, ReviewFinding, RoleBindings, SpecAmendment,
-    StageFlowEvent, StageFlowKind, TeamPreset, WorkspaceFlowConfig, has_stale_or_drifted_state,
-    is_proposal_design_drifted, is_task_blocked, merge_openspec_tasks,
-    merge_openspec_tasks_with_revision, overlay_storage_key, resolve_effective_role_agent,
+    StageAgentRoutes, StageFlowEvent, StageFlowKind, StageRouteSlot, StageSessionPolicy,
+    StageSlot, TeamPreset, WorkspaceFlowConfig, has_stale_or_drifted_state,
+    is_proposal_design_drifted, is_task_blocked, load_global_stage_agent_routes,
+    merge_openspec_tasks, merge_openspec_tasks_with_revision, overlay_storage_key,
+    resolve_effective_role_agent, save_global_stage_agent_routes, stage_agent_routes_path,
     unblocked_next_todo,
 };
 pub use hub::{

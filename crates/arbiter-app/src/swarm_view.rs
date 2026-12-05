@@ -661,7 +661,16 @@ pub fn render_swarm_view(
         }
     };
 
-    let drawer = render_spec_quick_drawer(app, ws_id, &flow_cfg, &flow_tasks, &events, &theme, cx);
+    let drawer = render_spec_quick_drawer(
+        app,
+        ws_id,
+        &terminals,
+        &flow_cfg,
+        &flow_tasks,
+        &events,
+        &theme,
+        cx,
+    );
 
     let center = h_resizable("swarm-center-timeline-split")
         .child(
@@ -694,6 +703,7 @@ pub fn render_swarm_view(
 fn render_spec_quick_drawer(
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    terminals: &[Arc<ManagedTerminal>],
     flow_cfg: &WorkspaceFlowConfig,
     tasks: &[FlowTask],
     events: &[arbiter_swarm::TimelineEvent],
@@ -949,15 +959,7 @@ fn render_spec_quick_drawer(
                                     this.confirm_mark_design_synced(cx);
                                 })),
                         ),
-                )
-                .when(app.has_active_parallel_dev(ws_id), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.warning.fg)
-                            .child("并行开发正在进行：增量更新将仅追加新任务以保护已勾选进度，请注意协同。"),
-                    )
-                }),
+                ),
         );
     } else if has_existing_plan {
         body = body.child(
@@ -993,15 +995,7 @@ fn render_spec_quick_drawer(
                                     this.trigger_incremental_design_recompute(window, cx);
                                 })),
                         ),
-                )
-                .when(app.has_active_parallel_dev(ws_id), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.warning.fg)
-                            .child("并行开发正在进行：增量更新将仅追加新任务以保护已勾选进度，请注意协同。"),
-                    )
-                }),
+                ),
         );
     }
 
@@ -1088,6 +1082,7 @@ fn render_spec_quick_drawer(
         let phase_label = |phase: &str| -> &'static str {
             match phase {
                 "proposal" => "需求提案",
+                "proposal_finalize" => "定稿提案",
                 "design" => "技术方案",
                 "specs" => "协议规范",
                 "tasks" => "任务清单",
@@ -1102,76 +1097,129 @@ fn render_spec_quick_drawer(
             }
         };
 
-        if let Some(disp) = app.active_board_dispatch_state()
-            && let Some(phase) = disp.active_phase.as_deref()
-        {
+        let dispatch_entries = [
+            (
+                "qd-disp-board",
+                false,
+                LucideIcon::Sparkles,
+                tokens.info,
+                app.active_board_dispatch_state(),
+            ),
+            (
+                "qd-disp-apply",
+                true,
+                LucideIcon::Zap,
+                tokens.purple,
+                app.active_board_apply_dispatch_state(),
+            ),
+        ];
+        for (row_id, is_apply, icon, tone, opt_disp) in dispatch_entries {
+            let Some(disp) = opt_disp else {
+                continue;
+            };
+            let Some(phase) = disp.active_phase.as_deref() else {
+                continue;
+            };
             let phase_lbl = phase_label(phase);
-            let agent_suffix = disp
+            let target_agent = disp
                 .target_agent
                 .as_deref()
-                .map(|a| format!(" → @{a}"))
-                .unwrap_or_default();
-            body = body.child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.info.border)
-                    .bg(tokens.info.bg)
-                    .items_center()
-                    .child(
-                        Icon::new(LucideIcon::Sparkles)
-                            .size(px(12.))
-                            .text_color(tokens.info.fg),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(tokens.info.fg)
-                            .child(format!("正在派发「{phase_lbl}」{agent_suffix}")),
-                    ),
-            );
-        }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let matched_term = target_agent
+                .as_deref()
+                .and_then(|ag| terminals.iter().find(|t| t.agent_name == ag));
+            let online_agent = matched_term
+                .filter(|t| t.is_alive())
+                .map(|t| t.agent_name.clone());
+            let agent_display = match (target_agent.as_deref(), matched_term) {
+                (Some(ag), Some(t)) => {
+                    let title = t.display_title();
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() && trimmed != ag {
+                        format!("{trimmed} (@{ag})")
+                    } else {
+                        format!("@{ag}")
+                    }
+                }
+                (Some(ag), None) => format!("@{ag}"),
+                (None, _) => String::new(),
+            };
+            let label_text = if agent_display.is_empty() {
+                format!("正在派发「{phase_lbl}」")
+            } else {
+                format!("正在派发「{phase_lbl}」→ {agent_display}")
+            };
+            let clear_hover_bg = tone.border.opacity(0.45);
+            let clear_fg = tone.fg;
 
-        if let Some(apply_disp) = app.active_board_apply_dispatch_state()
-            && let Some(phase) = apply_disp.active_phase.as_deref()
-        {
-            let phase_lbl = phase_label(phase);
-            let agent_suffix = apply_disp
-                .target_agent
-                .as_deref()
-                .map(|a| format!(" → @{a}"))
-                .unwrap_or_default();
-            body = body.child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.purple.border)
-                    .bg(tokens.purple.bg)
-                    .items_center()
-                    .child(
-                        Icon::new(LucideIcon::Zap)
-                            .size(px(12.))
-                            .text_color(tokens.purple.fg),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(tokens.purple.fg)
-                            .child(format!("正在派发「{phase_lbl}」{agent_suffix}")),
-                    ),
-            );
+            let mut bar = h_flex()
+                .id(row_id)
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(tone.border)
+                .bg(tone.bg)
+                .items_center();
+
+            if let Some(ag_jump) = online_agent {
+                let tip = format!("点击聚焦跳转到 {agent_display}");
+                bar = bar
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tone.border.opacity(0.22)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_workspace_terminal(ws_id, Some(ag_jump.clone()));
+                        let fh = this.ensure_terminal_focus_handle(ws_id, &ag_jump, cx);
+                        fh.focus(window, cx);
+                        cx.notify();
+                    }));
+            } else if !agent_display.is_empty() {
+                let tip = format!("目标终端 {agent_display} 当前未在线");
+                bar = bar.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+            }
+
+            bar = bar
+                .child(Icon::new(icon).size(px(12.)).text_color(tone.fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(tone.fg)
+                        .child(label_text),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{row_id}-clear")))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .p(px(2.))
+                        .rounded_sm()
+                        .text_color(clear_fg.opacity(0.8))
+                        .hover(move |s| s.bg(clear_hover_bg).text_color(clear_fg))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("手动结束当前派发态").build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if is_apply {
+                                this.clear_board_apply_dispatch_state(cx);
+                            } else {
+                                this.clear_board_dispatch_state(cx);
+                            }
+                        }))
+                        .child(Icon::new(LucideIcon::X).size(px(11.))),
+                );
+
+            body = body.child(bar);
         }
 
         // 3. 阶段门禁速览卡
@@ -1717,55 +1765,132 @@ fn render_spec_quick_drawer(
                     .child("暂无协同记录"),
             );
         } else {
+            let fallback_actor = |raw: &str| -> String {
+                let clean = raw.trim().trim_start_matches('@');
+                if clean.is_empty() {
+                    raw.to_string()
+                } else {
+                    format!("@{clean}")
+                }
+            };
+            let resolve_online = |raw: &str| -> Option<(String, String)> {
+                let clean = raw.trim().trim_start_matches('@');
+                if clean.is_empty() {
+                    return None;
+                }
+                terminals
+                    .iter()
+                    .find(|t| t.is_alive() && t.agent_name == clean)
+                    .map(|t| (t.agent_name.clone(), t.display_title()))
+            };
             for (orig_idx, ev) in events.iter().enumerate().rev().take(30) {
                 let tl_group = SharedString::from(format!("qd-tl-row-{orig_idx}"));
+                let from_disp = ev
+                    .from_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| fallback_actor(&ev.from));
+                let to_disp = ev
+                    .to_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| fallback_actor(&ev.to));
+                let jump_target = resolve_online(&ev.to).or_else(|| resolve_online(&ev.from));
+                let is_online = jump_target.is_some();
+
+                let mut row = h_flex()
+                    .id(SharedString::from(format!("qd-tl-item-{orig_idx}")))
+                    .group(tl_group.clone())
+                    .p_1p5()
+                    .rounded(px(ui_tokens::RADIUS_MD))
+                    .bg(if is_online {
+                        theme.background
+                    } else {
+                        theme.background.opacity(0.6)
+                    })
+                    .border_1()
+                    .border_color(if is_online {
+                        theme.border.opacity(0.6)
+                    } else {
+                        theme.border.opacity(0.35)
+                    })
+                    .justify_between()
+                    .items_start()
+                    .gap_1p5();
+
+                if let Some((ag, title)) = jump_target {
+                    let tip = if title.trim() != ag && !title.trim().is_empty() {
+                        format!("点击聚焦终端：{title} (@{ag})")
+                    } else {
+                        format!("点击聚焦终端：@{ag}")
+                    };
+                    row = row
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.border_color(theme.primary.opacity(0.55))
+                                .bg(theme.accent.opacity(0.35))
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_workspace_terminal(ws_id, Some(ag.clone()));
+                            let fh = this.ensure_terminal_focus_handle(ws_id, &ag, cx);
+                            fh.focus(window, cx);
+                            cx.notify();
+                        }));
+                } else {
+                    row = row.tooltip(|window, cx| {
+                        Tooltip::new("关联终端当前未在线（只读记录）").build(window, cx)
+                    });
+                }
+
                 ev_list = ev_list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("qd-tl-item-{orig_idx}")))
-                        .group(tl_group.clone())
-                        .p_1p5()
-                        .rounded(px(ui_tokens::RADIUS_MD))
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border.opacity(0.55))
-                        .justify_between()
-                        .items_start()
-                        .gap_1p5()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.primary)
-                                        .child(format!("@{} → @{} [{}]", ev.from, ev.to, ev.kind)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ev.summary.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .opacity(0.0)
-                                .group_hover(tl_group, |s| s.opacity(1.0))
-                                .child(
-                                    Button::new(SharedString::from(format!("qd-tl-del-{orig_idx}")))
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::X)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_timeline_item_action(ws_id, orig_idx, cx);
-                                        })),
-                                ),
-                        ),
+                    row.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_online {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(format!("{from_disp} → {to_disp} [{}]", ev.kind)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(ev.summary.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .opacity(0.0)
+                            .group_hover(tl_group, |s| s.opacity(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("qd-tl-del-{orig_idx}")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::X)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_timeline_item_action(ws_id, orig_idx, cx);
+                                    })),
+                            ),
+                    ),
                 );
             }
         }

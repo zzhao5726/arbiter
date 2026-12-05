@@ -64,6 +64,8 @@ fn run() -> Result<()> {
     };
 
     let is_repo_add = matches!(request, IpcRequest::RepoAdd { .. });
+    let is_peers = matches!(request, IpcRequest::Peers);
+    let is_spec_status = matches!(request, IpcRequest::SpecStatus);
 
     let resp = send_ipc_request(
         &endpoint,
@@ -83,6 +85,10 @@ fn run() -> Result<()> {
     if let Some(data) = resp.data {
         if is_repo_add && let Some(obj) = data.as_object() {
             print_repo_add_summary(obj);
+        } else if is_peers && let Some(arr) = data.as_array() {
+            print_peers_summary(arr);
+        } else if is_spec_status && let Some(obj) = data.as_object() {
+            print_spec_status_summary(obj);
         }
         println!("{}", serde_json::to_string_pretty(&data)?);
     }
@@ -652,6 +658,90 @@ fn print_repo_add_summary(obj: &serde_json::Map<String, serde_json::Value>) {
                 println!("    - {s}");
             }
         }
+    }
+}
+
+fn print_peers_summary(arr: &[serde_json::Value]) {
+    if arr.is_empty() {
+        println!("  (当前工作区暂无在线终端)");
+        return;
+    }
+    for item in arr {
+        let agent = item
+            .get("agent_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        let title = item
+            .get("display_title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent);
+        let provider_name = item
+            .get("provider_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("provider_id").and_then(|v| v.as_str()))
+            .unwrap_or("-");
+        let model = item
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let phase_tag = item
+            .get("phase_tag")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        let state = item.get("state").and_then(|v| v.as_str()).unwrap_or("-");
+        let queued = item
+            .get("queued_messages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let provider_model = match model {
+            Some(m) => format!("{provider_name}/{m}"),
+            None => provider_name.to_string(),
+        };
+        if queued > 0 {
+            println!(
+                "  - {title} (@{agent}) | {provider_model} | phase_tag: {phase_tag} | {state} | queued: {queued}"
+            );
+        } else {
+            println!(
+                "  - {title} (@{agent}) | {provider_model} | phase_tag: {phase_tag} | {state}"
+            );
+        }
+    }
+}
+
+fn print_spec_status_summary(obj: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(routes) = obj.get("stage_agent_routes").and_then(|v| v.as_object()) {
+        println!("  阶段路由 (stage_agent_routes):");
+        for (slot, label) in [
+            ("planning", "方案规划 (planning)"),
+            ("critic", "方案评审 (critic)"),
+            ("implement", "编码实施 (implement)"),
+        ] {
+            if let Some(cfg) = routes.get(slot).and_then(|v| v.as_object()) {
+                let provider_id = cfg
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                let model = cfg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let policy = cfg
+                    .get("session_policy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                println!("    - {label}: provider={provider_id}, model={model}, session_policy={policy}");
+            }
+        }
+    }
+    if let Some(peers) = obj.get("peers").and_then(|v| v.as_array()) {
+        println!("  工作区终端 ({} 个):", peers.len());
+        print_peers_summary(peers);
     }
 }
 

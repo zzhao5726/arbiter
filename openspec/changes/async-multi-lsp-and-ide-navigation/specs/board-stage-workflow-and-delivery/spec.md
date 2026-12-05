@@ -80,7 +80,7 @@
 - **THEN** 顶栏与「② 方案」左侧栏均不再出现独立漂浮胶囊或大框；当前 Tab 仅在 4 步流程条对应步骤节点展示派发标签，点击主体直接跳转聚焦目标终端，点击 `×` 立即结束该派发态；切换到其他主 Tab 时仅在对应 Tab 标签旁展示 6px 状态点
 
 ### Requirement: 派发态防误清状态机与三处滞留缺陷修复
-提案定稿与需求修订派发（`state.rs:12445`、`12803`、`13952`）MUST 统一写入 `active_phase: Some("proposal_finalize")` 并记录起点提案版本/SHA256；`OpenSpecDispatchState` MUST 维护 `seen_busy: bool` 与轮询主动驱动的 15 秒冷却期防护，严禁因派发瞬间消息尚未注入的初始 `Idle` 误清除活跃态（且不得因缺少 `Busy` 跳变而导致冷却期永不触发）；`critic`（目标终端 `Exited`、确认挑刺通过 `set_design_critic_reviewed(Some(v))` 直接清除/新一轮同步、或经历 `Busy`/超 15 秒冷却期后回归 `Idle`，且同版本二次挑刺不被历史确认版本误清）、`apply`（排除 `[人工验收]` 任务干扰）与 `proposal_finalize`（提案内容/版本相对起点更新或终端经历 `Busy`/超 15 秒冷却期回 `Idle`/`Exited`）3 类派发态 MUST 在阶段完成后自动清除，且全部分支均保留 `×` 手动清除兜底。
+提案定稿与修订派发 MUST 写入 `active_phase: Some("proposal_finalize")` 及起点版本/SHA256；`OpenSpecDispatchState` MUST 维护 `seen_busy` 并由轮询主动驱动 15 秒冷却期，防止初始 `Idle` 误清或纯 `Idle` 断路；`critic`（确认挑刺直接清态、二次挑刺不被历史版本误清）、`apply`（排除 `[人工验收]` 任务）与 `proposal_finalize` 3 类派发态 MUST 在完成后自动清除，且全部分支保留 `×` 手动兜底。
 
 #### Scenario: 防误清机制在派发瞬间不误杀并在阶段完成后自动消除 3 类滞留态
 - **WHEN** 看板先后触发 `critic`（含同版本二次挑刺与确认通过）、`apply`（工作区包含未勾选 `[人工验收]` 任务）与 `proposal_finalize`（含修订已存在 `proposal.md` 与无 `Busy` 跳变的纯 `Idle` 超 15 秒）派发态，经历派发初期短暂 `Idle`、进入 `Busy` 后回归 `Idle` 或完成产物更新

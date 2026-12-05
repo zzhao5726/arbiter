@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{OpenSpecTaskItem, normalize_task_text};
@@ -54,6 +54,125 @@ pub struct RoleBindings {
     pub implementers: Vec<String>,
     #[serde(default)]
     pub reviewer: Option<String>,
+}
+
+/// 3 能力阶段槽位（白盒阶段协同路由）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSlot {
+    Planning,
+    Critic,
+    Implement,
+}
+
+impl StageSlot {
+    pub const ALL: [StageSlot; 3] = [Self::Planning, Self::Critic, Self::Implement];
+
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            StageSlot::Planning => "planning",
+            StageSlot::Critic => "critic",
+            StageSlot::Implement => "implement",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "planning" => Some(Self::Planning),
+            "critic" => Some(Self::Critic),
+            "implement" => Some(Self::Implement),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StageSlot::Planning => "规划",
+            StageSlot::Critic => "挑刺审查",
+            StageSlot::Implement => "实施",
+        }
+    }
+}
+
+/// 阶段会话复用策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSessionPolicy {
+    #[default]
+    NewSession,
+    ReusePhase,
+}
+
+/// 单个能力槽位的 Agent 路由配置
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageRouteSlot {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub session_policy: StageSessionPolicy,
+}
+
+/// 3 能力槽位完整路由表
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageAgentRoutes {
+    #[serde(default)]
+    pub planning: StageRouteSlot,
+    #[serde(default)]
+    pub critic: StageRouteSlot,
+    #[serde(default)]
+    pub implement: StageRouteSlot,
+}
+
+impl StageAgentRoutes {
+    pub fn slot(&self, slot: StageSlot) -> &StageRouteSlot {
+        match slot {
+            StageSlot::Planning => &self.planning,
+            StageSlot::Critic => &self.critic,
+            StageSlot::Implement => &self.implement,
+        }
+    }
+
+    pub fn slot_mut(&mut self, slot: StageSlot) -> &mut StageRouteSlot {
+        match slot {
+            StageSlot::Planning => &mut self.planning,
+            StageSlot::Critic => &mut self.critic,
+            StageSlot::Implement => &mut self.implement,
+        }
+    }
+
+    pub fn is_all_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 返回全局阶段路由配置文件路径（`~/.arbiter/stage_agent_routes.json`）
+pub fn stage_agent_routes_path(arbiter_home: &Path) -> PathBuf {
+    arbiter_home.join("stage_agent_routes.json")
+}
+
+/// 读取全局默认阶段路由配置（文件缺失、损坏或字段缺省时返回全默认 `StageAgentRoutes`）
+pub fn load_global_stage_agent_routes(arbiter_home: &Path) -> StageAgentRoutes {
+    let path = stage_agent_routes_path(arbiter_home);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 写入全局默认阶段路由配置（自动创建父目录）
+pub fn save_global_stage_agent_routes(
+    arbiter_home: &Path,
+    routes: &StageAgentRoutes,
+) -> anyhow::Result<()> {
+    let path = stage_agent_routes_path(arbiter_home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(routes)?;
+    std::fs::write(path, json)?;
+    Ok(())
 }
 
 fn default_revision() -> u32 {
@@ -314,6 +433,8 @@ pub struct WorkspaceFlowConfig {
     pub decisions: Vec<DecisionEntry>,
     #[serde(default = "default_true_bool")]
     pub auto_mount_missing_repos: bool,
+    #[serde(default)]
+    pub stage_agent_routes: Option<StageAgentRoutes>,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -333,6 +454,7 @@ impl Default for WorkspaceFlowConfig {
             max_auto_review_rounds: 2,
             decisions: Vec::new(),
             auto_mount_missing_repos: true,
+            stage_agent_routes: None,
         }
     }
 }
@@ -1029,5 +1151,77 @@ mod tests {
             decoded.repo_scope_suggestions[0].status,
             RepoScopeSuggestionStatus::Pending
         );
+    }
+
+    #[test]
+    fn stage_agent_routes_compat_and_global_persistence() {
+        // 1. 旧 WorkspaceFlowConfig JSON（无 stage_agent_routes 字段）向后兼容反序列化
+        let legacy_cfg = r#"{
+            "mode": "spec_driven",
+            "active_change": "demo-chg"
+        }"#;
+        let cfg: WorkspaceFlowConfig = serde_json::from_str(legacy_cfg).unwrap();
+        assert!(cfg.stage_agent_routes.is_none());
+        assert!(WorkspaceFlowConfig::default().stage_agent_routes.is_none());
+
+        // 2. StageSlot / StageSessionPolicy / StageAgentRoutes 基本方法与部分字段反序列化
+        assert_eq!(StageSlot::ALL.len(), 3);
+        for slot in StageSlot::ALL {
+            assert_eq!(StageSlot::from_tag(slot.as_tag()), Some(slot));
+            assert!(!slot.label().is_empty());
+        }
+        assert_eq!(StageSlot::from_tag("CRITIC"), Some(StageSlot::Critic));
+        assert_eq!(StageSlot::from_tag("unknown"), None);
+
+        let default_routes = StageAgentRoutes::default();
+        assert!(default_routes.is_all_default());
+        assert_eq!(
+            default_routes.slot(StageSlot::Planning).session_policy,
+            StageSessionPolicy::NewSession
+        );
+
+        let partial_routes: StageAgentRoutes = serde_json::from_str(
+            r#"{
+                "critic": { "provider_id": "codex", "session_policy": "reuse_phase" }
+            }"#,
+        )
+        .unwrap();
+        assert!(!partial_routes.is_all_default());
+        assert_eq!(
+            partial_routes.slot(StageSlot::Critic).provider_id.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(partial_routes.slot(StageSlot::Critic).model, None);
+        assert_eq!(
+            partial_routes.slot(StageSlot::Critic).session_policy,
+            StageSessionPolicy::ReusePhase
+        );
+        assert_eq!(
+            partial_routes.slot(StageSlot::Planning),
+            &StageRouteSlot::default()
+        );
+
+        // 3. load_global_stage_agent_routes / save_global_stage_agent_routes 读写测试
+        let temp_home = std::env::temp_dir().join(format!(
+            "arbiter-flow-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        assert_eq!(
+            stage_agent_routes_path(&temp_home),
+            temp_home.join("stage_agent_routes.json")
+        );
+        // 缺失时返回全默认
+        assert!(load_global_stage_agent_routes(&temp_home).is_all_default());
+
+        let mut routes = StageAgentRoutes::default();
+        routes.slot_mut(StageSlot::Planning).provider_id = Some("agy".to_string());
+        routes.slot_mut(StageSlot::Planning).model = Some("claude-opus-4-6".to_string());
+        routes.slot_mut(StageSlot::Implement).session_policy = StageSessionPolicy::ReusePhase;
+
+        save_global_stage_agent_routes(&temp_home, &routes).unwrap();
+        let loaded = load_global_stage_agent_routes(&temp_home);
+        assert_eq!(loaded, routes);
+
+        let _ = std::fs::remove_dir_all(&temp_home);
     }
 }

@@ -2,11 +2,15 @@ use std::path::PathBuf;
 
 use arbiter_git::{MergeDirection, resolve_workspace_repo_targets};
 use arbiter_plugin::{
-    AgentQuotaCard, UsageModalTab, UsageRange, dir_has_openspec, format_tokens_human,
-    is_builtin_provider_id, resolve_effective_uninstall_cmd, resolve_effective_upgrade_cmd,
-    resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd,
+    AgentQuotaCard, UsageModalTab, UsageRange, detect_native_default_model, dir_has_openspec,
+    format_tokens_human, is_builtin_provider_id, resolve_effective_uninstall_cmd,
+    resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
+    resolve_openspec_upgrade_cmd,
 };
-use arbiter_swarm::{FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask, SwarmTaskStatus};
+use arbiter_swarm::{
+    FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask, StageSessionPolicy,
+    StageSlot, SwarmTaskStatus,
+};
 use arbiter_workspace::{BranchNamingConfig, SpecHubMode, normalize_user_path};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -27,7 +31,7 @@ use crate::state::{
     CodeSubMode, DeliverRepoSummary, DeliverScope, DiscoveryEditorViewMode,
     ForceDeleteWorkspacePrompt, GitOpsBatchMode, MainTab, NewRequirementMode,
     PendingDeleteBranchTarget, RenameTarget, compose_brief_with_attachments, is_image_preview_file,
-    resolve_markdown_image_source,
+    provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
@@ -2187,6 +2191,7 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         .overflow_y_scroll()
         .gap_2p5()
         .child(render_openspec_engine_card(app, &theme, cx))
+        .child(render_global_stage_routes_card(app, &theme, cx))
         .child(list_box);
 
     card.child(body_scroll)
@@ -2201,6 +2206,235 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
 }
 
 /// 核心协同引擎 OpenSpec CLI 一键安装 / 升级 / 卸载卡片
+fn render_global_stage_routes_card(
+    app: &ArbiterApp,
+    theme: &Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let ai_providers: Vec<_> = app
+        .plugin_host
+        .available_providers()
+        .into_iter()
+        .filter(|p| p.id != "shell")
+        .collect();
+    let preferred_name = ai_providers
+        .iter()
+        .find(|p| p.id == app.selected_provider_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| app.selected_provider_id.clone());
+
+    let mut rows_col = v_flex().w_full().gap_1p5();
+    for (idx, slot) in StageSlot::ALL.into_iter().enumerate() {
+        let slot_cfg = app.global_stage_routes.slot(slot).clone();
+        let slot_label = match slot {
+            StageSlot::Planning => "规划 (planning)",
+            StageSlot::Critic => "挑刺审查 (critic)",
+            StageSlot::Implement => "实施 (implement)",
+        };
+        let provider_label = slot_cfg
+            .provider_id
+            .as_deref()
+            .map(|pid| {
+                ai_providers
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| pid.to_string())
+            })
+            .unwrap_or_else(|| "跟随首选 Agent".to_string());
+        let effective_provider = app.resolve_stage_effective_provider_for_ui(None, slot);
+        let supports_model = effective_provider
+            .as_ref()
+            .is_some_and(provider_supports_model_flag);
+        let native_hint = effective_provider
+            .as_ref()
+            .and_then(|p| detect_native_default_model(&p.id));
+        let policy_label = match slot_cfg.session_policy {
+            StageSessionPolicy::NewSession => "新建干净会话",
+            StageSessionPolicy::ReusePhase => "复用同阶段会话",
+        };
+        let policy_tooltip = match slot_cfg.session_policy {
+            StageSessionPolicy::NewSession => "每次派发新建独立干净会话；点击切换为复用同阶段在线会话",
+            StageSessionPolicy::ReusePhase => "优先复用同阶段标签的最近活跃在线会话；点击切换为新建干净会话",
+        };
+
+        let weak_prov = cx.entity().downgrade();
+        let providers_for_menu = ai_providers.clone();
+        let preferred_for_menu = preferred_name.clone();
+        let cur_pid = slot_cfg.provider_id.clone();
+
+        let model_cell = if supports_model {
+            let tip_text = native_hint
+                .as_deref()
+                .map(|m| format!("模型覆写（留空则使用本机 CLI 默认: {m}）"))
+                .unwrap_or_else(|| "模型覆写（留空则跟随本机 CLI 默认配置）".to_string());
+            h_flex()
+                .flex_1()
+                .min_w(px(150.))
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("global-stage-model-wrap-{}", slot.as_tag())))
+                        .flex_1()
+                        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+                        .child(Input::new(&app.global_stage_model_inputs[idx]).small()),
+                )
+                .when_some(
+                    native_hint.filter(|_| slot_cfg.model.as_deref().is_none_or(|s| s.trim().is_empty())),
+                    |this, hint| {
+                        this.child(
+                            div()
+                                .max_w(px(120.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("默认 {hint}")),
+                        )
+                    },
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .id(SharedString::from(format!(
+                    "global-stage-model-disabled-{}",
+                    slot.as_tag()
+                )))
+                .flex_1()
+                .min_w(px(150.))
+                .h(px(24.))
+                .px_2()
+                .items_center()
+                .rounded_md()
+                .bg(theme.secondary.opacity(0.35))
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .tooltip(|window, cx| {
+                    Tooltip::new("该 CLI 未声明 model_flag，已禁用模型覆写并跟随 CLI 默认配置")
+                        .build(window, cx)
+                })
+                .child("跟随 CLI 默认配置")
+                .into_any_element()
+        };
+
+        rows_col = rows_col.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(slot_label),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "global-stage-provider-{}",
+                        slot.as_tag()
+                    )))
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .label(format!("{provider_label} ▾"))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let w0 = weak_prov.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("跟随首选 Agent ({preferred_for_menu})"))
+                                .checked(cur_pid.is_none())
+                                .on_click(move |_, window, cx| {
+                                    if let Some(ent) = w0.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.update_global_stage_slot_provider(
+                                                slot, None, window, cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        );
+                        for p in &providers_for_menu {
+                            let pid = p.id.clone();
+                            let pname = p.name.clone();
+                            let checked = cur_pid.as_deref() == Some(pid.as_str());
+                            let w_item = weak_prov.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(pname).checked(checked).on_click(
+                                    move |_, window, cx| {
+                                        if let Some(ent) = w_item.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                this.update_global_stage_slot_provider(
+                                                    slot,
+                                                    Some(pid.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+                )
+                .child(model_cell)
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "global-stage-policy-{}",
+                        slot.as_tag()
+                    )))
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .label(policy_label)
+                    .tooltip(policy_tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_global_stage_slot_policy(slot, cx);
+                    })),
+                ),
+        );
+    }
+
+    v_flex()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded_lg()
+        .bg(theme.secondary.opacity(0.45))
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(Icon::new(LucideIcon::Layers).size_3p5())
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("阶段默认协同策略"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("按阶段分别配置默认 CLI、模型与会话策略（实时落盘）"),
+                ),
+        )
+        .child(rows_col)
+        .into_any_element()
+}
+
 fn render_openspec_engine_card(
     app: &ArbiterApp,
     theme: &Theme,
@@ -10206,12 +10440,20 @@ fn render_external_drift_diff_modal(
 
 /// 全量重新生成方案套件二次确认弹窗（提示覆写风险并要求显式确认）
 fn render_full_regenerate_confirm_modal(
-    _app: &mut ArbiterApp,
+    app: &mut ArbiterApp,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
     let tokens = ui_tokens::UiTokens::from_theme(&theme);
     let danger = tokens.danger.fg;
+    let has_parallel_dev = app
+        .active_workspace_id
+        .is_some_and(|ws_id| app.has_active_parallel_dev(ws_id));
+    let parallel_agent_note = app
+        .active_board_apply_dispatch_state()
+        .and_then(|d| d.target_agent.as_deref())
+        .map(|a| format!("（@{a}）"))
+        .unwrap_or_default();
 
     v_flex()
         .id("modal-full-regenerate-confirm-card")
@@ -10299,11 +10541,39 @@ fn render_full_regenerate_confirm_modal(
                         .child("• test-plan.md（覆写自测计划）"),
                 ),
         )
+        .when(has_parallel_dev, |el| {
+            el.child(
+                h_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .items_start()
+                    .rounded_md()
+                    .bg(tokens.warning.bg)
+                    .border_1()
+                    .border_color(tokens.warning.border)
+                    .child(
+                        Icon::new(LucideIcon::TriangleAlert)
+                            .size(px(14.))
+                            .text_color(tokens.warning.fg),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.warning.fg)
+                            .child(format!(
+                                "并发风险提醒：当前有并行开发正在进行{parallel_agent_note}，全量覆盖重生成将重写 tasks.md 并可能覆盖或冲突正在实施的任务进度，建议改用「增量更新方案」仅追加新任务。"
+                            )),
+                    ),
+            )
+        })
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("提示：若希望保留已完成任务进度并仅针对需求变化局部调整，请点击「取消」并使用「增量更新方案·协议·任务·自测」。"),
+                .child("提示：若希望保留已完成任务进度并仅针对需求变化局部调整，请点击「取消」并使用「增量更新方案」。"),
         )
         .child(
             h_flex()

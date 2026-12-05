@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use arbiter_plugin::{
     OpenSpecArtifactFileMeta, OpenSpecArtifactItem, OpenSpecArtifactStatus,
-    OpenSpecWorkspaceSnapshot, parse_proposal_version_header,
+    OpenSpecWorkspaceSnapshot, detect_native_default_model, parse_proposal_version_header,
 };
 use arbiter_swarm::{
     FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask, ManagedTerminal,
-    RepoScopeSuggestionKind, RepoScopeSuggestionStatus, StageFlowKind, SwarmTaskStatus,
-    WorkspaceFlowConfig, is_proposal_design_drifted, is_task_blocked,
+    RepoScopeSuggestionKind, RepoScopeSuggestionStatus, StageFlowKind, StageSessionPolicy,
+    StageSlot, SwarmTaskStatus, WorkspaceFlowConfig, is_proposal_design_drifted, is_task_blocked,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -24,8 +24,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{
-    ArbiterApp, BoardDispatchRole, BoardSessionChoice, BoardSubView, CodeSubMode, DeliverScope,
-    MainTab, NewRequirementMode, has_remaining_paused_suggestions, visible_repo_scope_suggestions,
+    ArbiterApp, BoardSessionChoice, BoardSubView, CodeSubMode, DeliverScope, MainTab,
+    NewRequirementMode, StageDispatchOverride, has_remaining_paused_suggestions,
+    provider_supports_model_flag, visible_repo_scope_suggestions,
 };
 use crate::ui_tokens;
 
@@ -235,26 +236,6 @@ fn resolve_proposal_path(
             .join(slug)
             .join("proposal.md")
     })
-}
-
-fn is_stepper_drift_visible(
-    app: &ArbiterApp,
-    ws_id: uuid::Uuid,
-    cfg: &WorkspaceFlowConfig,
-) -> bool {
-    if cfg.mode == FlowMode::Scratch || cfg.active_change.is_none() {
-        return false;
-    }
-    let overlay = app.hub.flow_get_overlay(ws_id);
-    let active_phase = app
-        .active_board_dispatch_state()
-        .and_then(|d| d.active_phase.as_deref());
-    let sync_in_progress =
-        overlay.design_sync_in_progress || active_phase == Some("incremental_recompute");
-    let version_drifted = is_proposal_design_drifted(&overlay);
-    let ext_drifted = has_external_proposal_drift(app);
-    let has_paused_repo_scope = has_remaining_paused_suggestions(&overlay.repo_scope_suggestions);
-    sync_in_progress || version_drifted || ext_drifted || has_paused_repo_scope
 }
 
 fn render_stepper_drift_strip(
@@ -758,13 +739,57 @@ enum StepperNodeState {
     Pending,
 }
 
+struct StepperDispatchBadge {
+    label: String,
+    target_agent: Option<String>,
+    is_apply: bool,
+}
+
 struct StepperNode {
     num: &'static str,
     label: &'static str,
     state: StepperNodeState,
     badge: Option<String>,
+    dispatch: Option<StepperDispatchBadge>,
     tip: String,
     target_view: Option<BoardSubView>,
+}
+
+fn build_stepper_dispatch_badge(
+    ds: &crate::state::OpenSpecDispatchState,
+    short_phase: &str,
+    is_apply: bool,
+) -> StepperDispatchBadge {
+    let target_agent = ds
+        .target_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let label = match target_agent.as_deref() {
+        Some(ag) => format!("{short_phase} · @{ag}"),
+        None => short_phase.to_string(),
+    };
+    StepperDispatchBadge {
+        label,
+        target_agent,
+        is_apply,
+    }
+}
+
+fn dispatch_target_tab_and_label(phase: &str) -> (BoardSubView, &'static str) {
+    match phase {
+        "amend_explore" => (BoardSubView::Requirement, "只读影响探索中"),
+        "proposal_finalize" | "proposal" => (BoardSubView::Requirement, "定稿提案"),
+        "critic" => (BoardSubView::Design, "方案挑刺"),
+        "plan_bundle" => (BoardSubView::Design, "全套规范生成中"),
+        "incremental_recompute" => (BoardSubView::Design, "增量更新方案中"),
+        "design" | "specs" | "tasks" | "test-plan" | "overall-design" => {
+            (BoardSubView::Design, "生成方案文档")
+        }
+        "apply" => (BoardSubView::Tasks, "并行开发中"),
+        _ => (BoardSubView::Design, "AI 处理中"),
+    }
 }
 
 fn format_stage_flow_ts(ts: i64) -> String {
@@ -960,6 +985,27 @@ fn render_stage_stepper(
         .count();
     let pending_deliver = app.deliver_pending_repo_count();
 
+    let apply_ds = app.active_board_apply_dispatch_state();
+    let req_explore_dispatch = ds
+        .filter(|d| d.active_phase.as_deref() == Some("amend_explore"))
+        .map(|d| build_stepper_dispatch_badge(d, "探索中", false));
+    let req_finalize_dispatch = ds
+        .filter(|d| matches!(d.active_phase.as_deref(), Some("proposal_finalize" | "proposal")))
+        .map(|d| build_stepper_dispatch_badge(d, "定稿中", false));
+    let design_plan_dispatch = ds.and_then(|d| match d.active_phase.as_deref() {
+        Some("incremental_recompute") => Some(build_stepper_dispatch_badge(d, "同步中", false)),
+        Some("plan_bundle" | "design" | "specs" | "tasks" | "test-plan" | "overall-design") => {
+            Some(build_stepper_dispatch_badge(d, "生成中", false))
+        }
+        _ => None,
+    });
+    let design_critic_dispatch = ds
+        .filter(|d| d.active_phase.as_deref() == Some("critic"))
+        .map(|d| build_stepper_dispatch_badge(d, "挑刺中", false));
+    let tasks_apply_dispatch = apply_ds
+        .filter(|d| d.active_phase.as_deref() == Some("apply"))
+        .map(|d| build_stepper_dispatch_badge(d, "并行中", true));
+
     let steps: Vec<StepperNode> = match app.board_sub_view {
         BoardSubView::Requirement => {
             let s1 = if exploring_amend || (!has_active_change && has_unpromoted_discovery) {
@@ -1014,7 +1060,8 @@ fn render_stage_stepper(
                     num: "1",
                     label: "孵化/变更探索",
                     state: s1,
-                    badge: exploring_amend.then(|| "探索中".to_string()),
+                    badge: None,
+                    dispatch: req_explore_dispatch,
                     tip: "通过只读孵化或两段式变更影响探索梳理需求上下文".to_string(),
                     target_view: None,
                 },
@@ -1022,7 +1069,8 @@ fn render_stage_stepper(
                     num: "2",
                     label: "起草/修订提案",
                     state: s2,
-                    badge: finalizing_proposal.then(|| "生成中".to_string()),
+                    badge: None,
+                    dispatch: req_finalize_dispatch,
                     tip: "创建变更并拍板生成/原地修订 proposal.md".to_string(),
                     target_view: None,
                 },
@@ -1031,6 +1079,7 @@ fn render_stage_stepper(
                     label: "定稿与阶段交付",
                     state: s3,
                     badge: prop_exists_nonempty.then(|| format!("v{proposal_ver}")),
+                    dispatch: None,
                     tip: "提案定稿后可随时通过「交付」或阶段菜单单独提交/推送 proposal.md".to_string(),
                     target_view: None,
                 },
@@ -1039,6 +1088,7 @@ fn render_stage_stepper(
                     label: "同步下游方案",
                     state: s4,
                     badge: s4_badge,
+                    dispatch: None,
                     tip: "点击前往「② 方案」生成或增量同步技术方案、协议与任务".to_string(),
                     target_view: Some(BoardSubView::Design),
                 },
@@ -1076,7 +1126,7 @@ fn render_stage_stepper(
                 StepperNodeState::Pending
             };
             let s3_badge = if critic_running {
-                Some("挑刺中".to_string())
+                None
             } else if critic_ok && validate_ok {
                 Some("已通过".to_string())
             } else if critic_ok {
@@ -1088,12 +1138,24 @@ fn render_stage_stepper(
             } else {
                 None
             };
+            let s2_badge = if design_plan_dispatch.is_some() {
+                None
+            } else if has_paused_repo_scope {
+                Some("等待确认仓库范围".to_string())
+            } else if sync_in_progress {
+                Some("同步中".to_string())
+            } else if plan_generating {
+                Some("生成中".to_string())
+            } else {
+                None
+            };
             vec![
                 StepperNode {
                     num: "1",
                     label: "对齐需求基线",
                     state: s1,
                     badge: (has_active_change && drifted).then(|| "有漂移".to_string()),
+                    dispatch: None,
                     tip: "对比 proposal.md 最新版本与方案基线，可点击返回「① 需求」".to_string(),
                     target_view: Some(BoardSubView::Requirement),
                 },
@@ -1101,15 +1163,8 @@ fn render_stage_stepper(
                     num: "2",
                     label: "生成/增量更新方案",
                     state: s2,
-                    badge: if has_paused_repo_scope {
-                        Some("等待确认仓库范围".to_string())
-                    } else if sync_in_progress {
-                        Some("同步中".to_string())
-                    } else if plan_generating {
-                        Some("生成中".to_string())
-                    } else {
-                        None
-                    },
+                    badge: s2_badge,
+                    dispatch: design_plan_dispatch,
                     tip: "生成或原地增量更新 design.md / specs / tasks.md / test-plan.md"
                         .to_string(),
                     target_view: None,
@@ -1119,6 +1174,7 @@ fn render_stage_stepper(
                     label: "挑刺审查 & 规范校验",
                     state: s3,
                     badge: s3_badge,
+                    dispatch: design_critic_dispatch,
                     tip: "推荐先执行只读方案挑刺与 OpenSpec 校验（软门禁，不阻塞直接进入 ③ 任务）"
                         .to_string(),
                     target_view: None,
@@ -1128,6 +1184,7 @@ fn render_stage_stepper(
                     label: "就绪与阶段交付",
                     state: s4,
                     badge: None,
+                    dispatch: None,
                     tip: "方案与任务已就绪，可阶段交付文档或直接进入「③ 任务」开始实施".to_string(),
                     target_view: Some(BoardSubView::Tasks),
                 },
@@ -1162,12 +1219,22 @@ fn render_stage_stepper(
             } else {
                 StepperNodeState::Pending
             };
+            let s2_badge = if tasks_apply_dispatch.is_some() {
+                None
+            } else if apply_active {
+                Some("执行中".to_string())
+            } else if ready_cnt > 0 {
+                Some(format!("就绪 {ready_cnt}"))
+            } else {
+                None
+            };
             vec![
                 StepperNode {
                     num: "1",
                     label: "波次就绪",
                     state: s1,
                     badge: (total_tasks > 0).then(|| format!("{done_cnt}/{total_tasks}")),
+                    dispatch: None,
                     tip: "按任务依赖与分组拆分可执行波次".to_string(),
                     target_view: None,
                 },
@@ -1175,13 +1242,8 @@ fn render_stage_stepper(
                     num: "2",
                     label: "并发实施 (Apply)",
                     state: s2,
-                    badge: if apply_active {
-                        Some("执行中".to_string())
-                    } else if ready_cnt > 0 {
-                        Some(format!("就绪 {ready_cnt}"))
-                    } else {
-                        None
-                    },
+                    badge: s2_badge,
+                    dispatch: tasks_apply_dispatch,
                     tip: "单任务认领或一键并行开发实施".to_string(),
                     target_view: None,
                 },
@@ -1196,6 +1258,7 @@ fn render_stage_stepper(
                     } else {
                         None
                     },
+                    dispatch: None,
                     tip: "展开底部「本地自检」运行编译/单测/门禁，并由独立 Reviewer 复核".to_string(),
                     target_view: None,
                 },
@@ -1210,6 +1273,7 @@ fn render_stage_stepper(
                     } else {
                         None
                     },
+                    dispatch: None,
                     tip: "支持按波次多次阶段交付，全部完成后进入独立「归档收尾」弹窗".to_string(),
                     target_view: None,
                 },
@@ -1259,8 +1323,18 @@ fn render_stage_stepper(
                 FontWeight::NORMAL,
             ),
         };
-        let tip = node.tip.clone();
+        let dispatch_agent = node.dispatch.as_ref().and_then(|d| d.target_agent.clone());
+        let jump_agent = if node.target_view.is_none() {
+            dispatch_agent
+        } else {
+            None
+        };
+        let tip = match jump_agent.as_deref() {
+            Some(ag) => format!("{}\n点击跳转聚焦终端 @{ag}", node.tip),
+            None => node.tip.clone(),
+        };
         let target_view = node.target_view;
+        let clickable = target_view.is_some() || jump_agent.is_some();
         let mut pill = h_flex()
             .id(SharedString::from(format!("board-stepper-node-{idx}")))
             .flex_shrink_0()
@@ -1273,7 +1347,7 @@ fn render_stage_stepper(
             .border_color(border_c)
             .bg(bg_c)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .when(target_view.is_some(), |el| el.cursor_pointer())
+            .when(clickable, |el| el.cursor_pointer())
             .when_some(target_view, |el, tv| {
                 el.on_click(cx.listener(move |this, _, _, cx| {
                     this.board_sub_view = tv;
@@ -1281,6 +1355,15 @@ fn render_stage_stepper(
                     if matches!(tv, BoardSubView::Requirement | BoardSubView::Design) {
                         this.check_external_proposal_drift(false, cx);
                     }
+                    cx.notify();
+                }))
+            })
+            .when_some(jump_agent, |el, agent| {
+                el.on_click(cx.listener(move |this, _, window, cx| {
+                    this.active_tab = MainTab::Swarm;
+                    this.activate_workspace_terminal(ws_id, Some(agent.clone()));
+                    let fh = this.ensure_terminal_focus_handle(ws_id, &agent, cx);
+                    fh.focus(window, cx);
                     cx.notify();
                 }))
             })
@@ -1327,6 +1410,73 @@ fn render_stage_stepper(
                         theme.muted_foreground
                     })
                     .child(b.clone()),
+            );
+        }
+        if let Some(disp) = &node.dispatch {
+            let tone = if disp.is_apply {
+                &tokens.purple
+            } else {
+                &tokens.info
+            };
+            let is_apply = disp.is_apply;
+            let clear_hover_bg = tone.border.opacity(0.45);
+            let clear_fg = tone.fg;
+            pill = pill.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .pl_1p5()
+                    .pr_1()
+                    .py(px(1.))
+                    .gap_1()
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(tone.border)
+                    .bg(tone.bg)
+                    .child(
+                        Icon::new(if is_apply {
+                            LucideIcon::Zap
+                        } else {
+                            LucideIcon::Sparkles
+                        })
+                        .size(px(10.))
+                        .text_color(tone.fg),
+                    )
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tone.fg)
+                            .child(disp.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "board-stepper-dispatch-clear-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .p(px(1.))
+                            .rounded_sm()
+                            .text_color(clear_fg.opacity(0.8))
+                            .hover(move |s| s.bg(clear_hover_bg).text_color(clear_fg))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("手动结束当前派发态").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if is_apply {
+                                    this.clear_board_apply_dispatch_state(cx);
+                                } else {
+                                    this.clear_board_dispatch_state(cx);
+                                }
+                            }))
+                            .child(Icon::new(LucideIcon::X).size(px(10.))),
+                    ),
             );
         }
         steps_row = steps_row.child(pill);
@@ -1471,27 +1621,41 @@ fn render_stage_stepper(
                     }))
                     .into_any_element()
             } else if drifted && has_existing_plan {
-                Button::new("stepper-primary-design-recompute")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::Sparkles)
-                    .label("增量更新方案")
-                    .tooltip("同步最新 proposal.md 至业务仓，并基于基线 Diff 增量修订方案、协议、任务与自测")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.trigger_incremental_design_recompute(window, cx);
-                    }))
-                    .into_any_element()
+                render_primary_cta_with_stage_preview(
+                    app,
+                    ws_id,
+                    StageSlot::Planning,
+                    Button::new("stepper-primary-design-recompute")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Sparkles)
+                        .label("增量更新方案")
+                        .tooltip("同步最新 proposal.md 至业务仓，并基于基线 Diff 增量修订方案、协议、任务与自测")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_incremental_design_recompute(window, cx);
+                        }))
+                        .into_any_element(),
+                    theme,
+                    cx,
+                )
             } else if !has_existing_plan {
-                Button::new("stepper-primary-design-bundle")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::Sparkles)
-                    .label("一键生成方案")
-                    .tooltip("基于 proposal.md 一键生成方案、协议、任务与自测计划")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dispatch_openspec_plan_bundle(window, cx);
-                    }))
-                    .into_any_element()
+                render_primary_cta_with_stage_preview(
+                    app,
+                    ws_id,
+                    StageSlot::Planning,
+                    Button::new("stepper-primary-design-bundle")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Sparkles)
+                        .label("一键生成方案")
+                        .tooltip("基于 proposal.md 一键生成方案、协议、任务与自测计划")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_openspec_plan_bundle(window, cx);
+                        }))
+                        .into_any_element(),
+                    theme,
+                    cx,
+                )
             } else if tasks.iter().any(|t| t.status != SwarmTaskStatus::Todo) {
                 Button::new("stepper-primary-design-goto-tasks-active")
                     .primary()
@@ -1505,16 +1669,23 @@ fn render_stage_stepper(
                     }))
                     .into_any_element()
             } else if !critic_ok && !critic_running {
-                Button::new("stepper-primary-design-critic")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::Sparkles)
-                    .label("派给审查做方案挑刺")
-                    .tooltip("派发只读 Reviewer 挑刺审查技术方案（软门禁，也可直接切换 ③ 任务）")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.board_dispatch_design_critic(window, cx);
-                    }))
-                    .into_any_element()
+                render_primary_cta_with_stage_preview(
+                    app,
+                    ws_id,
+                    StageSlot::Critic,
+                    Button::new("stepper-primary-design-critic")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Sparkles)
+                        .label("派给审查做方案挑刺")
+                        .tooltip("派发只读 Reviewer 挑刺审查技术方案（软门禁，也可直接切换 ③ 任务）")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.board_dispatch_design_critic(window, cx);
+                        }))
+                        .into_any_element(),
+                    theme,
+                    cx,
+                )
             } else if val_rep.is_none() || val_rep.as_ref().is_some_and(|r| !r.ok || r.stale) {
                 let is_val = app.busy_validate_ws.contains(&ws_id);
                 Button::new("stepper-primary-design-validate")
@@ -1576,16 +1747,23 @@ fn render_stage_stepper(
                     }))
                     .into_any_element()
             } else if cfg.mode != FlowMode::Scratch && ready_cnt > 0 {
-                Button::new("stepper-primary-tasks-apply")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::Zap)
-                    .label(format!("一键并行开发 ({ready_cnt})"))
-                    .tooltip("主 Agent 拉起内置 Subagent 并行开发就绪任务并在完成后统一验证审查")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.board_dispatch_parallel_apply(window, cx);
-                    }))
-                    .into_any_element()
+                render_primary_cta_with_stage_preview(
+                    app,
+                    ws_id,
+                    StageSlot::Implement,
+                    Button::new("stepper-primary-tasks-apply")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Zap)
+                        .label(format!("一键并行开发 ({ready_cnt})"))
+                        .tooltip("主 Agent 拉起内置 Subagent 并行开发就绪任务并在完成后统一验证审查")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.board_dispatch_parallel_apply(window, cx);
+                        }))
+                        .into_any_element(),
+                    theme,
+                    cx,
+                )
             } else if failed_checks > 0 {
                 Button::new("stepper-primary-tasks-checks")
                     .primary()
@@ -2359,27 +2537,6 @@ fn render_stage_stepper(
     container.into_any_element()
 }
 
-fn dispatch_phase_badge_label(phase: &str, agent: Option<&str>) -> String {
-    let base = match phase {
-        "proposal" => "需求提案",
-        "design" => "技术方案",
-        "specs" => "协议规范",
-        "tasks" => "任务清单",
-        "test-plan" => "自测计划",
-        "overall-design" => "全局方案",
-        "critic" => "方案挑刺",
-        "plan_bundle" => "全套规范生成中",
-        "incremental_recompute" => "增量更新方案中",
-        "amend_explore" => "只读影响探索中",
-        "apply" => "并行开发中",
-        _ => "AI 处理中",
-    };
-    match agent {
-        Some(ag) if !ag.is_empty() => format!("{base} · @{ag}"),
-        _ => base.to_string(),
-    }
-}
-
 fn render_board_top_bar(
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
@@ -2947,78 +3104,9 @@ fn render_board_top_bar(
         );
     }
 
-    let cur_dispatch_choice = app.board_dispatch_session_for(ws_id);
-    left = left.child(render_board_session_selector(
-        "board-toolbar-session",
-        Size::XSmall,
-        app,
-        ws_id,
-        &cur_dispatch_choice,
-        move |this, c, cx| {
-            this.set_board_dispatch_session(ws_id, c, cx);
-        },
-        cx,
+    left = left.child(render_workspace_stage_routes_popover(
+        app, ws_id, &theme, cx,
     ));
-
-    if let Some(ds) = app.active_board_dispatch_state()
-        && let Some(phase) = ds.active_phase.as_deref()
-    {
-        let info_c = ui_tokens::semantic_info(theme);
-        left = left.child(
-            h_flex()
-                .flex_shrink_0()
-                .px_2()
-                .py(px(2.))
-                .gap_1()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(info_c.opacity(0.35))
-                .bg(info_c.opacity(0.12))
-                .child(Icon::new(LucideIcon::Sparkles).size(px(11.)).text_color(info_c))
-                .child(
-                    div()
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(info_c)
-                        .child(dispatch_phase_badge_label(
-                            phase,
-                            ds.target_agent.as_deref(),
-                        )),
-                ),
-        );
-    }
-
-    if let Some(apply_ds) = app.active_board_apply_dispatch_state()
-        && let Some(phase) = apply_ds.active_phase.as_deref()
-    {
-        let purple_c = ui_tokens::semantic_purple(theme);
-        left = left.child(
-            h_flex()
-                .flex_shrink_0()
-                .px_2()
-                .py(px(2.))
-                .gap_1()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(purple_c.opacity(0.35))
-                .bg(purple_c.opacity(0.12))
-                .child(Icon::new(LucideIcon::Zap).size(px(11.)).text_color(purple_c))
-                .child(
-                    div()
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(purple_c)
-                        .child(dispatch_phase_badge_label(
-                            phase,
-                            apply_ds.target_agent.as_deref(),
-                        )),
-                ),
-        );
-    }
 
     let overlay = app.hub.flow_get_overlay(ws_id);
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
@@ -3143,6 +3231,60 @@ fn render_board_top_bar(
     }
 
     let warn_dot_color = ui_tokens::semantic_warning(theme);
+    let info_dot_color = ui_tokens::semantic_info(theme);
+    let purple_dot_color = ui_tokens::semantic_purple(theme);
+    let live_terms = app.hub.workspace_terminals(ws_id);
+    let resolve_term_status = |agent: Option<&str>| -> &'static str {
+        let Some(ag) = agent.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "派发中";
+        };
+        match live_terms.iter().find(|t| t.agent_name == ag) {
+            Some(t) => match t.agent_state() {
+                arbiter_swarm::AgentState::Starting => "启动中",
+                arbiter_swarm::AgentState::Busy => "运行中",
+                arbiter_swarm::AgentState::WaitingApproval => "等待审批",
+                arbiter_swarm::AgentState::Idle => "空闲",
+                arbiter_swarm::AgentState::Exited => "已退出",
+            },
+            None => "已离线",
+        }
+    };
+    let active_dispatch_for_tab = |view: BoardSubView| -> Option<(Hsla, String)> {
+        if view == BoardSubView::Tasks {
+            let apply_ds = app.active_board_apply_dispatch_state()?;
+            let phase = apply_ds.active_phase.as_deref()?;
+            let (_, phase_lbl) = dispatch_target_tab_and_label(phase);
+            let status_lbl = resolve_term_status(apply_ds.target_agent.as_deref());
+            let tip = match apply_ds
+                .target_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ag) => format!("{phase_lbl} · @{ag}（{status_lbl}）"),
+                None => format!("{phase_lbl}（{status_lbl}）"),
+            };
+            return Some((purple_dot_color, tip));
+        }
+        let ds = app.active_board_dispatch_state()?;
+        let phase = ds.active_phase.as_deref()?;
+        let (target_tab, phase_lbl) = dispatch_target_tab_and_label(phase);
+        if target_tab != view {
+            return None;
+        }
+        let status_lbl = resolve_term_status(ds.target_agent.as_deref());
+        let tip = match ds
+            .target_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ag) => format!("{phase_lbl} · @{ag}（{status_lbl}）"),
+            None => format!("{phase_lbl}（{status_lbl}）"),
+        };
+        Some((info_dot_color, tip))
+    };
+
     let sub_tabs = ui_tokens::segmented_bar(&theme)
         .flex_shrink_0()
         .children(
@@ -3154,13 +3296,23 @@ fn render_board_top_bar(
             .into_iter()
             .map(|(view, lbl)| {
                 let active = app.board_sub_view == view;
-                let show_drift_dot = view == BoardSubView::Design && design_drifted;
+                let dispatch_dot = if !active {
+                    active_dispatch_for_tab(view)
+                } else {
+                    None
+                };
+                let show_drift_dot =
+                    dispatch_dot.is_none() && view == BoardSubView::Design && design_drifted;
                 ui_tokens::segmented_item(
                     SharedString::from(format!("board-subview-{lbl}")),
                     lbl,
                     active,
                     &theme,
                 )
+                .when_some(dispatch_dot, |el, (dot_c, tip)| {
+                    el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_c))
+                })
                 .when(show_drift_dot, |el| {
                     el.tooltip(|window, cx| {
                         Tooltip::new("需求版本已更新或存在外部漂移，请同步更新技术方案")
@@ -3268,6 +3420,644 @@ fn format_session_menu_label(agent_name: &str, pid: &str, display_title: &str) -
     } else {
         format!("@{agent_name} ({pid})")
     }
+}
+
+/// 4 个核心主推进按钮包装：旁侧展示截断白盒落点摘要 + Tooltip + `▾` 单次临时微调 Popover
+fn render_primary_cta_with_stage_preview(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    slot: StageSlot,
+    primary_button: AnyElement,
+    theme: &gpui_kit::component::Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let (compact_summary, full_tooltip, is_temp_ov) =
+        app.resolve_stage_dispatch_preview(ws_id, slot);
+    let is_open = app.active_temp_override_popover == Some((ws_id, slot));
+    let w_open = cx.weak_entity();
+    let w_content = cx.weak_entity();
+    let chip_text = if is_temp_ov {
+        format!("临时·{compact_summary}")
+    } else {
+        compact_summary
+    };
+
+    let preview_chip = div()
+        .id(SharedString::from(format!(
+            "stage-preview-chip-{}",
+            slot.as_tag()
+        )))
+        .max_w(px(148.))
+        .h(px(22.))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .bg(if is_temp_ov {
+            theme.primary.opacity(0.14)
+        } else {
+            theme.secondary.opacity(0.55)
+        })
+        .border_1()
+        .border_color(if is_temp_ov {
+            theme.primary.opacity(0.5)
+        } else {
+            theme.border
+        })
+        .text_xs()
+        .text_color(if is_temp_ov {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        })
+        .truncate()
+        .tooltip(move |window, cx| Tooltip::new(full_tooltip.clone()).build(window, cx))
+        .child(chip_text);
+
+    let mut trigger_btn = Button::new(SharedString::from(format!(
+        "stage-temp-override-trigger-{}",
+        slot.as_tag()
+    )))
+    .with_size(Size::XSmall)
+    .label("▾")
+    .tooltip("单次临时微调落点（仅本次派发生效，不改写全局与工作区配置）");
+    if is_temp_ov {
+        trigger_btn = trigger_btn.primary();
+    } else {
+        trigger_btn = trigger_btn.secondary();
+    }
+
+    let temp_popover = Popover::new(SharedString::from(format!(
+        "stage-temp-override-popover-{}",
+        slot.as_tag()
+    )))
+    .anchor(Anchor::TopRight)
+    .p_2p5()
+    .w(px(350.))
+    .open(is_open)
+    .on_open_change(move |open, window, cx| {
+        let next = *open;
+        if let Some(ent) = w_open.upgrade() {
+            ent.update(cx, |this, cx| {
+                if next {
+                    let init_model = match this.stage_dispatch_override(ws_id, slot) {
+                        Some(StageDispatchOverride::TempProvider { model, .. }) => {
+                            model.as_deref().unwrap_or("").to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    this.temp_stage_model_input.update(cx, |input, cx| {
+                        if input.value().as_str() != init_model {
+                            input.set_value(&init_model, window, cx);
+                        }
+                    });
+                    this.active_temp_override_popover = Some((ws_id, slot));
+                } else if this.active_temp_override_popover == Some((ws_id, slot)) {
+                    this.active_temp_override_popover = None;
+                }
+                cx.notify();
+            });
+        }
+    })
+    .trigger(trigger_btn)
+    .content(move |_, _, cx| {
+        let theme = cx.theme().clone();
+        let tokens = ui_tokens::UiTokens::from_theme(&theme);
+        let Some(ent) = w_content.upgrade() else {
+            return div().into_any_element();
+        };
+        let app_ref = ent.read(cx);
+        let live_ov = app_ref.stage_dispatch_override(ws_id, slot).cloned();
+        let live_terms = app_ref.collect_live_stage_snapshots(ws_id);
+        let ai_providers: Vec<_> = app_ref
+            .plugin_host
+            .available_providers()
+            .into_iter()
+            .filter(|p| p.id != "shell")
+            .collect();
+        let temp_model_input = app_ref.temp_stage_model_input.clone();
+
+        let mut col = v_flex().w_full().gap_2();
+        let mut header = h_flex().w_full().justify_between().items_center().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child("单次临时微调（仅本次派发生效）"),
+        );
+        if live_ov.is_some() {
+            let w_clear = w_content.clone();
+            header = header.child(
+                Button::new(SharedString::from(format!(
+                    "temp-ov-clear-{}",
+                    slot.as_tag()
+                )))
+                .ghost()
+                .with_size(Size::XSmall)
+                .label("恢复默认")
+                .on_click(move |_, _, cx| {
+                    if let Some(ent) = w_clear.upgrade() {
+                        ent.update(cx, |this, cx| {
+                            this.clear_stage_dispatch_override(ws_id, slot, cx);
+                            this.active_temp_override_popover = None;
+                            cx.notify();
+                        });
+                    }
+                }),
+            );
+        }
+        col = col.child(header);
+
+        col = col.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("直连已有在线会话"),
+        );
+        if live_terms.is_empty() {
+            col = col.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(theme.secondary.opacity(0.3))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("当前工作区暂无在线非 Shell 会话"),
+            );
+        } else {
+            let mut sess_list = v_flex().w_full().gap(px(2.));
+            for term in live_terms {
+                let agent_name = term.agent_name.clone();
+                let is_selected = matches!(
+                    live_ov.as_ref(),
+                    Some(StageDispatchOverride::ExistingSession(n)) if n == &agent_name
+                );
+                let label = format!("@{} · {}", term.agent_name, term.display_title);
+                let sub = term
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|m| format!("{} · {}", term.provider_name, m))
+                    .unwrap_or_else(|| term.provider_name.clone());
+                let w_sess = w_content.clone();
+                let agent_for_click = agent_name.clone();
+                sess_list = sess_list.child(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "temp-ov-sess-{}-{}",
+                            slot.as_tag(),
+                            term.agent_name
+                        )))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(if is_selected {
+                            theme.primary.opacity(0.14)
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(|s| s.bg(tokens.surface_overlay))
+                        .on_click(move |_, _, cx| {
+                            if let Some(ent) = w_sess.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    this.set_stage_dispatch_override(
+                                        ws_id,
+                                        slot,
+                                        StageDispatchOverride::ExistingSession(
+                                            agent_for_click.clone(),
+                                        ),
+                                        cx,
+                                    );
+                                    this.active_temp_override_popover = None;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(if is_selected {
+                                    format!("✓ {sub}")
+                                } else {
+                                    sub
+                                }),
+                        ),
+                );
+            }
+            col = col.child(sess_list);
+        }
+
+        col = col.child(
+            div()
+                .mt_1()
+                .pt_1p5()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("临时指定 CLI / 模型（新建干净会话）"),
+        );
+
+        let selected_temp_pid = match live_ov.as_ref() {
+            Some(StageDispatchOverride::TempProvider { provider_id, .. }) => {
+                Some(provider_id.clone())
+            }
+            _ => None,
+        };
+        let mut prov_wrap = h_flex().w_full().flex_wrap().gap_1();
+        for p in &ai_providers {
+            let pid = p.id.clone();
+            let pname = p.name.clone();
+            let supports_flag = provider_supports_model_flag(p);
+            let is_sel = selected_temp_pid.as_deref() == Some(pid.as_str());
+            let w_prov = w_content.clone();
+            let mut pbtn = Button::new(SharedString::from(format!(
+                "temp-ov-prov-{}-{}",
+                slot.as_tag(),
+                pid
+            )))
+            .with_size(Size::XSmall)
+            .label(pname);
+            pbtn = if is_sel {
+                pbtn.primary()
+            } else {
+                pbtn.secondary()
+            };
+            prov_wrap = prov_wrap.child(pbtn.on_click(move |_, window, cx| {
+                if let Some(ent) = w_prov.upgrade() {
+                    ent.update(cx, |this, cx| {
+                        let cur_model = if supports_flag {
+                            let raw = this.temp_stage_model_input.read(cx).value().trim().to_string();
+                            (!raw.is_empty()).then_some(raw)
+                        } else {
+                            this.temp_stage_model_input.update(cx, |input, cx| {
+                                if !input.value().is_empty() {
+                                    input.set_value("", window, cx);
+                                }
+                            });
+                            None
+                        };
+                        this.set_stage_dispatch_override(
+                            ws_id,
+                            slot,
+                            StageDispatchOverride::TempProvider {
+                                provider_id: pid.clone(),
+                                model: cur_model,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }));
+        }
+        col = col.child(prov_wrap);
+
+        if let Some(sel_pid) = selected_temp_pid
+            && let Some(sel_provider) = ai_providers.iter().find(|p| p.id == sel_pid)
+        {
+            if provider_supports_model_flag(sel_provider) {
+                let native_hint = detect_native_default_model(&sel_provider.id);
+                let hint_line = native_hint
+                    .as_deref()
+                    .map(|m| format!("输入临时模型名（留空使用 CLI 默认: {m}）"))
+                    .unwrap_or_else(|| "输入临时模型名（留空使用 CLI 默认配置）".to_string());
+                col = col
+                    .child(Input::new(&temp_model_input).small())
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(hint_line));
+            } else {
+                col = col.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(theme.secondary.opacity(0.35))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("该 CLI 未声明 model_flag，将跟随 CLI 默认配置"),
+                );
+            }
+        }
+
+        col.into_any_element()
+    });
+
+    h_flex()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .child(primary_button)
+        .child(preview_chip)
+        .child(temp_popover)
+        .into_any_element()
+}
+
+/// 看板顶栏轻量「工作区阶段路由 Popover」（替代旧版全局单选会话选择器）
+fn render_workspace_stage_routes_popover(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    _theme: &gpui_kit::component::Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let has_ws_override = app
+        .hub
+        .workspace_flow_config(ws_id)
+        .stage_agent_routes
+        .is_some();
+    let trigger_label = if has_ws_override {
+        "阶段路由 (工作区覆写) ▾"
+    } else {
+        "阶段路由 (跟随全局) ▾"
+    };
+    let w_open = cx.weak_entity();
+    let w_content = cx.weak_entity();
+
+    let mut trigger_btn = Button::new("board-stage-routes-trigger")
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::Layers)
+        .label(trigger_label)
+        .tooltip("配置当前工作区各阶段 (planning / critic / implement) 的 CLI、模型与会话策略；未单独覆写时继承全局默认");
+    if has_ws_override {
+        trigger_btn = trigger_btn.outline();
+    } else {
+        trigger_btn = trigger_btn.secondary();
+    }
+
+    Popover::new("board-stage-routes-popover")
+        .anchor(Anchor::TopLeft)
+        .p_3()
+        .w(px(560.))
+        .open(app.board_stage_routes_popover_open)
+        .on_open_change(move |open, window, cx| {
+            let next = *open;
+            if let Some(ent) = w_open.upgrade() {
+                ent.update(cx, |this, cx| {
+                    if next {
+                        this.sync_ws_stage_model_inputs(ws_id, window, cx);
+                    }
+                    if this.board_stage_routes_popover_open != next {
+                        this.board_stage_routes_popover_open = next;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .trigger(trigger_btn)
+        .content(move |_, _, cx| {
+            let theme = cx.theme().clone();
+            let Some(ent) = w_content.upgrade() else {
+                return div().into_any_element();
+            };
+            let app_ref = ent.read(cx);
+            let ws_override_opt = app_ref.hub.workspace_flow_config(ws_id).stage_agent_routes;
+            let effective_routes = app_ref.hub.effective_stage_agent_routes(ws_id);
+            let ai_providers: Vec<_> = app_ref
+                .plugin_host
+                .available_providers()
+                .into_iter()
+                .filter(|p| p.id != "shell")
+                .collect();
+            let preferred_name = ai_providers
+                .iter()
+                .find(|p| p.id == app_ref.selected_provider_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| app_ref.selected_provider_id.clone());
+            let ws_inputs = app_ref.ws_stage_model_inputs.clone();
+
+            let w_global_btn = w_content.clone();
+            let w_reset_btn = w_content.clone();
+            let mut header_actions = h_flex().items_center().gap_1().child(
+                Button::new("ws-stage-open-global-settings")
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::Settings)
+                    .label("全局默认…")
+                    .on_click(move |_, window, cx| {
+                        if let Some(ent) = w_global_btn.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.board_stage_routes_popover_open = false;
+                                this.open_cli_settings(window, cx);
+                            });
+                        }
+                    }),
+            );
+            if ws_override_opt.is_some() {
+                header_actions = header_actions.child(
+                    Button::new("ws-stage-reset-global")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::RotateCcw)
+                        .label("恢复跟随全局默认")
+                        .on_click(move |_, window, cx| {
+                            if let Some(ent) = w_reset_btn.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    this.reset_ws_stage_routes_to_global(ws_id, window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+
+            let mut rows_col = v_flex().w_full().gap_2();
+            for (idx, slot) in StageSlot::ALL.into_iter().enumerate() {
+                let slot_cfg = effective_routes.slot(slot).clone();
+                let slot_title = match slot {
+                    StageSlot::Planning => "规划 (planning)",
+                    StageSlot::Critic => "挑刺审查 (critic)",
+                    StageSlot::Implement => "实施 (implement)",
+                };
+                let effective_provider = app_ref.resolve_stage_effective_provider_for_ui(Some(ws_id), slot);
+                let supports_model = effective_provider
+                    .as_ref()
+                    .is_some_and(provider_supports_model_flag);
+                let native_hint = effective_provider
+                    .as_ref()
+                    .and_then(|p| detect_native_default_model(&p.id));
+                let policy_label = match slot_cfg.session_policy {
+                    StageSessionPolicy::NewSession => "新建干净会话",
+                    StageSessionPolicy::ReusePhase => "复用同阶段会话",
+                };
+
+                let w_follow = w_content.clone();
+                let mut prov_row = h_flex().w_full().flex_wrap().gap_1();
+                let follow_btn = Button::new(SharedString::from(format!(
+                    "ws-stage-prov-follow-{}",
+                    slot.as_tag()
+                )))
+                .with_size(Size::XSmall)
+                .label(format!("跟随首选 ({preferred_name})"));
+                let follow_btn = if slot_cfg.provider_id.is_none() {
+                    follow_btn.primary()
+                } else {
+                    follow_btn.secondary()
+                };
+                prov_row = prov_row.child(follow_btn.on_click(move |_, window, cx| {
+                    if let Some(ent) = w_follow.upgrade() {
+                        ent.update(cx, |this, cx| {
+                            this.update_ws_stage_slot_provider(ws_id, slot, None, window, cx);
+                        });
+                    }
+                }));
+
+                for p in &ai_providers {
+                    let pid = p.id.clone();
+                    let pname = p.name.clone();
+                    let selected = slot_cfg.provider_id.as_deref() == Some(pid.as_str());
+                    let w_p = w_content.clone();
+                    let pbtn = Button::new(SharedString::from(format!(
+                        "ws-stage-prov-{}-{}",
+                        slot.as_tag(),
+                        pid
+                    )))
+                    .with_size(Size::XSmall)
+                    .label(pname);
+                    let pbtn = if selected {
+                        pbtn.primary()
+                    } else {
+                        pbtn.secondary()
+                    };
+                    prov_row = prov_row.child(pbtn.on_click(move |_, window, cx| {
+                        if let Some(ent) = w_p.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.update_ws_stage_slot_provider(
+                                    ws_id,
+                                    slot,
+                                    Some(pid.clone()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }));
+                }
+
+                let model_control = if supports_model {
+                    let hint_node = native_hint
+                        .filter(|_| slot_cfg.model.as_deref().is_none_or(|s| s.trim().is_empty()))
+                        .map(|h| {
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("默认 {h}"))
+                        });
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().flex_1().child(Input::new(&ws_inputs[idx]).small()))
+                        .when_some(hint_node, |this, n| this.child(n))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .w_full()
+                        .h(px(24.))
+                        .px_2()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme.secondary.opacity(0.35))
+                        .border_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("跟随 CLI 默认配置（未声明 model_flag）")
+                        .into_any_element()
+                };
+
+                let w_policy = w_content.clone();
+                rows_col = rows_col.child(
+                    v_flex()
+                        .w_full()
+                        .p_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(theme.secondary.opacity(0.35))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(slot_title),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "ws-stage-policy-{}",
+                                        slot.as_tag()
+                                    )))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .label(policy_label)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(ent) = w_policy.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                this.toggle_ws_stage_slot_policy(ws_id, slot, cx);
+                                            });
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(prov_row)
+                        .child(model_control),
+                );
+            }
+
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(if ws_override_opt.is_some() {
+                                    "工作区阶段协同策略（已覆写）"
+                                } else {
+                                    "工作区阶段协同策略（跟随全局默认）"
+                                }),
+                        )
+                        .child(header_actions),
+                )
+                .child(rows_col)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("修改任一阶段将自动创建当前工作区覆写并持久化；点击「恢复跟随全局默认」可清空覆写"),
+                )
+                .into_any_element()
+        })
+        .into_any_element()
 }
 
 /// 看板 AI 派发目标会话选择器（支持复用已有在线会话或新建指定 CLI 会话）
@@ -3461,14 +4251,6 @@ fn render_tasks_subview(
             .into_any_element();
     }
 
-    let kanban_ready_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, tasks))
-        .count();
-    let kanban_multi_biz = app
-        .active_workspace()
-        .and_then(|w| w.worktree_spec().cloned())
-        .is_some_and(|s| s.business_repos().len() >= 2);
     let mut groups: Vec<String> = Vec::new();
     for t in tasks {
         if !t.group.is_empty() && !groups.contains(&t.group) {
@@ -3851,24 +4633,6 @@ fn render_tasks_subview(
                             }),
                     )
                 })
-                .when(cfg.mode != FlowMode::Scratch && kanban_ready_cnt > 0, |el| {
-                    let lbl = if kanban_multi_biz {
-                        format!("多仓一键并行 ({kanban_ready_cnt})")
-                    } else {
-                        format!("一键并行开发 ({kanban_ready_cnt})")
-                    };
-                    el.child(
-                        Button::new("kanban-parallel-apply")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Zap)
-                            .label(lbl)
-                            .tooltip("主 Agent 拉起内置 Subagent 并行开发就绪任务并在完成后统一验证审查")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.board_dispatch_parallel_apply(window, cx);
-                            })),
-                    )
-                })
                 .child(
                     Button::new("kanban-new-task-toggle")
                         .secondary()
@@ -4095,44 +4859,6 @@ fn render_tasks_subview(
             .into_any_element()
     };
 
-    let parallel_dev_banner: Option<AnyElement> = if app.has_active_parallel_dev(ws_id) {
-        let tokens = ui_tokens::UiTokens::from_theme(theme);
-        let apply_agent = app
-            .active_board_apply_dispatch_state()
-            .and_then(|d| d.target_agent.as_deref())
-            .map(|a| format!("（@{a}）"))
-            .unwrap_or_default();
-        Some(
-            h_flex()
-                .w_full()
-                .px_3()
-                .py_1p5()
-                .gap_1p5()
-                .items_center()
-                .border_b_1()
-                .border_color(tokens.warning.border)
-                .bg(tokens.warning.bg)
-                .child(
-                    Icon::new(LucideIcon::TriangleAlert)
-                        .size(px(13.))
-                        .text_color(tokens.warning.fg),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(tokens.warning.fg)
-                        .child(format!(
-                            "当前有并行开发正在进行{apply_agent}：若同时触发增量重算将仅追加新任务以保护已勾选进度，触发并发操作前请注意协同。"
-                        )),
-                )
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
-
     let checks = app.hub.flow_checks(ws_id);
     let passed_checks = checks
         .iter()
@@ -4181,7 +4907,6 @@ fn render_tasks_subview(
         .size_full()
         .overflow_hidden()
         .child(filter_area)
-        .when_some(parallel_dev_banner, |el, banner| el.child(banner))
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(center_area))
         .child(
             div()
@@ -6124,8 +6849,6 @@ fn render_design_subview(
             .into_any_element();
     }
 
-    let has_drift_banner = is_stepper_drift_visible(app, ws_id, cfg);
-
     let selected_id = app
         .board_selected_artifact_id
         .clone()
@@ -6157,62 +6880,6 @@ fn render_design_subview(
         .overflow_y_scroll()
         .p_3()
         .gap_2();
-
-    if let Some(ds) = app.active_board_dispatch_state()
-        && let Some(phase) = ds.active_phase.as_deref()
-    {
-        let info_c = ui_tokens::semantic_info(theme);
-        left_list = left_list.child(
-            h_flex()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
-                .items_center()
-                .rounded_md()
-                .border_1()
-                .border_color(info_c.opacity(0.35))
-                .bg(info_c.opacity(0.1))
-                .child(Icon::new(LucideIcon::Sparkles).size(px(12.)).text_color(info_c))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(info_c)
-                        .child(dispatch_phase_badge_label(
-                            phase,
-                            ds.target_agent.as_deref(),
-                        )),
-                ),
-        );
-    }
-
-    if let Some(apply_ds) = app.active_board_apply_dispatch_state()
-        && let Some(phase) = apply_ds.active_phase.as_deref()
-    {
-        let purple_c = ui_tokens::semantic_purple(theme);
-        left_list = left_list.child(
-            h_flex()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
-                .items_center()
-                .rounded_md()
-                .border_1()
-                .border_color(purple_c.opacity(0.35))
-                .bg(purple_c.opacity(0.1))
-                .child(Icon::new(LucideIcon::Zap).size(px(12.)).text_color(purple_c))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(purple_c)
-                        .child(dispatch_phase_badge_label(
-                            phase,
-                            apply_ds.target_agent.as_deref(),
-                        )),
-                ),
-        );
-    }
 
     // Worktree 工作区：② 方案左侧常驻「涉及仓库」紧凑卡片 + AI 仓库范围诊断建议卡片
     let ws_opt = app.active_workspace();
@@ -6961,38 +7628,7 @@ fn render_design_subview(
         }
     }
 
-    let has_proposal = snap
-        .artifacts
-        .iter()
-        .any(|a| a.id == "proposal" && a.status == OpenSpecArtifactStatus::Done);
     let has_existing_plan = snap.artifacts.iter().any(|a| a.id != "proposal" && a.exists);
-    if app.has_active_parallel_dev(ws_id) {
-        let tokens = ui_tokens::UiTokens::from_theme(theme);
-        left_list = left_list.child(
-            h_flex()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
-                .items_start()
-                .rounded_md()
-                .border_1()
-                .border_color(tokens.warning.border)
-                .bg(tokens.warning.bg)
-                .child(
-                    Icon::new(LucideIcon::TriangleAlert)
-                        .size(px(12.))
-                        .text_color(tokens.warning.fg),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(tokens.warning.fg)
-                        .child("当前有并行开发正在进行：增量更新仅追加新任务以保护已勾选进度，触发全量重生成或并发写操作前请注意。"),
-                ),
-        );
-    }
     if has_existing_plan {
         let w_regen = cx.weak_entity();
         let w_regen_act = cx.weak_entity();
@@ -7012,21 +7648,15 @@ fn render_design_subview(
                     });
                 }
             })
-            .trigger(if has_drift_banner {
+            .trigger(
                 Button::new("art-bundle-regen-menu")
                     .secondary()
                     .w_full()
                     .with_size(Size::Small)
                     .icon(LucideIcon::Ellipsis)
                     .label("方案生成选项（含全量重生成）")
-                    .tooltip("顶部横幅已提供「增量更新方案」主入口；此处可触发全量重新生成")
-            } else {
-                Button::new("art-bundle-regen-menu")
-                    .secondary()
-                    .with_size(Size::Small)
-                    .icon(LucideIcon::Ellipsis)
-                    .tooltip("更多方案生成选项（含全量覆盖重新生成）")
-            })
+                    .tooltip("更多方案生成选项（含全量覆盖重新生成）"),
+            )
             .content(move |_, _, cx| {
                 let theme = cx.theme().clone();
                 let w_act = w_regen_act.clone();
@@ -7060,41 +7690,7 @@ fn render_design_subview(
                     )
             });
 
-        if has_drift_banner {
-            left_list = left_list.child(regen_popover);
-        } else {
-            left_list = left_list.child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        div().flex_1().min_w(px(0.)).child(
-                            Button::new("art-bundle-incremental")
-                                .secondary()
-                                .w_full()
-                                .with_size(Size::Small)
-                                .icon(LucideIcon::Sparkles)
-                                .label("增量更新方案·协议·任务·自测")
-                                .tooltip("同步最新 proposal.md 至业务仓，并基于基线 Diff 增量修订方案、协议、任务与自测")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.trigger_incremental_design_recompute(window, cx);
-                                })),
-                        ),
-                    )
-                    .child(regen_popover),
-            );
-        }
-    } else if has_proposal {
-        left_list = left_list.child(
-            Button::new("art-bundle-generate")
-                .secondary()
-                .with_size(Size::Small)
-                .icon(LucideIcon::Sparkles)
-                .label("一键生成方案·协议·任务·自测")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.dispatch_openspec_plan_bundle(window, cx);
-                })),
-        );
+        left_list = left_list.child(regen_popover);
     }
 
     for art in &snap.artifacts {
@@ -7390,13 +7986,17 @@ fn render_design_subview(
                                             let msg = format!(
                                                 "[OpenSpec 校验报告，请根据问题修复规范]\n{rep}\n修复后请执行 `arbiter-ctl spec validate` 验证。"
                                             );
-                                            let dispatch_choice =
-                                                this.board_dispatch_session_for(ws_id);
-                                            let Some((planner, newly_spawned)) = this
-                                                .resolve_board_dispatch_terminal(
+                                            let captured_override = this
+                                                .stage_dispatch_override(
                                                     ws_id,
-                                                    BoardDispatchRole::Planner,
-                                                    &dispatch_choice,
+                                                    StageSlot::Planning,
+                                                )
+                                                .cloned();
+                                            let Some((planner, newly_spawned)) = this
+                                                .resolve_stage_dispatch_terminal(
+                                                    ws_id,
+                                                    StageSlot::Planning,
+                                                    captured_override.as_ref(),
                                                     window,
                                                     cx,
                                                 )
@@ -7408,6 +8008,11 @@ fn render_design_subview(
                                                 .dispatch_human_message(ws_id, &planner, msg)
                                             {
                                                 Ok(()) => {
+                                                    this.clear_stage_dispatch_override(
+                                                        ws_id,
+                                                        StageSlot::Planning,
+                                                        cx,
+                                                    );
                                                     if newly_spawned {
                                                         this.active_tab = MainTab::Swarm;
                                                         this.activate_workspace_terminal(
@@ -7601,16 +8206,6 @@ fn render_design_subview(
                             .flex_shrink_0()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                Button::new("board-art-critic-btn")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Sparkles)
-                                    .label("派给审查做方案挑刺")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.board_dispatch_design_critic(window, cx);
-                                    })),
-                            )
                             .when_some(open_path.filter(|p| p.is_file()), |el, p| {
                                 el.child(
                                     Button::new("board-art-preview-open")

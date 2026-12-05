@@ -28,7 +28,7 @@
 - **THEN** 阶段路由 UI 明确提示该 CLI 跟随本机默认配置且启动命令不注入任何未知模型参数；`detect_native_default_model` 仅返回纯模型名（不含 `· host` 域名后缀）并在 TTL 缓存期内避免重复读盘
 
 ### Requirement: 后端按阶段标签智能交接路由与协同协议透出
-`SwarmHub` 全部 9 处后端自动交接与派发判定点（`IpcRequest::TaskAdd`、`sync_and_get_flow_tasks`、`flow_add_task`、`flow_dispatch_task_locked`、`flow_submit_task`、`flow_reject_task`、`flow_amend_spec`、`flow_dispatch_design_critic`、`flow_dispatch_check_fix`）及双屏布局配对 `toggle_dual_terminal_layout` MUST 摒弃隐式 `role_bindings` 回退，改为优先按 `phase_tag` 匹配同阶段最近活跃在线终端（自动排除发送者自身）并按有效槽位策略（工作区 `stage_agent_routes` 缺失时回退继承全局 `~/.arbiter/stage_agent_routes.json`）与活跃状态择优；`SavedTerminalEntry` MUST 持久化 `model` 与 `phase_tag`；`PeerInfo` 与 `arbiter-ctl peers` / `spec status` MUST 在数据与人类可读文本均完整透出 `display_title`、`provider_name`、`model` 与 `phase_tag`（`spec status` 同步透出有效 `stage_agent_routes`），方案挑刺指令 MUST 附带真实规划会话标识或 `arbiter-ctl peers` 指引。
+`SwarmHub` 全部 9 处后端自动交接与派发判定点及双屏布局配对 `toggle_dual_terminal_layout` MUST 摒弃隐式 `role_bindings` 回退，改为按 `phase_tag` 优先匹配同阶段在线终端（排除自身）并回退继承全局 `~/.arbiter/stage_agent_routes.json`；`SavedTerminalEntry` MUST 持久化 `model` 与 `phase_tag`；`PeerInfo`、`arbiter-ctl peers`/`spec status` 与挑刺指令 MUST 完整透出可读身份与规划会话标识。
 
 #### Scenario: 后端任务交接与方案挑刺按 phase_tag 智能路由而非盲抓首个终端
 - **WHEN** 工作区同时在线 `@agy-1`（`phase_tag = planning`）与 `@agy-2`（`phase_tag = critic`）或 `@agy-3`（`phase_tag = implement`），触发 `TaskAdd` 自动派发、任务提交、打回、需求变更同步、方案挑刺或自检修复自动流转（含工作区未覆写仅配置全局 `stage_agent_routes.json` 与应用重启恢复会话场景）

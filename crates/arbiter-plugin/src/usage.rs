@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -1124,16 +1124,26 @@ fn collect_recent_jsonl_files(dir: &Path, out: &mut Vec<(u64, PathBuf)>, depth: 
     }
 }
 
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn read_native_claude_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".claude").join("settings.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    non_empty_trimmed(val.get("model"))
+        .or_else(|| non_empty_trimmed(val.get("env").and_then(|e| e.get("ANTHROPIC_MODEL"))))
+        .map(str::to_string)
+}
+
 fn read_native_claude_meta(home: &Path) -> (Option<String>, Option<String>) {
     let mut route = None;
     if let Ok(raw) = fs::read_to_string(home.join(".claude").join("settings.json"))
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
     {
-        let model = val
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let model = non_empty_trimmed(val.get("model"));
         let base_host = val
             .get("env")
             .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
@@ -1156,12 +1166,7 @@ fn read_native_claude_meta(home: &Path) -> (Option<String>, Option<String>) {
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
         && let Some(oauth) = val.get("claudeAiOauth")
     {
-        plan = oauth
-            .get("subscriptionType")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        plan = non_empty_trimmed(oauth.get("subscriptionType")).map(str::to_string);
     }
     (route, plan)
 }
@@ -1174,11 +1179,7 @@ fn read_native_agy_route(home: &Path) -> Option<String> {
     )
     .ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
-    val.get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    non_empty_trimmed(val.get("model")).map(str::to_string)
 }
 
 fn read_native_codex_model(home: &Path) -> Option<String> {
@@ -1283,27 +1284,29 @@ fn read_native_agy_meta(home: &Path) -> (Option<String>, Option<String>, Option<
     (route, user, plan)
 }
 
+fn extract_gemini_model(val: &Value) -> Option<String> {
+    non_empty_trimmed(val.get("model").and_then(|m| m.get("name").or(Some(m)))).map(str::to_string)
+}
+
+fn read_native_gemini_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".gemini").join("settings.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    extract_gemini_model(&val)
+}
+
 fn read_native_gemini_meta(home: &Path) -> (Option<String>, Option<String>) {
     let mut route = None;
     let mut plan = None;
     if let Ok(raw) = fs::read_to_string(home.join(".gemini").join("settings.json"))
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
     {
-        route = val
-            .get("model")
-            .and_then(|m| m.get("name").or(Some(m)))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        plan = val
-            .get("security")
-            .and_then(|s| s.get("auth"))
-            .and_then(|a| a.get("selectedType"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        route = extract_gemini_model(&val);
+        plan = non_empty_trimmed(
+            val.get("security")
+                .and_then(|s| s.get("auth"))
+                .and_then(|a| a.get("selectedType")),
+        )
+        .map(str::to_string);
     }
     (route, plan)
 }
@@ -1381,6 +1384,74 @@ fn read_native_grok_meta(home: &Path) -> (Option<String>, Option<String>, Option
         None
     };
     (route, user, plan)
+}
+
+fn read_native_cursor_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".cursor").join("cli-config.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    non_empty_trimmed(
+        val.get("model")
+            .and_then(|m| m.get("modelId").or_else(|| m.get("displayName")).or(Some(m)))
+            .or_else(|| val.get("selectedModel").and_then(|m| m.get("modelId"))),
+    )
+    .filter(|s| *s != "default")
+    .map(str::to_string)
+}
+
+const NATIVE_MODEL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type NativeModelCacheMap = HashMap<String, (Instant, Option<String>)>;
+
+static NATIVE_MODEL_CACHE: OnceLock<RwLock<NativeModelCacheMap>> = OnceLock::new();
+
+fn native_model_cache_store() -> &'static RwLock<NativeModelCacheMap> {
+    NATIVE_MODEL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn detect_native_default_model_in_home(provider_id: &str, home: &Path) -> Option<String> {
+    match provider_id.trim() {
+        "claude" => read_native_claude_model(home),
+        "agy" => read_native_agy_route(home),
+        "codex" => read_native_codex_model(home),
+        "gemini" => read_native_gemini_model(home),
+        "cursor-agent" => read_native_cursor_model(home),
+        _ => None,
+    }
+}
+
+fn detect_native_default_model_cached_with(
+    cache: &RwLock<NativeModelCacheMap>,
+    provider_id: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+    now: Instant,
+    ttl: Duration,
+) -> Option<String> {
+    let key = provider_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(guard) = cache.read()
+        && let Some((cached_at, model)) = guard.get(key)
+        && now.saturating_duration_since(*cached_at) < ttl
+    {
+        return model.clone();
+    }
+    let detected = resolve_home().and_then(|home| detect_native_default_model_in_home(key, &home));
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(key.to_string(), (now, detected.clone()));
+    }
+    detected
+}
+
+/// 只读探测指定 CLI Provider 在本机原生配置文件中的默认模型名（纯模型名，含 30 秒 TTL 内存缓存）
+pub fn detect_native_default_model(provider_id: &str) -> Option<String> {
+    detect_native_default_model_cached_with(
+        native_model_cache_store(),
+        provider_id,
+        user_home_dir,
+        Instant::now(),
+        NATIVE_MODEL_CACHE_TTL,
+    )
 }
 
 fn read_native_cursor_meta(home: &Path) -> (Option<String>, Option<String>) {
@@ -2111,4 +2182,182 @@ pub fn refresh_single_agent_quota(
     _refresh_key: &str,
 ) -> Option<AgentQuotaCard> {
     Some(query_single_agent_native_quota(agent_id, agent_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "arbiter-usage-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp home");
+            Self(dir)
+        }
+
+        fn write_file(&self, rel: &str, content: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(path, content).expect("write test config");
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn detect_claude_model_strips_base_url_while_meta_preserves_route() {
+        let home = TempHome::new("claude");
+        home.write_file(
+            ".claude/settings.json",
+            r#"{
+  "model": " claude-sonnet-4-20250514 ",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.com/v1"
+  }
+}"#,
+        );
+
+        assert_eq!(
+            detect_native_default_model_in_home("claude", &home.0).as_deref(),
+            Some("claude-sonnet-4-20250514")
+        );
+        let (route, _) = read_native_claude_meta(&home.0);
+        assert_eq!(
+            route.as_deref(),
+            Some("claude-sonnet-4-20250514 · relay.example.com")
+        );
+
+        // 仅配置自定义端点而无模型字段时，纯模型探测返回 None，meta 仍展示自定义端点
+        home.write_file(
+            ".claude/settings.json",
+            r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.com/v1"
+  }
+}"#,
+        );
+        assert_eq!(detect_native_default_model_in_home("claude", &home.0), None);
+        let (route_only_endpoint, _) = read_native_claude_meta(&home.0);
+        assert_eq!(
+            route_only_endpoint.as_deref(),
+            Some("自定义端点 · relay.example.com")
+        );
+    }
+
+    #[test]
+    fn detect_other_providers_pure_model_names() {
+        let home = TempHome::new("others");
+        home.write_file(
+            ".codex/config.toml",
+            "model = \"gpt-5-codex\"\napproval_policy = \"on-request\"\n",
+        );
+        home.write_file(
+            ".gemini/settings.json",
+            r#"{"model": {"name": "gemini-2.5-pro"}}"#,
+        );
+        home.write_file(
+            ".gemini/antigravity-cli/settings.json",
+            r#"{"model": "gemini-2.5-flash"}"#,
+        );
+        home.write_file(
+            ".cursor/cli-config.json",
+            r#"{"model": {"modelId": "claude-4-sonnet", "displayName": "Claude 4 Sonnet"}}"#,
+        );
+
+        assert_eq!(
+            detect_native_default_model_in_home("codex", &home.0).as_deref(),
+            Some("gpt-5-codex")
+        );
+        assert_eq!(
+            detect_native_default_model_in_home("gemini", &home.0).as_deref(),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            detect_native_default_model_in_home("agy", &home.0).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            detect_native_default_model_in_home("cursor-agent", &home.0).as_deref(),
+            Some("claude-4-sonnet")
+        );
+        assert_eq!(detect_native_default_model_in_home("aider", &home.0), None);
+    }
+
+    #[test]
+    fn detect_native_default_model_ttl_cache_hits_expires_and_isolates_keys() {
+        let home = TempHome::new("cache");
+        home.write_file(".codex/config.toml", "model = \"gpt-5-codex\"\n");
+        home.write_file(".claude/settings.json", r#"{"model": "claude-opus-4-1"}"#);
+
+        let cache = RwLock::new(HashMap::new());
+        let t0 = Instant::now();
+
+        // 首次探测写缓存
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || Some(home.0.clone()),
+                t0,
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // 修改磁盘文件，29 秒内命中缓存不会重复读盘
+        home.write_file(".codex/config.toml", "model = \"o4-mini\"\n");
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || panic!("cache hit should not resolve home or read disk"),
+                t0 + Duration::from_secs(29),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // 不同 key 独立探测与缓存
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "claude",
+                || Some(home.0.clone()),
+                t0 + Duration::from_secs(29),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("claude-opus-4-1")
+        );
+
+        // 满 30 秒 TTL 过期后重新读盘刷新
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || Some(home.0.clone()),
+                t0 + Duration::from_secs(30),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("o4-mini")
+        );
+    }
 }

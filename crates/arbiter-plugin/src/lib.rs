@@ -49,9 +49,10 @@ pub use openspec::{
 pub use provider::{
     CliProvider, CliVersionStatus, EnvProbeCache, LaunchCommand, PromptInjectionConfig,
     PromptInjectionMode, ResumeSpec, SessionConfigSpec, WorkspacePromptContext,
-    build_collab_prompt, build_launch_command, build_terminal_resume_shell_cmd,
-    builtin_shell_provider, check_provider_available, check_provider_installed,
-    collect_search_paths, collect_shell_env, delete_or_disable_provider_toml, ensure_and_load_providers,
+    build_collab_prompt, build_launch_command, build_launch_command_with_model,
+    build_terminal_resume_shell_cmd, builtin_shell_provider, check_provider_available,
+    check_provider_installed, collect_search_paths, collect_shell_env, default_model_flag_for_bin,
+    delete_or_disable_provider_toml, ensure_and_load_providers,
     extract_clean_version, init_or_load_env_probe, is_builtin_provider_id, is_remote_version_newer,
     load_cached_cli_version_statuses, probe_and_check_cli_updates, probe_provider_version,
     refresh_env_probe_disk, render_workspace_custom_prompt, resolve_effective_uninstall_cmd,
@@ -72,6 +73,6 @@ pub use sessions::{
 pub use usage::{
     AgentQuotaCard, ModelUsageRow, ProviderUsageRow, QuotaWindowItem, UsageModalTab, UsageRange,
     UsageSnapshot, collect_agent_quotas, collect_local_token_usage, collect_usage_snapshot,
-    format_tokens_human, init_unqueried_agent_cards, query_single_agent_native_quota,
-    refresh_single_agent_quota,
+    detect_native_default_model, format_tokens_human, init_unqueried_agent_cards,
+    query_single_agent_native_quota, refresh_single_agent_quota,
 };

@@ -10,12 +10,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arbiter_plugin::{
     CliProvider, OpenSpecTaskItem, WorkspacePromptContext, append_openspec_task,
-    build_collab_prompt, build_launch_command, compute_change_dir_fingerprint_multi,
+    build_collab_prompt, build_launch_command_with_model, compute_change_dir_fingerprint_multi,
     compute_sha256_hex, create_openspec_change_ex, delete_openspec_task_by_key,
-    detect_live_process_session, edit_openspec_task_by_key, find_subrepo_change_dir,
-    native_session_exists, parse_proposal_version_header, parse_tasks_markdown,
-    prepare_openspec_task_dispatch, query_session_title, render_workspace_custom_prompt,
-    resolve_subrepo_change_dir, set_openspec_task_done_by_key, sync_proposal_to_target_repos,
+    detect_live_process_session, detect_native_default_model, edit_openspec_task_by_key,
+    find_subrepo_change_dir, native_session_exists, parse_proposal_version_header,
+    parse_tasks_markdown, prepare_openspec_task_dispatch, query_session_title,
+    render_workspace_custom_prompt, resolve_subrepo_change_dir, set_openspec_task_done_by_key,
+    sync_proposal_to_target_repos,
 };
 use arbiter_workspace::{
     ProjectStore, RemoveSubRepoOptions, WorkspaceKind, add_sub_repos,
@@ -30,10 +31,10 @@ pub use crate::flow::{
 use crate::flow::{
     AdvanceMode, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, ReviewFinding, SpecAmendment,
-    StageFlowEvent, StageFlowKind, WorkspaceFlowConfig, check_claim_conflict,
-    has_stale_or_drifted_state, is_proposal_design_drifted, is_task_blocked,
-    merge_openspec_tasks_with_revision, now_unix_ts, overlay_storage_key,
-    resolve_effective_role_agent, unblocked_next_todo,
+    StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSlot, WorkspaceFlowConfig,
+    check_claim_conflict, has_stale_or_drifted_state, is_proposal_design_drifted,
+    is_task_blocked, load_global_stage_agent_routes, merge_openspec_tasks_with_revision,
+    now_unix_ts, overlay_storage_key, save_global_stage_agent_routes, unblocked_next_todo,
 };
 use crate::protocol::{
     AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
@@ -49,6 +50,8 @@ const MAX_AUTO_HOPS: u32 = 6;
 #[derive(Debug, Clone)]
 pub struct PendingMessage {
     pub from: String,
+    pub from_header: String,
+    pub from_label: Option<String>,
     pub content: String,
     pub is_auto_hop: bool,
 }
@@ -60,6 +63,10 @@ pub struct SavedTerminalEntry {
     pub provider_id: String,
     #[serde(default)]
     pub role: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub phase_tag: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -418,12 +425,17 @@ impl SwarmHub {
                                         break;
                                     }
                                 }
-                                let text = if is_human_actor(&msg.from) {
-                                    msg.content.clone()
-                                } else {
-                                    format!("[来自 @{}]:\n{}", msg.from, msg.content)
-                                };
+                                let text = format_injected_message(
+                                    &msg.from,
+                                    &msg.from_header,
+                                    &msg.content,
+                                );
                                 let _ = term.inject_bracketed_paste(text);
+                                let to_label =
+                                    format_actor_label(&ws_state.terminals, &term.agent_name);
+                                let from_label = msg.from_label.clone().or_else(|| {
+                                    format_actor_label(&ws_state.terminals, &msg.from)
+                                });
                                 Self::append_timeline_disk(
                                     &hub.arbiter_home,
                                     &mut ws_state.timeline,
@@ -432,6 +444,8 @@ impl SwarmHub {
                                         workspace_id: *ws_id,
                                         from: msg.from,
                                         to: term.agent_name.clone(),
+                                        from_label,
+                                        to_label,
                                         kind: "delivered".to_string(),
                                         summary: summarize(&msg.content),
                                     },
@@ -661,6 +675,103 @@ impl SwarmHub {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<ManagedTerminal>> {
+        self.spawn_terminal_with_stage(
+            workspace_id,
+            agent_name,
+            role,
+            provider,
+            resume_continue,
+            resume_session_id,
+            cols,
+            rows,
+            None,
+            None,
+        )
+    }
+
+    /// 阶段路由终端启动入口：支持模型覆写（安全透传给支持的 CLI）与阶段标签标记
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_terminal_with_stage(
+        &self,
+        workspace_id: Uuid,
+        agent_name: String,
+        role: String,
+        provider: &CliProvider,
+        resume_continue: bool,
+        resume_session_id: Option<String>,
+        cols: u16,
+        rows: u16,
+        model_override: Option<String>,
+        phase_tag: Option<String>,
+    ) -> Result<Arc<ManagedTerminal>> {
+        self.spawn_terminal_inner(
+            workspace_id,
+            agent_name,
+            role,
+            provider,
+            resume_continue,
+            resume_session_id,
+            cols,
+            rows,
+            model_override,
+            None,
+            phase_tag,
+        )
+    }
+
+    /// 重启恢复已保存的终端会话（不向 CLI 盲注 --model，完整保留 SavedTerminalEntry 的 model 与 phase_tag）
+    pub fn restore_saved_terminal(
+        &self,
+        workspace_id: Uuid,
+        entry: &SavedTerminalEntry,
+        provider: &CliProvider,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<ManagedTerminal>> {
+        let term = self.spawn_terminal_inner(
+            workspace_id,
+            entry.agent_name.clone(),
+            entry.role.clone(),
+            provider,
+            false,
+            entry.session_id.clone(),
+            cols,
+            rows,
+            None,
+            entry.model.clone(),
+            entry.phase_tag.clone(),
+        )?;
+        if let Some(st) = &entry.session_title {
+            if entry.auto_titled {
+                term.set_auto_session_title(st.clone());
+            } else {
+                term.set_session_title(Some(st.clone()));
+            }
+        }
+        if let Some(ct) = &entry.custom_title {
+            term.set_custom_title(Some(ct.clone()));
+        }
+        if entry.session_title.is_some() || entry.custom_title.is_some() {
+            self.persist_workspace_terminals(workspace_id);
+        }
+        Ok(term)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_terminal_inner(
+        &self,
+        workspace_id: Uuid,
+        agent_name: String,
+        role: String,
+        provider: &CliProvider,
+        resume_continue: bool,
+        resume_session_id: Option<String>,
+        cols: u16,
+        rows: u16,
+        cli_model_override: Option<String>,
+        display_model_override: Option<String>,
+        phase_tag: Option<String>,
+    ) -> Result<Arc<ManagedTerminal>> {
         let clean_name = agent_name.trim().trim_start_matches('@').to_string();
         if clean_name.is_empty() {
             bail!("终端角色名不能为空");
@@ -670,6 +781,24 @@ impl SwarmHub {
         let clean_session_id = resume_session_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let clean_cli_model = cli_model_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_phase_tag = phase_tag
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let effective_display_model = if provider.id == "shell" {
+            None
+        } else {
+            clean_cli_model
+                .clone()
+                .or_else(|| {
+                    display_model_override
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| detect_native_default_model(&provider.id))
+        };
         let preassigned_sid = if !resume_continue
             && clean_session_id.is_none()
             && provider.id != "shell"
@@ -709,7 +838,11 @@ impl SwarmHub {
                 _ => ws.effective_dir(proj).to_path_buf(),
             });
             let flow_cfg = self.workspace_flow_config(workspace_id);
-            let spec_role = describe_agent_spec_roles(&flow_cfg.role_bindings, &clean_name);
+            let spec_role = describe_terminal_spec_role(
+                clean_phase_tag.as_deref(),
+                &flow_cfg.role_bindings,
+                &clean_name,
+            );
             let (change_id, spec_hub_path, primary_repo, mounted_repos_summary) =
                 extract_ws_prompt_extras(ws, proj, &flow_cfg);
             let ctx = WorkspacePromptContext {
@@ -744,7 +877,7 @@ impl SwarmHub {
             extra_dirs.push(root_dir.clone());
         }
 
-        let mut launch = build_launch_command(
+        let mut launch = build_launch_command_with_model(
             provider,
             &clean_name,
             &extra_dirs,
@@ -753,6 +886,7 @@ impl SwarmHub {
             clean_session_id.as_deref(),
             preassigned_sid.as_deref(),
             &ws_ctx,
+            clean_cli_model.as_deref(),
         )?;
 
         // 先注入用户交互式/login shell 的基础环境变量（不覆盖 provider.env、PATH 与 ARBITER_*）
@@ -869,6 +1003,9 @@ impl SwarmHub {
                 agent_name: clean_name.clone(),
                 role: role_str,
                 provider_id: provider.id.clone(),
+                provider_name: provider.name.clone(),
+                model: effective_display_model,
+                phase_tag: clean_phase_tag,
                 session_id: effective_session_id,
                 session_title: initial_session_title,
                 custom_title: None,
@@ -1211,6 +1348,9 @@ impl SwarmHub {
                             display_title: t.display_title(),
                             role: t.role.clone(),
                             provider_id: t.provider_id.clone(),
+                            provider_name: t.provider_name.clone(),
+                            model: t.model(),
+                            phase_tag: t.phase_tag(),
                             state: t.agent_state(),
                             queued_messages: w
                                 .inboxes
@@ -1312,17 +1452,34 @@ impl SwarmHub {
         else {
             return Ok(0);
         };
+        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
         let mut count = 0;
-        if let Some(q) = ws.inboxes.get_mut(agent_name) {
-            while let Some(msg) = q.pop_front() {
-                let text = if is_human_actor(&msg.from) {
-                    msg.content
-                } else {
-                    format!("[来自 @{}]:\n{}", msg.from, msg.content)
-                };
-                term.inject_bracketed_paste(text)?;
-                count += 1;
-            }
+        while let Some(msg) = ws
+            .inboxes
+            .get_mut(agent_name)
+            .and_then(VecDeque::pop_front)
+        {
+            let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
+            term.inject_bracketed_paste(text)?;
+            let from_label = msg
+                .from_label
+                .clone()
+                .or_else(|| format_actor_label(&ws.terminals, &msg.from));
+            Self::append_timeline_disk(
+                &self.arbiter_home,
+                &mut ws.timeline,
+                TimelineEvent {
+                    timestamp: now_unix(),
+                    workspace_id,
+                    from: msg.from,
+                    to: term.agent_name.clone(),
+                    from_label,
+                    to_label: to_label.clone(),
+                    kind: "delivered".to_string(),
+                    summary: summarize(&msg.content),
+                },
+            );
+            count += 1;
         }
         term.set_waiting_cooldown(false);
         self.notify_ui();
@@ -1348,6 +1505,10 @@ impl SwarmHub {
             .with_context(|| format!("工作区中未找到在线终端 @{clean}"))?
             .clone();
 
+        let from_header = format_sender_header(&ws.terminals, from);
+        let from_label = format_actor_label(&ws.terminals, from);
+        let to_label = format_actor_label(&ws.terminals, clean);
+
         if is_auto_hop && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS) {
             ws.circuit_broken = true;
             ws.inboxes
@@ -1355,6 +1516,8 @@ impl SwarmHub {
                 .or_default()
                 .push_back(PendingMessage {
                     from: from.to_string(),
+                    from_header,
+                    from_label,
                     content: payload,
                     is_auto_hop: true,
                 });
@@ -1372,11 +1535,7 @@ impl SwarmHub {
             if is_auto_hop {
                 ws.auto_hop_count += 1;
             }
-            let injected = if human_sender {
-                payload.clone()
-            } else {
-                format!("[来自 @{from}]:\n{payload}")
-            };
+            let injected = format_injected_message(from, &from_header, &payload);
             term.inject_bracketed_paste(injected)?;
             Self::append_timeline_disk(
                 arbiter_home,
@@ -1386,6 +1545,8 @@ impl SwarmHub {
                     workspace_id: ws_id,
                     from: from.to_string(),
                     to: clean.to_string(),
+                    from_label,
+                    to_label,
                     kind: delivered_kind.to_string(),
                     summary: summarize(&payload),
                 },
@@ -1400,6 +1561,8 @@ impl SwarmHub {
                 .or_default()
                 .push_back(PendingMessage {
                     from: from.to_string(),
+                    from_header,
+                    from_label: from_label.clone(),
                     content: payload.clone(),
                     is_auto_hop,
                 });
@@ -1411,6 +1574,8 @@ impl SwarmHub {
                     workspace_id: ws_id,
                     from: from.to_string(),
                     to: clean.to_string(),
+                    from_label,
+                    to_label,
                     kind: "queued".to_string(),
                     summary: summarize(&payload),
                 },
@@ -1779,6 +1944,7 @@ impl SwarmHub {
                 continue;
             }
             let role = AgentRole::from_str_lossy(&term.role);
+            let phase_tag = term.phase_tag();
             let ctx = WorkspacePromptContext {
                 project_name: project_name.clone(),
                 workspace_name: workspace_name.clone(),
@@ -1790,7 +1956,11 @@ impl SwarmHub {
                 custom_prompt: custom_prompt.clone(),
                 spec_root: spec_root_str.clone(),
                 spec_change: flow_cfg.active_change.clone(),
-                spec_role: describe_agent_spec_roles(&flow_cfg.role_bindings, &term.agent_name),
+                spec_role: describe_terminal_spec_role(
+                    phase_tag.as_deref(),
+                    &flow_cfg.role_bindings,
+                    &term.agent_name,
+                ),
                 change_id: change_id.clone(),
                 spec_hub_path: spec_hub_path.clone(),
                 primary_repo: primary_repo.clone(),
@@ -1835,7 +2005,7 @@ impl SwarmHub {
         ws.auto_hop_count = 0;
         ws.circuit_broken = false;
 
-        let alive_peers: Vec<(String, String, String, String)> = ws
+        let alive_peers: Vec<(String, String, String, String, Option<String>)> = ws
             .terminals
             .iter()
             .filter(|t| t.is_alive())
@@ -1846,6 +2016,7 @@ impl SwarmHub {
                     t.role.clone(),
                     role_label,
                     t.cwd.display().to_string(),
+                    t.phase_tag(),
                 )
             })
             .collect();
@@ -1855,7 +2026,7 @@ impl SwarmHub {
 
         let roster_lines: Vec<String> = alive_peers
             .iter()
-            .map(|(n, r, rl, _)| format!("- @{n} ({rl}/{r})"))
+            .map(|(n, r, rl, _, _)| format!("- @{n} ({rl}/{r})"))
             .collect();
         let board = ws.board.clone().unwrap_or_default();
         let goal_line = if board.goal.trim().is_empty() {
@@ -1880,7 +2051,7 @@ impl SwarmHub {
             .collect();
 
         let mut sent = 0usize;
-        for (name, role_id, role_label, term_cwd) in &alive_peers {
+        for (name, role_id, role_label, term_cwd, phase_tag) in &alive_peers {
             let role_duty = AgentRole::from_str_lossy(role_id).duty_prompt();
             let tasks_sec = if open_tasks.is_empty() {
                 "(暂无未完成任务)".to_string()
@@ -1922,7 +2093,11 @@ impl SwarmHub {
                     custom_prompt: custom_prompt.clone(),
                     spec_root: flow_cfg.spec_root.as_ref().map(|p| p.display().to_string()),
                     spec_change: flow_cfg.active_change.clone(),
-                    spec_role: describe_agent_spec_roles(&flow_cfg.role_bindings, name),
+                    spec_role: describe_terminal_spec_role(
+                        phase_tag.as_deref(),
+                        &flow_cfg.role_bindings,
+                        name,
+                    ),
                     change_id,
                     spec_hub_path,
                     primary_repo,
@@ -2054,13 +2229,15 @@ impl SwarmHub {
                     &creator,
                 ) {
                     Ok(t) => {
-                        let dispatched = if assignee.is_some()
-                            || !self
-                                .workspace_flow_config(env.workspace_id)
-                                .role_bindings
-                                .implementers
-                                .is_empty()
-                        {
+                        let has_implementer = assignee.is_some()
+                            || self
+                                .resolve_stage_agent_in_workspace(
+                                    env.workspace_id,
+                                    StageSlot::Implement,
+                                    None,
+                                )
+                                .is_some();
+                        let dispatched = if has_implementer {
                             self.flow_dispatch_task(env.workspace_id, &t.key, &creator, assignee)
                                 .unwrap_or(t)
                         } else {
@@ -2125,6 +2302,11 @@ impl SwarmHub {
                     return IpcResponse::err(format!("工作区内未找到在线终端 @{clean}"));
                 };
 
+                let from_header = format_sender_header(&ws.terminals, &env.from_agent);
+                let from_label = format_actor_label(&ws.terminals, &env.from_agent);
+                let to_label = format_actor_label(&ws.terminals, &clean);
+                let target_desc = format_terminal_identity(&term);
+
                 if ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS {
                     ws.circuit_broken = true;
                     ws.inboxes
@@ -2132,18 +2314,20 @@ impl SwarmHub {
                         .or_default()
                         .push_back(PendingMessage {
                             from: env.from_agent.clone(),
+                            from_header,
+                            from_label,
                             content: message,
                             is_auto_hop: true,
                         });
                     self.notify_ui();
                     return IpcResponse::ok_msg(format!(
-                        "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），消息已暂存队列等待人类确认"
+                        "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），发往 {target_desc} 的消息已暂存队列等待人类确认"
                     ));
                 }
 
                 if term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown() {
                     ws.auto_hop_count += 1;
-                    let text = format!("[来自 @{}]:\n{}", env.from_agent, message);
+                    let text = format_injected_message(&env.from_agent, &from_header, &message);
                     if let Err(e) = term.inject_bracketed_paste(text) {
                         return IpcResponse::err(format!("粘贴注入终端失败: {e}"));
                     }
@@ -2155,12 +2339,14 @@ impl SwarmHub {
                             workspace_id: env.workspace_id,
                             from: env.from_agent,
                             to: clean.clone(),
+                            from_label,
+                            to_label,
                             kind: "delivered".to_string(),
                             summary: summarize(&message),
                         },
                     );
                     self.notify_ui();
-                    IpcResponse::ok_msg(format!("已即时投递并唤醒 @{clean}"))
+                    IpcResponse::ok_msg(format!("已即时投递并唤醒 {target_desc}"))
                 } else {
                     if term.is_in_user_typing_cooldown() {
                         term.set_waiting_cooldown(true);
@@ -2170,6 +2356,8 @@ impl SwarmHub {
                         .or_default()
                         .push_back(PendingMessage {
                             from: env.from_agent.clone(),
+                            from_header,
+                            from_label: from_label.clone(),
                             content: message.clone(),
                             is_auto_hop: true,
                         });
@@ -2181,13 +2369,15 @@ impl SwarmHub {
                             workspace_id: env.workspace_id,
                             from: env.from_agent,
                             to: clean.clone(),
+                            from_label,
+                            to_label,
                             kind: "queued".to_string(),
                             summary: summarize(&message),
                         },
                     );
                     self.notify_ui();
                     IpcResponse::ok_msg(format!(
-                        "@{clean} 当前忙或用户正在输入，已入队等待空闲唤醒"
+                        "{target_desc} 当前忙或用户正在输入，已入队等待空闲唤醒"
                     ))
                 }
             }
@@ -2267,12 +2457,14 @@ impl SwarmHub {
                     .iter()
                     .filter(|t| t.status == SwarmTaskStatus::Review)
                     .count();
+                let effective_routes = self.effective_stage_agent_routes(env.workspace_id);
                 let data = serde_json::json!({
                     "mode": cfg.mode,
                     "advance_mode": cfg.advance_mode,
                     "spec_root": cfg.spec_root,
                     "active_change": cfg.active_change,
                     "role_bindings": cfg.role_bindings,
+                    "stage_agent_routes": effective_routes,
                     "revision": cfg.revision,
                     "amendments": cfg.amendments,
                     "change_id": cfg.change_id,
@@ -3359,6 +3551,8 @@ impl SwarmHub {
                 agent_name: t.agent_name.clone(),
                 provider_id: t.provider_id.clone(),
                 role: t.role.clone(),
+                model: t.model(),
+                phase_tag: t.phase_tag(),
                 session_id: t.session_id(),
                 session_title: t.session_title(),
                 custom_title: t.custom_title(),
@@ -3860,6 +4054,136 @@ impl SwarmHub {
         self.notify_ui();
     }
 
+    /// 获取工作区实际生效的阶段协同路由（工作区无覆写时回退继承全局 ~/.arbiter/stage_agent_routes.json）
+    pub fn effective_stage_agent_routes(&self, ws_id: Uuid) -> StageAgentRoutes {
+        let cfg = self.workspace_flow_config(ws_id);
+        cfg.stage_agent_routes
+            .unwrap_or_else(|| load_global_stage_agent_routes(&self.arbiter_home))
+    }
+
+    /// 读取全局默认阶段协同路由（~/.arbiter/stage_agent_routes.json）
+    pub fn global_stage_agent_routes(&self) -> StageAgentRoutes {
+        load_global_stage_agent_routes(&self.arbiter_home)
+    }
+
+    /// 保存全局默认阶段协同路由（~/.arbiter/stage_agent_routes.json）
+    pub fn save_global_stage_agent_routes(&self, routes: &StageAgentRoutes) -> Result<()> {
+        save_global_stage_agent_routes(&self.arbiter_home, routes)?;
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// 更新指定在线/已登记终端的阶段标签（同步更新 terminals.json 与工作区提示词）
+    pub fn set_terminal_phase_tag(&self, agent_name: &str, phase_tag: Option<String>) {
+        let clean = agent_name.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return;
+        }
+        let mut dirty_ws = Vec::new();
+        if let Ok(mut map) = self.workspaces.lock() {
+            for (ws_id, ws_state) in map.iter_mut() {
+                let mut touched = false;
+                for term in &ws_state.terminals {
+                    if term.agent_name == clean && term.set_phase_tag(phase_tag.clone()) {
+                        touched = true;
+                    }
+                }
+                if touched {
+                    self.save_terminals_disk(*ws_id, ws_state);
+                    dirty_ws.push(*ws_id);
+                }
+            }
+        }
+        if !dirty_ws.is_empty() {
+            for ws_id in dirty_ws {
+                self.refresh_workspace_prompt_files(ws_id);
+            }
+            self.notify_ui();
+        }
+    }
+
+    /// 按阶段槽位在工作区内智能解析最佳在线非 Shell 终端（同 phase_tag 最近活跃 → 槽位 provider_id → 其他在线非 Shell）
+    pub fn resolve_stage_agent_in_workspace(
+        &self,
+        ws_id: Uuid,
+        slot: StageSlot,
+        exclude_agent: Option<&str>,
+    ) -> Option<String> {
+        let Ok(mut map) = self.workspaces.lock() else {
+            return None;
+        };
+        let ws = map.get_mut(&ws_id)?;
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, ws_id, ws);
+        Self::resolve_stage_agent_locked(&self.arbiter_home, ws, &cfg, slot, exclude_agent)
+    }
+
+    fn resolve_stage_agent_locked(
+        arbiter_home: &Path,
+        ws: &WorkspaceSwarmState,
+        cfg: &WorkspaceFlowConfig,
+        slot: StageSlot,
+        exclude_agent: Option<&str>,
+    ) -> Option<String> {
+        let exclude_clean = exclude_agent
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty());
+        let candidates: Vec<(usize, &Arc<ManagedTerminal>)> = ws
+            .terminals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.is_alive()
+                    && t.provider_id != "shell"
+                    && exclude_clean.is_none_or(|ex| t.agent_name != ex)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let pick_most_recent = |list: Vec<(usize, &Arc<ManagedTerminal>)>| -> Option<String> {
+            list.into_iter()
+                .max_by_key(|(idx, t)| (t.last_output_at(), *idx))
+                .map(|(_, t)| t.agent_name.clone())
+        };
+
+        let tier_phase: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, t)| {
+                t.phase_tag()
+                    .as_deref()
+                    .and_then(StageSlot::from_tag)
+                    == Some(slot)
+            })
+            .collect();
+        if let Some(found) = pick_most_recent(tier_phase) {
+            return Some(found);
+        }
+
+        let effective_routes = cfg
+            .stage_agent_routes
+            .clone()
+            .unwrap_or_else(|| load_global_stage_agent_routes(arbiter_home));
+        if let Some(pid) = effective_routes
+            .slot(slot)
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tier_provider: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|(_, t)| t.provider_id == pid)
+                .collect();
+            if let Some(found) = pick_most_recent(tier_provider) {
+                return Some(found);
+            }
+        }
+
+        pick_most_recent(candidates)
+    }
+
     pub fn refresh_flow_from_tasks_file(&self, workspace_id: Uuid) {
         let cfg = self.workspace_flow_config(workspace_id);
         if let Some(parsed) = self.parse_all_workspace_tasks(workspace_id, &cfg) {
@@ -3878,17 +4202,13 @@ impl SwarmHub {
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let alive: Vec<(String, String)> = ws
-            .terminals
-            .iter()
-            .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-            .collect();
-        let default_rev = cfg
-            .role_bindings
-            .reviewer
-            .clone()
-            .filter(|r| alive.iter().any(|(n, _)| n == r));
+        let default_rev = Self::resolve_stage_agent_locked(
+            &self.arbiter_home,
+            ws,
+            &cfg,
+            StageSlot::Critic,
+            None,
+        );
         let current_rev = cfg.revision.max(1);
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         if let Some(items) = md_tasks
@@ -3952,13 +4272,21 @@ impl SwarmHub {
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let resolved_rev = reviewer
-            .map(|s| s.trim().trim_start_matches('@').to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| cfg.role_bindings.reviewer.clone());
         let resolved_assignee = assignee
             .map(|s| s.trim().trim_start_matches('@').to_string())
             .filter(|s| !s.is_empty());
+        let resolved_rev = reviewer
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Self::resolve_stage_agent_locked(
+                    &self.arbiter_home,
+                    ws,
+                    &cfg,
+                    StageSlot::Critic,
+                    resolved_assignee.as_deref(),
+                )
+            });
 
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         let now = now_unix_ts();
@@ -4219,42 +4547,61 @@ impl SwarmHub {
     ) -> Result<FlowTask> {
         let cfg = Self::ensure_flow_config_locked(arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let alive: Vec<(String, String)> = ws
-            .terminals
-            .iter()
-            .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-            .collect();
-        if alive.is_empty() {
+        let has_alive = ws.terminals.iter().any(|t| t.is_alive());
+        if !has_alive {
             bail!("当前工作区暂无在线终端");
         }
 
+        let actor_clean = actor.trim().trim_start_matches('@');
+        let actor_exclude = (!is_human_actor(actor_clean)).then_some(actor_clean);
+
         let (task_group, task_title, task_rev, resolved_target) = {
-            let overlay = Self::ensure_overlay_locked(arbiter_home, workspace_id, ws, &skey);
-            let snapshot_tasks = overlay.tasks.clone();
-            let task = overlay
-                .tasks
-                .iter()
-                .find(|t| t.key == key)
-                .with_context(|| format!("未找到任务 #{key}"))?;
-            if is_task_blocked(task, &snapshot_tasks) {
-                bail!("任务 #{key} 存在未完成的前置依赖，无法派发");
-            }
+            let (task_group, task_title, task_assignee, task_reviewer) = {
+                let overlay = Self::ensure_overlay_locked(arbiter_home, workspace_id, ws, &skey);
+                let snapshot_tasks = overlay.tasks.clone();
+                let task = overlay
+                    .tasks
+                    .iter()
+                    .find(|t| t.key == key)
+                    .with_context(|| format!("未找到任务 #{key}"))?;
+                if is_task_blocked(task, &snapshot_tasks) {
+                    bail!("任务 #{key} 存在未完成的前置依赖，无法派发");
+                }
+                (
+                    task.group.clone(),
+                    task.title.clone(),
+                    task.assignee.clone(),
+                    task.reviewer.clone(),
+                )
+            };
             let target = explicit_assignee
                 .map(|s| s.trim().trim_start_matches('@').to_string())
                 .filter(|s| !s.is_empty())
-                .or_else(|| task.assignee.clone())
+                .or(task_assignee)
                 .or_else(|| {
-                    resolve_effective_role_agent(&cfg.role_bindings, "implementer", &alive, None)
+                    Self::resolve_stage_agent_locked(
+                        arbiter_home,
+                        ws,
+                        &cfg,
+                        StageSlot::Implement,
+                        actor_exclude,
+                    )
                 })
                 .context("未找到可用的实现终端")?;
-            let rev = task.reviewer.clone().or_else(|| {
-                cfg.role_bindings
-                    .reviewer
-                    .clone()
-                    .filter(|r| r != &target && alive.iter().any(|(n, _)| n == r))
-            });
-            (task.group.clone(), task.title.clone(), rev, target)
+            let rev = task_reviewer
+                .filter(|r| {
+                    r != &target && ws.terminals.iter().any(|t| t.is_alive() && t.agent_name == *r)
+                })
+                .or_else(|| {
+                    Self::resolve_stage_agent_locked(
+                        arbiter_home,
+                        ws,
+                        &cfg,
+                        StageSlot::Critic,
+                        Some(&target),
+                    )
+                });
+            (task_group, task_title, rev, target)
         };
 
         let (spec_root, active_chg) = if cfg.mode == FlowMode::Scratch {
@@ -4460,6 +4807,8 @@ impl SwarmHub {
 
         if !transitioned.is_empty() {
             let keys_summary: Vec<&str> = transitioned.iter().map(|t| t.key.as_str()).collect();
+            let from_label = format_actor_label(&ws.terminals, "user");
+            let to_label = format_actor_label(&ws.terminals, &clean_assignee);
             Self::append_timeline_disk(
                 &self.arbiter_home,
                 &mut ws.timeline,
@@ -4468,6 +4817,8 @@ impl SwarmHub {
                     workspace_id,
                     from: "user".to_string(),
                     to: clean_assignee.clone(),
+                    from_label,
+                    to_label,
                     kind: "parallel_dispatched".to_string(),
                     summary: format!(
                         "一键并行开发派发 {} 项任务给 @{}: {}",
@@ -4541,11 +4892,18 @@ impl SwarmHub {
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let alive: Vec<(String, String)> = ws
+        let fallback_rev = Self::resolve_stage_agent_locked(
+            &self.arbiter_home,
+            ws,
+            &cfg,
+            StageSlot::Critic,
+            Some(&actor_clean),
+        );
+        let alive_agents: HashSet<String> = ws
             .terminals
             .iter()
             .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
+            .map(|t| t.agent_name.clone())
             .collect();
 
         let git_dirs = collect_ws_git_dirs(ws);
@@ -4564,8 +4922,8 @@ impl SwarmHub {
             let effective_rev = task
                 .reviewer
                 .clone()
-                .or_else(|| cfg.role_bindings.reviewer.clone())
-                .filter(|r| r != &actor_clean && alive.iter().any(|(n, _)| n == r));
+                .filter(|r| r != &actor_clean && alive_agents.contains(r))
+                .or(fallback_rev);
             let now = now_unix_ts();
             task.status = SwarmTaskStatus::Review;
             task.stop_hook_hint = false;
@@ -4886,11 +5244,18 @@ impl SwarmHub {
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let alive: Vec<(String, String)> = ws
+        let fallback_target = Self::resolve_stage_agent_locked(
+            &self.arbiter_home,
+            ws,
+            &cfg,
+            StageSlot::Implement,
+            Some(&actor_clean),
+        );
+        let alive_agents: HashSet<String> = ws
             .terminals
             .iter()
             .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
+            .map(|t| t.agent_name.clone())
             .collect();
         let git_dirs = collect_ws_git_dirs(ws);
 
@@ -4930,10 +5295,8 @@ impl SwarmHub {
             let target = task
                 .assignee
                 .clone()
-                .or_else(|| {
-                    resolve_effective_role_agent(&cfg.role_bindings, "implementer", &alive, None)
-                })
-                .filter(|a| a != &actor_clean && alive.iter().any(|(n, _)| n == a));
+                .filter(|a| a != &actor_clean && alive_agents.contains(a))
+                .or(fallback_target);
             let handoff_path = write_handoff_packet(
                 &self.arbiter_home,
                 workspace_id,
@@ -4969,6 +5332,8 @@ impl SwarmHub {
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, false);
 
         if escalated_now {
+            let from_label = format_actor_label(&ws.terminals, &actor_clean);
+            let to_label = format_actor_label(&ws.terminals, "user");
             Self::append_timeline_disk(
                 &self.arbiter_home,
                 &mut ws.timeline,
@@ -4977,6 +5342,8 @@ impl SwarmHub {
                     workspace_id,
                     from: actor_clean,
                     to: "user".to_string(),
+                    from_label,
+                    to_label,
                     kind: "review_escalated".to_string(),
                     summary: format!("任务 #{key} 已超过自动审查轮次上限，等待人工裁决"),
                 },
@@ -5131,6 +5498,8 @@ impl SwarmHub {
         self.save_flow_config_disk(workspace_id, &cfg);
         write_decisions_disk(&self.arbiter_home, workspace_id, &cfg.decisions);
 
+        let from_label = format_actor_label(&ws.terminals, &actor_clean);
+        let to_label = format_actor_label(&ws.terminals, "all");
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
@@ -5139,6 +5508,8 @@ impl SwarmHub {
                 workspace_id,
                 from: actor_clean.clone(),
                 to: "all".to_string(),
+                from_label,
+                to_label,
                 kind: "spec_amend".to_string(),
                 summary: format!("Rev {next_rev}: {clean_reason}"),
             },
@@ -5151,15 +5522,14 @@ impl SwarmHub {
         }
 
         if !only_proposal {
-            let alive: Vec<(String, String)> = ws
-                .terminals
-                .iter()
-                .filter(|t| t.is_alive())
-                .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-                .collect();
-            if let Some(planner) =
-                resolve_effective_role_agent(&cfg.role_bindings, "planner", &alive, None)
-            {
+            let exclude = (!is_human).then_some(actor_clean.as_str());
+            if let Some(planner) = Self::resolve_stage_agent_locked(
+                &self.arbiter_home,
+                ws,
+                &cfg,
+                StageSlot::Planning,
+                exclude,
+            ) {
                 let spec_hint = match (cfg.spec_root.as_ref(), cfg.active_change.as_deref()) {
                     (Some(r), Some(c)) if cfg.mode != FlowMode::Scratch => format!(
                         "\n规范目录: `{}`",
@@ -5404,6 +5774,8 @@ impl SwarmHub {
             .filter(|s| !s.is_empty())
             .unwrap_or("检测到 proposal.md 内容发生外部变更");
 
+        let from_label = format_actor_label(&ws.terminals, "system");
+        let to_label = format_actor_label(&ws.terminals, "all");
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
@@ -5412,6 +5784,8 @@ impl SwarmHub {
                 workspace_id,
                 from: "system".to_string(),
                 to: "all".to_string(),
+                from_label,
+                to_label,
                 kind: "proposal_drift".to_string(),
                 summary: format!("Proposal v{next_pv} 内容漂移: {hint}"),
             },
@@ -5630,6 +6004,8 @@ impl SwarmHub {
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
 
+        let from_label = format_actor_label(&ws.terminals, actor_display);
+        let to_label = format_actor_label(&ws.terminals, "all");
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
@@ -5638,6 +6014,8 @@ impl SwarmHub {
                 workspace_id,
                 from: actor_display.to_string(),
                 to: "all".to_string(),
+                from_label,
+                to_label,
                 kind: "design_synced".to_string(),
                 summary: format!("@{actor_display} 已同步方案与需求基线至 v{current_version}（{chg}）"),
             },
@@ -5880,6 +6258,8 @@ impl SwarmHub {
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        let from_label = format_actor_label(&ws.terminals, actor_display);
+        let to_label = format_actor_label(&ws.terminals, "all");
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
@@ -5888,6 +6268,8 @@ impl SwarmHub {
                 workspace_id,
                 from: actor_display.to_string(),
                 to: "all".to_string(),
+                from_label,
+                to_label,
                 kind: "proposal_restored".to_string(),
                 summary: format!("@{actor_display} {note_text}"),
             },
@@ -6126,23 +6508,29 @@ impl SwarmHub {
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
-        let alive: Vec<(String, String)> = ws
-            .terminals
-            .iter()
-            .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-            .collect();
+        let is_human = is_human_actor(&actor_clean);
+        let exclude = (!is_human).then_some(actor_clean.as_str());
         let critic = if let Some(explicit) = explicit_critic
             .map(|s| s.trim().trim_start_matches('@'))
             .filter(|s| !s.is_empty())
         {
-            if !alive.iter().any(|(n, _)| n == explicit) {
+            if !ws
+                .terminals
+                .iter()
+                .any(|t| t.is_alive() && t.agent_name == explicit)
+            {
                 bail!("目标终端 @{explicit} 未运行");
             }
             explicit.to_string()
         } else {
-            resolve_effective_role_agent(&cfg.role_bindings, "reviewer", &alive, None)
-                .context("当前工作区暂无可用于方案挑刺的在线终端")?
+            Self::resolve_stage_agent_locked(
+                &self.arbiter_home,
+                ws,
+                &cfg,
+                StageSlot::Critic,
+                exclude,
+            )
+            .context("当前工作区暂无可用于方案挑刺的在线终端")?
         };
         let (change_slug, change_dir_hint) =
             match (cfg.spec_root.as_ref(), cfg.active_change.as_deref()) {
@@ -6168,8 +6556,33 @@ impl SwarmHub {
                 sub_hints.join("\n")
             )
         };
+        let planning_term = ws
+            .terminals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.is_alive()
+                    && t.provider_id != "shell"
+                    && t.agent_name != critic
+                    && t.phase_tag()
+                        .as_deref()
+                        .and_then(StageSlot::from_tag)
+                        == Some(StageSlot::Planning)
+            })
+            .max_by_key(|(idx, t)| (t.last_output_at(), *idx))
+            .map(|(_, t)| t.clone());
+        let feedback_hint = if let Some(pt) = planning_term {
+            let label = format_actor_label(&ws.terminals, &pt.agent_name)
+                .unwrap_or_else(|| format!("@{}", pt.agent_name));
+            format!(
+                "通过 `arbiter-ctl send @{} \"...\"`（{label}）或 `arbiter-ctl spec decision \"...\"` 反馈给规划者修订",
+                pt.agent_name
+            )
+        } else {
+            "先执行 `arbiter-ctl peers` 确认目标 `phase_tag`（如 `planning`）后通过 `arbiter-ctl send @<agent> \"...\"` 或 `arbiter-ctl spec decision \"...\"` 反馈给规划者修订".to_string()
+        };
         let msg = format!(
-            "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md /（多仓时主仓）overall-design.md / 各子仓 design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查跨仓契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md/overall-design.md 误放到总仓也一并指出迁移）；\n2. 列出阻塞漏洞与改进建议，并通过 `arbiter-ctl send @规划终端 \"...\"` 或 `arbiter-ctl spec decision \"...\"` 反馈给规划者修订。"
+            "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md /（多仓时主仓）overall-design.md / 各子仓 design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查跨仓契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md/overall-design.md 误放到总仓也一并指出迁移）；\n2. 列出阻塞漏洞与改进建议，并{feedback_hint}。"
         );
         let is_human = is_human_actor(&actor_clean);
         if is_human {
@@ -6313,14 +6726,15 @@ impl SwarmHub {
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let alive: Vec<(String, String)> = ws
-            .terminals
-            .iter()
-            .filter(|t| t.is_alive())
-            .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-            .collect();
-        let target = resolve_effective_role_agent(&cfg.role_bindings, "implementer", &alive, None)
-            .context("未找到可用的实现终端")?;
+        let exclude = (!is_human_actor(&actor_clean)).then_some(actor_clean.as_str());
+        let target = Self::resolve_stage_agent_locked(
+            &self.arbiter_home,
+            ws,
+            &cfg,
+            StageSlot::Implement,
+            exclude,
+        )
+        .context("未找到可用的实现终端")?;
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         let item = overlay
             .checks
@@ -7128,6 +7542,98 @@ fn extract_ws_prompt_extras(
     (change_id, spec_hub_path, primary_repo, mounted_repos_summary)
 }
 
+fn describe_terminal_spec_role(
+    phase_tag: Option<&str>,
+    bindings: &crate::flow::RoleBindings,
+    agent_name: &str,
+) -> Option<String> {
+    if let Some(tag) = phase_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(slot) = StageSlot::from_tag(tag) {
+            return Some(format!("{} ({})", slot.label(), slot.as_tag()));
+        }
+        return Some(tag.to_string());
+    }
+    describe_agent_spec_roles(bindings, agent_name)
+}
+
+fn provider_model_segment(term: &ManagedTerminal) -> String {
+    let prov = if term.provider_name.trim().is_empty() {
+        term.provider_id.trim()
+    } else {
+        term.provider_name.trim()
+    };
+    let model = term.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    match (prov.is_empty(), model) {
+        (false, Some(m)) => format!("{prov}/{m}"),
+        (false, None) => prov.to_string(),
+        (true, Some(m)) => m.to_string(),
+        (true, None) => String::new(),
+    }
+}
+
+fn format_terminal_identity(term: &ManagedTerminal) -> String {
+    let title = term.display_title();
+    let title_trimmed = title.trim();
+    let has_distinct_title = !title_trimmed.is_empty() && title_trimmed != term.agent_name;
+    let prov_model = provider_model_segment(term);
+    match (has_distinct_title, prov_model.is_empty()) {
+        (true, false) => format!("{title_trimmed} (@{} · {prov_model})", term.agent_name),
+        (true, true) => format!("{title_trimmed} (@{})", term.agent_name),
+        (false, false) => format!("@{} · {prov_model}", term.agent_name),
+        (false, true) => format!("@{}", term.agent_name),
+    }
+}
+
+fn format_sender_header(terminals: &[Arc<ManagedTerminal>], from: &str) -> String {
+    let clean = from.trim().trim_start_matches('@');
+    if clean.is_empty() || is_human_actor(clean) {
+        return "[来自 用户]:".to_string();
+    }
+    if clean == "system" {
+        return "[来自 系统]:".to_string();
+    }
+    if let Some(term) = terminals.iter().find(|t| t.agent_name == clean) {
+        format!("[来自 {}]:", format_terminal_identity(term))
+    } else {
+        format!("[来自 @{clean}]:")
+    }
+}
+
+fn format_injected_message(from: &str, from_header: &str, content: &str) -> String {
+    if is_human_actor(from) {
+        content.to_string()
+    } else if from_header.trim().is_empty() {
+        let clean = from.trim().trim_start_matches('@');
+        format!("[来自 @{clean}]:\n{content}")
+    } else {
+        format!("{from_header}\n{content}")
+    }
+}
+
+fn format_actor_label(terminals: &[Arc<ManagedTerminal>], actor: &str) -> Option<String> {
+    let clean = actor.trim().trim_start_matches('@');
+    if clean.is_empty() {
+        return None;
+    }
+    if is_human_actor(clean) {
+        return Some("用户".to_string());
+    }
+    if clean == "system" {
+        return Some("系统".to_string());
+    }
+    if clean == "all" {
+        return Some("全部成员".to_string());
+    }
+    if let Some(term) = terminals.iter().find(|t| t.agent_name == clean) {
+        let title = term.display_title();
+        let title_trimmed = title.trim();
+        if !title_trimmed.is_empty() && title_trimmed != clean {
+            return Some(format!("{title_trimmed} (@{clean})"));
+        }
+    }
+    Some(format!("@{clean}"))
+}
+
 fn describe_agent_spec_roles(
     bindings: &crate::flow::RoleBindings,
     agent_name: &str,
@@ -7329,14 +7835,42 @@ mod tests {
         role: &str,
         provider_id: &str,
     ) -> Arc<ManagedTerminal> {
+        spawn_dummy_terminal_with_stage(
+            ws_id,
+            cwd,
+            agent_name,
+            role,
+            provider_id,
+            provider_id,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_dummy_terminal_with_stage(
+        ws_id: Uuid,
+        cwd: &PathBuf,
+        agent_name: &str,
+        role: &str,
+        provider_id: &str,
+        provider_name: &str,
+        model: Option<&str>,
+        phase_tag: Option<&str>,
+        session_title: Option<&str>,
+    ) -> Arc<ManagedTerminal> {
         ManagedTerminal::spawn(
             TerminalSpawnConfig {
                 workspace_id: ws_id,
                 agent_name: agent_name.to_string(),
                 role: role.to_string(),
                 provider_id: provider_id.to_string(),
+                provider_name: provider_name.to_string(),
+                model: model.map(str::to_string),
+                phase_tag: phase_tag.map(str::to_string),
                 session_id: None,
-                session_title: None,
+                session_title: session_title.map(str::to_string),
                 custom_title: None,
                 auto_titled: false,
                 bin: "sleep".to_string(),
@@ -7375,21 +7909,20 @@ mod tests {
         {
             let mut map = hub.workspaces.lock().unwrap();
             let ws = map.entry(ws_id).or_default();
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "coder-1",
-                "implementer",
+                "coder",
                 "codex",
+                "Codex",
+                None,
+                Some("implement"),
+                None,
             ));
             ws.flow_config = Some(WorkspaceFlowConfig {
                 mode: FlowMode::Scratch,
                 advance_mode: AdvanceMode::Auto,
-                role_bindings: crate::flow::RoleBindings {
-                    planner: None,
-                    implementers: vec!["coder-1".to_string()],
-                    reviewer: None,
-                },
                 ..Default::default()
             });
             ws.flow_overlays.insert(
@@ -7458,26 +7991,38 @@ mod tests {
         {
             let mut map = hub.workspaces.lock().unwrap();
             let ws = map.entry(ws_id).or_default();
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "planner-1",
-                "planner",
+                "lead",
                 "claude",
+                "Claude Code",
+                None,
+                Some("planning"),
+                None,
             ));
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "coder-1",
-                "implementer",
+                "coder",
                 "codex",
+                "Codex",
+                None,
+                Some("implement"),
+                None,
             ));
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "rev-1",
                 "reviewer",
                 "agy",
+                "Antigravity",
+                None,
+                Some("critic"),
+                None,
             ));
             ws.terminals.push(spawn_dummy_terminal(
                 ws_id,
@@ -7489,11 +8034,6 @@ mod tests {
             ws.flow_config = Some(WorkspaceFlowConfig {
                 mode: FlowMode::Scratch,
                 advance_mode: AdvanceMode::Auto,
-                role_bindings: crate::flow::RoleBindings {
-                    planner: Some("planner-1".to_string()),
-                    implementers: vec!["coder-1".to_string()],
-                    reviewer: Some("rev-1".to_string()),
-                },
                 ..Default::default()
             });
             ws.flow_overlays.insert(
@@ -7635,37 +8175,44 @@ mod tests {
         {
             let mut map = hub.workspaces.lock().unwrap();
             let ws = map.entry(ws_id).or_default();
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "coder-1",
-                "implementer",
+                "coder",
                 "codex",
+                "Codex",
+                None,
+                Some("implement"),
+                None,
             ));
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "rev-1",
                 "reviewer",
                 "agy",
+                "Antigravity",
+                None,
+                Some("critic"),
+                None,
             ));
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "planner-1",
-                "planner",
+                "lead",
                 "claude",
+                "Claude Code",
+                None,
+                Some("planning"),
+                None,
             ));
             ws.flow_config = Some(WorkspaceFlowConfig {
                 mode: FlowMode::SpecDriven,
                 advance_mode: AdvanceMode::Auto,
                 spec_root: Some(spec_root.clone()),
                 active_change: Some("demo-sync".to_string()),
-                role_bindings: crate::flow::RoleBindings {
-                    planner: Some("planner-1".to_string()),
-                    implementers: vec!["coder-1".to_string()],
-                    reviewer: Some("rev-1".to_string()),
-                },
                 ..Default::default()
             });
             ws.flow_overlays.insert(
@@ -7948,21 +8495,20 @@ mod tests {
         {
             let mut map = hub.workspaces.lock().unwrap();
             let ws = map.entry(ws_id).or_default();
-            ws.terminals.push(spawn_dummy_terminal(
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "coder-1",
-                "implementer",
+                "coder",
                 "codex",
+                "Codex",
+                None,
+                Some("implement"),
+                None,
             ));
             ws.flow_config = Some(WorkspaceFlowConfig {
                 mode: FlowMode::Scratch,
                 advance_mode: AdvanceMode::Auto,
-                role_bindings: crate::flow::RoleBindings {
-                    planner: None,
-                    implementers: vec!["coder-1".to_string()],
-                    reviewer: None,
-                },
                 ..Default::default()
             });
             ws.flow_overlays.insert(
@@ -9054,6 +9600,367 @@ mod tests {
             .find(|s| s.repo_name == "sub-b" && s.kind == RepoScopeSuggestionKind::Reference)
             .unwrap();
         assert_eq!(ref_item.status, RepoScopeSuggestionStatus::Dismissed);
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase_tag_routing_falls_back_to_global_stage_routes_and_excludes_sender() {
+        let base = std::env::temp_dir().join(format!("arbiter-hub-stage-route-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let hub = SwarmHub::new(home.clone(), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+
+        // 全局路由配置：planning=claude, critic=agy, implement=codex
+        let mut global_routes = StageAgentRoutes::default();
+        global_routes.planning.provider_id = Some("claude".to_string());
+        global_routes.planning.model = Some("claude-sonnet-4-6".to_string());
+        global_routes.critic.provider_id = Some("agy".to_string());
+        global_routes.implement.provider_id = Some("codex".to_string());
+        hub.save_global_stage_agent_routes(&global_routes).unwrap();
+
+        // 工作区无覆写时回退继承全局 stage_agent_routes.json
+        assert_eq!(hub.effective_stage_agent_routes(ws_id), global_routes);
+
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            // 仅按 provider_id 启动且未打 phase_tag，应能按全局槽位 provider_id 回退命中
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
+                ws_id,
+                &base,
+                "agy-1",
+                "worker",
+                "claude",
+                "Claude Code",
+                Some("claude-sonnet-4-6"),
+                None,
+                Some("全局规划候选"),
+            ));
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
+                ws_id,
+                &base,
+                "agy-2",
+                "worker",
+                "agy",
+                "Antigravity",
+                None,
+                None,
+                Some("全局挑刺候选"),
+            ));
+            ws.terminals.push(spawn_dummy_terminal_with_stage(
+                ws_id,
+                &base,
+                "agy-3",
+                "worker",
+                "codex",
+                "Codex",
+                Some("gpt-5"),
+                None,
+                Some("全局实施候选"),
+            ));
+            ws.terminals.push(spawn_dummy_terminal(
+                ws_id,
+                &base,
+                "shell-1",
+                "shell",
+                "shell",
+            ));
+        }
+
+        // 未打 phase_tag 时按全局 stage_agent_routes 槽位 provider_id 命中
+        assert_eq!(
+            hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Planning, None)
+                .as_deref(),
+            Some("agy-1")
+        );
+        assert_eq!(
+            hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Critic, None)
+                .as_deref(),
+            Some("agy-2")
+        );
+        assert_eq!(
+            hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Implement, None)
+                .as_deref(),
+            Some("agy-3")
+        );
+        // 排除发送者自身避免自发自收
+        assert_ne!(
+            hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Critic, Some("agy-2"))
+                .as_deref(),
+            Some("agy-2")
+        );
+
+        // 打上 phase_tag 后，同 phase_tag 优先于 provider_id 匹配
+        hub.set_terminal_phase_tag("agy-3", Some("critic".to_string()));
+        assert_eq!(
+            hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Critic, None)
+                .as_deref(),
+            Some("agy-3")
+        );
+
+        // SpecStatus 应透出有效 stage_agent_routes 与完整 PeerInfo 字段
+        let status_resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::SpecStatus,
+        });
+        assert!(status_resp.ok);
+        let data = status_resp.data.unwrap();
+        assert_eq!(
+            data["stage_agent_routes"]["planning"]["provider_id"].as_str(),
+            Some("claude")
+        );
+        assert_eq!(
+            data["stage_agent_routes"]["planning"]["model"].as_str(),
+            Some("claude-sonnet-4-6")
+        );
+        let peers = hub.list_peers(ws_id);
+        let p3 = peers.iter().find(|p| p.agent_name == "agy-3").unwrap();
+        assert_eq!(p3.provider_name, "Codex");
+        assert_eq!(p3.model.as_deref(), Some("gpt-5"));
+        assert_eq!(p3.phase_tag.as_deref(), Some("critic"));
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn saved_terminal_entry_persists_and_restores_model_and_phase_tag_without_cli_flag() {
+        use arbiter_workspace::ProjectStore;
+
+        let base = std::env::temp_dir().join(format!("arbiter-hub-saved-term-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let proj_dir = base.join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        init_git_repo_for_hub_test(&proj_dir);
+
+        let mut store = ProjectStore::load_from_home(&home).unwrap();
+        let proj_id = store.register_or_refresh_project(&proj_dir).unwrap();
+        store.ensure_default_workspaces();
+        let ws_id = store
+            .registry
+            .workspaces
+            .iter()
+            .find(|w| w.project_id == proj_id)
+            .unwrap()
+            .id;
+
+        let hub = SwarmHub::new(home.clone(), base.join("bin"));
+        hub.attach_project_store(Arc::new(Mutex::new(store)));
+
+        // 旧格式 terminals.json（缺少 model/phase_tag）向后兼容反序列化
+        let ws_dir = home.join("workspaces").join(ws_id.to_string());
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join("terminals.json"),
+            r#"[{"agent_name":"legacy-1","provider_id":"codex","role":"coder"}]"#,
+        )
+        .unwrap();
+        let legacy_loaded = hub.load_saved_terminals(ws_id);
+        assert_eq!(legacy_loaded.len(), 1);
+        assert_eq!(legacy_loaded[0].model, None);
+        assert_eq!(legacy_loaded[0].phase_tag, None);
+
+        // 启动带显式 model 与 phase_tag 的终端，验证落盘到 terminals.json
+        let provider: CliProvider = serde_json::from_value(serde_json::json!({
+            "id": "dummy-sleep",
+            "name": "Dummy CLI",
+            "bin": "sleep",
+            "default_args": ["30"],
+            "model_flag": "--model"
+        }))
+        .unwrap();
+        let spawned = hub
+            .spawn_terminal_with_stage(
+                ws_id,
+                "agy-5".to_string(),
+                "coder".to_string(),
+                &provider,
+                false,
+                None,
+                80,
+                24,
+                Some("custom-model-x".to_string()),
+                Some("critic".to_string()),
+            )
+            .unwrap();
+        assert_eq!(spawned.provider_name, "Dummy CLI");
+        assert_eq!(spawned.model.as_deref(), Some("custom-model-x"));
+        assert_eq!(spawned.phase_tag().as_deref(), Some("critic"));
+
+        let saved_raw = fs::read_to_string(ws_dir.join("terminals.json")).unwrap();
+        let saved_list: Vec<SavedTerminalEntry> = serde_json::from_str(&saved_raw).unwrap();
+        assert_eq!(saved_list.len(), 1);
+        assert_eq!(saved_list[0].model.as_deref(), Some("custom-model-x"));
+        assert_eq!(saved_list[0].phase_tag.as_deref(), Some("critic"));
+
+        // 模拟应用重启：关闭原 Hub 后新建 Hub，读取 terminals.json 并恢复会话
+        let entry_to_restore = saved_list[0].clone();
+        hub.shutdown_all();
+
+        let hub2 = SwarmHub::new(home.clone(), base.join("bin"));
+        let store2 = ProjectStore::load_from_home(&home).unwrap();
+        hub2.attach_project_store(Arc::new(Mutex::new(store2)));
+
+        // 验证恢复时构造的 launch 命令传 None 不注入 --model
+        let launch_check = build_launch_command_with_model(
+            &provider,
+            &entry_to_restore.agent_name,
+            &[],
+            &ws_dir.join("session-configs"),
+            false,
+            entry_to_restore.session_id.as_deref(),
+            None,
+            &WorkspacePromptContext::default(),
+            None,
+        )
+        .unwrap();
+        assert!(!launch_check.args.iter().any(|a| a == "--model"));
+
+        let restored = hub2
+            .restore_saved_terminal(ws_id, &entry_to_restore, &provider, 80, 24)
+            .unwrap();
+        assert_eq!(restored.provider_name, "Dummy CLI");
+        assert_eq!(restored.model.as_deref(), Some("custom-model-x"));
+        assert_eq!(restored.phase_tag().as_deref(), Some("critic"));
+
+        hub2.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pending_message_snapshots_sender_header_and_timeline_backward_compat() {
+        let base = std::env::temp_dir().join(format!("arbiter-hub-msg-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hub = SwarmHub::new(base.join("home"), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            let sender = spawn_dummy_terminal_with_stage(
+                ws_id,
+                &base,
+                "agy-6",
+                "lead",
+                "claude",
+                "Claude Code",
+                Some("claude-sonnet-4-6"),
+                Some("planning"),
+                Some("增量重算"),
+            );
+            let target = spawn_dummy_terminal_with_stage(
+                ws_id,
+                &base,
+                "agy-7",
+                "reviewer",
+                "codex",
+                "Codex",
+                Some("gpt-5"),
+                Some("critic"),
+                Some("方案挑刺"),
+            );
+            // 目标设为 Busy，触发入队
+            target.set_explicit_state(AgentState::Busy);
+            ws.terminals.push(sender);
+            ws.terminals.push(target);
+        }
+
+        // 1. 发送方 @agy-6 向忙碌的 @agy-7 发送消息 -> 入队并收到携带可读标题/Provider/模型的回执
+        let send_resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-6".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::Send {
+                target: "@agy-7".to_string(),
+                message: "请核验方案".to_string(),
+            },
+        });
+        assert!(send_resp.ok);
+        assert!(send_resp.message.contains("方案挑刺"));
+        assert!(send_resp.message.contains("@agy-7"));
+        assert!(send_resp.message.contains("Codex/gpt-5"));
+
+        // 校验入队快照与 queued 时间线标签
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            let q = ws.inboxes.get("agy-7").unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(
+                q[0].from_header,
+                "[来自 增量重算 (@agy-6 · Claude Code/claude-sonnet-4-6)]:"
+            );
+            assert_eq!(q[0].from_label.as_deref(), Some("增量重算 (@agy-6)"));
+            let ev = ws.timeline.last().unwrap();
+            assert_eq!(ev.kind, "queued");
+            assert_eq!(ev.from_label.as_deref(), Some("增量重算 (@agy-6)"));
+            assert_eq!(ev.to_label.as_deref(), Some("方案挑刺 (@agy-7)"));
+        }
+
+        // 2. 发送方 @agy-6 提前退出并从工作区移除
+        assert!(hub.close_terminal(ws_id, "agy-6"));
+
+        // 3. 目标 @agy-7 出队：即使发送方已退出，仍用快照补写带 from_label/to_label 的 delivered 事件
+        let flushed = hub.flush_pending_cooldown(ws_id, "agy-7").unwrap();
+        assert_eq!(flushed, 1);
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            let ev = ws.timeline.last().unwrap();
+            assert_eq!(ev.kind, "delivered");
+            assert_eq!(ev.from, "agy-6");
+            assert_eq!(ev.to, "agy-7");
+            assert_eq!(ev.from_label.as_deref(), Some("增量重算 (@agy-6)"));
+            assert_eq!(ev.to_label.as_deref(), Some("方案挑刺 (@agy-7)"));
+        }
+
+        // 4. 历史无 from_label / to_label 的 TimelineEvent JSONL 反序列化平滑兼容
+        let legacy_json = r#"{"timestamp":100,"workspace_id":"00000000-0000-0000-0000-000000000001","from":"agy-1","to":"agy-2","kind":"delivered","summary":"hi"}"#;
+        let parsed: TimelineEvent = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.from, "agy-1");
+        assert_eq!(parsed.to, "agy-2");
+        assert_eq!(parsed.from_label, None);
+        assert_eq!(parsed.to_label, None);
+
+        // 5. 挑刺指令应注入真实规划终端标识而非 @规划终端 占位符（无规划终端时提示 arbiter-ctl peers）
+        let spec_root = base.join("spec_root");
+        fs::create_dir_all(spec_root.join("openspec/changes/demo-critic")).unwrap();
+        hub.set_workspace_flow_config(
+            ws_id,
+            WorkspaceFlowConfig {
+                mode: FlowMode::SpecDriven,
+                spec_root: Some(spec_root),
+                active_change: Some("demo-critic".to_string()),
+                ..Default::default()
+            },
+        );
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            ws.terminals
+                .iter()
+                .find(|t| t.agent_name == "agy-7")
+                .unwrap()
+                .set_explicit_state(AgentState::Starting);
+        }
+        let critic_target = hub
+            .flow_dispatch_design_critic(ws_id, "user", None)
+            .unwrap();
+        assert_eq!(critic_target, "agy-7");
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            let msg = &ws.inboxes.get("agy-7").unwrap()[0].content;
+            assert!(!msg.contains("@规划终端"));
+            assert!(msg.contains("arbiter-ctl peers"));
+        }
 
         hub.shutdown_all();
         let _ = fs::remove_dir_all(&base);
