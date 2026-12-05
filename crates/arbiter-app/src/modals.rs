@@ -9298,7 +9298,7 @@ fn render_amend_requirement_modal(
                         .text_xs()
                         .text_color(tokens.text_secondary)
                         .child(if two_phase {
-                            "阶段一仅由规划终端只读排查对现网代码与已完成任务的影响项；拍板更新 proposal.md 后再前往「② 方案」增量重算方案与任务。"
+                            "阶段一由所选 AI 会话只读排查对现网代码与已完成任务的影响项；拍板更新 proposal.md 后再前往「② 方案」增量重算方案与任务。"
                         } else {
                             "直接递增 proposal.md 版本号并追加历史变更简述、标脏进行中/待审任务并向全员发送变更告警（不自动覆写技术方案与 tasks.md）。"
                         }),

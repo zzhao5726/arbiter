@@ -12,10 +12,10 @@ pub mod parser;
 pub use lsp_bridge::{
     DetectedJdk, DetectedJdtls, JavaLspConfig, JavaLspEnvStatus, SharedLsp, SingleActiveLsp,
     default_lsp_command_for_path, detect_installed_jdks, detect_installed_jdtls,
-    load_java_lsp_config, normalize_jdk_home, normalize_jdtls_bin, parse_java_major_version,
-    parse_jdk_release_file, probe_java_lsp_env, resolve_jdk21_install_cmd,
-    resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd, resolve_jdtls_upgrade_cmd,
-    save_java_lsp_config, validate_jdk_home, validate_jdtls_bin,
+    java_ee_name_for_major, load_java_lsp_config, normalize_jdk_home, normalize_jdtls_bin,
+    parse_java_major_version, parse_jdk_release_file, probe_java_lsp_env,
+    resolve_jdk21_install_cmd, resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd,
+    resolve_jdtls_upgrade_cmd, save_java_lsp_config, validate_jdk_home, validate_jdtls_bin,
 };
 pub use lsp_client::{
     AsyncLspClient, DocumentSymbolNode, LspKey, LspPhase, LspServerCapabilities,

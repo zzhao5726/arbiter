@@ -16,10 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::state::{
-    ArbiterApp, BoardSessionChoice, BoardSubView, DispatchTarget, MainTab, RenameTarget,
-    TerminalLayout,
-};
+use crate::state::{ArbiterApp, BoardSubView, MainTab, RenameTarget, TerminalLayout};
 use crate::ui_tokens;
 
 /// 渲染 Multi-CLI 协同终端工作台（单屏/协同开发分屏 + 精简任务看板 + 一行派单栏）
@@ -690,107 +687,6 @@ pub fn render_swarm_view(
 
     root = root.child(div().flex_1().overflow_hidden().child(center));
 
-    // 底部极简快捷指令栏（多终端或有任务时显示，单终端纯聊天全屏无遮挡）
-    let show_collab_bar = !terminals.is_empty()
-        && (app.terminal_layout == TerminalLayout::Dual
-            || terminals.len() >= 2
-            || !flow_tasks.is_empty());
-    if show_collab_bar {
-        let route_label = match &app.dispatch_target {
-            DispatchTarget::Auto => "自动 (当前终端)".to_string(),
-            DispatchTarget::BroadcastAll => "全员 (@all)".to_string(),
-            DispatchTarget::Direct(name) => format!("@{name}"),
-        };
-        let online_agents: Vec<String> = terminals.iter().map(|t| t.agent_name.clone()).collect();
-        let dispatch_weak = cx.weak_entity();
-        let cur_target = app.dispatch_target.clone();
-
-        root = root.child(
-            h_flex()
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("dispatch-target-btn")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Users)
-                        .label(route_label)
-                        .dropdown_menu(move |menu, _, _| {
-                            let w_auto = dispatch_weak.clone();
-                            let w_all = dispatch_weak.clone();
-                            let mut menu = menu
-                                .item(
-                                    PopupMenuItem::new("自动 (当前终端)")
-                                        .checked(cur_target == DispatchTarget::Auto)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_auto.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target = DispatchTarget::Auto;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("全员广播 (@all)")
-                                        .checked(cur_target == DispatchTarget::BroadcastAll)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_all.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target =
-                                                        DispatchTarget::BroadcastAll;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                );
-                            if !online_agents.is_empty() {
-                                menu = menu.separator();
-                            }
-                            for agent in &online_agents {
-                                let name = agent.clone();
-                                let w_agent = dispatch_weak.clone();
-                                let checked = cur_target == DispatchTarget::Direct(name.clone());
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("@{name}"))
-                                        .checked(checked)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_agent.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target =
-                                                        DispatchTarget::Direct(name.clone());
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&app.dispatch_input).small()),
-                )
-                .child(
-                    Button::new("dispatch-send-btn")
-                        .primary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::SendHorizontal)
-                        .label("发送")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dispatch_message_from_bar(window, cx);
-                        })),
-                ),
-        );
-    }
-
     root.into_any_element()
 }
 
@@ -822,36 +718,6 @@ fn render_spec_quick_drawer(
             (display, tip)
         }
         _ => ("Spec 速览".to_string(), None),
-    };
-
-    let planner_lbl = flow_cfg
-        .role_bindings
-        .planner
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "自动".to_string());
-    let impl_lbl = if flow_cfg.role_bindings.implementers.is_empty() {
-        "自动".to_string()
-    } else {
-        flow_cfg
-            .role_bindings
-            .implementers
-            .iter()
-            .map(|a| format!("@{a}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let rev_lbl = flow_cfg
-        .role_bindings
-        .reviewer
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "自审".to_string());
-
-    let dispatch_session_lbl = match app.board_dispatch_session_for(ws_id) {
-        BoardSessionChoice::FollowRole => "跟随角色".to_string(),
-        BoardSessionChoice::Existing(name) => format!("@{name}"),
-        BoardSessionChoice::NewSession(_) => "新建会话".to_string(),
     };
 
     let mut body = v_flex()
@@ -1112,53 +978,6 @@ fn render_spec_quick_drawer(
                 }),
         );
     }
-
-    // 1. 紧凑分工与 FollowRole 派发语义条
-    body = body.child(
-        h_flex()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .bg(ui_tokens::card_surface_bg(theme))
-            .border_1()
-            .border_color(theme.border)
-            .justify_between()
-            .items_center()
-            .gap_1()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "规划:{planner_lbl} · 实现:{impl_lbl} · 审查:{rev_lbl}"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("派发会话: {dispatch_session_lbl}")),
-                    ),
-            )
-            .child(
-                Button::new("quick-drawer-cfg-roles")
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .label("调整")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Tasks;
-                        this.switch_main_tab(MainTab::Board, false, cx);
-                        cx.notify();
-                    })),
-            ),
-    );
 
     // 2. 规范校验状态徽章与轻量阶段派发指示（仅在绑定 Change 时）
     if flow_cfg.mode != FlowMode::Scratch && flow_cfg.active_change.is_some() {

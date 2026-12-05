@@ -785,20 +785,50 @@ pub fn save_java_lsp_config(arbiter_home: &Path, cfg: &JavaLspConfig) -> Result<
     Ok(())
 }
 
+pub fn find_jdk_java_bin(home: &Path) -> Option<PathBuf> {
+    let candidates = if cfg!(target_os = "windows") {
+        ["bin/java.exe", "bin/java"]
+    } else {
+        ["bin/java", "bin/java.exe"]
+    };
+    for rel in candidates {
+        let p = home.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn java_ee_name_for_major(major: u32) -> String {
+    match major {
+        0 => "JavaSE-21".to_string(),
+        1..=8 => format!("JavaSE-1.{major}"),
+        _ => format!("JavaSE-{major}"),
+    }
+}
+
 pub fn normalize_jdk_home(raw: &Path) -> PathBuf {
     let mut cur = raw.to_path_buf();
-    if cur.file_name().and_then(|s| s.to_str()) == Some("java")
-        && cur
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some("bin")
+    let is_java_bin = cur
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("java") || name.eq_ignore_ascii_case("java.exe")
+        });
+    let parent_is_bin = cur
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+    if is_java_bin
+        && parent_is_bin
         && let Some(home) = cur.parent().and_then(|p| p.parent())
     {
         cur = home.to_path_buf();
     }
     let mac_home = cur.join("Contents/Home");
-    if mac_home.join("bin/java").is_file() {
+    if find_jdk_java_bin(&mac_home).is_some() {
         return mac_home;
     }
     cur
@@ -854,10 +884,7 @@ pub fn parse_jdk_release_file(content: &str) -> Option<(String, Option<String>)>
 
 fn inspect_jdk_home(raw_path: &Path, source: &str) -> Option<DetectedJdk> {
     let home = normalize_jdk_home(raw_path);
-    let java_bin = home.join("bin/java");
-    if !java_bin.is_file() {
-        return None;
-    }
+    let java_bin = find_jdk_java_bin(&home)?;
     let release_info = fs::read_to_string(home.join("release"))
         .ok()
         .and_then(|c| parse_jdk_release_file(&c));
@@ -894,7 +921,7 @@ fn inspect_jdk_home(raw_path: &Path, source: &str) -> Option<DetectedJdk> {
 pub fn validate_jdk_home(raw_path: &Path) -> Result<DetectedJdk> {
     inspect_jdk_home(raw_path, "自定义").ok_or_else(|| {
         anyhow!(
-            "目录中未找到有效的 `bin/java` 可执行程序: {}",
+            "目录中未找到有效的 `bin/java` 或 `bin/java.exe` 可执行程序: {}",
             raw_path.display()
         )
     })
@@ -937,7 +964,7 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
                     let mut had_child_jdk = false;
                     for sub_ent in sub.flatten() {
                         let sp = sub_ent.path();
-                        if sp.is_dir() && normalize_jdk_home(&sp).join("bin/java").is_file() {
+                        if sp.is_dir() && find_jdk_java_bin(&normalize_jdk_home(&sp)).is_some() {
                             out.push((sp, label));
                             had_child_jdk = true;
                         }
@@ -986,6 +1013,13 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
     );
     push_children(home_dir.join(".jenv/versions"), "jEnv", false, &mut candidates);
     push_children(home_dir.join(".asdf/installs/java"), "asdf", false, &mut candidates);
+    push_children(
+        home_dir.join(".local/share/mise/installs/java"),
+        "mise",
+        true,
+        &mut candidates,
+    );
+    push_children(PathBuf::from("/usr/lib/jvm"), "系统 JVM", false, &mut candidates);
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<DetectedJdk> = Vec::new();
@@ -1259,5 +1293,56 @@ OS_ARCH="aarch64"
         assert_eq!(parse_java_major_version("1.8.0_422"), 8);
         assert_eq!(parse_java_major_version("17.0.12"), 17);
         assert_eq!(parse_java_major_version("25"), 25);
+    }
+
+    #[test]
+    fn supports_windows_java_exe_and_java_ee_names() {
+        assert_eq!(java_ee_name_for_major(0), "JavaSE-21");
+        assert_eq!(java_ee_name_for_major(1), "JavaSE-1.1");
+        assert_eq!(java_ee_name_for_major(8), "JavaSE-1.8");
+        assert_eq!(java_ee_name_for_major(11), "JavaSE-11");
+        assert_eq!(java_ee_name_for_major(17), "JavaSE-17");
+        assert_eq!(java_ee_name_for_major(21), "JavaSE-21");
+        assert_eq!(java_ee_name_for_major(25), "JavaSE-25");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdk-win-{}-{nanos}",
+            std::process::id()
+        ));
+        let jdk_home = root.join("jdk-17");
+        fs::create_dir_all(jdk_home.join("bin")).unwrap();
+        fs::write(jdk_home.join("bin/java.exe"), b"stub").unwrap();
+        fs::write(
+            jdk_home.join("release"),
+            "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"17.0.10\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(normalize_jdk_home(&jdk_home.join("bin/java.exe")), jdk_home);
+        assert_eq!(normalize_jdk_home(&jdk_home.join("bin/JAVA.EXE")), jdk_home);
+        assert_eq!(
+            find_jdk_java_bin(&jdk_home),
+            Some(jdk_home.join("bin/java.exe"))
+        );
+
+        let inspected = inspect_jdk_home(&jdk_home.join("bin/java.exe"), "测试")
+            .expect("windows bin/java.exe JDK should be inspected");
+        assert_eq!(inspected.home, jdk_home);
+        assert_eq!(inspected.major, 17);
+        assert_eq!(inspected.version_str, "17.0.10");
+        assert_eq!(inspected.vendor.as_deref(), Some("Microsoft"));
+        assert!(!inspected.jdtls_compatible);
+
+        let mac_bundle = root.join("temurin-21.jdk");
+        let mac_home = mac_bundle.join("Contents/Home");
+        fs::create_dir_all(mac_home.join("bin")).unwrap();
+        fs::write(mac_home.join("bin/java.exe"), b"stub").unwrap();
+        assert_eq!(normalize_jdk_home(&mac_bundle), mac_home);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

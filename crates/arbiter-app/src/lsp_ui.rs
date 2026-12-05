@@ -5,8 +5,8 @@ use std::sync::{Mutex, OnceLock};
 use arbiter_index::{
     GlobalLspConfig, JavaBackendKind, LanguageProbeStatus, LspInstallAction, LspInstallSource,
     LspKey, LspLangId, LspPhase, LspStatusSnapshot, MultiLspConfig, detect_install_source_for_path,
-    detect_lsp_language_id, probe_all_lsp_languages, resolve_jdtls_uninstall_cmd,
-    save_multi_lsp_config,
+    detect_lsp_language_id, probe_all_lsp_languages, resolve_effective_java_runtimes,
+    resolve_jdtls_uninstall_cmd, save_multi_lsp_config,
 };
 use arbiter_workspace::arbiter_home;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -1224,99 +1224,168 @@ fn render_java_section(
         box_view = box_view.child(jdtls_chips);
     }
 
-    // JDK 行（完整保留 JDK 21 一键安装与本机选择器）
-    box_view = box_view.child(
-        h_flex()
-            .pt_1p5()
-            .border_t_1()
-            .border_color(theme.border.opacity(0.6))
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(if let Some(j) = &jdk_eff {
-                                format!(
-                                    "运行 JDK: Java {} ({} · {})",
-                                    j.major, j.version_str, j.source
+    // 块一：服务运行 JDK（需 ≥ 21）
+    let danger_color = ui_tokens::semantic_danger(theme);
+    let info_color = ui_tokens::semantic_info(theme);
+    let compatible_jdks: Vec<_> = status
+        .detected_jdks
+        .iter()
+        .filter(|j| j.jdtls_compatible)
+        .collect();
+
+    let mut server_jdk_box = v_flex()
+        .pt_1p5()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.6))
+        .gap_1p5()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child("服务运行 JDK（需 ≥ 21）"),
                                 )
-                            } else {
-                                "运行 JDK: 未检测到本地 JDK".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(
-                                jdk_eff
-                                    .as_ref()
-                                    .map(|j| j.home.display().to_string())
-                                    .unwrap_or_else(|| {
-                                        "未找到 JDK，可点右侧一键安装 Temurin JDK 21 或浏览本地目录"
-                                            .to_string()
-                                    }),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .items_center()
-                    .child({
-                        let btn = Button::new("java-jdk21-install")
-                            .with_size(Size::XSmall)
-                            .disabled(busy)
-                            .icon(LucideIcon::Download)
-                            .label("一键安装 JDK 21");
-                        let btn = if !jdk_ready {
-                            btn.primary()
-                        } else {
-                            btn.secondary()
-                        };
-                        btn.on_click(cx.listener(|this, _, _, cx| {
-                            this.run_java_lsp_action("install_jdk21", cx);
-                        }))
-                    })
-                    .child(
-                        Button::new("java-jdk-pick")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .disabled(busy)
-                            .icon(LucideIcon::FolderOpen)
-                            .label("浏览本地")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_local_jdk_dir(cx);
-                            })),
-                    )
-                    .when(cfg.selected_java_home.is_some(), |el| {
-                        el.child(
-                            Button::new("java-jdk-auto")
-                                .ghost()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .bg(match &jdk_eff {
+                                            Some(j) if j.jdtls_compatible => {
+                                                ok_color.opacity(0.14)
+                                            }
+                                            Some(_) => danger_color.opacity(0.14),
+                                            None => warn_color.opacity(0.14),
+                                        })
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(match &jdk_eff {
+                                            Some(j) if j.jdtls_compatible => ok_color,
+                                            Some(_) => danger_color,
+                                            None => warn_color,
+                                        })
+                                        .child(if let Some(j) = &jdk_eff {
+                                            format!(
+                                                "Java {} ({} · {})",
+                                                j.major, j.version_str, j.source
+                                            )
+                                        } else {
+                                            "未检测到 JDK 21+".to_string()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(
+                                    jdk_eff
+                                        .as_ref()
+                                        .map(|j| j.home.display().to_string())
+                                        .unwrap_or_else(|| {
+                                            "未找到服务端 JDK 21+，可点右侧一键安装 Temurin JDK 21 或浏览本地目录"
+                                                .to_string()
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .child({
+                            let btn = Button::new("java-jdk21-install")
                                 .with_size(Size::XSmall)
-                                .label("自动")
+                                .disabled(busy)
+                                .icon(LucideIcon::Download)
+                                .label("一键安装 JDK 21");
+                            let btn = if !jdk_ready {
+                                btn.primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.run_java_lsp_action("install_jdk21", cx);
+                            }))
+                        })
+                        .child(
+                            Button::new("java-jdk-pick")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .disabled(busy)
+                                .icon(LucideIcon::FolderOpen)
+                                .label("浏览本地")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.select_java_home_override(None, cx);
+                                    this.pick_local_jdk_dir(cx);
                                 })),
                         )
-                    }),
-            ),
-    );
+                        .when(cfg.selected_java_home.is_some(), |el| {
+                            el.child(
+                                Button::new("java-jdk-auto")
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .label("自动")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_java_home_override(None, cx);
+                                    })),
+                            )
+                        }),
+                ),
+        );
 
-    if !status.detected_jdks.is_empty() {
+    if let Some(j) = &jdk_eff
+        && !j.jdtls_compatible
+    {
+        server_jdk_box = server_jdk_box.child(
+            h_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .bg(ui_tokens::banner_danger_bg(theme))
+                .border_1()
+                .border_color(danger_color.opacity(0.4))
+                .child(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .size(px(13.))
+                        .text_color(danger_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .text_color(danger_color)
+                        .child(format!(
+                            "当前配置的服务运行 JDK {} ({}) 低于 jdtls 最低要求（需 ≥ 21），请切换到下方 JDK 21+、点击「自动」或一键安装 JDK 21。",
+                            j.major,
+                            j.home.display()
+                        )),
+                ),
+        );
+    }
+
+    if !compatible_jdks.is_empty() {
         let mut jdk_chips = h_flex().gap_1().flex_wrap();
-        for (idx, jdk) in status.detected_jdks.iter().enumerate() {
+        for (idx, jdk) in compatible_jdks.iter().enumerate() {
             let active = jdk_eff.as_ref().is_some_and(|e| e.home == jdk.home);
             let p_pick = jdk.home.clone();
             let leaf = jdk
@@ -1324,14 +1393,7 @@ fn render_java_section(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            let short_label = if jdk.jdtls_compatible {
-                format!("Java {} ({} · {})", jdk.major, jdk.version_str, leaf)
-            } else {
-                format!(
-                    "Java {} ({} · 仅项目可用)",
-                    jdk.major, jdk.version_str
-                )
-            };
+            let short_label = format!("Java {} ({} · {})", jdk.major, jdk.version_str, leaf);
             jdk_chips = jdk_chips.child(
                 div()
                     .id(("java-jdk-chip", idx))
@@ -1349,10 +1411,8 @@ fn render_java_section(
                     .text_xs()
                     .text_color(if active {
                         theme.primary
-                    } else if jdk.jdtls_compatible {
-                        theme.foreground
                     } else {
-                        theme.muted_foreground.opacity(0.75)
+                        theme.foreground
                     })
                     .child(short_label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1360,8 +1420,290 @@ fn render_java_section(
                     })),
             );
         }
-        box_view = box_view.child(jdk_chips);
+        server_jdk_box = server_jdk_box.child(jdk_chips);
+    } else {
+        server_jdk_box = server_jdk_box.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("未探测到 JDK 21+，可点击右侧一键安装或浏览本地目录（JDK 8/11/17 请在下方项目运行时 JDK 池管理）"),
+        );
     }
+    box_view = box_view.child(server_jdk_box);
+
+    // 块二：项目运行时 JDK 池 (java.configuration.runtimes)
+    let effective_runtimes =
+        resolve_effective_java_runtimes(multi_java, &status.detected_jdks, jdk_eff.as_ref());
+    let active_manual_indices: HashSet<usize> = effective_runtimes
+        .iter()
+        .filter_map(|rt| rt.manual_index)
+        .collect();
+    let invalid_manual_runtimes: Vec<_> = multi_java
+        .runtimes
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !active_manual_indices.contains(idx))
+        .collect();
+
+    let mut runtimes_box = v_flex()
+        .pt_1p5()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.6))
+        .gap_1p5()
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("项目运行时 JDK 池 (java.configuration.runtimes)"),
+                )
+                .child(render_toggle_chip(
+                    "java-auto-detect-runtimes",
+                    multi_java.auto_detect_runtimes,
+                    "自动探测本机 JDK",
+                    theme,
+                    |this, _, _, cx| this.toggle_java_auto_detect_runtimes(cx),
+                    cx,
+                )),
+        );
+
+    if effective_runtimes.is_empty() {
+        runtimes_box = runtimes_box.child(
+            div()
+                .px_2()
+                .py_1p5()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .bg(ui_tokens::card_surface_bg(theme))
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("暂无生效的项目运行时 JDK，可开启「自动探测本机 JDK」或通过下方输入框添加本地 JDK 目录。"),
+        );
+    } else {
+        let mut rt_list = v_flex().gap_1();
+        for rt in &effective_runtimes {
+            let source_label = if rt.is_manual { "自定义" } else { "自动探测" };
+            let source_color = if rt.is_manual {
+                info_color
+            } else {
+                theme.muted_foreground
+            };
+            let mut row = h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .justify_between()
+                .items_center()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .bg(ui_tokens::card_surface_bg(theme))
+                .border_1()
+                .border_color(theme.border.opacity(0.65))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(rt.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("JDK {} ({})", rt.major, rt.version_str)),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .bg(source_color.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(source_color)
+                                        .child(source_label),
+                                )
+                                .when(rt.default, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .bg(ok_color.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(ok_color)
+                                            .child("默认"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(rt.path.display().to_string()),
+                        ),
+                );
+
+            if let Some(manual_idx) = rt.manual_index {
+                row = row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .items_center()
+                        .when(!rt.default, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!(
+                                    "java-rt-default-{manual_idx}"
+                                )))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("设默认")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_java_project_runtime_default(manual_idx, cx);
+                                })),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "java-rt-remove-{manual_idx}"
+                            )))
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::Trash)
+                            .label("删除")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_java_project_runtime(manual_idx, cx);
+                            })),
+                        ),
+                );
+            }
+            rt_list = rt_list.child(row);
+        }
+        runtimes_box = runtimes_box.child(rt_list);
+    }
+
+    if !invalid_manual_runtimes.is_empty() {
+        let mut invalid_list = v_flex().gap_1();
+        for (idx, entry) in invalid_manual_runtimes {
+            let entry_name = if entry.name.trim().is_empty() {
+                "未命名 JDK".to_string()
+            } else {
+                entry.name.clone()
+            };
+            invalid_list = invalid_list.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(ui_tokens::RADIUS_SM))
+                    .bg(ui_tokens::banner_danger_bg(theme))
+                    .border_1()
+                    .border_color(danger_color.opacity(0.35))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(entry_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .bg(danger_color.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(danger_color)
+                                            .child("路径失效"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(entry.path.display().to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "java-rt-invalid-remove-{idx}"
+                        )))
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Trash)
+                        .label("删除")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_java_project_runtime(idx, cx);
+                        })),
+                    ),
+            );
+        }
+        runtimes_box = runtimes_box.child(invalid_list);
+    }
+
+    runtimes_box = runtimes_box.child(
+        h_flex()
+            .gap_1p5()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&app.lsp_java_runtime_path_input).small()),
+            )
+            .child(
+                Button::new("java-rt-add")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .disabled(busy)
+                    .icon(LucideIcon::Plus)
+                    .label("添加 JDK 目录")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_java_project_runtime_from_input(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("java-rt-browse")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .disabled(busy)
+                    .icon(LucideIcon::FolderOpen)
+                    .label("浏览")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_local_java_runtime_dir(cx);
+                    })),
+            ),
+    );
+    box_view = box_view.child(runtimes_box);
 
     if adv_expanded {
         let markers_input = app.lsp_root_markers_inputs.get(&LspLangId::Java);
@@ -1427,6 +1769,7 @@ fn render_java_section(
                                 .label("恢复自动探测")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reset_lsp_lang_to_auto_probe(LspLangId::Java, window, cx);
+                                    this.restart_active_java_lsp_async(cx);
                                 })),
                         )
                         .child(
@@ -2862,6 +3205,7 @@ impl ArbiterApp {
         }
         self.multi_lsp_config = cfg.clone();
         self.lsp.update_config(cfg);
+        self.restart_active_java_lsp_async(cx);
         self.set_notice(
             false,
             format!("已切换 Java LSP 后端为 {}（下次启动或重启后生效）", backend.label()),
@@ -2942,6 +3286,7 @@ impl ArbiterApp {
         }
         self.multi_lsp_config = cfg.clone();
         self.lsp.update_config(cfg);
+        self.restart_active_java_lsp_async(cx);
         self.refresh_multi_lsp_probes(cx);
         cx.notify();
     }
@@ -2965,6 +3310,7 @@ impl ArbiterApp {
 
     pub fn save_multi_lsp_config_from_ui(&mut self, cx: &mut Context<Self>) {
         let mut cfg = synced_multi_lsp_config(self);
+        let prev_java = self.multi_lsp_config.java.clone();
 
         let lombok_raw = self.lsp_lombok_jar_input.read(cx).value().trim().to_string();
         cfg.java.lombok_jar_path = if lombok_raw.is_empty() {
@@ -3019,8 +3365,12 @@ impl ArbiterApp {
             self.set_notice(true, format!("保存多语言 LSP 配置失败: {e:#}"), cx);
             return;
         }
+        let java_changed = cfg.java != prev_java;
         self.multi_lsp_config = cfg.clone();
         self.lsp.update_config(cfg);
+        if java_changed {
+            self.restart_active_java_lsp_async(cx);
+        }
         self.set_notice(false, "已保存多语言 LSP 配置（~/.arbiter/lsp_servers.toml）", cx);
         self.refresh_multi_lsp_probes(cx);
         cx.notify();

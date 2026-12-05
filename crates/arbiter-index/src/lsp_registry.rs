@@ -1,5 +1,6 @@
 use crate::lsp_bridge::{
-    JavaLspConfig, load_java_lsp_config, probe_java_lsp_env, save_java_lsp_config,
+    DetectedJdk, JavaLspConfig, java_ee_name_for_major, load_java_lsp_config, probe_java_lsp_env,
+    save_java_lsp_config, validate_jdk_home,
 };
 use crate::lsp_installer::{
     LspInstallSource, default_install_hint, detect_install_source_for_path, is_path_under,
@@ -9,6 +10,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -282,6 +284,27 @@ impl Default for GlobalLspConfig {
     }
 }
 
+/// Java 项目目标运行时 JDK 条目（对应 `[[java.runtimes]]`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JavaRuntimeConfig {
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// 合并手动配置与自动探测后的有效 Java 项目运行时条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedJavaRuntime {
+    pub name: String,
+    pub path: PathBuf,
+    pub default: bool,
+    pub major: u32,
+    pub version_str: String,
+    pub is_manual: bool,
+    pub manual_index: Option<usize>,
+}
+
 /// Java 专项 LSP 配置（支持 jdtls 调优及多后端切换）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JavaLspServerConfig {
@@ -303,6 +326,10 @@ pub struct JavaLspServerConfig {
     pub autobuild_enabled: bool,
     #[serde(default = "default_true")]
     pub maven_download_sources: bool,
+    #[serde(default = "default_true")]
+    pub auto_detect_runtimes: bool,
+    #[serde(default)]
+    pub runtimes: Vec<JavaRuntimeConfig>,
     #[serde(default)]
     pub custom_command: Option<String>,
     #[serde(default)]
@@ -323,6 +350,8 @@ impl Default for JavaLspServerConfig {
             shared_index_enabled: true,
             autobuild_enabled: false,
             maven_download_sources: true,
+            auto_detect_runtimes: true,
+            runtimes: Vec::new(),
             custom_command: None,
             custom_args: Vec::new(),
             root_markers: default_java_root_markers(),
@@ -937,6 +966,100 @@ pub fn detect_lombok_jar(arbiter_home: &Path, custom: Option<&Path>) -> Option<P
     detect_lombok_jar_with_m2(arbiter_home, custom, &m2_lombok_root)
 }
 
+/// 按「手动优先去重、可选合并本机 JDK、唯一 default、主版本降序」规则解析有效 Java 运行时池。
+pub fn resolve_effective_java_runtimes(
+    cfg: &JavaLspServerConfig,
+    detected_jdks: &[DetectedJdk],
+    effective_server_jdk: Option<&DetectedJdk>,
+) -> Vec<ResolvedJavaRuntime> {
+    let mut out: Vec<ResolvedJavaRuntime> = Vec::new();
+    let mut seen_ee: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut has_manual_default = false;
+
+    for (idx, rt) in cfg.runtimes.iter().enumerate() {
+        let Ok(jdk) = validate_jdk_home(&rt.path) else {
+            continue;
+        };
+        let canon = fs::canonicalize(&jdk.home).unwrap_or_else(|_| jdk.home.clone());
+        let trimmed_name = rt.name.trim();
+        let name = if trimmed_name.is_empty() {
+            java_ee_name_for_major(jdk.major)
+        } else {
+            trimmed_name.to_string()
+        };
+        let ee_key = if jdk.major > 0 {
+            java_ee_name_for_major(jdk.major)
+        } else {
+            name.clone()
+        };
+        if seen_ee.contains(&ee_key) || seen_paths.contains(&canon) {
+            continue;
+        }
+        seen_ee.insert(ee_key);
+        seen_paths.insert(canon.clone());
+
+        let is_default = if rt.default && !has_manual_default {
+            has_manual_default = true;
+            true
+        } else {
+            false
+        };
+        out.push(ResolvedJavaRuntime {
+            name,
+            path: canon,
+            default: is_default,
+            major: jdk.major,
+            version_str: jdk.version_str,
+            is_manual: true,
+            manual_index: Some(idx),
+        });
+    }
+
+    if cfg.auto_detect_runtimes {
+        for jdk in detected_jdks {
+            let canon = fs::canonicalize(&jdk.home).unwrap_or_else(|_| jdk.home.clone());
+            let name = java_ee_name_for_major(jdk.major);
+            let ee_key = if jdk.major > 0 {
+                java_ee_name_for_major(jdk.major)
+            } else {
+                name.clone()
+            };
+            if seen_ee.contains(&ee_key) || seen_paths.contains(&canon) {
+                continue;
+            }
+            seen_ee.insert(ee_key);
+            seen_paths.insert(canon.clone());
+
+            out.push(ResolvedJavaRuntime {
+                name,
+                path: canon,
+                default: false,
+                major: jdk.major,
+                version_str: jdk.version_str.clone(),
+                is_manual: false,
+                manual_index: None,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| b.major.cmp(&a.major).then_with(|| a.name.cmp(&b.name)));
+
+    if !has_manual_default && !out.is_empty() {
+        let default_idx = effective_server_jdk
+            .and_then(|eff| {
+                let eff_canon = fs::canonicalize(&eff.home).unwrap_or_else(|_| eff.home.clone());
+                out.iter()
+                    .position(|r| r.path == eff_canon)
+                    .or_else(|| out.iter().position(|r| eff.major > 0 && r.major == eff.major))
+            })
+            .unwrap_or(0);
+        out[default_idx].default = true;
+    }
+
+    out
+}
+
 fn resolve_java_launch_spec(
     repo_root: &Path,
     arbiter_home: &Path,
@@ -990,6 +1113,21 @@ fn resolve_java_launch_spec(
             args.push("-data".to_string());
             args.push(data_dir.to_string_lossy().to_string());
 
+            let effective_runtimes =
+                resolve_effective_java_runtimes(cfg, &env_status.detected_jdks, Some(&eff_jdk));
+            let runtime_entries: Vec<Value> = effective_runtimes
+                .into_iter()
+                .map(|rt| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".to_string(), json!(rt.name));
+                    obj.insert("path".to_string(), json!(rt.path.to_string_lossy()));
+                    if rt.default {
+                        obj.insert("default".to_string(), json!(true));
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+
             let java_settings = json!({
                 "autobuild": {
                     "enabled": cfg.autobuild_enabled
@@ -999,6 +1137,9 @@ fn resolve_java_launch_spec(
                 },
                 "eclipse": {
                     "downloadSources": cfg.maven_download_sources
+                },
+                "configuration": {
+                    "runtimes": runtime_entries
                 }
             });
             let initialization_options = json!({
@@ -1142,8 +1283,86 @@ fn build_non_jdtls_java_spec(
     }
 }
 
+fn pyrightconfig_has_explicit_venv(repo_root: &Path) -> bool {
+    let cfg_path = repo_root.join("pyrightconfig.json");
+    let Ok(content) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&content) else {
+        return false;
+    };
+    ["venvPath", "venv"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn find_python_in_env_dir(env_dir: &Path, check_root_exe: bool) -> Option<PathBuf> {
+    if env_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        if check_root_exe {
+            &["Scripts/python.exe", "python.exe", "bin/python", "bin/python3"]
+        } else {
+            &["Scripts/python.exe", "bin/python", "bin/python3"]
+        }
+    } else if check_root_exe {
+        &["bin/python", "bin/python3", "Scripts/python.exe", "python.exe"]
+    } else {
+        &["bin/python", "bin/python3", "Scripts/python.exe"]
+    };
+    for rel in candidates {
+        let p = env_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn detect_python_interpreter_with_env(
+    repo_root: &Path,
+    virtual_env: Option<&Path>,
+    conda_prefix: Option<&Path>,
+) -> Option<PathBuf> {
+    if !repo_root.as_os_str().is_empty() {
+        if pyrightconfig_has_explicit_venv(repo_root) {
+            return None;
+        }
+        for subdir in [".venv", "venv", "env"] {
+            if let Some(py) = find_python_in_env_dir(&repo_root.join(subdir), false) {
+                return Some(py);
+            }
+        }
+    }
+    if let Some(venv) = virtual_env
+        && let Some(py) = find_python_in_env_dir(venv, false)
+    {
+        return Some(py);
+    }
+    if let Some(conda) = conda_prefix
+        && let Some(py) = find_python_in_env_dir(conda, true)
+    {
+        return Some(py);
+    }
+    None
+}
+
+fn detect_python_interpreter(repo_root: &Path) -> Option<PathBuf> {
+    let virtual_env = std::env::var_os("VIRTUAL_ENV")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let conda_prefix = std::env::var_os("CONDA_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    detect_python_interpreter_with_env(repo_root, virtual_env.as_deref(), conda_prefix.as_deref())
+}
+
 fn resolve_generic_lang_spec(
     lang_id: LspLangId,
+    repo_root: &Path,
     arbiter_home: &Path,
     lang_cfg: &LangLspServerConfig,
 ) -> Result<LspServerSpec> {
@@ -1197,6 +1416,18 @@ fn resolve_generic_lang_spec(
             .to_string(),
     )];
 
+    let workspace_configuration = if lang_id == LspLangId::Python
+        && let Some(py_path) = detect_python_interpreter(repo_root)
+    {
+        json!({
+            "python": {
+                "pythonPath": py_path.to_string_lossy()
+            }
+        })
+    } else {
+        json!({})
+    };
+
     Ok(LspServerSpec {
         lang_id,
         server_label,
@@ -1204,7 +1435,7 @@ fn resolve_generic_lang_spec(
         args,
         env,
         initialization_options: json!({}),
-        workspace_configuration: json!({}),
+        workspace_configuration,
         init_timeout_ms: DEFAULT_INIT_TIMEOUT_MS,
         is_java_jdtls: false,
     })
@@ -1227,7 +1458,7 @@ impl LspRegistry {
                 let lang_cfg = cfg
                     .lang_config(lang_id)
                     .ok_or_else(|| anyhow!("缺少 {} 语言配置", lang_id.display_name()))?;
-                resolve_generic_lang_spec(lang_id, arbiter_home, lang_cfg)
+                resolve_generic_lang_spec(lang_id, repo_root, arbiter_home, lang_cfg)
             }
         }
     }
@@ -1652,7 +1883,7 @@ fn probe_single_language(
             .join(" / ")
     };
 
-    match resolve_generic_lang_spec(lang_id, arbiter_home, &lang_cfg) {
+    match resolve_generic_lang_spec(lang_id, Path::new(""), arbiter_home, &lang_cfg) {
         Ok(spec) => {
             let (install_source, can_uninstall) = detect_install_source_for_path(
                 arbiter_home,
@@ -2236,6 +2467,307 @@ args = ["--stdio"]
         assert_eq!(cpp.resolved_command.as_ref(), Some(&clangd_bin));
         assert_eq!(cpp.install_source, LspInstallSource::ArbiterManaged);
         assert!(cpp.can_uninstall);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    fn create_fake_jdk(dir: &Path, version_str: &str, windows_exe: bool) {
+        let bin_rel = if windows_exe {
+            "bin/java.exe"
+        } else {
+            "bin/java"
+        };
+        write_dummy_file(&dir.join(bin_rel), "#!/bin/sh\necho java\n");
+        write_dummy_file(
+            &dir.join("release"),
+            &format!("IMPLEMENTOR=\"TestJDK\"\nJAVA_VERSION=\"{version_str}\"\n"),
+        );
+    }
+
+    #[test]
+    fn java_runtime_config_defaults_and_toml_roundtrip() {
+        let default_cfg = MultiLspConfig::default();
+        assert!(default_cfg.java.auto_detect_runtimes);
+        assert!(default_cfg.java.runtimes.is_empty());
+
+        let partial: MultiLspConfig = toml::from_str("[java]\nenabled = true\n").unwrap();
+        assert!(partial.java.auto_detect_runtimes);
+        assert!(partial.java.runtimes.is_empty());
+
+        let mut cfg = MultiLspConfig::default();
+        cfg.java.auto_detect_runtimes = false;
+        cfg.java.runtimes = vec![
+            JavaRuntimeConfig {
+                name: "JavaSE-1.8".to_string(),
+                path: PathBuf::from("/opt/jdk-8"),
+                default: true,
+            },
+            JavaRuntimeConfig {
+                name: "JavaSE-17".to_string(),
+                path: PathBuf::from("/opt/jdk-17"),
+                default: false,
+            },
+        ];
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: MultiLspConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.java.auto_detect_runtimes, false);
+        assert_eq!(decoded.java.runtimes, cfg.java.runtimes);
+    }
+
+    #[test]
+    fn resolves_effective_java_runtimes_with_manual_override_single_default_and_toggle() {
+        let sandbox = make_temp_dir("java-runtimes-merge");
+        let auto_jdk8_dir = sandbox.join("auto-jdk8");
+        let manual_jdk8_dir = sandbox.join("manual-jdk8");
+        let auto_jdk21_dir = sandbox.join("auto-jdk21");
+        let manual_jdk25_dir = sandbox.join("manual-jdk25");
+        let invalid_dir = sandbox.join("missing-jdk");
+
+        create_fake_jdk(&auto_jdk8_dir, "1.8.0_422", false);
+        create_fake_jdk(&manual_jdk8_dir, "1.8.0_432", true);
+        create_fake_jdk(&auto_jdk21_dir, "21.0.5", false);
+        create_fake_jdk(&manual_jdk25_dir, "25.0.1", false);
+
+        let canon_manual_8 = fs::canonicalize(&manual_jdk8_dir).unwrap();
+        let canon_auto_21 = fs::canonicalize(&auto_jdk21_dir).unwrap();
+        let canon_manual_25 = fs::canonicalize(&manual_jdk25_dir).unwrap();
+
+        let detected = vec![
+            DetectedJdk {
+                home: auto_jdk21_dir.clone(),
+                version_str: "21.0.5".to_string(),
+                major: 21,
+                vendor: None,
+                source: "系统".to_string(),
+                jdtls_compatible: true,
+            },
+            DetectedJdk {
+                home: auto_jdk8_dir.clone(),
+                version_str: "1.8.0_422".to_string(),
+                major: 8,
+                vendor: None,
+                source: "系统".to_string(),
+                jdtls_compatible: false,
+            },
+        ];
+
+        // 1. Manual overrides same-major auto JDK 8, keeps only first manual default
+        let mut cfg = JavaLspServerConfig::default();
+        cfg.auto_detect_runtimes = true;
+        cfg.runtimes = vec![
+            JavaRuntimeConfig {
+                name: "   ".to_string(), // derives JavaSE-1.8
+                path: manual_jdk8_dir.clone(),
+                default: true,
+            },
+            JavaRuntimeConfig {
+                name: "JavaSE-25".to_string(),
+                path: manual_jdk25_dir.clone(),
+                default: true,
+            },
+            JavaRuntimeConfig {
+                name: "JavaSE-11".to_string(),
+                path: invalid_dir.clone(),
+                default: true,
+            },
+        ];
+
+        let resolved = resolve_effective_java_runtimes(&cfg, &detected, Some(&detected[0]));
+        assert_eq!(resolved.len(), 3);
+        // Sorted by major descending: 25, 21, 8
+        assert_eq!(resolved[0].major, 25);
+        assert_eq!(resolved[0].name, "JavaSE-25");
+        assert_eq!(resolved[0].path, canon_manual_25);
+        assert!(resolved[0].is_manual);
+        assert_eq!(resolved[0].manual_index, Some(1));
+        assert!(!resolved[0].default);
+
+        assert_eq!(resolved[1].major, 21);
+        assert_eq!(resolved[1].name, "JavaSE-21");
+        assert_eq!(resolved[1].path, canon_auto_21);
+        assert!(!resolved[1].is_manual);
+        assert_eq!(resolved[1].manual_index, None);
+        assert!(!resolved[1].default);
+
+        assert_eq!(resolved[2].major, 8);
+        assert_eq!(resolved[2].name, "JavaSE-1.8");
+        assert_eq!(resolved[2].path, canon_manual_8);
+        assert!(resolved[2].is_manual);
+        assert_eq!(resolved[2].manual_index, Some(0));
+        assert!(resolved[2].default);
+        assert_eq!(resolved.iter().filter(|r| r.default).count(), 1);
+
+        // 2. When no manual default is set, falls back to effective_server_jdk
+        cfg.runtimes[0].default = false;
+        cfg.runtimes[1].default = false;
+        let resolved_eff = resolve_effective_java_runtimes(&cfg, &detected, Some(&detected[0]));
+        assert_eq!(resolved_eff.iter().filter(|r| r.default).count(), 1);
+        assert!(resolved_eff.iter().find(|r| r.major == 21).unwrap().default);
+
+        // 3. When auto_detect_runtimes = false and no effective_server_jdk, highest major becomes default
+        cfg.auto_detect_runtimes = false;
+        let resolved_manual_only = resolve_effective_java_runtimes(&cfg, &detected, None);
+        assert_eq!(resolved_manual_only.len(), 2);
+        assert!(resolved_manual_only.iter().all(|r| r.is_manual));
+        assert_eq!(resolved_manual_only[0].major, 25);
+        assert!(resolved_manual_only[0].default);
+        assert!(!resolved_manual_only[1].default);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn resolve_java_launch_spec_injects_java_configuration_runtimes() {
+        let sandbox = make_temp_dir("java-spec-runtimes");
+        let arbiter_home = sandbox.join("arbiter_home");
+        let repo_root = sandbox.join("java-app");
+        let jdk21 = sandbox.join("jdk21");
+        let jdk8 = sandbox.join("jdk8");
+        let fake_jdtls = sandbox.join("jdtls/bin/jdtls");
+        fs::create_dir_all(&repo_root).unwrap();
+        create_fake_jdk(&jdk21, "21.0.5", false);
+        create_fake_jdk(&jdk8, "1.8.0_422", false);
+        write_dummy_file(&fake_jdtls, "#!/bin/sh\nexit 0\n");
+
+        let mut cfg = MultiLspConfig::default();
+        cfg.java.java_home = Some(jdk21.clone());
+        cfg.java.jdtls_bin = Some(fake_jdtls.clone());
+        cfg.java.auto_detect_runtimes = false;
+        cfg.java.runtimes = vec![
+            JavaRuntimeConfig {
+                name: "JavaSE-1.8".to_string(),
+                path: jdk8.clone(),
+                default: true,
+            },
+            JavaRuntimeConfig {
+                name: "JavaSE-21".to_string(),
+                path: jdk21.clone(),
+                default: false,
+            },
+        ];
+
+        let spec = LspRegistry::resolve_launch_spec(LspLangId::Java, &repo_root, &arbiter_home, &cfg)
+            .expect("jdtls launch spec should include runtimes");
+
+        let expected_jdk8 = fs::canonicalize(&jdk8).unwrap();
+        let expected_jdk21 = fs::canonicalize(&jdk21).unwrap();
+        let runtimes_init = spec.initialization_options["settings"]["java"]["configuration"]
+            ["runtimes"]
+            .as_array()
+            .expect("initialization_options java.configuration.runtimes must be an array");
+        let runtimes_ws = spec.workspace_configuration["java"]["configuration"]["runtimes"]
+            .as_array()
+            .expect("workspace_configuration java.configuration.runtimes must be an array");
+        assert_eq!(runtimes_init, runtimes_ws);
+        assert_eq!(runtimes_ws.len(), 2);
+
+        assert_eq!(runtimes_ws[0]["name"], json!("JavaSE-21"));
+        assert_eq!(
+            runtimes_ws[0]["path"],
+            json!(expected_jdk21.to_string_lossy())
+        );
+        assert!(runtimes_ws[0].get("default").is_none());
+
+        assert_eq!(runtimes_ws[1]["name"], json!("JavaSE-1.8"));
+        assert_eq!(
+            runtimes_ws[1]["path"],
+            json!(expected_jdk8.to_string_lossy())
+        );
+        assert_eq!(runtimes_ws[1]["default"], json!(true));
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn detects_python_venvs_env_vars_and_respects_pyrightconfig() {
+        let sandbox = make_temp_dir("python-venv");
+        let repo = sandbox.join("py-proj");
+        fs::create_dir_all(&repo).unwrap();
+
+        let virtual_env_dir = sandbox.join("ext-venv");
+        let conda_dir = sandbox.join("ext-conda");
+        write_dummy_file(&virtual_env_dir.join("bin/python3"), "#!/bin/sh\n");
+        write_dummy_file(&conda_dir.join("python.exe"), "stub");
+
+        // Fallback order: VIRTUAL_ENV -> CONDA_PREFIX when no local venv exists
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            Some(virtual_env_dir.join("bin/python3"))
+        );
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, None, Some(&conda_dir)),
+            Some(conda_dir.join("python.exe"))
+        );
+
+        // Local env -> venv -> .venv priority order, including Scripts/python.exe
+        let env_py = repo.join("env/Scripts/python.exe");
+        write_dummy_file(&env_py, "stub");
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            Some(env_py)
+        );
+
+        let venv_py = repo.join("venv/bin/python3");
+        write_dummy_file(&venv_py, "#!/bin/sh\n");
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            Some(venv_py)
+        );
+
+        let dot_venv_py = repo.join(".venv/bin/python");
+        write_dummy_file(&dot_venv_py, "#!/bin/sh\n");
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            Some(dot_venv_py.clone())
+        );
+
+        // resolve_generic_lang_spec injects workspace_configuration.python.pythonPath
+        let arbiter_home = sandbox.join("arbiter_home");
+        let fake_pyright = sandbox.join("tools/basedpyright-langserver");
+        write_dummy_file(&fake_pyright, "#!/bin/sh\nexit 0\n");
+        let mut lang_cfg = LangLspServerConfig::default();
+        lang_cfg.command = Some(fake_pyright.to_string_lossy().to_string());
+
+        let spec_with_venv =
+            resolve_generic_lang_spec(LspLangId::Python, &repo, &arbiter_home, &lang_cfg).unwrap();
+        assert_eq!(
+            spec_with_venv.workspace_configuration,
+            json!({
+                "python": {
+                    "pythonPath": dot_venv_py.to_string_lossy()
+                }
+            })
+        );
+
+        // pyrightconfig.json with venvPath or venv suppresses override
+        write_dummy_file(
+            &repo.join("pyrightconfig.json"),
+            r#"{"venvPath": ".", "venv": ".custom"}"#,
+        );
+        assert!(pyrightconfig_has_explicit_venv(&repo));
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            None
+        );
+        let spec_respecting_cfg =
+            resolve_generic_lang_spec(LspLangId::Python, &repo, &arbiter_home, &lang_cfg).unwrap();
+        assert_eq!(spec_respecting_cfg.workspace_configuration, json!({}));
+
+        write_dummy_file(&repo.join("pyrightconfig.json"), r#"{"venv": "my-venv"}"#);
+        assert!(pyrightconfig_has_explicit_venv(&repo));
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            None
+        );
+
+        // pyrightconfig.json without venvPath/venv does not suppress detection
+        write_dummy_file(&repo.join("pyrightconfig.json"), r#"{"typeCheckingMode": "basic"}"#);
+        assert!(!pyrightconfig_has_explicit_venv(&repo));
+        assert_eq!(
+            detect_python_interpreter_with_env(&repo, Some(&virtual_env_dir), Some(&conda_dir)),
+            Some(dot_venv_py)
+        );
 
         let _ = fs::remove_dir_all(&sandbox);
     }

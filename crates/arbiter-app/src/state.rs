@@ -25,17 +25,18 @@ use arbiter_git::{
 };
 use arbiter_index::{
     DocumentSymbolNode, FileOutlineItem, HierarchyGutterMark, HierarchyMarkKind, IndexedFile,
-    JavaBackendKind, JavaLspConfig, JavaLspEnvStatus, LanguageProbeStatus, LspInstallAction,
-    LspInstallSource, LspLangId, LspManager, LspPhase, LspTargetUri, MultiLspConfig, NavAction,
-    NavCandidate, NavResolution, ProjectBaseIndex, SharedLspManager, SymbolDef, WorkspaceIndexView,
-    WorktreeOverlayIndex, compute_overlay_fingerprint, compute_project_fingerprint,
-    detect_lsp_language_id, extract_file_outline, load_cached_base_index,
+    JavaBackendKind, JavaLspConfig, JavaLspEnvStatus, JavaRuntimeConfig, LanguageProbeStatus,
+    LspInstallAction, LspInstallSource, LspLangId, LspManager, LspPhase, LspTargetUri,
+    MultiLspConfig, NavAction, NavCandidate, NavResolution, ProjectBaseIndex, SharedLspManager,
+    SymbolDef, WorkspaceIndexView, WorktreeOverlayIndex, compute_overlay_fingerprint,
+    compute_project_fingerprint, detect_install_source_for_path, detect_lsp_language_id,
+    extract_file_outline, java_ee_name_for_major, load_cached_base_index,
     load_cached_overlay_index, load_java_lsp_config, load_multi_lsp_config, lsp_managed_bin_dirs,
-    lsp_managed_dir_for_lang, parse_lsp_uri, plan_lsp_install_action, probe_all_lsp_languages,
-    probe_java_lsp_env, read_jar_entry, resolve_jdk21_install_cmd, resolve_jdtls_install_cmd,
-    resolve_jdtls_upgrade_cmd, save_cached_base_index, save_cached_overlay_index,
-    save_java_lsp_config, save_multi_lsp_config, validate_jdk_home, validate_jdtls_bin,
-    detect_install_source_for_path,
+    lsp_managed_dir_for_lang, normalize_jdk_home, parse_lsp_uri, plan_lsp_install_action,
+    probe_all_lsp_languages, probe_java_lsp_env, read_jar_entry, resolve_jdk21_install_cmd,
+    resolve_jdtls_install_cmd, resolve_jdtls_upgrade_cmd, save_cached_base_index,
+    save_cached_overlay_index, save_java_lsp_config, save_multi_lsp_config, validate_jdk_home,
+    validate_jdtls_bin,
 };
 use arbiter_plugin::{
     AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult, NativeCliSession,
@@ -69,10 +70,9 @@ use arbiter_plugin::{
     workspace_session_match_score,
 };
 use arbiter_swarm::{
-    AdvanceMode, AgentRole, AgentState, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
-    FlowTask, IpcServer, ManagedTerminal, ProposalBaseline, ReviewFinding, SwarmHub,
-    SwarmTaskStatus, TeamPreset, WorkspaceSessionRecord, is_task_blocked,
-    resolve_effective_role_agent,
+    AgentRole, AgentState, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask,
+    IpcServer, ManagedTerminal, ProposalBaseline, ReviewFinding, SwarmHub, SwarmTaskStatus,
+    WorkspaceSessionRecord, is_task_blocked, resolve_effective_role_agent,
 };
 use arbiter_workspace::{
     BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RepoMountPlan, RootProject,
@@ -470,23 +470,21 @@ impl RailSessionEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum DispatchTarget {
-    #[default]
-    Auto,
-    BroadcastAll,
-    Direct(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardSessionChoice {
-    /// 遵循当前工作区「角色分工」绑定终端（若未启动则懒建 1 个并回写绑定）
-    #[default]
+    /// 兼容旧版「跟随角色」占位（运行时等价于新建首选 AI 会话）
+    #[allow(dead_code)]
     FollowRole,
     /// 派发给当前工作区指定的存活 AI 终端（agent_name）
     Existing(String),
     /// 新建干净会话（None 使用当前默认 AI CLI；Some(pid) 使用指定 CLI）
     NewSession(Option<String>),
+}
+
+impl Default for BoardSessionChoice {
+    fn default() -> Self {
+        Self::NewSession(None)
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -931,6 +929,7 @@ pub struct ArbiterApp {
     pub lsp_root_markers_inputs: HashMap<LspLangId, Entity<InputState>>,
     pub lsp_java_custom_cmd_input: Entity<InputState>,
     pub lsp_lombok_jar_input: Entity<InputState>,
+    pub lsp_java_runtime_path_input: Entity<InputState>,
 
     // 左侧多需求 Worktree 树缓存
     pub rail_pending_changes: HashMap<ProjectId, Vec<PendingHubChange>>,
@@ -986,10 +985,8 @@ pub struct ArbiterApp {
     pub terminal_layout: TerminalLayout,
     pub selected_provider_id: String,
     pub collab_pair_names: Option<(String, String)>,
-    pub dispatch_target: DispatchTarget,
     pub terminal_focus_handles: HashMap<(WorkspaceId, String), FocusHandle>,
     pub terminal_views: HashMap<(WorkspaceId, String), Entity<TerminalView>>,
-    pub dispatch_input: Entity<InputState>,
     pub show_timeline: bool,
     pub show_swarm_timeline_fold: bool,
     pub last_seen_spec_seq: u64,
@@ -1003,7 +1000,6 @@ pub struct ArbiterApp {
     pub board_apply_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
     pub board_sub_view: BoardSubView,
-    pub board_collab_popover_open: bool,
     pub board_verify_expanded: bool,
     pub board_group_filter: Option<String>,
     pub board_assignee_filter: Option<String>,
@@ -1301,6 +1297,10 @@ impl ArbiterApp {
             }
             s
         });
+        let lsp_java_runtime_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入 JDK 目录路径，如 /Library/Java/.../Contents/Home")
+        });
         let mut lsp_custom_cmd_inputs = HashMap::new();
         let mut lsp_custom_args_inputs = HashMap::new();
         let mut lsp_root_markers_inputs = HashMap::new();
@@ -1474,8 +1474,6 @@ impl ArbiterApp {
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件或符号..."));
-        let dispatch_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入指令，回车发送..."));
         let code_comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入批注，回车发送..."));
         let ws_search_query_input =
@@ -1633,15 +1631,6 @@ impl ArbiterApp {
                 |this, _, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. }) {
                         this.import_manual_session(window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &dispatch_input,
-                window,
-                |this, _, ev: &InputEvent, window, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
-                        this.dispatch_message_from_bar(window, cx);
                     }
                 },
             ),
@@ -2068,6 +2057,7 @@ impl ArbiterApp {
             lsp_root_markers_inputs,
             lsp_java_custom_cmd_input,
             lsp_lombok_jar_input,
+            lsp_java_runtime_path_input,
             rail_pending_changes: HashMap::new(),
             pending_specs_modal_project_id: None,
             rail_worktree_spec_units: HashMap::new(),
@@ -2114,10 +2104,8 @@ impl ArbiterApp {
             terminal_layout: TerminalLayout::Single,
             selected_provider_id,
             collab_pair_names: None,
-            dispatch_target: DispatchTarget::Auto,
             terminal_focus_handles: HashMap::new(),
             terminal_views: HashMap::new(),
-            dispatch_input,
             show_timeline: false,
             show_swarm_timeline_fold: false,
             last_seen_spec_seq: hub.spec_change_seq(),
@@ -2131,7 +2119,6 @@ impl ArbiterApp {
             board_apply_dispatch_state: HashMap::new(),
             last_tasks_poll_hash: HashMap::new(),
             board_sub_view: BoardSubView::default(),
-            board_collab_popover_open: false,
             board_verify_expanded: false,
             board_group_filter: None,
             board_assignee_filter: None,
@@ -2977,7 +2964,6 @@ impl ArbiterApp {
             self.openspec_selected_root = flow_cfg.spec_root.clone();
             self.openspec_selected_change = flow_cfg.active_change.clone();
             self.new_req_selected_spec_root = None;
-            self.board_collab_popover_open = false;
             self.last_archive_report = None;
             self.board_selected_task_key = None;
             self.board_editing_task_key = None;
@@ -4309,9 +4295,6 @@ impl ArbiterApp {
         {
             self.collab_pair_names = None;
         }
-        if matches!(&self.dispatch_target, DispatchTarget::Direct(n) if n == &agent_name) {
-            self.dispatch_target = DispatchTarget::Auto;
-        }
         if self.review_target.as_deref() == Some(agent_name.as_str()) {
             self.review_target = None;
         }
@@ -4340,7 +4323,6 @@ impl ArbiterApp {
         self.pending_specs_modal_project_id = None;
         self.show_new_req_modal = false;
         self.promoting_discovery_id = None;
-        self.board_collab_popover_open = false;
         self.force_delete_ws_confirm = None;
         self.show_amend_modal = false;
         self.show_external_drift_diff_modal = false;
@@ -4775,19 +4757,23 @@ impl ArbiterApp {
                         self.set_notice(
                             true,
                             format!(
-                                "已选择 Java {} ({})，但注意运行 jdtls 需要 JDK 21+（业务代码仍可用低版本）",
+                                "运行 jdtls 需要 JDK 21+，Java {} ({}) 不可作为服务端运行 JDK（请添加至下方「项目运行时 JDK 池」）",
                                 jdk.major,
                                 jdk.home.display()
                             ),
                             cx,
                         );
-                    } else {
-                        self.set_notice(
-                            false,
-                            format!("已切换 jdtls 运行 JDK: Java {} ({})", jdk.major, jdk.home.display()),
-                            cx,
-                        );
+                        return;
                     }
+                    self.set_notice(
+                        false,
+                        format!(
+                            "已切换 jdtls 运行 JDK: Java {} ({})",
+                            jdk.major,
+                            jdk.home.display()
+                        ),
+                        cx,
+                    );
                     cfg.selected_java_home = Some(jdk.home);
                 }
                 Err(e) => {
@@ -4805,11 +4791,208 @@ impl ArbiterApp {
         }
         self.java_lsp_config = cfg;
         self.multi_lsp_config.java.java_home = self.java_lsp_config.selected_java_home.clone();
-        let _ = save_multi_lsp_config(&arbiter_home(), &self.multi_lsp_config);
+        if let Err(e) = save_multi_lsp_config(&arbiter_home(), &self.multi_lsp_config) {
+            self.set_notice(true, format!("保存多语言 LSP 配置失败: {e:#}"), cx);
+            return;
+        }
         self.lsp.update_config(self.multi_lsp_config.clone());
         self.java_lsp_checking = false;
         self.refresh_java_lsp_status(cx);
         self.refresh_multi_lsp_probes(cx);
+        self.restart_active_java_lsp_async(cx);
+    }
+
+    pub fn restart_active_java_lsp_async(&mut self, cx: &mut Context<Self>) {
+        let lsp = self.lsp.clone();
+        cx.spawn(async move |this, cx| {
+            let _stopped = cx
+                .background_executor()
+                .spawn(async move { lsp.stop_lang_async(LspLangId::Java).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.lsp_synced_doc_versions
+                    .retain(|p, _| LspLangId::from_path(p) != Some(LspLangId::Java));
+                app.lsp_doc_versions
+                    .retain(|p, _| LspLangId::from_path(p) != Some(LspLangId::Java));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_and_save_java_multi_lsp_config(
+        &mut self,
+        cfg: MultiLspConfig,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(e) = save_multi_lsp_config(&arbiter_home(), &cfg) {
+            self.set_notice(true, format!("保存多语言 LSP 配置失败: {e:#}"), cx);
+            return false;
+        }
+        self.multi_lsp_config = cfg.clone();
+        self.lsp.update_config(cfg);
+        self.refresh_multi_lsp_probes(cx);
+        self.restart_active_java_lsp_async(cx);
+        true
+    }
+
+    pub fn toggle_java_auto_detect_runtimes(&mut self, cx: &mut Context<Self>) {
+        let mut cfg = self.current_synced_multi_lsp_config();
+        cfg.java.auto_detect_runtimes = !cfg.java.auto_detect_runtimes;
+        let now_auto = cfg.java.auto_detect_runtimes;
+        if !self.apply_and_save_java_multi_lsp_config(cfg, cx) {
+            return;
+        }
+        self.set_notice(
+            false,
+            if now_auto {
+                "已开启自动扫描本机 JDK 至项目运行时 JDK 池"
+            } else {
+                "已关闭自动扫描本机 JDK（仅使用手动配置的项目运行时 JDK）"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn add_java_project_runtime_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .lsp_java_runtime_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.set_notice(true, "请输入 JDK 目录路径", cx);
+            return;
+        }
+        if self.try_add_java_project_runtime_path(normalize_user_path(&raw), cx) {
+            self.lsp_java_runtime_path_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+        }
+    }
+
+    fn try_add_java_project_runtime_path(
+        &mut self,
+        raw_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let jdk = match validate_jdk_home(&raw_path) {
+            Ok(j) => j,
+            Err(e) => {
+                self.set_notice(true, format!("{e:#}"), cx);
+                return false;
+            }
+        };
+        let ee_name = java_ee_name_for_major(jdk.major);
+        let mut cfg = self.current_synced_multi_lsp_config();
+        let updated_existing = if let Some(existing) = cfg
+            .java
+            .runtimes
+            .iter_mut()
+            .find(|r| r.path == jdk.home || normalize_jdk_home(&r.path) == jdk.home || r.name == ee_name)
+        {
+            existing.name = ee_name.clone();
+            existing.path = jdk.home.clone();
+            true
+        } else {
+            cfg.java.runtimes.push(JavaRuntimeConfig {
+                name: ee_name.clone(),
+                path: jdk.home.clone(),
+                default: false,
+            });
+            false
+        };
+        if !self.apply_and_save_java_multi_lsp_config(cfg, cx) {
+            return false;
+        }
+        self.set_notice(
+            false,
+            if updated_existing {
+                format!(
+                    "已更新项目运行时 JDK: {} (Java {} · {})",
+                    ee_name,
+                    jdk.major,
+                    jdk.home.display()
+                )
+            } else {
+                format!(
+                    "已添加项目运行时 JDK: {} (Java {} · {})",
+                    ee_name,
+                    jdk.major,
+                    jdk.home.display()
+                )
+            },
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    pub fn add_java_project_runtime_path(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) {
+        self.try_add_java_project_runtime_path(raw_path, cx);
+    }
+
+    pub fn pick_local_java_runtime_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择项目运行时 JDK 目录 (JAVA_HOME 或 .jdk 目录)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.add_java_project_runtime_path(chosen, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_java_project_runtime_default(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut cfg = self.current_synced_multi_lsp_config();
+        if idx >= cfg.java.runtimes.len() {
+            return;
+        }
+        for (i, rt) in cfg.java.runtimes.iter_mut().enumerate() {
+            rt.default = i == idx;
+        }
+        let name = cfg.java.runtimes[idx].name.clone();
+        if !self.apply_and_save_java_multi_lsp_config(cfg, cx) {
+            return;
+        }
+        self.set_notice(false, format!("已将 {name} 设为默认项目运行时 JDK"), cx);
+        cx.notify();
+    }
+
+    pub fn remove_java_project_runtime(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut cfg = self.current_synced_multi_lsp_config();
+        if idx >= cfg.java.runtimes.len() {
+            return;
+        }
+        let removed = cfg.java.runtimes.remove(idx);
+        if !self.apply_and_save_java_multi_lsp_config(cfg, cx) {
+            return;
+        }
+        self.set_notice(
+            false,
+            format!(
+                "已移除项目运行时 JDK: {} ({})",
+                removed.name,
+                removed.path.display()
+            ),
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn select_jdtls_bin_override(
@@ -9782,6 +9965,7 @@ impl ArbiterApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn resolved_role_agent(&self, ws_id: WorkspaceId, role: &str) -> Option<String> {
         let cfg = self.hub.workspace_flow_config(ws_id);
         let alive: Vec<(String, String)> = self
@@ -10937,145 +11121,6 @@ impl ArbiterApp {
             }
             Err(e) => self.set_notice(true, format!("升级失败: {e:#}"), cx),
         }
-    }
-
-    pub fn bind_flow_role_agent(
-        &mut self,
-        role: &str,
-        agent: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        match role {
-            "planner" => cfg.role_bindings.planner = agent,
-            "reviewer" => cfg.role_bindings.reviewer = agent,
-            "implementer" => {
-                cfg.role_bindings.implementers.clear();
-                if let Some(a) = agent {
-                    cfg.role_bindings.implementers.push(a);
-                }
-            }
-            _ => {}
-        }
-        self.hub.set_workspace_flow_config(ws_id, cfg);
-        cx.notify();
-    }
-
-    pub fn toggle_flow_implementer(&mut self, agent: String, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        if let Some(pos) = cfg
-            .role_bindings
-            .implementers
-            .iter()
-            .position(|a| a == &agent)
-        {
-            cfg.role_bindings.implementers.remove(pos);
-        } else {
-            cfg.role_bindings.implementers.push(agent);
-        }
-        self.hub.set_workspace_flow_config(ws_id, cfg);
-        cx.notify();
-    }
-
-    pub fn spawn_and_bind_role_terminal(
-        &mut self,
-        role: &str,
-        provider_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let sys_role = match role {
-            "planner" => "lead",
-            "reviewer" => "reviewer",
-            _ => "coder",
-        };
-        let prev = self.selected_provider_id.clone();
-        self.spawn_terminal_with_role(Some(provider_id), sys_role, None, window, cx);
-        self.selected_provider_id = prev;
-        if let Some(new_agent) = self.active_terminal.clone() {
-            let mut cfg = self.hub.workspace_flow_config(ws_id);
-            match role {
-                "planner" => cfg.role_bindings.planner = Some(new_agent.clone()),
-                "reviewer" => cfg.role_bindings.reviewer = Some(new_agent.clone()),
-                "implementer" => {
-                    if !cfg.role_bindings.implementers.contains(&new_agent) {
-                        cfg.role_bindings.implementers.push(new_agent.clone());
-                    }
-                }
-                _ => {}
-            }
-            self.hub.set_workspace_flow_config(ws_id, cfg);
-            self.set_notice(false, format!("已启动并绑定 @{new_agent}"), cx);
-        }
-        cx.notify();
-    }
-
-    pub fn set_flow_advance_mode(&mut self, mode: AdvanceMode, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        cfg.advance_mode = mode;
-        self.hub.set_workspace_flow_config(ws_id, cfg);
-        self.set_notice(false, format!("推进模式已切为「{}」", mode.label()), cx);
-        cx.notify();
-    }
-
-    pub fn set_flow_team_preset(&mut self, preset: TeamPreset, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let ai_names: Vec<String> = self
-            .hub
-            .workspace_terminals(ws_id)
-            .into_iter()
-            .filter(|t| t.is_alive() && t.provider_id != "shell")
-            .map(|t| t.agent_name.clone())
-            .collect();
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        cfg.team_preset = preset;
-        match preset {
-            TeamPreset::Solo => {
-                if let Some(first) = ai_names.first() {
-                    cfg.role_bindings.planner = Some(first.clone());
-                    cfg.role_bindings.implementers = vec![first.clone()];
-                }
-                cfg.role_bindings.reviewer = None;
-            }
-            TeamPreset::Dual => {
-                if let Some(first) = ai_names.first() {
-                    cfg.role_bindings.planner = Some(first.clone());
-                    cfg.role_bindings.implementers = vec![first.clone()];
-                }
-                if ai_names.len() >= 2 {
-                    cfg.role_bindings.reviewer = Some(ai_names[1].clone());
-                }
-            }
-            TeamPreset::Triad => {
-                if let Some(first) = ai_names.first() {
-                    cfg.role_bindings.planner = Some(first.clone());
-                }
-                if ai_names.len() >= 3 {
-                    cfg.role_bindings.implementers = ai_names[1..ai_names.len() - 1].to_vec();
-                    cfg.role_bindings.reviewer = ai_names.last().cloned();
-                } else if ai_names.len() == 2 {
-                    cfg.role_bindings.implementers = vec![ai_names[0].clone()];
-                    cfg.role_bindings.reviewer = Some(ai_names[1].clone());
-                }
-            }
-        }
-        self.hub.set_workspace_flow_config(ws_id, cfg);
-        self.set_notice(false, format!("协同队形已切换为「{}」", preset.label()), cx);
-        cx.notify();
     }
 
     pub fn board_add_task_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12905,7 +12950,7 @@ impl ArbiterApp {
         }
         self.new_req_mode = mode;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
-        self.board_discovery_session = BoardSessionChoice::FollowRole;
+        self.board_discovery_session = BoardSessionChoice::NewSession(None);
         self.confirming_delete_discovery_id = None;
         self.confirming_clear_discovery_history = false;
         self.show_new_req_modal = true;
@@ -13235,10 +13280,10 @@ impl ArbiterApp {
     }
 
     pub fn board_dispatch_session_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
-        self.board_dispatch_session
-            .get(&ws_id)
-            .cloned()
-            .unwrap_or_default()
+        match self.board_dispatch_session.get(&ws_id).cloned() {
+            Some(BoardSessionChoice::FollowRole) | None => BoardSessionChoice::NewSession(None),
+            Some(choice) => choice,
+        }
     }
 
     pub fn set_board_dispatch_session(
@@ -13254,6 +13299,7 @@ impl ArbiterApp {
     pub fn amend_explore_session_choice_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
         if let Some(choice) = &self.amend_explore_session_choice {
             match choice {
+                BoardSessionChoice::FollowRole => return BoardSessionChoice::NewSession(None),
                 BoardSessionChoice::Existing(agent) => {
                     let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
                         t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent
@@ -13262,7 +13308,7 @@ impl ArbiterApp {
                         return choice.clone();
                     }
                 }
-                _ => return choice.clone(),
+                BoardSessionChoice::NewSession(_) => return choice.clone(),
             }
         }
         self.board_dispatch_session_for(ws_id)
@@ -13301,39 +13347,13 @@ impl ArbiterApp {
                 }
                 self.set_notice(
                     true,
-                    format!("指定终端 @{agent_name} 已退出或不存在，请重新选择终端或切回「跟随角色」"),
+                    "指定会话已退出，请改选已有在线会话或新建会话",
                     cx,
                 );
                 return None;
             }
-            BoardSessionChoice::FollowRole => {
-                let cfg = self.hub.workspace_flow_config(ws_id);
-                let bound_alive = match role {
-                    BoardDispatchRole::Planner => cfg
-                        .role_bindings
-                        .planner
-                        .as_ref()
-                        .filter(|n| alive_terms.contains(*n))
-                        .cloned(),
-                    BoardDispatchRole::Implementer => cfg
-                        .role_bindings
-                        .implementers
-                        .iter()
-                        .find(|n| alive_terms.contains(*n))
-                        .cloned(),
-                    BoardDispatchRole::Reviewer => cfg
-                        .role_bindings
-                        .reviewer
-                        .as_ref()
-                        .filter(|n| alive_terms.contains(*n))
-                        .cloned(),
-                };
-                if let Some(existing_bound) = bound_alive {
-                    return Some((existing_bound, false));
-                }
-                None
-            }
-            BoardSessionChoice::NewSession(pid_opt) => pid_opt.as_deref(),
+            BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession(None) => None,
+            BoardSessionChoice::NewSession(Some(pid)) => Some(pid.as_str()),
         };
 
         let ai_providers: Vec<_> = self
@@ -13398,24 +13418,6 @@ impl ArbiterApp {
                     .find(|t| t.is_alive() && !before_alive.contains(&t.agent_name))
                     .map(|t| t.agent_name.clone())
             });
-
-        if let Some(ref created_name) = new_agent
-            && matches!(choice, BoardSessionChoice::FollowRole)
-        {
-            let mut cfg = self.hub.workspace_flow_config(ws_id);
-            match role {
-                BoardDispatchRole::Planner => cfg.role_bindings.planner = Some(created_name.clone()),
-                BoardDispatchRole::Implementer => {
-                    if !cfg.role_bindings.implementers.contains(created_name) {
-                        cfg.role_bindings.implementers.push(created_name.clone());
-                    }
-                }
-                BoardDispatchRole::Reviewer => {
-                    cfg.role_bindings.reviewer = Some(created_name.clone())
-                }
-            }
-            self.hub.set_workspace_flow_config(ws_id, cfg);
-        }
 
         new_agent.map(|agent| (agent, true))
     }
@@ -14542,31 +14544,6 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(String, bool)> {
-        if matches!(choice, BoardSessionChoice::FollowRole) {
-            let alive_non_shell: HashSet<String> = self
-                .hub
-                .workspace_terminals(ws_id)
-                .into_iter()
-                .filter(|t| t.is_alive() && t.provider_id != "shell")
-                .map(|t| t.agent_name.clone())
-                .collect();
-            if let Some(bound) = self
-                .hub
-                .workspace_flow_config(ws_id)
-                .role_bindings
-                .planner
-                .filter(|n| alive_non_shell.contains(n))
-            {
-                return Some((bound, false));
-            }
-            if let Some(active) = self
-                .active_terminal
-                .clone()
-                .filter(|n| alive_non_shell.contains(n))
-            {
-                return Some((active, false));
-            }
-        }
         self.resolve_board_dispatch_terminal(ws_id, BoardDispatchRole::Planner, choice, window, cx)
     }
 
@@ -15081,79 +15058,6 @@ impl ArbiterApp {
             });
         })
         .detach();
-    }
-
-    pub fn dispatch_message_from_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let msg = self.dispatch_input.read(cx).value().to_string();
-        let trimmed = msg.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let terminals = self.hub.workspace_terminals(ws_id);
-        let live: Vec<_> = terminals.iter().filter(|t| t.is_alive()).cloned().collect();
-        if live.is_empty() {
-            self.set_notice(true, "当前工作区尚未启动任何可用终端", cx);
-            return;
-        }
-
-        let target = self.dispatch_target.clone();
-        if matches!(target, DispatchTarget::BroadcastAll) {
-            let mut ai_live: Vec<_> = live
-                .iter()
-                .filter(|t| t.provider_id != "shell")
-                .cloned()
-                .collect();
-            if ai_live.is_empty() {
-                ai_live = live.clone();
-            }
-            let mut ok_cnt = 0usize;
-            for t in &ai_live {
-                if self
-                    .hub
-                    .dispatch_human_message(ws_id, &t.agent_name, trimmed.to_string())
-                    .is_ok()
-                {
-                    ok_cnt += 1;
-                }
-            }
-            if ok_cnt > 0 {
-                self.dispatch_input
-                    .update(cx, |i, cx| i.set_value("", window, cx));
-                self.set_notice(false, format!("已广播至 {ok_cnt} 个在线终端"), cx);
-                cx.notify();
-            } else {
-                self.set_notice(true, "广播发送失败", cx);
-            }
-            return;
-        }
-
-        let resolved_name = match &target {
-            DispatchTarget::Direct(name) if live.iter().any(|t| &t.agent_name == name) => {
-                name.clone()
-            }
-            _ => self
-                .active_terminal
-                .clone()
-                .filter(|n| live.iter().any(|t| &t.agent_name == n))
-                .or_else(|| self.resolved_role_agent(ws_id, "implementer"))
-                .unwrap_or_else(|| live[0].agent_name.clone()),
-        };
-
-        match self
-            .hub
-            .dispatch_human_message(ws_id, &resolved_name, trimmed.to_string())
-        {
-            Ok(()) => {
-                self.dispatch_input
-                    .update(cx, |i, cx| i.set_value("", window, cx));
-                self.set_notice(false, format!("已发送给 @{resolved_name}"), cx);
-                cx.notify();
-            }
-            Err(e) => self.set_notice(true, format!("发送失败: {e:#}"), cx),
-        }
     }
 
     pub fn is_group_collapsed(&self, key: &str) -> bool {

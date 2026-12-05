@@ -789,7 +789,6 @@ impl Render for ArbiterApp {
                     && !this.show_new_workspace
                     && this.pending_specs_modal_project_id.is_none()
                     && !this.show_new_req_modal
-                    && !this.board_collab_popover_open
                     && this.pending_delete_fs_target.is_none()
                     && !this.show_amend_modal
                     && !this.show_external_drift_diff_modal
@@ -933,7 +932,6 @@ impl Render for ArbiterApp {
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
-                        || this.board_collab_popover_open
                         || this.pending_delete_fs_target.is_some()
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
@@ -990,7 +988,6 @@ impl Render for ArbiterApp {
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
-                        || this.board_collab_popover_open
                         || this.pending_delete_fs_target.is_some()
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal

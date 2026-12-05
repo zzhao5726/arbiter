@@ -7,9 +7,8 @@ use arbiter_plugin::{
     parse_proposal_version_header,
 };
 use arbiter_swarm::{
-    AdvanceMode, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask,
-    ManagedTerminal, SwarmTaskStatus, TeamPreset, WorkspaceFlowConfig, is_proposal_design_drifted,
-    is_task_blocked,
+    FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask, ManagedTerminal,
+    SwarmTaskStatus, WorkspaceFlowConfig, is_proposal_design_drifted, is_task_blocked,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -67,7 +66,6 @@ pub fn render_board_view(
         ws_id,
         &cfg,
         &tasks,
-        &terminals,
         snap.as_ref(),
         &theme,
         cx,
@@ -387,7 +385,23 @@ fn render_unified_drift_banner(
         .filter(|t| t.is_alive() && t.provider_id != "shell")
         .map(|t| (t.agent_name.clone(), t.provider_id.clone(), t.display_title()))
         .collect();
-    let cur_explore_choice = app.amend_explore_session_choice_for(ws_id);
+    let default_pid = ai_providers
+        .iter()
+        .find(|(id, _)| *id == app.selected_provider_id)
+        .or_else(|| ai_providers.first())
+        .map(|(id, _)| id.clone());
+    let effective_explore_choice = match app.amend_explore_session_choice_for(ws_id) {
+        BoardSessionChoice::FollowRole => BoardSessionChoice::NewSession(None),
+        other => other,
+    };
+    let active_new_pid = match &effective_explore_choice {
+        BoardSessionChoice::NewSession(pid_opt) => pid_opt
+            .as_ref()
+            .filter(|pid| ai_providers.iter().any(|(id, _)| id == *pid))
+            .cloned()
+            .or_else(|| default_pid.clone()),
+        _ => None,
+    };
     let app_weak_explore = cx.weak_entity();
     let explore_btn = Button::new(if is_design_view {
         "unified-drift-explore-design"
@@ -398,86 +412,54 @@ fn render_unified_drift_banner(
     .with_size(Size::XSmall)
     .icon(LucideIcon::Search)
     .label("只读探索 ▾")
-    .tooltip("选择目标 AI 会话（跟随角色 / 已有会话 / 新建会话）发起只读影响探索并跳转至会话页")
+    .tooltip("选择目标 AI 会话（已有会话 / 新建会话）发起只读影响探索并跳转至会话页")
     .dropdown_menu(move |mut menu, _, _| {
-        let w_role = app_weak_explore.clone();
-        menu = menu.item(
-            PopupMenuItem::new("跟随角色 (推荐)")
-                .checked(matches!(cur_explore_choice, BoardSessionChoice::FollowRole))
-                .on_click(move |_, window, cx| {
-                    if let Some(ent) = w_role.upgrade() {
-                        ent.update(cx, |this, cx| {
-                            this.trigger_external_drift_explore_with_choice(
-                                BoardSessionChoice::FollowRole,
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                }),
-        );
-        if !live_ai_terms.is_empty() {
-            menu = menu.separator();
-            for (agent_name, pid, display_title) in &live_ai_terms {
-                let checked = matches!(
-                    &cur_explore_choice,
-                    BoardSessionChoice::Existing(n) if n == agent_name
-                );
-                let label = if display_title != agent_name && !display_title.trim().is_empty() {
-                    let short: String = display_title.chars().take(24).collect();
-                    let ellipsis = if display_title.chars().count() > 24 {
-                        "..."
-                    } else {
-                        ""
-                    };
-                    format!("{short}{ellipsis} (@{agent_name})")
-                } else {
-                    format!("@{agent_name} ({pid})")
-                };
-                let ag_c = agent_name.clone();
-                let w = app_weak_explore.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .checked(checked)
-                        .on_click(move |_, window, cx| {
-                            if let Some(ent) = w.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    this.trigger_external_drift_explore_with_choice(
-                                        BoardSessionChoice::Existing(ag_c.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                );
-            }
+        for (agent_name, pid, display_title) in &live_ai_terms {
+            let checked = matches!(
+                &effective_explore_choice,
+                BoardSessionChoice::Existing(n) if n == agent_name
+            );
+            let label = format_session_menu_label(agent_name, pid, display_title);
+            let ag_c = agent_name.clone();
+            let w = app_weak_explore.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(checked)
+                    .on_click(move |_, window, cx| {
+                        if let Some(ent) = w.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.trigger_external_drift_explore_with_choice(
+                                    BoardSessionChoice::Existing(ag_c.clone()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
         }
-        if !ai_providers.is_empty() {
+        if !live_ai_terms.is_empty() && !ai_providers.is_empty() {
             menu = menu.separator();
-            for (pid, pname) in &ai_providers {
-                let checked = matches!(
-                    &cur_explore_choice,
-                    BoardSessionChoice::NewSession(Some(p)) if p == pid
-                );
-                let pid_c = pid.clone();
-                let w = app_weak_explore.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!("新建会话 ({pname})"))
-                        .checked(checked)
-                        .on_click(move |_, window, cx| {
-                            if let Some(ent) = w.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    this.trigger_external_drift_explore_with_choice(
-                                        BoardSessionChoice::NewSession(Some(pid_c.clone())),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                );
-            }
+        }
+        for (pid, pname) in &ai_providers {
+            let checked = active_new_pid.as_deref() == Some(pid.as_str());
+            let pid_c = pid.clone();
+            let w = app_weak_explore.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("新建会话 ({pname})"))
+                    .checked(checked)
+                    .on_click(move |_, window, cx| {
+                        if let Some(ent) = w.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.trigger_external_drift_explore_with_choice(
+                                    BoardSessionChoice::NewSession(Some(pid_c.clone())),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
         }
         menu
     });
@@ -736,7 +718,6 @@ fn render_board_top_bar(
     ws_id: uuid::Uuid,
     cfg: &WorkspaceFlowConfig,
     tasks: &[FlowTask],
-    terminals: &[std::sync::Arc<ManagedTerminal>],
     snap: Option<&OpenSpecWorkspaceSnapshot>,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<ArbiterApp>,
@@ -1299,9 +1280,6 @@ fn render_board_top_bar(
         );
     }
 
-    left = left.child(render_collab_config_popover(
-        app, ws_id, cfg, terminals, cx,
-    ));
     let cur_dispatch_choice = app.board_dispatch_session_for(ws_id);
     left = left.child(render_board_session_selector(
         "board-toolbar-session",
@@ -1387,9 +1365,8 @@ fn render_board_top_bar(
         let rev = cfg.revision.max(1);
         let w_more = cx.weak_entity();
         let more_btn = Button::new("board-change-actions-more")
+            .ghost()
             .with_size(Size::XSmall)
-            .when(rev > 1, |b| b.secondary().label(format!("Rev {rev} ▾")))
-            .when(rev <= 1, |b| b.ghost())
             .icon(LucideIcon::Ellipsis)
             .tooltip("变更校验、需求变更、远端更新、Diff 与归档")
             .dropdown_menu(move |menu, _, _| {
@@ -1550,7 +1527,37 @@ fn render_board_top_bar(
         .child(sub_tabs)
 }
 
-/// 看板 AI 派发目标会话选择器（默认跟随角色绑定；支持复用已有存活终端或新建指定 CLI 会话）
+fn format_session_button_title(agent_name: &str, display_title: &str) -> String {
+    let trimmed = display_title.trim();
+    if !trimmed.is_empty() && trimmed != agent_name && trimmed != format!("@{agent_name}") {
+        let short: String = trimmed.chars().take(20).collect();
+        let ellipsis = if trimmed.chars().count() > 20 {
+            "..."
+        } else {
+            ""
+        };
+        format!("{short}{ellipsis} ▾")
+    } else {
+        format!("@{agent_name} ▾")
+    }
+}
+
+fn format_session_menu_label(agent_name: &str, pid: &str, display_title: &str) -> String {
+    let trimmed = display_title.trim();
+    if !trimmed.is_empty() && trimmed != agent_name && trimmed != format!("@{agent_name}") {
+        let short: String = trimmed.chars().take(24).collect();
+        let ellipsis = if trimmed.chars().count() > 24 {
+            "..."
+        } else {
+            ""
+        };
+        format!("{short}{ellipsis} (@{agent_name})")
+    } else {
+        format!("@{agent_name} ({pid})")
+    }
+}
+
+/// 看板 AI 派发目标会话选择器（支持复用已有在线会话或新建指定 CLI 会话）
 pub(crate) fn render_board_session_selector(
     id: &'static str,
     size: Size,
@@ -1581,27 +1588,22 @@ pub(crate) fn render_board_session_selector(
         .or_else(|| ai_providers.first())
         .map(|(id, _)| id.clone());
 
-    let is_follow_role = matches!(choice, BoardSessionChoice::FollowRole);
-    let is_new_session = matches!(choice, BoardSessionChoice::NewSession(_));
-    let matched_existing = match choice {
+    let effective_choice = match choice {
+        BoardSessionChoice::FollowRole => BoardSessionChoice::NewSession(None),
+        other => other.clone(),
+    };
+    let is_new_session = matches!(effective_choice, BoardSessionChoice::NewSession(_));
+    let matched_existing = match &effective_choice {
         BoardSessionChoice::Existing(name) => live_ai_terms.iter().find(|(n, _, _)| n == name),
         BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession(_) => None,
     };
 
-    let (btn_icon, btn_label, btn_tip, active_new_pid, active_existing) = match choice {
-        BoardSessionChoice::FollowRole => (
-            LucideIcon::Users,
-            "跟随角色 (推荐) ▾".to_string(),
-            "优先复用协作设置中对应角色已绑定的存活终端；仅无可用终端时懒建 1 个并自动绑定"
-                .to_string(),
-            None,
-            None,
-        ),
+    let (btn_icon, btn_label, btn_tip, active_new_pid, active_existing) = match &effective_choice {
         BoardSessionChoice::Existing(name) => {
             if let Some((agent_name, _, display_title)) = matched_existing {
                 (
                     LucideIcon::Terminal,
-                    format!("@{agent_name} ▾"),
+                    format_session_button_title(agent_name, display_title),
                     format!("发往已有会话：{display_title} (@{agent_name})"),
                     None,
                     Some(agent_name.clone()),
@@ -1610,15 +1612,18 @@ pub(crate) fn render_board_session_selector(
                 (
                     LucideIcon::Terminal,
                     format!("@{name} (离线) ▾"),
-                    format!("指定终端 @{name} 当前未运行，请重新选择终端或切回「跟随角色 (推荐)」"),
+                    "指定会话已退出，请改选已有在线会话或新建会话".to_string(),
                     None,
                     None,
                 )
             }
         }
-        BoardSessionChoice::NewSession(pid_opt) => {
+        BoardSessionChoice::NewSession(_) | BoardSessionChoice::FollowRole => {
+            let pid_opt = match &effective_choice {
+                BoardSessionChoice::NewSession(p) => p.as_ref(),
+                _ => None,
+            };
             let resolved_pid = pid_opt
-                .as_ref()
                 .filter(|pid| ai_providers.iter().any(|(id, _)| id == *pid))
                 .cloned()
                 .or_else(|| default_pid.clone());
@@ -1648,336 +1653,41 @@ pub(crate) fn render_board_session_selector(
         .label(btn_label)
         .tooltip(btn_tip)
         .dropdown_menu(move |mut menu, _, _| {
-            let w_role = app_weak.clone();
-            let cb_role = on_select.clone();
-            menu = menu.item(
-                PopupMenuItem::new("跟随角色 (推荐)")
-                    .checked(is_follow_role)
-                    .on_click(move |_, _, cx| {
-                        if let Some(ent) = w_role.upgrade() {
-                            ent.update(cx, |this, cx| {
-                                cb_role(this, BoardSessionChoice::FollowRole, cx);
-                            });
-                        }
-                    }),
-            );
-            if !live_ai_terms.is_empty() {
-                menu = menu.separator();
-                for (agent_name, pid, display_title) in &live_ai_terms {
-                    let checked = active_existing.as_deref() == Some(agent_name.as_str());
-                    let label = if display_title != agent_name && !display_title.trim().is_empty() {
-                        let short: String = display_title.chars().take(24).collect();
-                        let ellipsis = if display_title.chars().count() > 24 {
-                            "..."
-                        } else {
-                            ""
-                        };
-                        format!("{short}{ellipsis} (@{agent_name})")
-                    } else {
-                        format!("@{agent_name} ({pid})")
-                    };
-                    let ag_c = agent_name.clone();
-                    let w = app_weak.clone();
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        cb(this, BoardSessionChoice::Existing(ag_c.clone()), cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-            }
-            if !ai_providers.is_empty() {
-                menu = menu.separator();
-                for (pid, pname) in &ai_providers {
-                    let checked =
-                        is_new_session && active_new_pid.as_deref() == Some(pid.as_str());
-                    let pid_c = pid.clone();
-                    let w = app_weak.clone();
-                    let cb = on_select.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("新建 {pname} 会话（干净上下文）"))
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        cb(
-                                            this,
-                                            BoardSessionChoice::NewSession(Some(pid_c.clone())),
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    );
-                }
-            }
-            menu
-        })
-}
-
-fn render_collab_config_popover(
-    app: &ArbiterApp,
-    ws_id: uuid::Uuid,
-    cfg: &WorkspaceFlowConfig,
-    terminals: &[std::sync::Arc<ManagedTerminal>],
-    cx: &mut Context<ArbiterApp>,
-) -> impl IntoElement {
-    let app_weak = cx.weak_entity();
-    let ai_terms: Vec<(String, String)> = terminals
-        .iter()
-        .filter(|t| t.is_alive() && t.provider_id != "shell")
-        .map(|t| (t.agent_name.clone(), t.provider_id.clone()))
-        .collect();
-    let default_provider = {
-        let ai_provs: Vec<_> = app
-            .plugin_host
-            .available_providers()
-            .into_iter()
-            .filter(|p| p.id != "shell")
-            .collect();
-        ai_provs
-            .iter()
-            .find(|p| p.id == app.selected_provider_id)
-            .or_else(|| ai_provs.first())
-            .map(|p| (p.id.clone(), p.name.clone()))
-    };
-
-    let planner_tip = cfg
-        .role_bindings
-        .planner
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "自动".to_string());
-    let impl_tip = if cfg.role_bindings.implementers.is_empty() {
-        "自动".to_string()
-    } else {
-        cfg.role_bindings
-            .implementers
-            .iter()
-            .map(|a| format!("@{a}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let reviewer_tip = cfg
-        .role_bindings
-        .reviewer
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "无/自审".to_string());
-    let summary_tip = format!(
-        "协作配置：{} · {} | 规划:{planner_tip} 实现:{impl_tip} 审查:{reviewer_tip}",
-        cfg.team_preset.label(),
-        cfg.advance_mode.label()
-    );
-
-    let w_open = app_weak.clone();
-    Popover::new("board-collab-config-popover")
-        .anchor(Anchor::TopLeft)
-        .p_3()
-        .w(px(360.))
-        .open(app.board_collab_popover_open)
-        .on_open_change(move |open, _, cx| {
-            let next = *open;
-            if let Some(ent) = w_open.upgrade() {
-                ent.update(cx, |this, cx| {
-                    if this.board_collab_popover_open != next {
-                        this.board_collab_popover_open = next;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .trigger(
-            Button::new("board-collab-config-btn")
-                .ghost()
-                .with_size(Size::XSmall)
-                .icon(LucideIcon::Users)
-                .label(format!("协作设置 · {} ▾", cfg.team_preset.label()))
-                .tooltip(summary_tip),
-        )
-        .content(move |_, _, cx| {
-            let theme = cx.theme().clone();
-            let live_cfg = app_weak
-                .upgrade()
-                .map(|ent| ent.read(cx).hub.workspace_flow_config(ws_id))
-                .unwrap_or_default();
-
-            let mut preset_row = h_flex().gap_1().flex_wrap();
-            for (preset, lbl) in [
-                (TeamPreset::Solo, "单兵极速"),
-                (TeamPreset::Dual, "双核互审"),
-                (TeamPreset::Triad, "三权并行"),
-            ] {
-                let active = live_cfg.team_preset == preset;
+            for (agent_name, pid, display_title) in &live_ai_terms {
+                let checked = active_existing.as_deref() == Some(agent_name.as_str());
+                let label = format_session_menu_label(agent_name, pid, display_title);
+                let ag_c = agent_name.clone();
                 let w = app_weak.clone();
-                preset_row = preset_row.child(
-                    Button::new(SharedString::from(format!("collab-preset-{lbl}")))
-                        .with_size(Size::XSmall)
-                        .when(active, |b| b.primary())
-                        .when(!active, |b| b.secondary())
-                        .label(lbl)
+                let cb = on_select.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(checked)
                         .on_click(move |_, _, cx| {
                             if let Some(ent) = w.upgrade() {
-                                ent.update(cx, |this, cx| this.set_flow_team_preset(preset, cx));
-                            }
-                        }),
-                );
-            }
-
-            let mut adv_row = h_flex().gap_1().flex_wrap();
-            for (adv, lbl) in [
-                (AdvanceMode::Gate, "半自动门禁"),
-                (AdvanceMode::Auto, "自动推进"),
-            ] {
-                let active = live_cfg.advance_mode == adv;
-                let w = app_weak.clone();
-                adv_row = adv_row.child(
-                    Button::new(SharedString::from(format!("collab-adv-{lbl}")))
-                        .with_size(Size::XSmall)
-                        .when(active, |b| b.primary())
-                        .when(!active, |b| b.secondary())
-                        .label(lbl)
-                        .on_click(move |_, _, cx| {
-                            if let Some(ent) = w.upgrade() {
-                                ent.update(cx, |this, cx| this.set_flow_advance_mode(adv, cx));
-                            }
-                        }),
-                );
-            }
-
-            let render_single_role = |role_key: &'static str,
-                                      title: &'static str,
-                                      auto_lbl: &'static str,
-                                      cur_val: Option<String>| {
-                let mut pills = h_flex().gap_1().flex_wrap().items_center();
-                let w0 = app_weak.clone();
-                pills = pills.child(
-                    Button::new(SharedString::from(format!("collab-{role_key}-auto")))
-                        .with_size(Size::XSmall)
-                        .when(cur_val.is_none(), |b| b.primary())
-                        .when(cur_val.is_some(), |b| b.secondary())
-                        .label(auto_lbl)
-                        .on_click(move |_, _, cx| {
-                            if let Some(ent) = w0.upgrade() {
                                 ent.update(cx, |this, cx| {
-                                    this.bind_flow_role_agent(role_key, None, cx);
-                                });
-                            }
-                        }),
-                );
-                for (name, _) in &ai_terms {
-                    let active = cur_val.as_deref() == Some(name.as_str());
-                    let n = name.clone();
-                    let wt = app_weak.clone();
-                    pills = pills.child(
-                        Button::new(SharedString::from(format!("collab-{role_key}-{name}")))
-                            .with_size(Size::XSmall)
-                            .when(active, |b| b.primary())
-                            .when(!active, |b| b.secondary())
-                            .label(format!("@{name}"))
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = wt.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.bind_flow_role_agent(role_key, Some(n.clone()), cx);
-                                    });
-                                }
-                            }),
-                    );
-                }
-                if let Some((pid, pname)) = &default_provider {
-                    let pid_c = pid.clone();
-                    let wp = app_weak.clone();
-                    pills = pills.child(
-                        Button::new(SharedString::from(format!("collab-{role_key}-spawn")))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Plus)
-                            .label("新建")
-                            .tooltip(format!("使用 {pname} 新建并绑定终端"))
-                            .on_click(move |_, window, cx| {
-                                if let Some(ent) = wp.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.spawn_and_bind_role_terminal(
-                                            role_key,
-                                            pid_c.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    );
-                }
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(title),
-                    )
-                    .child(pills)
-            };
-
-            let impl_bound = &live_cfg.role_bindings.implementers;
-            let mut impl_pills = h_flex().gap_1().flex_wrap().items_center();
-            let w_impl_auto = app_weak.clone();
-            impl_pills = impl_pills.child(
-                Button::new("collab-impl-auto")
-                    .with_size(Size::XSmall)
-                    .when(impl_bound.is_empty(), |b| b.primary())
-                    .when(!impl_bound.is_empty(), |b| b.secondary())
-                    .label("自动")
-                    .on_click(move |_, _, cx| {
-                        if let Some(ent) = w_impl_auto.upgrade() {
-                            ent.update(cx, |this, cx| {
-                                this.bind_flow_role_agent("implementer", None, cx);
-                            });
-                        }
-                    }),
-            );
-            for (name, _) in &ai_terms {
-                let active = impl_bound.iter().any(|x| x == name);
-                let n = name.clone();
-                let wt = app_weak.clone();
-                impl_pills = impl_pills.child(
-                    Button::new(SharedString::from(format!("collab-impl-{name}")))
-                        .with_size(Size::XSmall)
-                        .when(active, |b| b.primary())
-                        .when(!active, |b| b.secondary())
-                        .label(format!("@{name}"))
-                        .on_click(move |_, _, cx| {
-                            if let Some(ent) = wt.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    this.toggle_flow_implementer(n.clone(), cx);
+                                    cb(this, BoardSessionChoice::Existing(ag_c.clone()), cx);
                                 });
                             }
                         }),
                 );
             }
-            if let Some((pid, pname)) = &default_provider {
+            if !live_ai_terms.is_empty() && !ai_providers.is_empty() {
+                menu = menu.separator();
+            }
+            for (pid, pname) in &ai_providers {
+                let checked = is_new_session && active_new_pid.as_deref() == Some(pid.as_str());
                 let pid_c = pid.clone();
-                let wp = app_weak.clone();
-                impl_pills = impl_pills.child(
-                    Button::new("collab-impl-spawn")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Plus)
-                        .label("新建")
-                        .tooltip(format!("使用 {pname} 新建并加入实现终端"))
-                        .on_click(move |_, window, cx| {
-                            if let Some(ent) = wp.upgrade() {
+                let w = app_weak.clone();
+                let cb = on_select.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("新建 {pname} 会话（干净上下文）"))
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            if let Some(ent) = w.upgrade() {
                                 ent.update(cx, |this, cx| {
-                                    this.spawn_and_bind_role_terminal(
-                                        "implementer",
-                                        pid_c.clone(),
-                                        window,
+                                    cb(
+                                        this,
+                                        BoardSessionChoice::NewSession(Some(pid_c.clone())),
                                         cx,
                                     );
                                 });
@@ -1985,58 +1695,7 @@ fn render_collab_config_popover(
                         }),
                 );
             }
-
-            v_flex()
-                .w_full()
-                .gap_2p5()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child("协同队形"),
-                        )
-                        .child(preset_row),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child("推进节奏"),
-                        )
-                        .child(adv_row),
-                )
-                .child(div().h(px(1.)).bg(theme.border))
-                .child(render_single_role(
-                    "planner",
-                    "规划 (Planner)",
-                    "自动",
-                    live_cfg.role_bindings.planner.clone(),
-                ))
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("实现 (可多选)"),
-                        )
-                        .child(impl_pills),
-                )
-                .child(render_single_role(
-                    "reviewer",
-                    "审查 (Reviewer)",
-                    "无/自审",
-                    live_cfg.role_bindings.reviewer.clone(),
-                ))
+            menu
         })
 }
 
