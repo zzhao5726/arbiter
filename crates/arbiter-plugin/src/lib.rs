@@ -28,6 +28,7 @@ pub use openspec::{
     load_openspec_workspace, load_openspec_workspace_ex, load_openspec_workspace_with_change_id,
     load_openspec_workspace_with_primary, normalize_task_text, parse_proposal_version_header,
     parse_tasks_markdown, precheck_plan_repos, prepare_openspec_amend_explore_dispatch,
+    prepare_openspec_amend_explore_dispatch_with_prompt_dir,
     prepare_openspec_incremental_recompute_dispatch,
     prepare_openspec_incremental_recompute_dispatch_with_bugs,
     prepare_openspec_incremental_recompute_dispatch_with_scope,

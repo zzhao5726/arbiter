@@ -2901,9 +2901,10 @@ pub fn amend_explore_summary_file_path(
     ws_prompts_dir.join(format!("amend-explore-{change}-rev{revision}-summary.md"))
 }
 
-/// 两段式需求变更阶段一：生成只读影响探索指令（严禁改业务代码或直接改写 design/tasks）
+/// 两段式需求变更阶段一：生成只读影响探索指令（严禁改业务代码或直接改写 design/tasks），支持显式指定指令落盘目录
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_openspec_amend_explore_dispatch(
+pub fn prepare_openspec_amend_explore_dispatch_with_prompt_dir(
+    prompt_dir: Option<&Path>,
     spec_root: Option<&Path>,
     change: &str,
     revision: u32,
@@ -2913,7 +2914,9 @@ pub fn prepare_openspec_amend_explore_dispatch(
     tasks_status_summary: &str,
     external_diff: Option<&str>,
 ) -> Result<(PathBuf, String)> {
-    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    let prompt_dir = prompt_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_dispatch_prompt_dir(spec_root));
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("amend-explore-{change}-rev{revision}.md"));
     let summary_path = amend_explore_summary_file_path(&prompt_dir, change, revision);
@@ -2985,6 +2988,31 @@ pub fn prepare_openspec_amend_explore_dispatch(
         summary_path.display()
     );
     Ok((prompt_path, short_msg))
+}
+
+/// 两段式需求变更阶段一：生成只读影响探索指令（严禁改业务代码或直接改写 design/tasks）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_amend_explore_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    revision: u32,
+    amend_reason: &str,
+    proposal_content: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    external_diff: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    prepare_openspec_amend_explore_dispatch_with_prompt_dir(
+        None,
+        spec_root,
+        change,
+        revision,
+        amend_reason,
+        proposal_content,
+        git_diff_stat,
+        tasks_status_summary,
+        external_diff,
+    )
 }
 
 /// 需求变更后阶段二：基于版本 Diff、现网 Git 改动与 tasks 状态生成增量重算方案与任务指令
@@ -7216,6 +7244,72 @@ mod tests {
         assert!(pe_body.contains("新增只读探索原因ABC"));
         assert!(pe_body.contains(&expected_summary.display().to_string()));
         assert!(pe_body.contains("严禁修改业务代码"));
+
+        let ws_a_prompts = base.join("workspaces/ws-a/prompts");
+        let ws_b_prompts = base.join("workspaces/ws-b/prompts");
+        let (pa, msg_a) = prepare_openspec_amend_explore_dispatch_with_prompt_dir(
+            Some(&ws_a_prompts),
+            Some(&hub),
+            "concise-test",
+            3,
+            "工作区 A 探索原因",
+            "# Proposal A",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        let (pb_exp, msg_b_exp) = prepare_openspec_amend_explore_dispatch_with_prompt_dir(
+            Some(&ws_b_prompts),
+            Some(&hub),
+            "concise-test",
+            3,
+            "工作区 B 探索原因",
+            "# Proposal B",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pa, ws_a_prompts.join("amend-explore-concise-test-rev3.md"));
+        assert_eq!(pb_exp, ws_b_prompts.join("amend-explore-concise-test-rev3.md"));
+        assert_ne!(pa, pb_exp);
+        let sum_a = amend_explore_summary_file_path(&ws_a_prompts, "concise-test", 3);
+        let sum_b = amend_explore_summary_file_path(&ws_b_prompts, "concise-test", 3);
+        assert!(msg_a.contains(&sum_a.display().to_string()));
+        assert!(msg_b_exp.contains(&sum_b.display().to_string()));
+        let pa_body = fs::read_to_string(&pa).unwrap();
+        let pb_exp_body = fs::read_to_string(&pb_exp).unwrap();
+        assert!(pa_body.contains(&hub.display().to_string()));
+        assert!(pa_body.contains("工作区 A 探索原因"));
+        assert!(!pa_body.contains(&ws_b_prompts.display().to_string()));
+        assert!(pb_exp_body.contains("工作区 B 探索原因"));
+        assert!(!pb_exp_body.contains(&ws_a_prompts.display().to_string()));
+
+        let (fa, _) = prepare_openspec_proposal_finalize_dispatch(
+            Some(&ws_a_prompts),
+            "concise-test",
+            "A 拍板结论",
+            &hub,
+            2,
+            "A 修订",
+            "2026-12-05",
+        )
+        .unwrap();
+        let (fb, _) = prepare_openspec_proposal_finalize_dispatch(
+            Some(&ws_b_prompts),
+            "concise-test",
+            "B 拍板结论",
+            &hub,
+            2,
+            "B 修订",
+            "2026-12-05",
+        )
+        .unwrap();
+        assert_eq!(fa, ws_a_prompts.join("finalize-proposal-concise-test.md"));
+        assert_eq!(fb, ws_b_prompts.join("finalize-proposal-concise-test.md"));
+        assert!(fs::read_to_string(&fa).unwrap().contains("A 拍板结论"));
+        assert!(fs::read_to_string(&fb).unwrap().contains("B 拍板结论"));
 
         let (pb, msg_b) = prepare_openspec_plan_bundle_dispatch(
             &hub,

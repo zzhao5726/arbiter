@@ -1,4 +1,4 @@
-# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v8 增量更新）
+# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v9 增量更新）
 
 ## 1. 背景与现状卡死根因复盘
 
@@ -47,7 +47,7 @@
 ```mermaid
 flowchart TB
     subgraph App["arbiter-app (GPUI 主线程 & background_executor)"]
-        UI["code_view.rs / modals.rs<br/>阶段徽章 · 面包屑 · 内联 Peek · ⌘O/⌘⌥O · 多语言设置"]
+        UI["code_view.rs / modals.rs / lsp_ui.rs<br/>阶段徽章 · 面包屑 · 内联 Peek · ⌘O/⌘⌥O · 3分段主从 LSP 管理中心"]
         Prov["ArbiterHoverProvider (150ms防抖)<br/>ArbiterDefinitionProvider (AtomicU64代际)"]
         Sync["文档同步控制器<br/>didOpen / 250ms didChange / didSave / didClose"]
         IdxCtrl["按需轻索引生命周期<br/>Lazy Load · Ready/5min Unload · 后台增量"]
@@ -55,7 +55,7 @@ flowchart TB
 
     subgraph Index["arbiter-index"]
         Mgr["LspManager<br/>Key=(repo_root, lang_id) · LRU(max=2) · 10min回收 · Single-Flight"]
-        Reg["lsp_registry.rs<br/>7语言预设 · Java 4后端 · ~/.arbiter/lsp_servers.toml · 根探测"]
+        Reg["lsp_registry.rs / lsp_installer.rs<br/>统一登录Shell PATH · 8语言预设 · 远端版本检测(6h缓存) · ~/.arbiter/lsp_servers.toml"]
         Uri["lsp_uri.rs<br/>file:// · jdt:// · jar:// · UTF-16 <-> char"]
         subgraph Actor["AsyncLspClient (单实例双工 Actor)"]
             Snap["Arc&lt;LspStatusAtomic&gt;<br/>零锁快照: Idle/Starting/Indexing%/Ready/Error + 200行Stderr"]
@@ -85,12 +85,12 @@ flowchart TB
 | 模块文件 | 职责划分 | 关键对外导出 |
 |---|---|---|
 | `src/lsp_uri.rs`（新增） | URI 解析、编码、JAR 读取、UTF-16 坐标转换 | `LspTargetUri`、`parse_lsp_uri`、`path_to_uri_string`、`uri_string_to_path`、`read_jar_entry`、`char_col_1based_to_utf16_col`、`utf16_col_0based_to_char_col_1based`、`parse_location_hits`、`hits_to_location_links` |
-| `src/lsp_registry.rs`（更新） | 7 技术栈声明式预设、Java 多后端与调优参数、TOML 配置加载与 `java_lsp.json` 平滑迁移、`root_markers` 聚合根定位、全语言本机探测；v2 按「自定义覆写 > Arbiter 受管隔离目录 > 系统 PATH/Homebrew/Rustup/Xcode CLT」优先级解析（兼容 Windows `.exe`/`.cmd`） | `LspLangId`、`JavaBackendKind`、`LspServerSpec`、`MultiLspConfig`、`LanguageProbeStatus`、`LspRegistry`、`load_multi_lsp_config`、`save_multi_lsp_config`、`probe_all_lsp_languages`、`resolve_lsp_root`、`detect_lsp_language_id` |
-| `src/lsp_installer.rs`（v2 新增） | 全 8 语言受管隔离目录定位（`~/.arbiter/tools/lsp/` 与 Java `~/.arbiter/tools/{jdtls,jdk/temurin-21}`）、`LspInstallSource` 来源识别与 `can_uninstall` 判定、跨平台安装/升级/安全卸载规划器（含 Python `npm -> venv` 降级、Rust `rustup`/Release、C/C++ `clangd` Release、外部路径红线与 Windows 手动指引） | `LspInstallSource`、`LspInstallAction`、`LspInstallPlan`、`managed_lsp_root_dir`、`managed_lsp_bin_path`、`resolve_lsp_install_plan` |
+| `src/lsp_registry.rs`（更新） | 7 技术栈声明式预设、Java 多后端与调优参数、TOML 配置加载与 `java_lsp.json` 平滑迁移、`root_markers` 聚合根定位、全语言本机探测；v2 按「自定义覆写 > Arbiter 受管隔离目录 > 系统 PATH/Homebrew/Rustup/Xcode CLT」优先级解析（兼容 Windows `.exe`/`.cmd`）；v9 抽离并统一 `enriched_search_dirs`/`build_enriched_path`/`resolve_executable_with_prefix`（支持 `set_extra_search_paths` 注入 + 兜底读 `env_probe.json` + 版本管理器目录扫描 + Unix `0o111` 校验），扩展 `LanguageProbeStatus.prereq_summary` 并修正 `rust-analyzer` 日期提取 | `LspLangId`、`JavaBackendKind`、`LspServerSpec`、`MultiLspConfig`、`LanguageProbeStatus`、`LspRegistry`、`set_extra_search_paths`、`enriched_search_dirs`、`build_enriched_path`、`load_multi_lsp_config`、`save_multi_lsp_config`、`probe_all_lsp_languages`、`resolve_lsp_root`、`detect_lsp_language_id` |
+| `src/lsp_installer.rs`（v2 新增，v9 扩展） | 全 8 语言受管隔离目录定位（`~/.arbiter/tools/lsp/` 与 Java `~/.arbiter/tools/{jdtls,jdk/temurin-21}`）、`LspInstallSource` 来源识别与 `can_uninstall` 判定、跨平台安装/升级/安全卸载规划器（含 Python `npm -> venv` 降级、Rust `rustup`/Release、C/C++ `clangd` Release、外部路径红线与 Windows 手动指引）；v9 新增全 8 语言远端版本探测与 6h 缓存（`lsp_version_status.json`），`PrereqEnv::probe_system` 与 `shell_path_prefix` 复用统一路径解析 | `LspInstallSource`、`LspInstallAction`、`LspInstallPlan`、`LspVersionStatus`、`managed_lsp_root_dir`、`managed_lsp_bin_path`、`resolve_lsp_install_plan`、`load_cached_lsp_version_statuses`、`probe_and_check_lsp_updates` |
 | `src/lsp_client.rs`（新增） | 单 LSP 进程真·异步双工 Actor、优先级队列、服务端请求应答、进度解析、`PendingRequestGuard` 取消、连续超时熔断、全协议能力、200 行 stderr 缓冲与全异步关闭回收 | `LspPhase`、`LspStatusSnapshot`、`LspServerCapabilities`、`WorkspaceSymbolHit`、`DocumentSymbolNode`、`AsyncLspClient`、`LspClientLaunchSpec` |
 | `src/lsp_manager.rs`（更新） | 按 `(repo_root, lang_id)` 管理多活会话池、per-key single-flight 启动防竞态、默认并发 2 的 LRU 异步淘汰、10 分钟闲置回收、按需取用与降级判断；v2 新增 `stop_lang_async(&self, lang_id)` 按语言批量停机供升级/卸载前置调用 | `LspKey`、`LspManager`、`SharedLspManager`、`LspPoolEntrySummary` |
-| `src/lsp_bridge.rs`（保留精简） | 保留现有 JDK / `jdtls` 本机探测、`JavaLspConfig`、一键安装/升级/卸载命令生成，保留 `SingleActiveLsp` 轻量兼容封装（内部委托 `LspManager` 或标记兼容） | `DetectedJdk`、`DetectedJdtls`、`JavaLspConfig`、`JavaLspEnvStatus`、`probe_java_lsp_env`、`load_java_lsp_config`、`save_java_lsp_config` 等全部既有导出 |
-| `src/lib.rs`（更新） | 保持全部现有 `pub use` 不破坏既有调用，并统一 re-export `lsp_uri`、`lsp_registry`、`lsp_installer`、`lsp_client`、`lsp_manager` 所有公共类型与函数 | — |
+| `src/lsp_bridge.rs`（保留精简） | 保留现有 JDK / `jdtls` 本机探测、`JavaLspConfig`、一键安装/升级/卸载命令生成，保留 `SingleActiveLsp` 轻量兼容封装（内部委托 `LspManager` 或标记兼容）；v9 移除重复 `enriched_search_dirs` 复用统一路径解析，`detect_jdtls_version_from_bin` 保留完整构建标识供 snapshots 精确比对 | `DetectedJdk`、`DetectedJdtls`、`JavaLspConfig`、`JavaLspEnvStatus`、`probe_java_lsp_env`、`load_java_lsp_config`、`save_java_lsp_config` 等全部既有导出 |
+| `src/lib.rs`（更新） | 保持全部现有 `pub use` 不破坏既有调用，并统一 re-export `lsp_uri`、`lsp_registry`、`lsp_installer`、`lsp_client`、`lsp_manager`（含 v9 路径注入与远端版本更新检查 API）所有公共类型与函数 | — |
 
 ### 2.4 核心异步请求与防死锁时序
 
@@ -392,11 +392,13 @@ pub struct DocumentSymbolNode {
    - `pub lsp_task_log: Option<(bool, String, String)>`：LSP 任务执行结果 `(is_err, title, full_output)`；
    - `pub lsp_last_failed_cmd: Option<(String, String)>`：最近失败的 `(target_label, shell_command)`，用于弹窗内「在终端运行」兜底按钮；
    - `pub pending_uninstall_lsp: Option<PendingLspUninstall>`：全 8 语言（含 Java `jdtls`）统一卸载二次确认上下文，包含 `lang_id: LspLangId`、`display_name: String`、`source_label: String`、`target_path: String`、`command_preview: String`、`exec_cmd: String`；
-   - `pub lsp_root_markers_inputs: HashMap<LspLangId, Entity<InputState>>`：8 语言各自可编辑的 Root Markers 输入框状态。
+   - `pub lsp_root_markers_inputs: HashMap<LspLangId, Entity<InputState>>`：8 语言各自可编辑的 Root Markers 输入框状态；
+   - **v9 新增视图与版本检测状态**（同步移除 `lsp_ui.rs` 全局 `static EXPANDED: OnceLock`）：`lsp_settings_tab: LspSettingsTab`、`lsp_selected_lang: LspLangId`、`lsp_selected_diag_key: Option<LspKey>`、`lsp_java_runtimes_expanded: bool`、`lsp_advanced_expanded: HashSet<LspLangId>`、`lsp_version_statuses: HashMap<LspLangId, LspVersionStatus>`、`lsp_checking_updates: bool`、`lsp_batch_upgrade_queue: Vec<LspLangId>`（详见 §16.2–§16.3）。
 2. **生命周期与互斥隔离方法**：
-   - 新增 `open_lsp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>)`：先调用 `self.close_all_modals()`，设置 `self.show_lsp_settings = true`，同步多语言自定义命令、参数与 Root Markers 输入框内容，并触发 Java 与全 8 语言环境探测；
+   - 新增 `open_lsp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>)`：先调用 `self.close_all_modals()`，设置 `self.show_lsp_settings = true`，同步多语言自定义命令、参数与 Root Markers 输入框内容，加载缓存 `lsp_version_statuses` 并触发 Java/全 8 语言环境探测及异步版本检查（`check_lsp_updates_async(false)`）；
    - 清理 `open_cli_settings`：仅保留 Agent CLI 与 OpenSpec 相关探测与表单重置，移除其中的 `refresh_java_lsp_status`、`sync_multi_lsp_inputs_from_config` 与 `refresh_multi_lsp_probes`；
-   - 更新 `close_all_modals()`：同步重置 `self.show_lsp_settings = false` 与 `self.pending_uninstall_lsp = None`。
+   - 更新 `close_all_modals()`：同步重置 `self.show_lsp_settings = false` 与 `self.pending_uninstall_lsp = None`；
+   - 修复 `run_lsp_install_action` 前置检查失败详情重复拼接 `command_preview` 问题（详见 §16.1）。
 3. **任务并发与通道隔离约束**：
    - `lsp_task_busy` 与 `cli_task_busy` 相互独立，允许用户同时进行 Agent CLI 更新与 LSP 安装/升级，互不阻塞且日志条各自独立展示；
    - 当 `lsp_task_busy.is_some()` 时，禁止并发发起第二个修改受管目录环境的 LSP 安装/升级/卸载任务，防止 `npm` 前缀目录或文件目录写入竞争。
@@ -417,13 +419,13 @@ pub struct DocumentSymbolNode {
    - `modals.rs::render_modal_overlay` 守卫条件加入 `&& !app.show_lsp_settings`，并在分发分支中挂载 `} else if app.show_lsp_settings { crate::lsp_ui::render_lsp_settings_modal(app, cx) }`；
    - `main.rs` 全局 `Esc` 处理链（先于底层 `inline_peek` 等编辑态）：若 `this.show_lsp_settings && this.pending_uninstall_lsp.is_some()`，优先取消 `pending_uninstall_lsp` 二次确认条（不直接关闭整个弹窗）；否则当 `this.show_lsp_settings` 为 `true` 时关闭独立 LSP 弹窗，不误关底层 Peek 面板。
 
-### 7.3 独立管理中心三段式布局（`crates/arbiter-app/src/lsp_ui.rs`）
+### 7.3 独立管理中心 3 分段与 Master-Detail 重构布局（v2 新增，v9 重构）
 
-将原单一卡片升级为独立顶级弹窗 `render_lsp_settings_modal(app, cx)`（含标题栏、关闭按钮、底部调尺寸手柄 `render_box_resize_grip("lsp-settings", ...)`、独立任务进度条 `lsp_task_busy`、任务结果日志条 `lsp_task_log`、失败命令「在终端运行」按钮 `lsp_last_failed_cmd` 与全 8 语言统一卸载确认条 `pending_uninstall_lsp`），主体采用三段式垂直布局：
+将独立顶级弹窗 `render_lsp_settings_modal(app, cx)` 由早期单列竖向瀑布流重构为 **紧凑 Header + 3 分段视图（`语言服务 (8)` | `运行与诊断 (N)` | `调度设置`）**（弹窗默认尺寸 `900×640`，含标题栏、关闭按钮、底部调尺寸手柄 `render_box_resize_grip("lsp-settings", ...)`、顶栏「检查更新」与「一键升级 (K)」、压缩任务进度/日志条、失败命令「在终端运行」兜底按钮与全 8 语言统一卸载确认条 `pending_uninstall_lsp`），详见 §16.3：
 
-1. **顶部总览与全局调度区**：配置 `max_active_servers`（1–8）、`idle_timeout_secs` 闲置回收时长、`light_index_idle_timeout_secs` 轻索引自动释放超时与 `unload_light_index_when_lsp_ready` 开关，并提供「一键重探全部语言」按钮。
-2. **按语言卡片/清单区（8 语言条目）**：集中展示每个语言的 `LspInstallSource` 来源标签（`Arbiter 托管` / `Homebrew` / `Rustup` / `系统外部已有` / `未安装`）、本机可用版本与路径、`can_uninstall` 状态、实时探测提示、启用开关、一键「安装 / 升级 / 卸载」按钮、Java 4 后端与 JDK 21 / jdtls / Lombok / 共享索引配置，以及自定义命令 / 启动参数 / Root Markers 编辑与一键「恢复自动探测」。
-3. **活跃会话池与 stderr 诊断区**：展示当前活跃 `(repo_root, lang_id)` 会话列表、各实例实时阶段（休眠 / 启动中 / 索引进度 / 就绪 / 异常）、启停/重启按钮及可展开复制的最近 200 行 stderr 诊断日志。
+1. **分段 1「语言服务 (8)」**：采用 **Master-Detail 双栏布局**（左侧 ~220px 8 语言导航列表一屏全览启用态、运行态圆点、来源+版本与新版角标；右侧为当前选中语言专属详情区，含 Hero 摘要卡、按 `update_available` 控制升级按钮显隐、移除灰色禁用垃圾桶「外部已有」假按钮、Java 按所选后端条件渲染与可折叠限高项目 JDK 池、前置依赖探测摘要、折叠「高级配置」及单一保存按钮）。
+2. **分段 2「运行与诊断 (N)」**：合并原活跃会话池与最近 200 行 stderr 诊断日志，支持点击具体活跃/异常实例切换查看对应日志、一键复制及单实例启停/重启；存在异常实例时 Tab 带红点指示。
+3. **分段 3「调度设置」**：独立收口低频全局参数（`max_active_servers` 1–8、`idle_timeout_secs`、`light_index_idle_timeout_secs`、`unload_light_index_when_lsp_ready`）、托管根目录展示与一键重探本机 Shell 环境。
 
 ---
 
@@ -441,6 +443,7 @@ pub struct DocumentSymbolNode {
      - C / C++：`~/.arbiter/tools/lsp/clangd/bin/`（解压根目录 `~/.arbiter/tools/lsp/clangd/`）
 2. **统一探测与启动解析顺序**：
    - `LspRegistry::resolve_launch_spec` 与 `probe_all_lsp_languages` 严格按 **`用户自定义路径/命令覆写` > `Arbiter 受管隔离目录` > `系统 PATH / Homebrew / Rustup / Xcode CLT 等外部工具链`** 顺序解析；
+   - **v9 统一登录 Shell PATH 解析**：`enriched_search_dirs` / `build_enriched_path` / `resolve_executable_*` 由 `lsp_registry.rs` 唯一维护（移除 `lsp_bridge.rs` 重复实现），合并「`set_extra_search_paths` 外部注入（来自 `arbiter_plugin::collect_search_paths()`）> 兜底直读 `~/.arbiter/cache/env_probe.json` > 版本管理器目录扫描（`/Library/soft/node/*/bin`、nvm/fnm/volta/mise/asdf/nodenv/pyenv/bun/Homebrew/Cargo/Go）> 进程 `PATH`」，并统一覆盖 `PrereqEnv::probe_system`、`shell_path_prefix`、`resolve_generic_lang_spec`、版本读取与 `detect_installed_jdtls`；Unix 探测强制校验可执行位（`0o111`）；
    - 跨平台探测在 Windows 上自动兼容 `.exe` / `.cmd` 可执行后缀（`gopls.exe`、`clangd.exe`、`rust-analyzer.exe`、`vtsls.cmd`、`basedpyright-langserver.exe` 等）。
 
 ### 8.2 核心 Rust 模型（`crates/arbiter-index/src/lsp_installer.rs` & `lsp_registry.rs`）
@@ -476,7 +479,7 @@ pub struct LspInstallPlan {
 }
 ```
 
-- `LanguageProbeStatus` 新增字段：`install_source: LspInstallSource`、`can_uninstall: bool`、`version: Option<String>`、`managed_dir: PathBuf`、`install_hint: String`。
+- `LanguageProbeStatus` 新增字段：`install_source: LspInstallSource`、`can_uninstall: bool`、`version: Option<String>`、`managed_dir: PathBuf`、`install_hint: String`，以及 v9 新增 `prereq_summary: Option<String>`（前置依赖工具链探测路径摘要）；远端版本探测与缓存契约由 `LspVersionStatus` 承载（详见 §16.2）。
 
 ### 8.3 全 8 语言（7 大技术栈）安装、升级与卸载策略
 
@@ -615,29 +618,29 @@ sequenceDiagram
     participant A as 探索会话 (target_agent)
 
     U->>S: 阶段一提交只读探索
-    S->>P: prepare_openspec_amend_explore_dispatch(...)
-    P-->>S: 生成指令并约定 amend-explore-{change}-rev{rev}-summary.md
-    S->>A: 派发只读探索并记录 explore_proposal_version / sha256
-    A-->>P: 输出影响分析并落盘探索结论文件
+    S->>P: prepare_openspec_amend_explore_dispatch_with_prompt_dir(ws_prompts_dir, spec_root, ...)
+    P-->>S: 生成指令至 workspaces/{ws_id}/prompts/ 并约定 summary.md
+    S->>A: 派发只读探索并记录 explore_proposal_version / sha256 (仅当前ws_id聚焦)
+    A-->>P: 输出影响分析并落盘工作区私有探索结论文件
     alt 原探索会话仍在线
         U->>S: 点击「拍板修订 proposal.md」
-        S-->>U: 自动回填探索结论 + 默认预选 Existing(target_agent)
-        U->>S: 确认拍板（支持正文留空）
-        S->>A: submit_amend_proposal_only 优先复用原探索会话
+        S-->>U: 绑定目标 (ws_id, spec_root, change) + 回填探索结论 + 预选 ws 级 Existing(target_agent)
+        U->>S: 确认拍板（校验目标上下文一致，支持正文留空）
+        S->>A: submit_amend_proposal_only 优先复用原探索会话（指令落盘 ws_prompts_dir）
     else 原探索会话已离线
         U->>S: 点击拍板并提交
         S->>S: 回退新建首选 Agent 会话并携带探索结论
     end
-    Note over S,U: 若轮询检测到 proposal.md 已升版或内容 sha256 变化，自动清除探索横幅（亦支持手动关闭）
+    Note over S,U: 轮询按 ws_id/seq 守卫，检测到 proposal.md 升版或 sha256 变化自动清除探索横幅（亦支持手动关闭）
 ```
 
 1. **探索结论文件路径约定与状态追踪**：
-   - `prepare_openspec_amend_explore_dispatch` 在提示词中约定探索结论草稿路径 `amend-explore-{change}-rev{revision}-summary.md`，要求探索确认后同步写入该文件；
+   - `prepare_openspec_amend_explore_dispatch_with_prompt_dir` 统一写入工作区私有 `~/.arbiter/workspaces/{ws_id}/prompts/`（替代全局 `~/.arbiter/prompts/`），并在提示词中约定探索结论草稿路径 `amend-explore-{change}-rev{revision}-summary.md`（原 `prepare_openspec_amend_explore_dispatch` 保留签名兼容）；
    - `OpenSpecDispatchState` 扩展可选探索起点上下文字段：`explore_proposal_version: Option<u32>`、`explore_proposal_sha256: Option<String>`、`explore_summary_path: Option<PathBuf>`（使用 `Default` 初始化）。
 2. **拍板弹窗预填与会话延续**：
-   - 点击横幅「拍板修订 proposal.md」打开弹窗时，优先读取并回填探索结论文件内容至 `amend_modal_input`（若结论文件尚未生成，则保留或回填本轮探索变更说明草稿）；
-   - 当工作区处于 `amend_explore` 且 `board_dispatch_state.target_agent` 仍在线时，打开拍板弹窗自动将当前目标会话预选为 `BoardSessionChoice::Existing(target_agent)`，且目标为在线探索会话时允许正文留空直接点击拍板（系统自动附带「沿用当前探索会话已达成共识的变更方案修订 proposal.md」指令）；
-   - `submit_amend_proposal_only` 先读取弹窗选定的目标会话再清理 `amend_explore` 状态，将拍板修订指令优先发回原探索会话；若原探索会话已离线，则自动回退新建当前首选 Agent 会话并携带探索结论文件内容。
+   - 点击横幅「拍板修订 proposal.md」打开弹窗时，捕获并展示目标 `(workspace_id, spec_root, change)` 上下文，先消费待清空标记再优先读取工作区私有探索结论文件回填至 `amend_modal_input`；
+   - `amend_explore_session_choices` 按 `WorkspaceId` 隔离存储；当目标工作区处于 `amend_explore` 且 `board_dispatch_state.target_agent` 仍在线时，打开拍板弹窗自动预选 `BoardSessionChoice::Existing(target_agent)`，且支持正文留空直接拍板；
+   - `submit_amend_proposal_only` 先校验目标上下文、读取工作区选定会话并将 `prepare_openspec_proposal_finalize_dispatch` 落盘至工作区私有 `prompts/`，仅在 `active_workspace_id == Some(target_ws_id)` 时切换 `MainTab::Swarm` / 聚焦终端（详见 §16.4）。
 3. **探索横幅自动清理与手动结束**：
    - 发起探索时记录当时 `proposal.md` 的版本与内容 `sha256`；后续轮询刷新若检测到 `proposal.md` 版本递增或内容相对探索起点已更新（包括 AI 或外部编辑器直接写盘场景），自动移除 `amend_explore` 进行态横幅，避免与「需求已更新，方案待同步」横幅矛盾并存；同时为探索横幅提供显式关闭按钮以兜底手动结束。
 
@@ -651,7 +654,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    Top["看板顶栏：轻量阶段路由 Popover + 3 主 Tab（① 需求 | ② 方案 | ③ 任务 + 跨 Tab 6px 派发态点）+「交付 (N)」+「归档收尾」"]
+    Top["看板顶栏：轻量阶段路由 Popover + 按 WorkspaceId 隔离的 3 主 Tab（① 需求 | ② 方案 | ③ 任务 + 跨 Tab 6px 派发态点）+「交付 (N)」+「归档收尾」"]
     Tab1["① 需求 · 48px 4步流程条（唯一承载提案派发态 · 点击跳终端 / × 结束）<br/>① 孵化/变更探索 → ② 起草/修订提案 → ③ 定稿与阶段交付 → ④ 同步下游方案"]
     Tab2["② 方案 · 48px 4步流程条（唯一承载规划/挑刺派发态 · 点击跳终端 / × 结束）<br/>① 对齐需求基线 → ② 生成/增量更新 → ③ 挑刺审查 & 校验（v8 修订：挑刺结论通过即完成，校验为副徽标，详见 §15.4） → ④ 就绪与阶段交付"]
     Tab3["③ 任务 · 48px 4步流程条（唯一承载并行开发态 · 点击跳终端 / × 结束）<br/>① 波次就绪 → ② 并发实施 (Apply) → ③ 自检与独立审查 → ④ 阶段交付 / 完结归档<br/>（v8 修订：②③ 排除 [人工验收] 任务并以「验收中 N」展示，④ 新增完成态，详见 §15.4）"]
@@ -682,11 +685,11 @@ stateDiagram-v2
 ```
 
 1. **顶栏架构与抽屉导航收敛（`board_view.rs`、`swarm_view.rs`、`state.rs`）**：
-   - `BoardSubView` 枚举收敛为 `Requirement`、`Design`、`Tasks`（移除 `Ship`）；
+   - `BoardSubView` 枚举收敛为 `Requirement`、`Design`、`Tasks`（移除 `Ship`）；**v9 升级为按 `WorkspaceId` 隔离存储（`board_sub_views: HashMap<WorkspaceId, BoardSubView>`）**，首次切入无记忆的工作区且处于 `amend_explore` 或尚无非空 `proposal.md` 时默认落到 `Requirement`（详见 §16.4）；
    - 看板顶栏分段 Tab 展示 **`① 需求 | ② 方案 | ③ 任务`**，顶栏右侧常驻 **「交付 (N)」**（实时统计未提交或待推送的仓库数角标，点击打开横切「阶段交付弹窗」）与 **「归档收尾」**（全部任务完成时高亮引导，点击打开独立「归档收尾弹窗」）；
    - `swarm_view.rs::render_spec_quick_drawer` 顶部阶段导航与看板 3 主 Tab 同步对齐，提供对应「交付」「归档」快捷动作入口。
 2. **①/②/③ 统一 48px 顶部 4 步流程条（`render_stage_stepper`）**：
-   - 在「① 需求」「② 方案」「③ 任务」内容区最顶部统一渲染单行 48px 紧凑横向 4 步流程条，由真实文件与 `FlowRuntimeOverlay` 自动推导活跃节点：
+   - 在「① 需求」「② 方案」「③ 任务」内容区最顶部统一渲染单行 48px 紧凑横向 4 步流程条，由真实文件与 `FlowRuntimeOverlay` 自动推导活跃节点（**v9 新增加载空窗期防误触**：`openspec_loading` 期间回退 `cfg.spec_root + cfg.active_change` 判定 `proposal.md` 存在性并抑制误显「拍板生成 proposal.md」，`openspec_snapshot` 强制校验 `ws_id` + `openspec_refresh_seq`，详见 §16.4）：
      - **「① 需求」4 步**：`① 孵化/变更探索` → `② 起草/修订提案` → `③ 定稿与阶段交付 (vN · 可选提交)` → `④ 同步下游方案`；
      - **「② 方案」4 步**：`① 对齐需求基线` → `② 生成/增量更新方案` → `③ 挑刺审查 & 规范校验` → `④ 就绪与阶段交付 (可选提交 → ③ 任务)`；**v8 修订**：第 3 步以「挑刺结论为通过且版本对齐」为完成条件（不再要求校验同时通过），规范校验以副徽标（通过 / 失败 / 已过期）展示；「已跳过」仅在 `stage_history` 存在当前版本显式跳过记录时展示，否则按真实状态显示「已挑刺·待确认 / 挑刺阻塞 / 未审查」，节点内联「✓ 标记通过 / 重新挑刺 / 校验规范」常驻，详见 §15.4；
      - **「③ 任务」4 步**：`① 波次就绪` → `② 并发实施 (Apply)` → `③ 自检与独立审查` → `④ 阶段交付 / 完结进入归档`（**v8 修订**：② ③ 步排除纯 `[人工验收]` 任务并以「验收中 N」徽标单列，③ 步完成需审查队列为空且自检项全部通过或未配置，④ 步新增完成态——已归档或全部任务完成且无待交付仓库，详见 §15.4；原 ④ 交付中的折叠「本地自检（命令检查/等待门禁/人工验收）」同步迁入 ③ 任务与阶段交付弹窗）；
@@ -1401,3 +1404,185 @@ step4_done   = 已执行归档 || (全部任务完成 && 无待交付仓库)
 - **向后兼容**：`FlowRuntimeOverlay` 新增字段、`SavedTerminalEntry.created_at_unix`、`TaskAdd.bug_id` 均带 `#[serde(default)]`；`bugs/` 目录不存在时按空处理；
 - **风险与降级**：挑刺 Agent 未上报结论时，节点显示「已挑刺·待确认」并保留内联人工兜底；`bugs/BUG-N.md` 写盘失败时不创建 overlay 记录，避免文档与状态脱节；
 - **明确不做**：不对接 TAPD / Jira 等外部缺陷平台；不新增独立 Bug 看板或独立 Bug 状态机（阶段由 `bug_stage` 推导）；不对未经用户确认归因的 Bug 自动派发修复；不改写已完成任务的勾选状态。
+
+---
+
+## 16. 统一环境 PATH 探测、LSP 远端版本检测与管理中心重构，及多需求并行看板拍板工作区隔离设计（v9 新增）
+
+### 16.1 统一登录 Shell PATH 探测、注入与运行期继承（`crates/arbiter-index` & `crates/arbiter-app`）
+
+```mermaid
+flowchart TD
+    App["arbiter-app 启动 / refresh_env_probe_disk<br/>调用 set_extra_search_paths(collect_search_paths())"]
+    Fallback["兜底读取 ~/.arbiter/cache/env_probe.json<br/>（当未显式注入或单测/独立调用时）"]
+    Scan["扫描常见工具链与版本管理器目录<br/>/Library/soft/node/*/bin · nvm · fnm · volta<br/>mise · asdf · nodenv · pyenv · bun · Homebrew · Cargo · Go"]
+    Proc["进程自身 PATH"]
+    Unified["lsp_registry::enriched_search_dirs / build_enriched_path<br/>（移除 lsp_bridge.rs 重复实现 · Unix 校验 0o111 可执行位）"]
+
+    App --> Unified
+    Fallback --> Unified
+    Scan --> Unified
+    Proc --> Unified
+
+    Unified --> P1["PrereqEnv::probe_system<br/>npm / go / python3 / rustup / curl / unzip / brew"]
+    Unified --> P2["resolve_generic_lang_spec / probe_binary_version<br/>（保障 #!/usr/bin/env node 子进程 PATH 完整）"]
+    Unified --> P3["detect_installed_jdtls & shell_path_prefix<br/>（后台安装/升级脚本 PATH 继承）"]
+```
+
+1. **统一 `enriched_search_dirs` 单一真相源（`lsp_registry.rs` & `lsp_bridge.rs`）**：
+   - 在 `crates/arbiter-index/src/lsp_registry.rs` 维护静态 `OnceLock<RwLock<Vec<PathBuf>>>` 缓存并导出 `pub fn set_extra_search_paths(paths: Vec<PathBuf>)`，同时导出 `pub(crate) fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf>`、`pub(crate) fn build_enriched_path(prefix: &[PathBuf]) -> OsString` 与 `pub fn resolve_executable_with_prefix(cmd: &str, prefix: &[PathBuf]) -> Option<PathBuf>`；
+   - 删除 `crates/arbiter-index/src/lsp_bridge.rs` 中重复定义的 `enriched_search_dirs`、`build_enriched_path` 与 `resolve_executable_in_enriched_path`，改为直接调用 `lsp_registry.rs` 的统一实现（通过 `lib.rs` re-export `set_extra_search_paths`）；
+   - `enriched_search_dirs` 按优先级顺序去重拼接：① `prefix`（如 `~/.arbiter/tools/lsp/*` 受管目录）→ ② `set_extra_search_paths` 注入的登录 Shell 路径（若为空则兜底直读 `~/.arbiter/cache/env_probe.json` 中的 `search_paths`）→ ③ 本机版本管理器与标准目录扫描（`/Library/soft/node/*/bin`、`$NVM_DIR/versions/node/*/bin`、`~/.nvm/versions/node/*/bin`、`~/.local/share/fnm/node-versions/*/installation/bin`、`~/.volta/bin`、`~/.local/share/mise/shims`、`~/.asdf/shims`、`~/.nodenv/shims`、`~/.pyenv/shims`、`~/.bun/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/local/go/bin`、`~/.cargo/bin`、`~/.local/bin`、`~/go/bin`、`/usr/bin`、`/bin`、`CARGO_HOME/bin`）→ ④ 当前进程 `std::env::var_os("PATH")`。
+2. **Unix 可执行权限校验与全链路覆盖**：
+   - `resolve_explicit_executable` 与 `resolve_candidate_in_dir` 在 `#[cfg(unix)]` 下通过 `std::os::unix::fs::PermissionsExt` 检查 `meta.permissions().mode() & 0o111 != 0`，跳过不可执行普通文件；
+   - 该统一路径同时覆盖 `PrereqEnv::probe_system`（`npm`、`go`、`python3`、`rustup`、`curl`、`unzip`、`gzip` 及 `brew` 探测）、`shell_path_prefix`（保证后台安装/升级脚本在 GUI 下也能找到 `node`/`npm`/`go`）、`resolve_generic_lang_spec`（子进程启动注入完整 `PATH`，确保 `#!/usr/bin/env node` 驱动的 `vtsls`、`vue-language-server`、`intelephense`、`basedpyright-langserver` 正常运行）、`probe_binary_version` 与 `detect_installed_jdtls`。
+3. **应用层路径同步注入与前置报错去重（`crates/arbiter-app/src/state.rs`）**：
+   - 在 `state.rs` 应用启动环境初始化完成及 `refresh_env_probe_disk` 完成后立即调用 `arbiter_index::set_extra_search_paths(collect_search_paths())`；
+   - 修复 `state.rs::run_lsp_install_action`：当 `plan.manual_guide` 已包含 `plan.command_preview` 时不再重复拼接第二遍 `手动执行命令：\n{command_preview}`，避免错误提示与弹窗日志冗余重复。
+
+### 16.2 全语言远端版本检测、本地缓存与按需升级显隐准则（`lsp_installer.rs` / `lsp_registry.rs` / `lsp_bridge.rs` / `state.rs`）
+
+1. **`LspVersionStatus` 数据结构与缓存契约**：
+   ```rust
+   #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+   pub struct LspVersionStatus {
+       pub lang_id: LspLangId,
+       #[serde(default)]
+       pub current_version: Option<String>,
+       #[serde(default)]
+       pub current_build_id: Option<String>,
+       #[serde(default)]
+       pub latest_version: Option<String>,
+       #[serde(default)]
+       pub latest_build_id: Option<String>,
+       #[serde(default)]
+       pub update_available: bool,
+       pub source: LspInstallSource,
+       #[serde(default)]
+       pub checked_at_unix: u64,
+       #[serde(default)]
+       pub remote_note: Option<String>,
+   }
+   ```
+   | 字段名 | 类型 | 必填 | 默认值 | 说明 |
+   | --- | --- | --- | --- | --- |
+   | `lang_id` | `LspLangId` | 是 | — | 8 类语言枚举标识 |
+   | `current_version` | `Option<String>` | 否 | `None` | 本地展示版本号（如 `1.64.0` / `0.18.1`） |
+   | `current_build_id` | `Option<String>` | 否 | `None` | 本地精确比对标识（如 `jdtls` JAR 构建时间戳、`rust-analyzer` 日期 `2025-03-31`） |
+   | `latest_version` | `Option<String>` | 否 | `None` | 远端最新展示版本号；离线或不支持检测时为 `None` |
+   | `latest_build_id` | `Option<String>` | 否 | `None` | 远端最新精确比对标识 |
+   | `update_available` | `bool` | 否 | `false` | 严格确认远端新版高于本地时为 `true` |
+   | `source` | `LspInstallSource` | 是 | — | 探测到的安装来源分类 |
+   | `checked_at_unix` | `u64` | 否 | `0` | 最近远端探测 Unix 秒级时间戳 |
+   | `remote_note` | `Option<String>` | 否 | `None` | 来源边界提示（如 `Rustup` 随 toolchain 维护说明、离线或非 `jdtls` 后端抑制说明） |
+   - **磁盘缓存契约**：落盘路径 `~/.arbiter/cache/lsp_version_status.json`，TTL 为 `6 * 3600` 秒（6h），采用 `.tmp` + `rename` 原子写盘；`open_lsp_settings` 先调用 `load_cached_lsp_version_statuses` 立即展示缓存，再在后台异步触发 `probe_and_check_lsp_updates(&home, &cfg, &probes, force_remote)`（`std::thread::scope` 并发经统一 PATH 查到的 `curl -fsSL --connect-timeout 3 --max-time 4` 查询，未过期且非强制刷新且本地版本未变时复用缓存）。
+
+2. **全 8 语言远端版本源与精确比对规则**：
+
+   | 语言 / 来源 | 远端数据源 | 本地提取与精确比对规则 | 边界处理 |
+   | --- | --- | --- | --- |
+   | **TypeScript (`vtsls`) / Vue / PHP (`intelephense`)** | `https://registry.npmjs.org/<encoded_pkg>/latest`（`version` 字段） | 语义化版本元组比对（过滤预发布标签） | 配置自定义命令覆写时跳过远端比对 |
+   | **Python (`basedpyright`)** | `lsp/node` 或全局 npm 来源查 `https://registry.npmjs.org/basedpyright/latest`；`lsp/python` venv 来源查 `https://pypi.org/pypi/basedpyright/json`（`info.version`） | 语义化版本元组比对 | `pyright-langserver` 备选时仅展示本地版本 |
+   | **Go (`gopls`)** | `https://proxy.golang.org/golang.org/x/tools/gopls/@latest`（`Version` 字段去 `v`） | 比对 `gopls version` 提取版本元组 | — |
+   | **C/C++ (`clangd`)** | `https://api.github.com/repos/clangd/clangd/releases/latest`（`tag_name`） | 主版本/点分版本元组比对 | `SystemExternal` 有新版时按钮标「安装托管版 vX.Y.Z」，安装至 `~/.arbiter/tools/lsp/clangd` 不改动系统文件 |
+   | **Rust (`rust-analyzer`)** | `https://api.github.com/repos/rust-lang/rust-analyzer/releases/latest`（`tag_name` 为 `YYYY-MM-DD`） | `lsp_registry.rs` 扩展提取 `--version` 括号内 `YYYY-MM-DD` 日期写入 `current_build_id`；`ArbiterManaged` 优先按日期字符串字典序比对，缺失日期回退版本比对 | **`LspInstallSource::Rustup`**：强制 `update_available = false`，`remote_note = "随 rustup toolchain 维护（执行 rustup update）"`，不常驻主「升级」按钮 |
+   | **Java (`jdtls`)** | `ArbiterManaged` 查 `https://download.eclipse.org/jdtls/snapshots/latest.txt`（解析 `jdt-language-server-<ver>-<ts>.tar.gz`）；`Homebrew` 查 `https://formulae.brew.sh/api/formula/jdtls.json`（`versions.stable`） | 修改 `lsp_bridge.rs::detect_jdtls_version_from_bin` 同时保留 `org.eclipse.jdt.ls.core_<ver>.<ts>.jar` 的展示版本（`<ver>`）与完整构建时间戳（`<ts>`），Snapshots 以 `<ts>`（回退版本元组）精确比对 | 当 `cfg.java.backend != JavaBackendKind::Jdtls` 时抑制 `jdtls` 升级提示（`update_available = false`） |
+
+3. **升级按钮显隐决策表与顶栏聚合操作**：
+   - `update_available == true`：高亮展示 `有新版本 vX.Y.Z` 徽标 + 主操作按钮（`ArbiterManaged` / `Homebrew` 标 **「升级 vX.Y.Z」**；`SystemExternal` 标 **「安装托管版 vX.Y.Z」**）；
+   - `!update_available && latest_version.is_some()`：展示弱化 `已是最新` 状态标签，**隐藏主「升级」按钮**；
+   - `latest_version.is_none()`（离线/限流失败/自定义命令/`Rustup`）：仅展示本地版本与 `remote_note`（若有），**不误报「已是最新」也不常驻主「升级」按钮**；
+   - 强制覆盖重装 / 刷新的兜底入口统一收纳在详情区折叠的「高级配置」内；
+   - **顶栏聚合更新**：提供 **「检查更新」**（触发 `check_lsp_updates_async(true)`）与 **「一键升级 (K)」**（仅当存在 `K >= 1` 个 `update_available == true` 且为托管可自动升级语言时激活，其余情况置灰或隐藏；点击后将待升级列表写入 `lsp_batch_upgrade_queue`，在后台按顺序串行执行每项前置 `stop_lang_async` + 升级 + 重探，中途失败即中止队列并保留错误日志）。
+
+### 16.3 独立 LSP 管理中心重构（`lsp_ui.rs` / `state.rs` / `main.rs`）
+
+```mermaid
+flowchart TD
+    Modal["独立 LSP 语言服务管理中心（默认 900×640 · 可调尺寸）"]
+    Header["顶部紧凑 Header：标题 + 状态统计 +「检查更新」+「一键升级 (K)」+ 关闭<br/>（下挂单行压缩任务进度/报错条 + pending_uninstall_lsp 确认条）"]
+    Tabs["3 分段控制：语言服务 (8) | 运行与诊断 (N · 异常红点) | 调度设置"]
+
+    Modal --> Header --> Tabs
+
+    Tabs --> T1["分段 1 · 语言服务 (8) · Master-Detail 双栏"]
+    T1 --> Left["左栏 (~220px) 8 语言导航列表<br/>启用开关状态 · 运行态圆点 · 来源/版本摘要 · 新版角标"]
+    T1 --> Right["右栏 选中语言专属详情区<br/>1. Hero 摘要卡（启停/版本/按需升级或安装托管版/卸载，无禁用垃圾桶假按钮）<br/>2. 语言专属配置（Java 按 backend 条件渲染；项目 JDK 池可折叠限高）<br/>3. 前置依赖探测路径摘要（npm/node/go/python3 等）<br/>4. 折叠「高级配置」（自定义命令/参数/Root Markers/强制重装）+ 单一保存按钮"]
+
+    Tabs --> T2["分段 2 · 运行与诊断 (N)"]
+    T2 --> Diag["活跃/异常实例列表（重启/停止/当前文件快捷启停）<br/>+ 点击实例切换查看对应最近 200 行 stderr 日志 & 一键复制"]
+
+    Tabs --> T3["分段 3 · 调度设置"]
+    T3 --> Sched["全局并发数 (1-8) · 空闲淘汰 · 轻索引释放阈值<br/>托管根目录展示 · 一键重探本机 Shell 环境"]
+```
+
+1. **状态收口至 `ArbiterApp`（移除 `lsp_ui.rs` 全局 `static EXPANDED: OnceLock`）**：
+   - 新增枚举 `pub enum LspSettingsTab { Services, Diagnostics, Scheduling }`；
+   - `ArbiterApp` 新增状态：`lsp_settings_tab: LspSettingsTab`、`lsp_selected_lang: LspLangId`、`lsp_selected_diag_key: Option<LspKey>`、`lsp_java_runtimes_expanded: bool`、`lsp_advanced_expanded: HashSet<LspLangId>`、`lsp_version_statuses: HashMap<LspLangId, LspVersionStatus>`、`lsp_checking_updates: bool`、`lsp_batch_upgrade_queue: Vec<LspLangId>`。
+2. **布局瘦身与交互去噪**：
+   - 弹窗默认尺寸微调至 `900×640`（`box_size("lsp-settings", 900.0, 640.0)`），移除分散在全页的 4 处以上重复「保存配置 / 重新检测」按钮与灰色禁用垃圾桶「外部已有」假按钮；
+   - Java 详情区按 `cfg.java.backend` 条件渲染：仅 `JavaBackendKind::Jdtls` 渲染 `jdtls` 路径、服务运行 JDK（≥21）、可折叠限高的项目运行时 JDK 池与 Lombok/共享索引开关；切换至 `JavaAnalyzer` / `IntellijServer` / `Custom` 时隐藏上述 `jdtls` 专项区块，直接展示对应后端命令/参数配置；
+   - 「运行与诊断」将原底部的活跃会话池与 stderr 诊断日志整合为一页，支持多实例同时存在时点击切换查看各自最近 200 行 stderr；
+   - 核对 `main.rs` 顶栏 `LSP` 入口与全局 `Esc` 优先级（`pending_uninstall_lsp` → `show_lsp_settings`）。
+
+### 16.4 多需求并行看板切换与拍板工作区隔离修复（`state.rs` / `board_view.rs` / `modals.rs` / `swarm_view.rs` / `openspec.rs`）
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant App as ArbiterApp (state.rs)
+    participant BG as 后台任务
+    participant View as board_view / modals
+
+    U->>App: select_workspace(ws_B) / switch_flow_to_change
+    App->>App: 立即关闭未提交拍板/新建弹窗 & 清空草稿状态 + 置 pending_*_clear=true
+    App->>App: 递增 openspec_refresh_seq (seq=10) & openspec_loading=true
+    Note over View: 加载空窗期 render_stage_stepper 回退 cfg.spec_root/active_change 判 proposal 存在性<br/>render_requirement_subview 展示加载态，不误显「拍板生成 proposal.md」
+    BG-->>App: 返回旧工作区 ws_A 或旧 seq=9 的快照 / 漂移结果
+    App->>App: 校验 ws_id == active_workspace_id 且 seq == current_seq → 丢弃过期结果
+
+    U->>App: 打开 ws_B 拍板弹窗
+    App->>App: 消费 pending_amend_input_clear 清空 EditorState，捕获锁定 ModalTargetContext(ws_B, root, change)
+    U->>App: 点击提交（随后用户迅速切到 ws_C）
+    BG-->>App: 派发回调返回 target_ws_id=ws_B
+    App->>App: 校验 target_ws_id 与 ModalTargetContext 一致后写入 ws_B 状态；<br/>因 active_workspace_id == ws_C != ws_B，禁止切换 Tab/聚焦终端
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 切换工作区或变更: select_workspace / switch_flow_to_change
+    切换工作区或变更 --> 快照加载中: openspec_loading=true · seq+1 · 关弹窗并置 pending_clear
+    快照加载中 --> 就绪态: ws_id 与 seq 均匹配写回 openspec_snapshot(ws_id)
+    快照加载中 --> 丢弃过期回包: ws_id 或 seq 不匹配
+    就绪态 --> 弹窗上下文锁定: 打开拍板/新建弹窗捕获 (ws_id, spec_root, change)
+    弹窗上下文锁定 --> 目标隔离提交: 提交按锁定 target_ws_id 执行 · Prompt 落盘 workspaces/{ws_id}/prompts/
+```
+
+1. **工作区隔离 Map 与首次切入默认落点（`state.rs` / `board_view.rs` / `swarm_view.rs`）**：
+   - 将 `ArbiterApp.board_sub_view: BoardSubView` 升级为 `board_sub_views: HashMap<WorkspaceId, BoardSubView>`，提供 `active_board_sub_view(&self) -> BoardSubView` 与 `set_active_board_sub_view(&mut self, view: BoardSubView)`；`board_view.rs` 与 `swarm_view.rs` 全部改用该读写接口；
+   - 首次切入某工作区（`board_sub_views` 尚无记录）且当前处于 `amend_explore` 探索态或尚未生成非空 `proposal.md` 时，默认落到 `BoardSubView::Requirement`（已有记录的工作区还原各自上次停留子视图）；
+   - 将 `amend_explore_session_choice: Option<BoardSessionChoice>` 升级为 `amend_explore_session_choices: HashMap<WorkspaceId, BoardSessionChoice>`（与 `board_dispatch_session` 保持一致按工作区隔离）。
+2. **工作区/变更切换清理与延迟清控件守卫（`state.rs`）**：
+   - `select_workspace` 与 `switch_flow_to_change` 统一关闭 `show_amend_modal`、`show_new_req_modal`、`bug_modal_open`，重置 `amend_modal_two_phase`、`amend_draft_has_text`、`discovery_draft_has_text`、`amend_modal_attachments`、`board_discovery_attachments`、`promoting_discovery_id`、`board_discovery_selected_id`、`amend_modal_target`、`new_req_modal_target`、`board_overview_changes`；
+   - 由于 `select_workspace` 与 `switch_flow_to_change` 签名不持有 `window: &mut Window`（无法直接调用 `EditorState::set_value`），新增 `pending_amend_input_clear: bool` 与 `pending_discovery_input_clear: bool`（切换时置 `true`），在 `open_amend_requirement_modal`、`open_new_req_modal` 与 `finalize_discovery_to_proposal` 读取输入前先消费并清空 `amend_modal_input`、`board_discovery_input`、`board_quick_slug_input`，确保跨需求绝不残留上一需求的文本。
+3. **拍板/变更/新建弹窗上下文强绑定（`state.rs` / `modals.rs`）**：
+   - 新增 `ModalTargetContext { workspace_id: WorkspaceId, workspace_name: String, spec_root: Option<PathBuf>, change_slug: Option<String> }` 及字段 `amend_modal_target: Option<ModalTargetContext>`、`new_req_modal_target: Option<ModalTargetContext>`；
+   - 打开弹窗时捕获目标工作区/变更上下文，`modals.rs::render_amend_requirement_modal` 与 `render_new_req_modal` 头部渲染目标工作区名称与变更标识徽标；
+   - `dispatch_amend_explore_internal`、`submit_amend_proposal_only` 与 `finalize_discovery_to_proposal` 提交时校验上下文与 `target_ws_id` 一致，严格读取 `target_ws_id` 的配置与磁盘路径（`finalize_discovery_to_proposal` 消费 `pending_discovery_input_clear` 后严禁读取残留草稿或无归属快照）。
+4. **快照代次与归属守卫、加载态防误触及异步焦点防护（`state.rs` / `board_view.rs`）**：
+   - 新增 `openspec_snapshot_ws_id: Option<WorkspaceId>`、`openspec_refresh_seq: u64` 与 `external_drift_probe_seq: u64`；
+   - `refresh_openspec_snapshot_with_fetch` 递增 `openspec_refresh_seq`，异步回调校验 `app.active_workspace_id == Some(ws_id) && app.openspec_refresh_seq == req_seq` 才写回 `openspec_snapshot` 与 `openspec_snapshot_ws_id` 并清零 `openspec_loading`；
+   - `resolve_active_spec_root_and_change(ws_id)` 仅在 `self.openspec_snapshot_ws_id == Some(ws_id)` 时读取 `openspec_snapshot`，否则回退 `self.hub.workspace_flow_config(ws_id)`；
+   - `board_view.rs::render_stage_stepper` 在 `snap_opt` 为 `None` 时回退 `cfg.spec_root` + `cfg.active_change` 读取本地 `proposal.md` 判定 `prop_exists_nonempty`，且在 `app.openspec_loading && snap_opt.is_none()` 加载空窗期抑制/禁用「拍板生成 proposal.md」误渲染；`render_requirement_subview` 在 `app.openspec_loading && snap_opt.is_none()` 时渲染加载提示态而非「尚未加载 OpenSpec 规范目录」；
+   - `check_external_proposal_drift` 按 `external_drift_probe_seq` 校验后才复位 `external_drift_probing` 与写回漂移结果；
+   - `dispatch_amend_explore_internal`、`submit_amend_proposal_only`、`finalize_discovery_to_proposal` 异步回调仅在 `app.active_workspace_id == Some(target_ws_id)` 时切换 `app.active_tab = MainTab::Swarm` 及聚焦终端。
+5. **两段式探索与拍板 Prompt/Summary 工作区私有落盘（`openspec.rs` / `lib.rs` / `state.rs`）**：
+   - `crates/arbiter-plugin/src/openspec.rs` 新增 `pub fn prepare_openspec_amend_explore_dispatch_with_prompt_dir(prompt_dir: Option<&Path>, spec_root: Option<&Path>, ...)`（原 `prepare_openspec_amend_explore_dispatch` 保留签名并委托 `prompt_dir = None`），由 `crates/arbiter-plugin/src/lib.rs` 导出；
+   - `state.rs::dispatch_amend_explore_internal` 传入 `Some(&Self::discovery_prompts_root(ws_id))` 作为 `prompt_dir`、`Some(&root)` 作为 `spec_root`；`state.rs::submit_amend_proposal_only` 将 `prepare_openspec_proposal_finalize_dispatch` 首参由 `Some(&root)` 修正为 `Some(&Self::discovery_prompts_root(ws_id))`，确保全部阶段草稿落盘于 `~/.arbiter/workspaces/{ws_id}/prompts/`。
+
+### 16.5 存量兼容、边界条件与风险降级
+
+- **缓存与探测容错**：`~/.arbiter/cache/env_probe.json` 或 `~/.arbiter/cache/lsp_version_status.json` 不存在或反序列化失败时自动回退为空/重新探测，不阻断应用启动或弹窗打开；
+- **网络与 GitHub API 限流降级**：`probe_and_check_lsp_updates` 中任意单语言 HTTP 请求超时/403 限流时仅置该语言 `latest_version = None`、`update_available = false`，不误报最新也不阻塞其余语言探测；
+- **API 兼容性**：`prepare_openspec_amend_explore_dispatch` 等原有公开函数签名完全保留，新增带 `_with_prompt_dir` 后缀扩展函数确保既有单测与外部调用零破坏；
+- **明确不做**：不自动修改用户本地 `~/.zshrc` / `~/.bashrc` 等 Shell 配置文件；不对外部系统路径（`/usr/bin/clangd` 等）执行原地覆写或自动卸载；不跨工作区共享未提交编辑草稿。

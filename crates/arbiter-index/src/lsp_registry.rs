@@ -1,6 +1,6 @@
 use crate::lsp_bridge::{
-    DetectedJdk, JavaLspConfig, java_ee_name_for_major, load_java_lsp_config, probe_java_lsp_env,
-    save_java_lsp_config, validate_jdk_home,
+    DetectedJdk, JavaLspConfig, JavaLspEnvStatus, java_ee_name_for_major, load_java_lsp_config,
+    probe_java_lsp_env, save_java_lsp_config, validate_jdk_home,
 };
 use crate::lsp_installer::{
     LspInstallSource, default_install_hint, detect_install_source_for_path, is_path_under,
@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const MIN_ACTIVE_SERVERS: usize = 1;
@@ -552,6 +552,7 @@ pub struct LanguageProbeStatus {
     pub version: Option<String>,
     pub managed_dir: PathBuf,
     pub install_hint: String,
+    pub prereq_summary: Option<String>,
 }
 
 /// 声明式多语言 LSP 注册表。
@@ -621,10 +622,115 @@ pub(crate) fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
-    let home = user_home_dir();
-    let mut dirs: Vec<PathBuf> = prefix.to_vec();
-    let mut extra = vec![
+static EXTRA_SEARCH_PATHS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn extra_search_paths_lock() -> &'static RwLock<Vec<PathBuf>> {
+    EXTRA_SEARCH_PATHS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 注入登录 Shell 搜索路径（通常由应用启动或环境重探时从 `collect_search_paths()` 写入）。
+pub fn set_extra_search_paths(paths: Vec<PathBuf>) {
+    let mut cleaned = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !p.as_os_str().is_empty() && !cleaned.contains(&p) {
+            cleaned.push(p);
+        }
+    }
+    if let Ok(mut guard) = extra_search_paths_lock().write() {
+        *guard = cleaned;
+    }
+}
+
+#[derive(Deserialize)]
+struct EnvProbeSearchPathsFallback {
+    #[serde(default)]
+    search_paths: Vec<PathBuf>,
+}
+
+fn load_env_probe_search_paths(env_probe_path: &Path) -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string(env_probe_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<EnvProbeSearchPathsFallback>(&content)
+        .map(|parsed| parsed.search_paths)
+        .unwrap_or_default()
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+        dirs.push(p);
+    }
+}
+
+fn push_glob_bin_dirs(base: &Path, sub_rel: &str, dirs: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let bin_dir = p.join(sub_rel);
+        if bin_dir.is_dir() {
+            found.push((ent.file_name().to_string_lossy().to_string(), bin_dir));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, bin_dir) in found {
+        push_unique_dir(dirs, bin_dir);
+    }
+}
+
+fn collect_enriched_search_dirs(
+    prefix: &[PathBuf],
+    extra_paths: &[PathBuf],
+    home: &Path,
+    env_probe_path: &Path,
+    nvm_dir: Option<&Path>,
+    cargo_home: Option<&Path>,
+    process_path: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    // 1. 前缀受管目录（最高优先级）
+    for p in prefix {
+        push_unique_dir(&mut dirs, p.clone());
+    }
+
+    // 2. 注入的登录 Shell 路径（为空时兜底直读 env_probe.json）
+    if !extra_paths.is_empty() {
+        for p in extra_paths {
+            push_unique_dir(&mut dirs, p.clone());
+        }
+    } else {
+        for p in load_env_probe_search_paths(env_probe_path) {
+            push_unique_dir(&mut dirs, p);
+        }
+    }
+
+    // 3. 版本管理器与本机常见工具链目录扫描
+    push_glob_bin_dirs(Path::new("/Library/soft/node"), "bin", &mut dirs);
+    if let Some(nvm) = nvm_dir
+        && !nvm.as_os_str().is_empty()
+    {
+        push_glob_bin_dirs(&nvm.join("versions/node"), "bin", &mut dirs);
+    }
+    push_glob_bin_dirs(&home.join(".nvm/versions/node"), "bin", &mut dirs);
+    push_glob_bin_dirs(
+        &home.join(".local/share/fnm/node-versions"),
+        "installation/bin",
+        &mut dirs,
+    );
+
+    let standard_dirs = [
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".asdf/shims"),
+        home.join(".nodenv/shims"),
+        home.join(".pyenv/shims"),
+        home.join(".bun/bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/usr/local/go/bin"),
@@ -634,29 +740,70 @@ fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
         PathBuf::from("/usr/bin"),
         PathBuf::from("/bin"),
     ];
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
-        && !cargo_home.is_empty()
+    for p in standard_dirs {
+        push_unique_dir(&mut dirs, p);
+    }
+    if let Some(ch) = cargo_home
+        && !ch.as_os_str().is_empty()
     {
-        extra.push(PathBuf::from(cargo_home).join("bin"));
+        push_unique_dir(&mut dirs, ch.join("bin"));
     }
-    for p in extra {
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    if let Some(cur) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&cur) {
-            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
-                dirs.push(p);
-            }
+
+    // 4. 当前进程 PATH
+    if let Some(cur) = process_path {
+        for p in std::env::split_paths(cur) {
+            push_unique_dir(&mut dirs, p);
         }
     }
     dirs
 }
 
-fn build_enriched_path(prefix: &[PathBuf]) -> OsString {
+pub(crate) fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
+    let home = user_home_dir();
+    let extra = extra_search_paths_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let env_probe_path = home.join(".arbiter/cache/env_probe.json");
+    let nvm_dir = std::env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let process_path = std::env::var_os("PATH");
+    collect_enriched_search_dirs(
+        prefix,
+        &extra,
+        &home,
+        &env_probe_path,
+        nvm_dir.as_deref(),
+        cargo_home.as_deref(),
+        process_path.as_deref(),
+    )
+}
+
+pub(crate) fn build_enriched_path(prefix: &[PathBuf]) -> OsString {
     let dirs = enriched_search_dirs(prefix);
     std::env::join_paths(dirs).unwrap_or_default()
+}
+
+pub(crate) fn is_executable_file(p: &Path) -> bool {
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn resolve_explicit_executable(p: &Path) -> Option<PathBuf> {
@@ -665,12 +812,12 @@ fn resolve_explicit_executable(p: &Path) -> Option<PathBuf> {
         let base = p.to_string_lossy();
         for ext in ["exe", "cmd", "bat"] {
             let cand = PathBuf::from(format!("{base}.{ext}"));
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
     }
-    if p.is_file() {
+    if is_executable_file(p) {
         return Some(p.to_path_buf());
     }
     None
@@ -681,13 +828,13 @@ fn resolve_candidate_in_dir(dir: &Path, cmd: &str) -> Option<PathBuf> {
     if Path::new(cmd).extension().is_none() {
         for ext in ["exe", "cmd", "bat"] {
             let cand = dir.join(format!("{cmd}.{ext}"));
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
     }
     let direct = dir.join(cmd);
-    if direct.is_file() {
+    if is_executable_file(&direct) {
         return Some(direct);
     }
     None
@@ -738,7 +885,7 @@ fn rustup_proxy_has_binary(proxy_path: &Path, tool_name: &str, prefix: &[PathBuf
     let rustup_bin = proxy_path
         .parent()
         .map(|p| p.join("rustup"))
-        .filter(|p| p.is_file())
+        .filter(|p| is_executable_file(p))
         .or_else(|| resolve_executable_with_prefix("rustup", prefix));
     let Some(rustup) = rustup_bin else {
         return false;
@@ -753,7 +900,8 @@ fn rustup_proxy_has_binary(proxy_path: &Path, tool_name: &str, prefix: &[PathBuf
     .is_some_and(|(ok, _)| ok)
 }
 
-pub(crate) fn resolve_executable_with_prefix(cmd: &str, prefix: &[PathBuf]) -> Option<PathBuf> {
+/// 按统一搜索路径解析可执行文件路径（优先 `prefix`，支持显式路径、登录 Shell PATH 与版本管理器目录）。
+pub fn resolve_executable_with_prefix(cmd: &str, prefix: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
@@ -1703,6 +1851,71 @@ fn extract_version_token(output: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn is_iso_date_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month: u32 = s[5..7].parse().unwrap_or(0);
+    let day: u32 = s[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+pub(crate) fn extract_rust_analyzer_build_date(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let mut rest = line;
+        while let Some(open) = rest.find('(') {
+            let after_open = &rest[open + 1..];
+            if let Some(close) = after_open.find(')') {
+                let inside = &after_open[..close];
+                for raw in inside.split_whitespace() {
+                    let token =
+                        raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+                    if is_iso_date_str(token) {
+                        return Some(token.to_string());
+                    }
+                }
+                rest = &after_open[close + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    for line in output.lines() {
+        for raw in line.split_whitespace() {
+            let token = raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+            if is_iso_date_str(token) {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn probe_rust_analyzer_build_date(
+    arbiter_home: &Path,
+    bin_path: &Path,
+) -> Option<String> {
+    let managed_bins = lsp_managed_bin_dirs(arbiter_home);
+    let path_env = build_enriched_path(&managed_bins);
+    let (ok, output) = run_command_with_timeout(
+        bin_path,
+        &["--version"],
+        Some(&path_env),
+        Duration::from_millis(800),
+    )?;
+    if !ok && output.trim().is_empty() {
+        return None;
+    }
+    extract_rust_analyzer_build_date(&output)
+}
+
 fn probe_binary_version(arbiter_home: &Path, lang_id: LspLangId, bin_path: &Path) -> Option<String> {
     if let Some(ver) = read_npm_package_version_for_bin(arbiter_home, lang_id, bin_path) {
         return Some(ver);
@@ -1749,7 +1962,102 @@ fn probe_binary_version(arbiter_home: &Path, lang_id: LspLangId, bin_path: &Path
     if !ok && output.trim().is_empty() {
         return None;
     }
-    extract_version_token(&output)
+    extract_version_token(&output).or_else(|| {
+        (stem == "rust-analyzer")
+            .then(|| extract_rust_analyzer_build_date(&output))
+            .flatten()
+    })
+}
+
+struct PrereqToolchainPaths {
+    npm: Option<PathBuf>,
+    node: Option<PathBuf>,
+    go: Option<PathBuf>,
+    python3: Option<PathBuf>,
+    rustup: Option<PathBuf>,
+    curl: Option<PathBuf>,
+    unzip: Option<PathBuf>,
+    brew: Option<PathBuf>,
+}
+
+impl PrereqToolchainPaths {
+    fn probe(arbiter_home: &Path) -> Self {
+        let managed_bins = lsp_managed_bin_dirs(arbiter_home);
+        Self {
+            npm: resolve_executable_with_prefix("npm", &managed_bins),
+            node: resolve_executable_with_prefix("node", &managed_bins),
+            go: resolve_executable_with_prefix("go", &managed_bins),
+            python3: resolve_executable_with_prefix("python3", &managed_bins)
+                .or_else(|| resolve_executable_with_prefix("python", &managed_bins)),
+            rustup: resolve_executable_with_prefix("rustup", &managed_bins),
+            curl: resolve_executable_with_prefix("curl", &managed_bins),
+            unzip: resolve_executable_with_prefix("unzip", &managed_bins),
+            brew: resolve_executable_with_prefix("brew", &managed_bins),
+        }
+    }
+}
+
+fn format_tool_path(name: &str, path: Option<&Path>) -> String {
+    match path {
+        Some(p) => format!("{name}: {}", p.display()),
+        None => format!("{name}: 未检测到"),
+    }
+}
+
+fn build_prereq_summary(
+    lang_id: LspLangId,
+    tools: &PrereqToolchainPaths,
+    java_cfg: &JavaLspServerConfig,
+    java_env: Option<&JavaLspEnvStatus>,
+) -> Option<String> {
+    match lang_id {
+        LspLangId::Java => {
+            if java_cfg.backend != JavaBackendKind::Jdtls {
+                return None;
+            }
+            let mut parts = Vec::new();
+            if let Some(env_s) = java_env {
+                if let Some(jdk) = &env_s.effective_jdk {
+                    parts.push(format!("jdk{}: {}", jdk.major, jdk.home.display()));
+                } else {
+                    parts.push("jdk21: 未检测到".to_string());
+                }
+            }
+            if let Some(brew) = tools.brew.as_deref() {
+                parts.push(format_tool_path("brew", Some(brew)));
+            } else if let Some(curl) = tools.curl.as_deref() {
+                parts.push(format_tool_path("curl", Some(curl)));
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        }
+        LspLangId::Go => Some(format_tool_path("go", tools.go.as_deref())),
+        LspLangId::TypeScript | LspLangId::Vue | LspLangId::Php => Some(format!(
+            "{} · {}",
+            format_tool_path("npm", tools.npm.as_deref()),
+            format_tool_path("node", tools.node.as_deref()),
+        )),
+        LspLangId::Python => Some(format!(
+            "{} · {}",
+            format_tool_path("npm", tools.npm.as_deref()),
+            format_tool_path("python3", tools.python3.as_deref()),
+        )),
+        LspLangId::Rust => {
+            if tools.rustup.is_some() {
+                Some(format_tool_path("rustup", tools.rustup.as_deref()))
+            } else {
+                Some(format!(
+                    "{} · {}",
+                    format_tool_path("rustup", None),
+                    format_tool_path("curl", tools.curl.as_deref()),
+                ))
+            }
+        }
+        LspLangId::Cpp => Some(format!(
+            "{} · {}",
+            format_tool_path("curl", tools.curl.as_deref()),
+            format_tool_path("unzip", tools.unzip.as_deref()),
+        )),
+    }
 }
 
 /// 探测全部 8 类语言在本机的可用性、解析命令、有效参数与 Lombok 状态（无磁盘写入副作用）。
@@ -1757,9 +2065,10 @@ pub fn probe_all_lsp_languages(
     arbiter_home: &Path,
     cfg: &MultiLspConfig,
 ) -> Vec<LanguageProbeStatus> {
+    let tools = PrereqToolchainPaths::probe(arbiter_home);
     LspLangId::all()
         .iter()
-        .map(|&lang_id| probe_single_language(arbiter_home, cfg, lang_id))
+        .map(|&lang_id| probe_single_language(arbiter_home, cfg, lang_id, &tools))
         .collect()
 }
 
@@ -1767,6 +2076,7 @@ fn probe_single_language(
     arbiter_home: &Path,
     cfg: &MultiLspConfig,
     lang_id: LspLangId,
+    tools: &PrereqToolchainPaths,
 ) -> LanguageProbeStatus {
     let enabled = cfg.is_lang_enabled(lang_id);
     let display_name = lang_id.display_name().to_string();
@@ -1789,6 +2099,8 @@ fn probe_single_language(
         } else {
             None
         };
+        let prereq_summary =
+            build_prereq_summary(LspLangId::Java, tools, &cfg.java, env_status.as_ref());
 
         return match resolve_java_launch_spec(arbiter_home, arbiter_home, &cfg.java, false) {
             Ok(spec) => {
@@ -1825,6 +2137,7 @@ fn probe_single_language(
                     version,
                     managed_dir,
                     install_hint,
+                    prereq_summary,
                 }
             }
             Err(err) => {
@@ -1861,11 +2174,13 @@ fn probe_single_language(
                     version,
                     managed_dir,
                     install_hint,
+                    prereq_summary,
                 }
             }
         };
     }
 
+    let prereq_summary = build_prereq_summary(lang_id, tools, &cfg.java, None);
     let lang_cfg = cfg.lang_config(lang_id).cloned().unwrap_or_default();
     let custom_cmd = lang_cfg
         .command
@@ -1907,6 +2222,7 @@ fn probe_single_language(
                 version,
                 managed_dir,
                 install_hint,
+                prereq_summary,
             }
         }
         Err(err) => {
@@ -1933,6 +2249,7 @@ fn probe_single_language(
                 version: None,
                 managed_dir,
                 install_hint,
+                prereq_summary,
             }
         }
     }
@@ -1961,6 +2278,17 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, content).unwrap();
+    }
+
+    fn write_dummy_exec(path: &Path, content: &str) {
+        write_dummy_file(path, content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
     }
 
     #[test]
@@ -2132,7 +2460,7 @@ mod tests {
             &fake_jdk.join("release"),
             "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.5\"\n",
         );
-        write_dummy_file(&fake_jdtls, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&fake_jdtls, "#!/bin/sh\nexit 0\n");
         fs::create_dir_all(&repo_root).unwrap();
 
         // Test m2 version selection and -sources/-javadoc filtering
@@ -2236,7 +2564,7 @@ mod tests {
 
         // Test JavaAnalyzer & Custom with explicit executable
         let fake_analyzer = sandbox.join("bin/java-analyzer");
-        write_dummy_file(&fake_analyzer, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&fake_analyzer, "#!/bin/sh\nexit 0\n");
         let mut analyzer_cfg = cfg.clone();
         analyzer_cfg.java.backend = JavaBackendKind::JavaAnalyzer;
         analyzer_cfg.java.custom_command = Some(fake_analyzer.to_string_lossy().to_string());
@@ -2303,7 +2631,7 @@ args = ["--stdio"]
         let arbiter_home = sandbox.join("home");
         fs::create_dir_all(&arbiter_home).unwrap();
         let fake_gopls = sandbox.join("bin/gopls");
-        write_dummy_file(&fake_gopls, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&fake_gopls, "#!/bin/sh\nexit 0\n");
 
         let mut cfg = MultiLspConfig::default();
         cfg.go.command = Some(fake_gopls.to_string_lossy().to_string());
@@ -2349,8 +2677,8 @@ args = ["--stdio"]
 
         let managed_gopls = arbiter_home.join("tools/lsp/go/bin/gopls");
         let custom_gopls = sandbox.join("custom/bin/gopls");
-        write_dummy_file(&managed_gopls, "#!/bin/sh\nexit 0\n");
-        write_dummy_file(&custom_gopls, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&managed_gopls, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&custom_gopls, "#!/bin/sh\nexit 0\n");
 
         // 1. Auto-detect prefers Arbiter managed dir over any system PATH gopls
         let mut cfg = MultiLspConfig::default();
@@ -2420,7 +2748,7 @@ args = ["--stdio"]
 
         // Node-managed TypeScript (vtsls) with package.json
         let vtsls_bin = arbiter_home.join("tools/lsp/node/node_modules/.bin/vtsls");
-        write_dummy_file(&vtsls_bin, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&vtsls_bin, "#!/bin/sh\nexit 0\n");
         write_dummy_file(
             &arbiter_home.join("tools/lsp/node/node_modules/@vtsls/language-server/package.json"),
             r#"{"name":"@vtsls/language-server","version":"0.2.6"}"#,
@@ -2428,7 +2756,7 @@ args = ["--stdio"]
 
         // Venv-managed Python (basedpyright) with dist-info METADATA
         let py_bin = arbiter_home.join("tools/lsp/python/bin/basedpyright-langserver");
-        write_dummy_file(&py_bin, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&py_bin, "#!/bin/sh\nexit 0\n");
         write_dummy_file(
             &arbiter_home.join(
                 "tools/lsp/python/lib/python3.12/site-packages/basedpyright-1.22.0.dist-info/METADATA",
@@ -2438,7 +2766,7 @@ args = ["--stdio"]
 
         // Nested clangd/*/bin/clangd
         let clangd_bin = arbiter_home.join("tools/lsp/clangd/clangd_19.1.2/bin/clangd");
-        write_dummy_file(&clangd_bin, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&clangd_bin, "#!/bin/sh\nexit 0\n");
 
         let probes = probe_all_lsp_languages(&arbiter_home, &MultiLspConfig::default());
 
@@ -2628,7 +2956,7 @@ args = ["--stdio"]
         fs::create_dir_all(&repo_root).unwrap();
         create_fake_jdk(&jdk21, "21.0.5", false);
         create_fake_jdk(&jdk8, "1.8.0_422", false);
-        write_dummy_file(&fake_jdtls, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&fake_jdtls, "#!/bin/sh\nexit 0\n");
 
         let mut cfg = MultiLspConfig::default();
         cfg.java.java_home = Some(jdk21.clone());
@@ -2725,7 +3053,7 @@ args = ["--stdio"]
         // resolve_generic_lang_spec injects workspace_configuration.python.pythonPath
         let arbiter_home = sandbox.join("arbiter_home");
         let fake_pyright = sandbox.join("tools/basedpyright-langserver");
-        write_dummy_file(&fake_pyright, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&fake_pyright, "#!/bin/sh\nexit 0\n");
         let mut lang_cfg = LangLspServerConfig::default();
         lang_cfg.command = Some(fake_pyright.to_string_lossy().to_string());
 
@@ -2769,6 +3097,195 @@ args = ["--stdio"]
             Some(dot_venv_py)
         );
 
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn enriched_search_dirs_merges_in_priority_order_with_env_probe_fallback() {
+        let sandbox = make_temp_dir("enriched-paths");
+        let home = sandbox.join("home");
+        let prefix_dir = sandbox.join("managed/bin");
+        let extra_dir = sandbox.join("shell-extra/bin");
+        let probe_dir = sandbox.join("env-probe/bin");
+        let nvm_base = sandbox.join("nvm");
+        let nvm_bin = nvm_base.join("versions/node/v22.1.0/bin");
+        let home_nvm_bin = home.join(".nvm/versions/node/v20.0.0/bin");
+        let fnm_bin = home.join(".local/share/fnm/node-versions/v24.0.0/installation/bin");
+        let volta_bin = home.join(".volta/bin");
+        let cargo_home = sandbox.join("custom-cargo");
+        let proc_dir = sandbox.join("proc-path/bin");
+
+        for d in [
+            &prefix_dir,
+            &extra_dir,
+            &probe_dir,
+            &nvm_bin,
+            &home_nvm_bin,
+            &fnm_bin,
+            &volta_bin,
+            &cargo_home.join("bin"),
+            &proc_dir,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let env_probe_path = home.join(".arbiter/cache/env_probe.json");
+        write_dummy_file(
+            &env_probe_path,
+            &serde_json::json!({
+                "search_paths": [&probe_dir, &prefix_dir]
+            })
+            .to_string(),
+        );
+
+        let proc_path = std::env::join_paths([&proc_dir, &extra_dir]).unwrap();
+
+        // 1. extra_paths non-empty overrides env_probe.json fallback
+        let dirs_with_extra = collect_enriched_search_dirs(
+            std::slice::from_ref(&prefix_dir),
+            std::slice::from_ref(&extra_dir),
+            &home,
+            &env_probe_path,
+            Some(&nvm_base),
+            Some(&cargo_home),
+            Some(&proc_path),
+        );
+        let idx_prefix = dirs_with_extra.iter().position(|d| d == &prefix_dir).unwrap();
+        let idx_extra = dirs_with_extra.iter().position(|d| d == &extra_dir).unwrap();
+        let idx_nvm = dirs_with_extra.iter().position(|d| d == &nvm_bin).unwrap();
+        let idx_fnm = dirs_with_extra.iter().position(|d| d == &fnm_bin).unwrap();
+        let idx_volta = dirs_with_extra.iter().position(|d| d == &volta_bin).unwrap();
+        let idx_cargo = dirs_with_extra
+            .iter()
+            .position(|d| d == &cargo_home.join("bin"))
+            .unwrap();
+        let idx_proc = dirs_with_extra.iter().position(|d| d == &proc_dir).unwrap();
+        assert!(idx_prefix < idx_extra);
+        assert!(idx_extra < idx_nvm);
+        assert!(idx_nvm < idx_fnm);
+        assert!(idx_fnm < idx_volta);
+        assert!(idx_volta < idx_cargo);
+        assert!(idx_cargo < idx_proc);
+        assert!(!dirs_with_extra.contains(&probe_dir));
+        // Deduplication: extra_dir was also in proc_path, appears only once
+        assert_eq!(
+            dirs_with_extra.iter().filter(|d| *d == &extra_dir).count(),
+            1
+        );
+
+        // 2. When extra_paths is empty, falls back to env_probe.json search_paths
+        let dirs_fallback = collect_enriched_search_dirs(
+            std::slice::from_ref(&prefix_dir),
+            &[],
+            &home,
+            &env_probe_path,
+            Some(&nvm_base),
+            Some(&cargo_home),
+            Some(&proc_path),
+        );
+        let idx_p = dirs_fallback.iter().position(|d| d == &prefix_dir).unwrap();
+        let idx_probe = dirs_fallback.iter().position(|d| d == &probe_dir).unwrap();
+        let idx_nvm_fb = dirs_fallback.iter().position(|d| d == &nvm_bin).unwrap();
+        assert!(idx_p < idx_probe);
+        assert!(idx_probe < idx_nvm_fb);
+        assert_eq!(
+            dirs_fallback.iter().filter(|d| *d == &prefix_dir).count(),
+            1
+        );
+
+        // 3. Corrupted env_probe.json gracefully returns empty fallback
+        write_dummy_file(&env_probe_path, "{not-valid-json");
+        let dirs_corrupt = collect_enriched_search_dirs(
+            &[],
+            &[],
+            &home,
+            &env_probe_path,
+            None,
+            None,
+            None,
+        );
+        assert!(dirs_corrupt.contains(&PathBuf::from("/usr/bin")));
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn set_extra_search_paths_resolves_executables_and_skips_non_executable_files() {
+        static EXTRA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = EXTRA_LOCK.lock().unwrap();
+
+        let sandbox = make_temp_dir("exec-perm");
+        let dir_non_exec = sandbox.join("non-exec");
+        let dir_exec = sandbox.join("exec");
+        let non_exec_file = dir_non_exec.join("my-custom-lsp-tool");
+        let exec_file = dir_exec.join("my-custom-lsp-tool");
+
+        write_dummy_file(&non_exec_file, "#!/bin/sh\nexit 0\n");
+        write_dummy_exec(&exec_file, "#!/bin/sh\nexit 0\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&non_exec_file).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&non_exec_file, perms).unwrap();
+            assert_eq!(resolve_explicit_executable(&non_exec_file), None);
+        }
+        assert_eq!(
+            resolve_explicit_executable(&exec_file).as_ref(),
+            Some(&exec_file)
+        );
+
+        set_extra_search_paths(vec![dir_non_exec.clone(), dir_exec.clone()]);
+        let resolved = resolve_executable_with_prefix("my-custom-lsp-tool", &[]);
+        #[cfg(unix)]
+        assert_eq!(resolved.as_ref(), Some(&exec_file));
+        #[cfg(not(unix))]
+        assert!(resolved.is_some());
+
+        set_extra_search_paths(Vec::new());
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn extracts_rust_analyzer_build_date_and_populates_prereq_summary() {
+        assert_eq!(
+            extract_rust_analyzer_build_date(
+                "rust-analyzer 0.3.2371-standalone (3b14d9f1b9 2025-03-30)"
+            )
+            .as_deref(),
+            Some("2025-03-30")
+        );
+        assert_eq!(
+            extract_rust_analyzer_build_date("rust-analyzer 1.85.0 (4d91de4e4 2025-02-17)")
+                .as_deref(),
+            Some("2025-02-17")
+        );
+        assert_eq!(
+            extract_rust_analyzer_build_date("rust-analyzer 0.0.0 (2025-03-31)").as_deref(),
+            Some("2025-03-31")
+        );
+        assert_eq!(extract_rust_analyzer_build_date("rust-analyzer 0.3.2000"), None);
+
+        let sandbox = make_temp_dir("prereq-summary");
+        let arbiter_home = sandbox.join("home");
+        fs::create_dir_all(&arbiter_home).unwrap();
+        let probes = probe_all_lsp_languages(&arbiter_home, &MultiLspConfig::default());
+        let ts = probes
+            .iter()
+            .find(|p| p.lang_id == LspLangId::TypeScript)
+            .unwrap();
+        assert!(
+            ts.prereq_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("npm:") && s.contains("node:"))
+        );
+        let go = probes.iter().find(|p| p.lang_id == LspLangId::Go).unwrap();
+        assert!(
+            go.prereq_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("go:"))
+        );
         let _ = fs::remove_dir_all(&sandbox);
     }
 }

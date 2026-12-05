@@ -1,7 +1,7 @@
 # 看板全流程集成、需求变更富文本化与交付/归档解耦规范
 
 ## Purpose
-定义需求变更弹窗富文本化与剪贴板图片/文件粘贴补强、两段式拍板延续探索会话、「② 方案」与「③ 任务」去重瘦身、看板 3 主 Tab 统一 4 步流程条（唯一承载活跃派发态与防滞留状态机）及横切「阶段交付弹窗」与独立「归档收尾弹窗」解耦契约；v8 补充方案挑刺结论上报与规范校验持久化、「已跳过」真实化及「③ 任务」流程条完成判定修正。
+定义需求变更弹窗富文本化与剪贴板图片/文件粘贴补强、两段式拍板延续探索会话、「② 方案」与「③ 任务」去重瘦身、看板 3 主 Tab 统一 4 步流程条（唯一承载活跃派发态与防滞留状态机）及横切「阶段交付弹窗」与独立「归档收尾弹窗」解耦契约；v8 补充方案挑刺结论上报与规范校验持久化、「已跳过」真实化及「③ 任务」流程条完成判定修正；v9 补充多需求并行看板切换工作区隔离、加载空窗期防误触、拍板上下文强绑定、异步代次/工作区守卫及探索/拍板 Prompt 目录工作区隔离契约。
 
 ## ADDED Requirements
 
@@ -21,7 +21,7 @@
 - **THEN** 非 PNG 图片在 macOS 自动转存 PNG 且使用 `![name](<path>)` 正确渲染缩略图与点击大图预览，删除附件标签时正文对应 Markdown 引用同步清除
 
 ### Requirement: 两段式需求变更探索至拍板上下文延续与探索横幅自动清理
-处于两段式需求变更 `amend_explore` 阶段时，阶段一 MUST 约定并落盘探索结论文件路径 `amend-explore-{change}-rev{revision}-summary.md`；点击拍板修订打开弹窗时 SHALL 自动回填探索结论、默认预选仍在线的原探索会话并支持留空一键拍板（离线时回退新建首选 Agent 并携带结论）；检测到 `proposal.md` 已相对探索起点更新时探索横幅 MUST 自动消失且支持手动关闭。
+处于两段式需求变更 `amend_explore` 阶段时，阶段一 MUST 约定并落盘探索结论文件路径 `~/.arbiter/workspaces/{ws_id}/prompts/amend-explore-{change}-rev{revision}-summary.md`（与阶段二拍板指令统一落盘于工作区私有 `prompts/` 目录，严禁落入全局 `~/.arbiter/prompts/` 造成多工作区覆写）；点击拍板修订打开弹窗时 SHALL 自动回填探索结论、默认预选仍在线的原探索会话并支持留空一键拍板（离线时回退新建首选 Agent 并携带结论）；检测到 `proposal.md` 已相对探索起点更新时探索横幅 MUST 自动消失且支持手动关闭。
 
 #### Scenario: 探索会话在线时拍板自动带入结论并复用原探索会话
 - **WHEN** 阶段一探索会话 `@agy-2` 仍在线且探索结论已落盘，用户点击横幅「拍板修订 proposal.md」
@@ -118,3 +118,30 @@
 #### Scenario: 全部完成且无待交付仓库时第 4 步显示完成
 - **WHEN** 全部任务完成且不存在待交付仓库，或已执行归档
 - **THEN** 「阶段交付 / 完结归档」显示完成态
+
+### Requirement: 多需求并行切换工作区隔离、加载空窗期防误触与拍板上下文强绑定
+`board_sub_view` 与 `amend_explore_session_choice` MUST 按 `WorkspaceId` 隔离存储（首次无记忆且未就绪提案默认落「① 需求」）；切换工作区或变更 MUST 关闭未提交弹窗并清空跨工作区输入缓冲与草稿；弹窗打开与提交 MUST 捕获并强绑定 `(workspace_id, spec_root, change)` 上下文；OpenSpec 快照与漂移探测 MUST 校验归属及 `seq` 代次，加载空窗期禁止误显「拍板生成 proposal.md」或未加载提示；异步回调仅在仍驻留目标工作区时切 Tab 或聚焦终端，探索/拍板指令文件 MUST 落盘至 `~/.arbiter/workspaces/{ws_id}/prompts/`。
+
+#### Scenario: board_sub_view 与 amend_explore_session_choice 按工作区隔离且首次切入智能默认落点
+- **WHEN** 用户在需求 A 停留在「③ 任务」，随后切换到尚未有子视图记忆的待拍板需求 B（或存在各自 `amend_explore_session_choice` 的需求 B）
+- **THEN** 需求 B 首次进入自动落到「① 需求」且保留各自独立的 `amend_explore_session_choice`（切回需求 A 时仍还原为「③ 任务」）
+
+#### Scenario: 切换工作区或切换变更时关闭未提交弹窗并清空跨工作区草稿缓冲
+- **WHEN** 用户在需求 A 的变更拍板弹窗或新建需求弹窗输入草稿文字（未提交）后切换至需求 B 或切换活跃变更，再打开需求 B 的对应弹窗
+- **THEN** 原未提交弹窗在切换时关闭，需求 A 的 `amend_modal_input` / `board_discovery_input` / `board_quick_slug_input` / `promoting_discovery_id` / `board_discovery_selected_id` 等草稿缓冲全部清零，不会串入需求 B
+
+#### Scenario: 拍板与变更弹窗强绑定并展示目标上下文拒绝跨需求串台提交
+- **WHEN** 用户打开「发起需求变更」或「新建需求」弹窗并确认拍板提交
+- **THEN** 弹窗头部明确展示目标工作区名称与变更标识，提交路径严格基于锁定捕获的 `target_ws_id` 与 `spec_root`/`change` 校验并写盘执行，禁止读取残留草稿或无归属快照
+
+#### Scenario: 快照加载空窗期禁止误显拍板生成按钮或未加载空态
+- **WHEN** 切入已有 `proposal.md` 的需求工作区并立即点击进入「看板」，此时异步 `refresh_openspec_snapshot_with_fetch` 尚未返回（`openspec_loading == true` 且 `openspec_snapshot == None`）
+- **THEN** `render_stage_stepper` 回退 `workspace_flow_config` 准确判定 `proposal.md` 存在性（不误显「拍板生成 proposal.md」），`render_requirement_subview` 展示加载态而非误显「尚未加载 OpenSpec 规范目录」
+
+#### Scenario: 快照与漂移探测代次守卫及异步派发回调禁止越权劫持当前工作区焦点
+- **WHEN** 需求 A 正在后台执行旧请求（旧 `openspec_refresh_seq`、旧 `external_drift_probe_seq` 或拍板/探索派发回调），用户在返回前快速切到需求 B
+- **THEN** 过期工作区或旧 `seq` 的快照与漂移探测结果被静默丢弃；需求 A 的派发回调仅在内部落盘与更新 `target_ws_id` 状态，不越权把用户当前所在的需求 B 界面切走或抢夺终端焦点
+
+#### Scenario: 两段式变更探索与拍板指令落盘按工作区目录严格隔离
+- **WHEN** 两个并行工作区（不同 `ws_id`）同时针对同名变更或同修订号发起两段式变更探索与拍板修订
+- **THEN** 阶段一 `amend-explore-*.md` / `summary.md` 与阶段二 `finalize-proposal-*.md` 均分别落盘于各自 `~/.arbiter/workspaces/{ws_id}/prompts/`，互不覆盖

@@ -204,7 +204,8 @@ impl SingleActiveLsp {
             }
             init_timeout = LSP_JDTLS_INIT_TIMEOUT;
         } else if !spawn_bin.is_absolute()
-            && let Some(resolved) = resolve_executable_in_enriched_path(server_cmd)
+            && let Some(resolved) =
+                crate::lsp_registry::resolve_executable_with_prefix(server_cmd, &[])
         {
             spawn_bin = resolved;
         }
@@ -215,7 +216,7 @@ impl SingleActiveLsp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .env("PATH", build_enriched_path(&extra_path_entries));
+            .env("PATH", crate::lsp_registry::build_enriched_path(&extra_path_entries));
         if let Some(jh) = &java_home_env {
             cmd.env("JAVA_HOME", jh);
         }
@@ -716,51 +717,6 @@ fn default_arbiter_home() -> PathBuf {
     user_home_dir().join(".arbiter")
 }
 
-fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
-    let home = user_home_dir();
-    let mut dirs: Vec<PathBuf> = prefix.to_vec();
-    let extra = [
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".cargo/bin"),
-        home.join(".local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
-    for p in extra {
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    if let Some(cur) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&cur) {
-            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        }
-    }
-    dirs
-}
-
-fn build_enriched_path(prefix: &[PathBuf]) -> std::ffi::OsString {
-    let dirs = enriched_search_dirs(prefix);
-    std::env::join_paths(dirs).unwrap_or_default()
-}
-
-fn resolve_executable_in_enriched_path(cmd: &str) -> Option<PathBuf> {
-    let p = Path::new(cmd);
-    if p.is_absolute() {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    for dir in enriched_search_dirs(&[]) {
-        let cand = dir.join(cmd);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn jdtls_workspace_data_dir(root: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
@@ -1041,7 +997,28 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
     out
 }
 
-fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
+fn parse_jdtls_core_jar_name(name: &str) -> Option<(String, Option<String>)> {
+    let rest = name.strip_prefix("org.eclipse.jdt.ls.core_")?;
+    let jar_ver = rest.strip_suffix(".jar")?;
+    let mut segs = jar_ver.split('.');
+    let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next()) else {
+        return Some((jar_ver.to_string(), None));
+    };
+    let display_ver = format!("{a}.{b}.{c}");
+    let build_ts = segs
+        .next()
+        .map(|s| {
+            s.chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+        })
+        .filter(|digits| digits.len() >= 8);
+    Some((display_ver, build_ts))
+}
+
+pub(crate) fn detect_jdtls_version_and_build_from_bin(
+    bin_path: &Path,
+) -> (Option<String>, Option<String>) {
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
     let canon = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
     for base in [bin_path, &canon] {
@@ -1056,18 +1033,16 @@ fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
         };
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("org.eclipse.jdt.ls.core_")
-                && let Some(jar_ver) = rest.strip_suffix(".jar")
-            {
-                let mut segs = jar_ver.split('.');
-                if let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next()) {
-                    return Some(format!("{a}.{b}.{c}"));
-                }
-                return Some(jar_ver.to_string());
+            if let Some((ver, build_ts)) = parse_jdtls_core_jar_name(&name) {
+                return (Some(ver), build_ts);
             }
         }
     }
-    None
+    (None, None)
+}
+
+fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
+    detect_jdtls_version_and_build_from_bin(bin_path).0
 }
 
 pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec<DetectedJdtls> {
@@ -1081,7 +1056,7 @@ pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec
     candidates.push((PathBuf::from("/opt/homebrew/bin/jdtls"), "Homebrew"));
     candidates.push((PathBuf::from("/usr/local/bin/jdtls"), "本地路径"));
     candidates.push((home_dir.join(".local/bin/jdtls"), "本地路径"));
-    if let Some(p) = resolve_executable_in_enriched_path("jdtls") {
+    if let Some(p) = crate::lsp_registry::resolve_executable_with_prefix("jdtls", &[]) {
         let src = if p.to_string_lossy().contains("homebrew") {
             "Homebrew"
         } else {
@@ -1094,7 +1069,7 @@ pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<DetectedJdtls> = Vec::new();
     for (bin_path, default_src) in candidates {
-        if !bin_path.is_file() {
+        if !crate::lsp_registry::is_executable_file(&bin_path) {
             continue;
         }
         let canon = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
@@ -1162,7 +1137,7 @@ pub fn probe_java_lsp_env(arbiter_home: &Path, cfg: &JavaLspConfig) -> JavaLspEn
 
     let jdtls_installed = effective_jdtls.is_some() || !detected_jdtls.is_empty();
     let jdk_ready_for_jdtls = effective_jdk.as_ref().is_some_and(|j| j.jdtls_compatible);
-    let has_brew = resolve_executable_in_enriched_path("brew").is_some();
+    let has_brew = crate::lsp_registry::resolve_executable_with_prefix("brew", &[]).is_some();
 
     JavaLspEnvStatus {
         jdtls_installed,
@@ -1342,6 +1317,88 @@ OS_ARCH="aarch64"
         fs::create_dir_all(mac_home.join("bin")).unwrap();
         fs::write(mac_home.join("bin/java.exe"), b"stub").unwrap();
         assert_eq!(normalize_jdk_home(&mac_bundle), mac_home);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_jdtls_display_version_and_build_timestamp_from_plugins() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdtls-ver-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin = root.join("bin/jdtls");
+        let plugins = root.join("plugins");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::write(
+            plugins.join("org.eclipse.jdt.ls.core_1.46.0.v20250327-1314.jar"),
+            b"jar",
+        )
+        .unwrap();
+
+        let (ver, build_ts) = detect_jdtls_version_and_build_from_bin(&bin);
+        assert_eq!(ver.as_deref(), Some("1.46.0"));
+        assert_eq!(build_ts.as_deref(), Some("202503271314"));
+        assert_eq!(detect_jdtls_version_from_bin(&bin).as_deref(), Some("1.46.0"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_installed_jdtls_ignores_non_executable_files_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdtls-exec-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let managed_bin = home.join("tools/jdtls/bin/jdtls");
+        let custom_bin = root.join("custom/bin/jdtls");
+        fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+        fs::write(&managed_bin, "#!/bin/sh\n").unwrap();
+        fs::write(&custom_bin, "#!/bin/sh\n").unwrap();
+
+        let mut p1 = fs::metadata(&managed_bin).unwrap().permissions();
+        p1.set_mode(0o644);
+        fs::set_permissions(&managed_bin, p1).unwrap();
+        let mut p2 = fs::metadata(&custom_bin).unwrap().permissions();
+        p2.set_mode(0o644);
+        fs::set_permissions(&custom_bin, p2).unwrap();
+
+        let detected_before = detect_installed_jdtls(&home, Some(&custom_bin));
+        assert!(
+            !detected_before
+                .iter()
+                .any(|d| d.bin_path == managed_bin || d.bin_path == custom_bin),
+            "non-executable placeholder jdtls must be ignored on unix"
+        );
+
+        let mut p_exec = fs::metadata(&managed_bin).unwrap().permissions();
+        p_exec.set_mode(0o755);
+        fs::set_permissions(&managed_bin, p_exec).unwrap();
+
+        let detected_after = detect_installed_jdtls(&home, Some(&custom_bin));
+        assert!(
+            detected_after.iter().any(|d| d.bin_path == managed_bin),
+            "executable managed jdtls should be detected"
+        );
+        assert!(
+            !detected_after.iter().any(|d| d.bin_path == custom_bin),
+            "non-executable custom jdtls must still be ignored"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

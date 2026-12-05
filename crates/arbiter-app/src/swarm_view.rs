@@ -711,10 +711,12 @@ fn render_spec_quick_drawer(
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
     let tokens = ui_tokens::UiTokens::from_theme(theme);
+    let scoped_snap = app
+        .openspec_snapshot
+        .as_ref()
+        .filter(|_| app.openspec_snapshot_ws_id == Some(ws_id));
     let spec_root = flow_cfg.spec_root.as_deref().or_else(|| {
-        app.openspec_snapshot
-            .as_ref()
-            .and_then(|s| s.spec_root.as_deref())
+        scoped_snap.and_then(|s| s.spec_root.as_deref())
     });
     let (title, title_tooltip) = match (&flow_cfg.mode, &flow_cfg.active_change) {
         (FlowMode::Scratch, _) => ("临时任务 (Scratch)".to_string(), None),
@@ -743,9 +745,7 @@ fn render_spec_quick_drawer(
     let design_sync_in_progress = overlay.design_sync_in_progress;
     let has_existing_plan = flow_cfg.mode != FlowMode::Scratch
         && flow_cfg.active_change.is_some()
-        && app
-            .openspec_snapshot
-            .as_ref()
+        && scoped_snap
             .is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists));
     let external_drifted = app.external_proposal_drift.as_ref().is_some_and(|d| {
         d.local_drifted
@@ -764,7 +764,7 @@ fn render_spec_quick_drawer(
     let has_active_change =
         flow_cfg.mode != FlowMode::Scratch && flow_cfg.active_change.is_some();
     let requirement_done = has_active_change
-        && app.openspec_snapshot.as_ref().is_some_and(|s| {
+        && scoped_snap.is_some_and(|s| {
             s.artifacts
                 .iter()
                 .any(|a| a.id == "proposal" && a.status == OpenSpecArtifactStatus::Done)
@@ -772,10 +772,7 @@ fn render_spec_quick_drawer(
     let design_done = has_active_change
         && !proposal_design_drifted
         && !external_drifted
-        && app
-            .openspec_snapshot
-            .as_ref()
-            .is_some_and(|s| s.is_planning_complete)
+        && scoped_snap.is_some_and(|s| s.is_planning_complete)
         && validate_rep.is_some_and(|r| r.ok && !r.stale);
     let tasks_done = !tasks.is_empty() && done_cnt == tasks.len();
     let steps = [
@@ -801,9 +798,10 @@ fn render_spec_quick_drawer(
             "切换至看板「③ 任务」",
         ),
     ];
+    let cur_sub_view = app.active_board_sub_view();
     let mut nav_row = h_flex().gap_1().items_center();
     for (id, sub, label, completed, tip) in steps {
-        let active = app.board_sub_view == sub;
+        let active = cur_sub_view == sub;
         let btn = Button::new(id)
             .with_size(Size::XSmall)
             .label(label)
@@ -816,7 +814,7 @@ fn render_spec_quick_drawer(
         };
         nav_row = nav_row.child(div().flex_1().min_w(px(0.)).child(btn.w_full().on_click(
             cx.listener(move |this, _, _, cx| {
-                this.board_sub_view = sub;
+                this.set_active_board_sub_view(sub);
                 this.switch_main_tab(MainTab::Board, false, cx);
                 cx.notify();
             }),
@@ -845,7 +843,7 @@ fn render_spec_quick_drawer(
         .child(div().flex_1().min_w(px(0.)).child(deliver_btn.w_full().on_click(
             cx.listener(|this, _, _, cx| {
                 this.open_deliver_modal(
-                    DeliverScope::from_board_sub_view(this.board_sub_view),
+                    DeliverScope::from_board_sub_view(this.active_board_sub_view()),
                     cx,
                 );
             }),
@@ -935,7 +933,7 @@ fn render_spec_quick_drawer(
                                 .with_size(Size::XSmall)
                                 .label("前往 ② 方案增量同步")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.board_sub_view = BoardSubView::Design;
+                                    this.set_active_board_sub_view(BoardSubView::Design);
                                     this.switch_main_tab(MainTab::Board, false, cx);
                                     cx.notify();
                                 })),
@@ -1050,7 +1048,7 @@ fn render_spec_quick_drawer(
                         .items_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.board_sub_view = BoardSubView::Design;
+                            this.set_active_board_sub_view(BoardSubView::Design);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         }))
@@ -1223,7 +1221,7 @@ fn render_spec_quick_drawer(
         }
 
         // 3. 阶段门禁速览卡
-        if let Some(snap) = &app.openspec_snapshot {
+        if let Some(snap) = scoped_snap {
             if let Some(next_art) = snap
                 .artifacts
                 .iter()
@@ -1330,7 +1328,7 @@ fn render_spec_quick_drawer(
                         .with_size(Size::XSmall)
                         .label("全部 / 新建 →")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.board_sub_view = BoardSubView::Tasks;
+                            this.set_active_board_sub_view(BoardSubView::Tasks);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         })),
@@ -1489,7 +1487,7 @@ fn render_spec_quick_drawer(
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.board_selected_task_key = Some(key_open.clone());
-                            this.board_sub_view = BoardSubView::Tasks;
+                            this.set_active_board_sub_view(BoardSubView::Tasks);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         }))

@@ -104,6 +104,23 @@ pub fn render_modal_overlay(
         app.cli_bin_input
             .update(cx, |i, cx| i.set_value(pending, window, cx));
     }
+    if std::mem::take(&mut app.pending_amend_input_clear) {
+        app.amend_modal_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        app.amend_draft_has_text = false;
+        app.amend_modal_attachments.clear();
+        app.active_amend_draft_id = None;
+    }
+    if std::mem::take(&mut app.pending_discovery_input_clear) {
+        app.board_discovery_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        app.board_quick_slug_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        app.board_discovery_attachments.clear();
+        app.promoting_discovery_id = None;
+        app.board_discovery_selected_id = None;
+        app.active_discovery_draft_id = None;
+    }
 
     if !app.show_add_project
         && !app.show_new_workspace
@@ -8655,6 +8672,16 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     let (w, h) = app.box_size("new-req", 940.0, 590.0);
     let is_direct = app.new_req_mode == NewRequirementMode::DirectChange;
     let is_quick = app.board_quick_mode == FlowMode::Quick;
+    let target_ctx = app.new_req_modal_target.clone();
+    let target_ws_id = target_ctx
+        .as_ref()
+        .map(|t| t.workspace_id)
+        .or(app.active_workspace_id);
+    let target_ws_name = target_ctx
+        .as_ref()
+        .map(|t| t.workspace_name.clone())
+        .or_else(|| app.active_workspace().map(|w| w.name))
+        .unwrap_or_else(|| "未命名工作区".to_string());
 
     let desc_text = app.board_discovery_input.read(cx).value().trim().to_string();
     let slug_text = app.board_quick_slug_input.read(cx).value().trim().to_string();
@@ -8690,6 +8717,27 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "未检测到可用 OpenSpec 根目录".to_string());
+    let target_badge_label = if is_direct {
+        match effective_slug.as_deref() {
+            Some(slug) if !slug.is_empty() => {
+                format!("目标工作区：{target_ws_name} · 新建变更：{slug}")
+            }
+            _ => format!("目标工作区：{target_ws_name} · 规范目录：{spec_root_label}"),
+        }
+    } else {
+        format!("目标工作区：{target_ws_name} · 规范目录：{spec_root_label}")
+    };
+    let target_badge_tip = {
+        let mut parts = vec![format!("规范根目录: {spec_root_tooltip}")];
+        if let Some(slug) = target_ctx
+            .as_ref()
+            .and_then(|t| t.change_slug.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("当前工作区活跃变更: {slug}"));
+        }
+        parts.join("\n")
+    };
 
     let auto_hub_preview = if is_direct
         && app.active_workspace().is_some_and(|w| w.worktree_spec().is_none())
@@ -9208,7 +9256,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .justify_end()
                 .items_center()
                 .gap_2()
-                .when_some(app.active_workspace_id, |el, ws_id| {
+                .when_some(target_ws_id, |el, ws_id| {
                     let choice = app.board_discovery_session.clone();
                     el.child(render_board_session_selector(
                         "modal-new-req-session",
@@ -9240,7 +9288,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             .with_size(Size::Small)
                             .icon(LucideIcon::FileCheck)
                             .label("拍板生成完整需求文档")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(expected_ws) = target_ws_id
+                                    && this.active_workspace_id != Some(expected_ws)
+                                {
+                                    this.set_notice(
+                                        true,
+                                        "目标工作区上下文已变更，请重新打开弹窗确认",
+                                        cx,
+                                    );
+                                    return;
+                                }
                                 this.finalize_discovery_to_proposal(None, window, cx);
                             })),
                     )
@@ -9251,7 +9309,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .with_size(Size::Small)
                         .icon(LucideIcon::Sparkles)
                         .label("创建并起草提案")
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(expected_ws) = target_ws_id
+                                && this.active_workspace_id != Some(expected_ws)
+                            {
+                                this.set_notice(
+                                    true,
+                                    "目标工作区上下文已变更，请重新打开弹窗确认",
+                                    cx,
+                                );
+                                return;
+                            }
                             this.quick_create_change_from_ui(window, cx);
                         }))
                 } else {
@@ -9260,7 +9328,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .with_size(Size::Small)
                         .icon(LucideIcon::Sparkles)
                         .label("探索代码并扩写场景")
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(expected_ws) = target_ws_id
+                                && this.active_workspace_id != Some(expected_ws)
+                            {
+                                this.set_notice(
+                                    true,
+                                    "目标工作区上下文已变更，请重新打开弹窗确认",
+                                    cx,
+                                );
+                                return;
+                            }
                             this.board_start_discovery(window, cx);
                         }))
                 }),
@@ -9442,6 +9520,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
                                         .child("新建需求"),
+                                )
+                                .child(
+                                    div()
+                                        .id("modal-new-req-target-badge")
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(target_badge_tip.clone()).build(window, cx)
+                                        })
+                                        .child(ui_tokens::status_pill(
+                                            target_badge_label,
+                                            &tokens.info,
+                                        )),
                                 ),
                         )
                         .child(
@@ -9530,9 +9619,45 @@ fn render_amend_requirement_modal(
     let tokens = ui_tokens::UiTokens::from_theme(&theme);
     let (w, h) = app.box_size("amend-req", 820.0, 560.0);
     let two_phase = app.amend_modal_two_phase;
+    let target_ctx = app.amend_modal_target.clone();
+    let target_ws_id = target_ctx
+        .as_ref()
+        .map(|t| t.workspace_id)
+        .or(app.active_workspace_id);
+    let target_ws_name = target_ctx
+        .as_ref()
+        .map(|t| t.workspace_name.clone())
+        .or_else(|| app.active_workspace().map(|w| w.name))
+        .unwrap_or_else(|| "未命名工作区".to_string());
+    let target_change_slug = target_ctx
+        .as_ref()
+        .and_then(|t| t.change_slug.clone())
+        .or_else(|| {
+            target_ws_id.and_then(|ws_id| {
+                app.resolve_active_spec_root_and_change(ws_id)
+                    .map(|(_, c)| c)
+            })
+        });
+    let target_spec_root = target_ctx
+        .as_ref()
+        .and_then(|t| t.spec_root.clone())
+        .or_else(|| {
+            target_ws_id.and_then(|ws_id| {
+                app.resolve_active_spec_root_and_change(ws_id)
+                    .map(|(r, _)| r)
+            })
+        });
+    let target_badge_label = match target_change_slug.as_deref() {
+        Some(slug) if !slug.is_empty() => {
+            format!("目标工作区：{target_ws_name} · 变更：{slug}")
+        }
+        _ => format!("目标工作区：{target_ws_name}"),
+    };
+    let target_badge_tip = target_spec_root
+        .as_ref()
+        .map(|p| format!("规范根目录: {}", p.display()));
     let online_explore_target = two_phase
-        && app
-            .active_workspace_id
+        && target_ws_id
             .is_some_and(|ws_id| app.is_amend_finalize_targeting_online_explore(ws_id));
 
     v_flex()
@@ -9597,6 +9722,7 @@ fn render_amend_requirement_modal(
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .flex_wrap()
                         .child(
                             Icon::new(LucideIcon::Pencil)
                                 .size(px(16.))
@@ -9608,6 +9734,16 @@ fn render_amend_requirement_modal(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child("发起需求变更（仅修订需求，不直接覆写技术方案）"),
+                        )
+                        .child(
+                            div()
+                                .id("modal-amend-target-badge")
+                                .when_some(target_badge_tip, |el, tip| {
+                                    el.tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                })
+                                .child(ui_tokens::status_pill(target_badge_label, &tokens.info)),
                         ),
                 )
                 .child(
@@ -9617,6 +9753,7 @@ fn render_amend_requirement_modal(
                         .icon(LucideIcon::X)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_amend_modal = false;
+                            this.amend_modal_target = None;
                             this.attachment_image_preview = None;
                             cx.notify();
                         })),
@@ -9710,7 +9847,7 @@ fn render_amend_requirement_modal(
                     h_flex()
                         .items_center()
                         .gap_1p5()
-                        .when_some(app.active_workspace_id.filter(|_| two_phase), |el, ws_id| {
+                        .when_some(target_ws_id.filter(|_| two_phase), |el, ws_id| {
                             let choice = app.amend_explore_session_choice_for(ws_id);
                             el.child(
                                 div()
@@ -9743,6 +9880,7 @@ fn render_amend_requirement_modal(
                                 .label("取消")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_amend_modal = false;
+                                    this.amend_modal_target = None;
                                     cx.notify();
                                 })),
                         )
@@ -9758,7 +9896,17 @@ fn render_amend_requirement_modal(
                                     } else {
                                         "依据上方变更说明直接拍板修订 proposal.md"
                                     })
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(expected_ws) = target_ws_id
+                                            && this.active_workspace_id != Some(expected_ws)
+                                        {
+                                            this.set_notice(
+                                                true,
+                                                "目标工作区上下文已变更，请重新打开弹窗确认",
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         this.submit_amend_proposal_only(window, cx);
                                     })),
                             )
@@ -9768,7 +9916,17 @@ fn render_amend_requirement_modal(
                                     .with_size(Size::Small)
                                     .icon(LucideIcon::Compass)
                                     .label("发起只读影响探索")
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(expected_ws) = target_ws_id
+                                            && this.active_workspace_id != Some(expected_ws)
+                                        {
+                                            this.set_notice(
+                                                true,
+                                                "目标工作区上下文已变更，请重新打开弹窗确认",
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         this.submit_amend_explore(window, cx);
                                     })),
                             )
@@ -9780,7 +9938,17 @@ fn render_amend_requirement_modal(
                                     .with_size(Size::Small)
                                     .icon(LucideIcon::FileCheck)
                                     .label("确认仅更新需求文档（v+1）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(expected_ws) = target_ws_id
+                                            && this.active_workspace_id != Some(expected_ws)
+                                        {
+                                            this.set_notice(
+                                                true,
+                                                "目标工作区上下文已变更，请重新打开弹窗确认",
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         this.submit_amend_proposal_only(window, cx);
                                     })),
                             )
@@ -10552,7 +10720,7 @@ fn render_external_drift_diff_modal(
                             .label("前往 ② 方案增量同步")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_external_drift_diff_modal = false;
-                                this.board_sub_view = crate::state::BoardSubView::Design;
+                                this.set_active_board_sub_view(crate::state::BoardSubView::Design);
                                 this.switch_main_tab(crate::state::MainTab::Board, false, cx);
                                 cx.notify();
                             })),
@@ -13548,7 +13716,7 @@ fn render_archive_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     .icon(LucideIcon::RotateCcw)
                                     .label("退回 ③ 任务继续修改")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.board_sub_view = BoardSubView::Tasks;
+                                        this.set_active_board_sub_view(BoardSubView::Tasks);
                                         this.close_archive_modal(cx);
                                     })),
                             )

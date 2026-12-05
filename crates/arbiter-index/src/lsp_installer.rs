@@ -1,13 +1,20 @@
 use crate::lsp_bridge::{
-    DetectedJdtls, JavaLspEnvStatus, resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd,
-    resolve_jdtls_upgrade_cmd,
+    DetectedJdtls, JavaLspEnvStatus, detect_jdtls_version_and_build_from_bin,
+    resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd, resolve_jdtls_upgrade_cmd,
 };
 use crate::lsp_registry::{
-    LanguageProbeStatus, LspLangId, resolve_executable_with_prefix, user_home_dir,
+    JavaBackendKind, LanguageProbeStatus, LspLangId, MultiLspConfig, build_enriched_path,
+    enriched_search_dirs, is_iso_date_str, probe_rust_analyzer_build_date,
+    resolve_executable_with_prefix, user_home_dir,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// LSP 服务端工具链安装来源分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +70,7 @@ pub(crate) struct PrereqEnv {
     pub curl: Option<PathBuf>,
     pub unzip: Option<PathBuf>,
     pub gzip: Option<PathBuf>,
+    pub brew: Option<PathBuf>,
 }
 
 impl PrereqEnv {
@@ -77,6 +85,7 @@ impl PrereqEnv {
             curl: resolve_executable_with_prefix("curl", &managed_bins),
             unzip: resolve_executable_with_prefix("unzip", &managed_bins),
             gzip: resolve_executable_with_prefix("gzip", &managed_bins),
+            brew: resolve_executable_with_prefix("brew", &managed_bins),
         }
     }
 }
@@ -367,8 +376,8 @@ fn shell_path_prefix(tools: &[Option<&Path>]) -> String {
             }
         }
     }
-    for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin"] {
-        let q = format!("'{fixed}'");
+    for dir in enriched_search_dirs(&[]) {
+        let q = sh_quote(&dir);
         if !dirs.contains(&q) {
             dirs.push(q);
         }
@@ -399,7 +408,7 @@ fn npm_pkg_and_bin(lang_id: LspLangId) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn fallback_java_status(probe: &LanguageProbeStatus) -> JavaLspEnvStatus {
+fn fallback_java_status(probe: &LanguageProbeStatus, has_brew: bool) -> JavaLspEnvStatus {
     let eff = probe.resolved_command.as_ref().map(|p| DetectedJdtls {
         bin_path: p.clone(),
         version: probe.version.clone(),
@@ -411,7 +420,7 @@ fn fallback_java_status(probe: &LanguageProbeStatus) -> JavaLspEnvStatus {
         detected_jdtls: Vec::new(),
         effective_jdk: None,
         detected_jdks: Vec::new(),
-        has_brew: false,
+        has_brew,
         jdk_ready_for_jdtls: false,
     }
 }
@@ -495,7 +504,7 @@ pub(crate) fn plan_lsp_install_action_with_env(
     env: &PrereqEnv,
 ) -> LspInstallPlan {
     match lang_id {
-        LspLangId::Java => plan_java(arbiter_home, action, probe, java_status),
+        LspLangId::Java => plan_java(arbiter_home, action, probe, java_status, env),
         LspLangId::Go => plan_go(arbiter_home, action, probe, env),
         LspLangId::TypeScript | LspLangId::Vue | LspLangId::Php => {
             plan_node_lang(arbiter_home, lang_id, action, probe, env)
@@ -511,13 +520,14 @@ fn plan_java(
     action: LspInstallAction,
     probe: &LanguageProbeStatus,
     java_status: Option<&JavaLspEnvStatus>,
+    env: &PrereqEnv,
 ) -> LspInstallPlan {
     let target_label = target_label_for_lang(LspLangId::Java).to_string();
     let owned_fallback;
     let status_ref = match java_status {
         Some(s) => s,
         None => {
-            owned_fallback = fallback_java_status(probe);
+            owned_fallback = fallback_java_status(probe, env.brew.is_some());
             &owned_fallback
         }
     };
@@ -1046,8 +1056,58 @@ fn plan_rust(
 
     match action {
         LspInstallAction::Install | LspInstallAction::Upgrade => {
-            let prefer_managed_upgrade =
-                action == LspInstallAction::Upgrade && probe.install_source == LspInstallSource::ArbiterManaged;
+            if action == LspInstallAction::Upgrade
+                && probe.install_source == LspInstallSource::Homebrew
+            {
+                let preview = "brew upgrade rust-analyzer".to_string();
+                let target_path = probe
+                    .resolved_command
+                    .clone()
+                    .unwrap_or_else(|| managed_bin.clone());
+                let Some(brew_bin) = env.brew.as_deref() else {
+                    return LspInstallPlan {
+                        lang_id: LspLangId::Rust,
+                        action,
+                        target_label,
+                        source_label: LspInstallSource::Homebrew.label().to_string(),
+                        target_path,
+                        command_preview: preview.clone(),
+                        shell_command: None,
+                        manual_guide: Some(format!(
+                            "当前 rust-analyzer 来自 Homebrew，但未检测到 `brew` 命令。请在终端手动执行：\n{preview}"
+                        )),
+                        missing_prereq: Some("未检测到 Homebrew (`brew` 命令)".to_string()),
+                    };
+                };
+                let path_prefix = shell_path_prefix(&[Some(brew_bin)]);
+                let shell = format!(
+                    "set -e\n{path_prefix}\n{brew} upgrade rust-analyzer\necho \"rust-analyzer (Homebrew) 已升级\"",
+                    brew = sh_quote(brew_bin)
+                );
+                let win_guide =
+                    "Windows 端请使用原包管理器升级 rust-analyzer，或运行：\nrustup component add rust-analyzer"
+                        .to_string();
+                return finalize_platform_shell(
+                    LspInstallPlan {
+                        lang_id: LspLangId::Rust,
+                        action,
+                        target_label,
+                        source_label: LspInstallSource::Homebrew.label().to_string(),
+                        target_path,
+                        command_preview: preview,
+                        shell_command: Some(shell),
+                        manual_guide: None,
+                        missing_prereq: None,
+                    },
+                    Some(win_guide),
+                );
+            }
+
+            let prefer_managed_upgrade = action == LspInstallAction::Upgrade
+                && matches!(
+                    probe.install_source,
+                    LspInstallSource::ArbiterManaged | LspInstallSource::SystemExternal
+                );
 
             if !prefer_managed_upgrade && let Some(rustup_bin) = env.rustup.as_deref() {
                 let preview = "rustup component add rust-analyzer".to_string();
@@ -1369,10 +1429,593 @@ echo \"clangd 安装成功: $DEST/bin/clangd\"",
     }
 }
 
+const LSP_VERSION_CACHE_TTL_SECS: u64 = 6 * 3600;
+const LSP_VERSION_CACHE_FILE: &str = "lsp_version_status.json";
+
+/// 单语言本地与远端版本检测状态（支持 6 小时磁盘缓存）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LspVersionStatus {
+    pub lang_id: LspLangId,
+    #[serde(default)]
+    pub current_version: Option<String>,
+    #[serde(default)]
+    pub current_build_id: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub latest_build_id: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    pub source: LspInstallSource,
+    #[serde(default)]
+    pub checked_at_unix: u64,
+    #[serde(default)]
+    pub remote_note: Option<String>,
+}
+
+impl Default for LspVersionStatus {
+    fn default() -> Self {
+        Self {
+            lang_id: LspLangId::Java,
+            current_version: None,
+            current_build_id: None,
+            latest_version: None,
+            latest_build_id: None,
+            update_available: false,
+            source: LspInstallSource::NotInstalled,
+            checked_at_unix: 0,
+            remote_note: None,
+        }
+    }
+}
+
+fn lsp_version_cache_path(arbiter_home: &Path) -> PathBuf {
+    arbiter_home.join("cache").join(LSP_VERSION_CACHE_FILE)
+}
+
+/// 从 `<arbiter_home>/cache/lsp_version_status.json` 读取已缓存的远端版本状态；失败或不存在时返回空表。
+pub fn load_cached_lsp_version_statuses(
+    arbiter_home: &Path,
+) -> HashMap<LspLangId, LspVersionStatus> {
+    let path = lsp_version_cache_path(arbiter_home);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+fn save_cached_lsp_version_statuses(
+    arbiter_home: &Path,
+    statuses: &HashMap<LspLangId, LspVersionStatus>,
+) {
+    let path = lsp_version_cache_path(arbiter_home);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(body) = serde_json::to_string_pretty(statuses) else {
+        return;
+    };
+    let tmp_path = parent.join(format!("{LSP_VERSION_CACHE_FILE}.tmp.{}", std::process::id()));
+    if fs::write(&tmp_path, body).is_ok() {
+        let _ = fs::rename(&tmp_path, &path);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fetch_url_via_curl(curl_bin: &Path, path_env: &OsStr, url: &str) -> Option<String> {
+    let out = Command::new(curl_bin)
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "4",
+            "-H",
+            "User-Agent: arbiter-lsp",
+            url,
+        ])
+        .env("PATH", path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteVersionSourceKind {
+    Npm(&'static str),
+    Pypi(&'static str),
+    GoProxy(&'static str),
+    GitHubLatestTag(&'static str),
+    RustAnalyzerGitHub,
+    JdtlsSnapshot,
+    JdtlsHomebrew,
+}
+
+impl RemoteVersionSourceKind {
+    fn url(self) -> String {
+        match self {
+            Self::Npm(pkg) => {
+                let encoded = pkg.replace('@', "%40").replace('/', "%2F");
+                format!("https://registry.npmjs.org/{encoded}/latest")
+            }
+            Self::Pypi(pkg) => format!("https://pypi.org/pypi/{pkg}/json"),
+            Self::GoProxy(mod_path) => format!("https://proxy.golang.org/{mod_path}/@latest"),
+            Self::GitHubLatestTag(repo) => {
+                format!("https://api.github.com/repos/{repo}/releases/latest")
+            }
+            Self::RustAnalyzerGitHub => {
+                "https://api.github.com/repos/rust-lang/rust-analyzer/releases/latest".to_string()
+            }
+            Self::JdtlsSnapshot => {
+                "https://download.eclipse.org/jdtls/snapshots/latest.txt".to_string()
+            }
+            Self::JdtlsHomebrew => {
+                "https://formulae.brew.sh/api/formula/jdtls.json".to_string()
+            }
+        }
+    }
+}
+
+fn command_file_stem(path: Option<&Path>) -> Option<String> {
+    let name = path?.file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(&name);
+    Some(stem.to_string())
+}
+
+fn parse_semver_core(raw: &str) -> Option<(Vec<u64>, bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_pre) = match without_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (without_build, false),
+    };
+    let mut nums = Vec::new();
+    for seg in core.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(seg.parse::<u64>().ok()?);
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    Some((nums, is_pre))
+}
+
+fn compare_semver_tuples(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for idx in 0..max_len {
+        let va = a.get(idx).copied().unwrap_or(0);
+        let vb = b.get(idx).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn is_semver_newer(current: Option<&str>, latest: &str) -> bool {
+    let Some(cur_raw) = current else {
+        return false;
+    };
+    let (Some((cur_nums, cur_pre)), Some((lat_nums, lat_pre))) =
+        (parse_semver_core(cur_raw), parse_semver_core(latest))
+    else {
+        return false;
+    };
+    match compare_semver_tuples(&lat_nums, &cur_nums) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => !lat_pre && cur_pre,
+    }
+}
+
+fn normalize_iso_date_like(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if is_iso_date_str(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let replaced = trimmed.replace('.', "-");
+    if is_iso_date_str(&replaced) {
+        return Some(replaced);
+    }
+    None
+}
+
+fn is_rust_analyzer_newer(
+    current_ver: Option<&str>,
+    current_date: Option<&str>,
+    latest_tag: &str,
+) -> bool {
+    let latest_date = normalize_iso_date_like(latest_tag);
+    if let (Some(cur_d), Some(lat_d)) = (
+        current_date.and_then(normalize_iso_date_like),
+        latest_date.as_deref(),
+    ) {
+        return lat_d > cur_d.as_str();
+    }
+    if let (Some(cur_v), Some(lat_d)) = (
+        current_ver.and_then(normalize_iso_date_like),
+        latest_date.as_deref(),
+    ) {
+        return lat_d > cur_v.as_str();
+    }
+    if latest_date.is_none() {
+        return is_semver_newer(current_ver, latest_tag);
+    }
+    false
+}
+
+fn parse_jdtls_snapshot_latest_txt(body: &str) -> Option<(String, Option<String>)> {
+    let first_line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let file_name = first_line.rsplit('/').next().unwrap_or(first_line);
+    let stem = file_name
+        .strip_suffix(".tar.gz")
+        .or_else(|| file_name.strip_suffix(".tgz"))
+        .or_else(|| file_name.strip_suffix(".zip"))
+        .unwrap_or(file_name);
+    let rest = stem.strip_prefix("jdt-language-server-")?;
+    if let Some((ver, ts_raw)) = rest.rsplit_once('-') {
+        let ver_trimmed = ver.trim();
+        let digits: String = ts_raw.chars().filter(char::is_ascii_digit).collect();
+        let ts = (digits.len() >= 8).then_some(digits);
+        if !ver_trimmed.is_empty() {
+            return Some((ver_trimmed.to_string(), ts));
+        }
+    }
+    (!rest.trim().is_empty()).then(|| (rest.trim().to_string(), None))
+}
+
+fn is_jdtls_snapshot_newer(
+    current_ver: Option<&str>,
+    current_ts: Option<&str>,
+    latest_ver: &str,
+    latest_ts: Option<&str>,
+) -> bool {
+    if let (Some(cts), Some(lts)) = (current_ts, latest_ts) {
+        if cts.len() == lts.len() {
+            return lts > cts;
+        }
+        if let (Some(cv), Some(lv)) = (current_ver, Some(latest_ver))
+            && let (Some((cn, _)), Some((ln, _))) = (parse_semver_core(cv), parse_semver_core(lv))
+        {
+            match compare_semver_tuples(&ln, &cn) {
+                std::cmp::Ordering::Greater => return true,
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        let max_len = cts.len().max(lts.len());
+        let c_padded = format!("{cts:0<max_len$}");
+        let l_padded = format!("{lts:0<max_len$}");
+        return l_padded > c_padded;
+    }
+    is_semver_newer(current_ver, latest_ver)
+}
+
+fn parse_remote_response(
+    source_kind: RemoteVersionSourceKind,
+    body: &str,
+) -> Option<(String, Option<String>)> {
+    match source_kind {
+        RemoteVersionSourceKind::Npm(_) => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let ver = val.get("version")?.as_str()?.trim();
+            let clean = ver.strip_prefix('v').unwrap_or(ver).trim();
+            (!clean.is_empty()).then(|| (clean.to_string(), None))
+        }
+        RemoteVersionSourceKind::Pypi(_) => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let ver = val.get("info")?.get("version")?.as_str()?.trim();
+            let clean = ver.strip_prefix('v').unwrap_or(ver).trim();
+            (!clean.is_empty()).then(|| (clean.to_string(), None))
+        }
+        RemoteVersionSourceKind::GoProxy(_) => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let ver = val.get("Version")?.as_str()?.trim();
+            let clean = ver.strip_prefix('v').unwrap_or(ver).trim();
+            (!clean.is_empty()).then(|| (clean.to_string(), None))
+        }
+        RemoteVersionSourceKind::GitHubLatestTag(_) => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let tag = val.get("tag_name")?.as_str()?.trim();
+            let clean = tag.strip_prefix('v').unwrap_or(tag).trim();
+            (!clean.is_empty()).then(|| (clean.to_string(), None))
+        }
+        RemoteVersionSourceKind::RustAnalyzerGitHub => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let tag = val.get("tag_name")?.as_str()?.trim();
+            let clean = tag.strip_prefix('v').unwrap_or(tag).trim();
+            if clean.is_empty() {
+                return None;
+            }
+            let build_id = normalize_iso_date_like(clean);
+            Some((clean.to_string(), build_id))
+        }
+        RemoteVersionSourceKind::JdtlsSnapshot => parse_jdtls_snapshot_latest_txt(body),
+        RemoteVersionSourceKind::JdtlsHomebrew => {
+            let val: Value = serde_json::from_str(body).ok()?;
+            let ver = val.get("versions")?.get("stable")?.as_str()?.trim();
+            let clean = ver.strip_prefix('v').unwrap_or(ver).trim();
+            (!clean.is_empty()).then(|| (clean.to_string(), None))
+        }
+    }
+}
+
+enum LanguageCheckPlan {
+    Deterministic(LspVersionStatus),
+    Remote {
+        base: LspVersionStatus,
+        source_kind: RemoteVersionSourceKind,
+    },
+}
+
+fn prepare_language_check_plan(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    probe: &LanguageProbeStatus,
+) -> LanguageCheckPlan {
+    let lang_id = probe.lang_id;
+    let source = probe.install_source;
+
+    let (current_version, current_build_id) = match lang_id {
+        LspLangId::Java if cfg.java.backend == JavaBackendKind::Jdtls => {
+            if let Some(bin) = probe.resolved_command.as_deref() {
+                let (ver, build_ts) = detect_jdtls_version_and_build_from_bin(bin);
+                (ver.or_else(|| probe.version.clone()), build_ts)
+            } else {
+                (probe.version.clone(), None)
+            }
+        }
+        LspLangId::Rust => {
+            let build_date = probe
+                .resolved_command
+                .as_deref()
+                .and_then(|bin| probe_rust_analyzer_build_date(arbiter_home, bin));
+            (probe.version.clone(), build_date)
+        }
+        _ => (probe.version.clone(), None),
+    };
+
+    let base = LspVersionStatus {
+        lang_id,
+        current_version,
+        current_build_id,
+        latest_version: None,
+        latest_build_id: None,
+        update_available: false,
+        source,
+        checked_at_unix: 0,
+        remote_note: None,
+    };
+
+    if source == LspInstallSource::NotInstalled {
+        return LanguageCheckPlan::Deterministic(base);
+    }
+
+    if lang_id == LspLangId::Java {
+        if cfg.java.backend != JavaBackendKind::Jdtls {
+            let mut status = base;
+            status.remote_note = Some(format!(
+                "当前 Java 后端为 {}，已抑制 jdtls 升级提示",
+                cfg.java.backend.label()
+            ));
+            return LanguageCheckPlan::Deterministic(status);
+        }
+        let source_kind = if source == LspInstallSource::Homebrew {
+            RemoteVersionSourceKind::JdtlsHomebrew
+        } else {
+            RemoteVersionSourceKind::JdtlsSnapshot
+        };
+        return LanguageCheckPlan::Remote { base, source_kind };
+    }
+
+    if lang_id == LspLangId::Rust && source == LspInstallSource::Rustup {
+        let mut status = base;
+        status.remote_note = Some("随 rustup toolchain 维护（执行 rustup update）".to_string());
+        return LanguageCheckPlan::Deterministic(status);
+    }
+
+    let has_custom_cmd = cfg
+        .lang_config(lang_id)
+        .and_then(|c| c.command.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_custom_cmd {
+        let mut status = base;
+        status.remote_note = Some("已配置自定义命令，跳过远端版本检测".to_string());
+        return LanguageCheckPlan::Deterministic(status);
+    }
+
+    let stem = command_file_stem(probe.resolved_command.as_deref());
+    let source_kind = match lang_id {
+        LspLangId::TypeScript => {
+            if stem.as_deref() == Some("typescript-language-server") {
+                RemoteVersionSourceKind::Npm("typescript-language-server")
+            } else {
+                RemoteVersionSourceKind::Npm("@vtsls/language-server")
+            }
+        }
+        LspLangId::Vue => RemoteVersionSourceKind::Npm("@vue/language-server"),
+        LspLangId::Php => {
+            if stem.as_deref() == Some("phpactor") {
+                let mut status = base;
+                status.remote_note = Some("当前使用 phpactor，仅展示本地版本".to_string());
+                return LanguageCheckPlan::Deterministic(status);
+            }
+            RemoteVersionSourceKind::Npm("intelephense")
+        }
+        LspLangId::Python => {
+            if stem.as_deref() == Some("pyright-langserver") {
+                let mut status = base;
+                status.remote_note =
+                    Some("当前使用 pyright-langserver 备选，仅展示本地版本".to_string());
+                return LanguageCheckPlan::Deterministic(status);
+            }
+            let py_venv_dir = lsp_managed_dir_for_lang(arbiter_home, LspLangId::Python);
+            let is_venv = probe
+                .resolved_command
+                .as_deref()
+                .is_some_and(|p| is_path_under(p, &py_venv_dir));
+            if is_venv {
+                RemoteVersionSourceKind::Pypi("basedpyright")
+            } else {
+                RemoteVersionSourceKind::Npm("basedpyright")
+            }
+        }
+        LspLangId::Go => RemoteVersionSourceKind::GoProxy("golang.org/x/tools/gopls"),
+        LspLangId::Cpp => RemoteVersionSourceKind::GitHubLatestTag("clangd/clangd"),
+        LspLangId::Rust => RemoteVersionSourceKind::RustAnalyzerGitHub,
+        LspLangId::Java => unreachable!("handled above"),
+    };
+
+    LanguageCheckPlan::Remote { base, source_kind }
+}
+
+fn evaluate_remote_version_result(
+    mut status: LspVersionStatus,
+    source_kind: RemoteVersionSourceKind,
+    response_body: Option<&str>,
+    checked_at_unix: u64,
+) -> LspVersionStatus {
+    status.checked_at_unix = checked_at_unix;
+    let Some(body) = response_body else {
+        return status;
+    };
+    let Some((latest_ver, latest_build_id)) = parse_remote_response(source_kind, body) else {
+        return status;
+    };
+    status.update_available = match source_kind {
+        RemoteVersionSourceKind::RustAnalyzerGitHub => is_rust_analyzer_newer(
+            status.current_version.as_deref(),
+            status.current_build_id.as_deref(),
+            &latest_ver,
+        ),
+        RemoteVersionSourceKind::JdtlsSnapshot => is_jdtls_snapshot_newer(
+            status.current_version.as_deref(),
+            status.current_build_id.as_deref(),
+            &latest_ver,
+            latest_build_id.as_deref(),
+        ),
+        _ => is_semver_newer(status.current_version.as_deref(), &latest_ver),
+    };
+    status.latest_version = Some(latest_ver);
+    status.latest_build_id = latest_build_id;
+    status
+}
+
+fn check_updates_with_fetcher<F>(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    probes: &[LanguageProbeStatus],
+    force_remote: bool,
+    now_unix: u64,
+    fetcher: F,
+) -> HashMap<LspLangId, LspVersionStatus>
+where
+    F: Fn(&str) -> Option<String> + Sync,
+{
+    let cached = load_cached_lsp_version_statuses(arbiter_home);
+    let mut results: HashMap<LspLangId, LspVersionStatus> = HashMap::with_capacity(probes.len());
+    let mut pending_remote: Vec<(LspVersionStatus, RemoteVersionSourceKind)> = Vec::new();
+
+    for probe in probes {
+        match prepare_language_check_plan(arbiter_home, cfg, probe) {
+            LanguageCheckPlan::Deterministic(status) => {
+                results.insert(status.lang_id, status);
+            }
+            LanguageCheckPlan::Remote { base, source_kind } => {
+                if !force_remote
+                    && let Some(c) = cached.get(&base.lang_id)
+                    && c.source == base.source
+                    && c.current_version == base.current_version
+                    && c.current_build_id == base.current_build_id
+                    && c.checked_at_unix > 0
+                    && now_unix.saturating_sub(c.checked_at_unix) < LSP_VERSION_CACHE_TTL_SECS
+                {
+                    results.insert(base.lang_id, c.clone());
+                } else {
+                    pending_remote.push((base, source_kind));
+                }
+            }
+        }
+    }
+
+    if !pending_remote.is_empty() {
+        let fetched: Vec<LspVersionStatus> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(pending_remote.len());
+            for (base, source_kind) in pending_remote {
+                let fetcher_ref = &fetcher;
+                handles.push(scope.spawn(move || {
+                    let url = source_kind.url();
+                    let body = fetcher_ref(&url);
+                    evaluate_remote_version_result(
+                        base,
+                        source_kind,
+                        body.as_deref(),
+                        now_unix,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+        for st in fetched {
+            results.insert(st.lang_id, st);
+        }
+    }
+
+    save_cached_lsp_version_statuses(arbiter_home, &results);
+    results
+}
+
+/// 并发检查全 8 语言远端最新版本（复用 6 小时未过期缓存，除非 `force_remote == true`）并原子写盘。
+pub fn probe_and_check_lsp_updates(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    probes: &[LanguageProbeStatus],
+    force_remote: bool,
+) -> HashMap<LspLangId, LspVersionStatus> {
+    let managed_bins = lsp_managed_bin_dirs(arbiter_home);
+    let curl_bin = resolve_executable_with_prefix("curl", &managed_bins);
+    let enriched_path = build_enriched_path(&managed_bins);
+    let now_unix = now_unix_secs();
+
+    check_updates_with_fetcher(arbiter_home, cfg, probes, force_remote, now_unix, |url| {
+        let curl = curl_bin.as_deref()?;
+        fetch_url_via_curl(curl, &enriched_path, url)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1411,6 +2054,7 @@ mod tests {
             version: None,
             managed_dir: lsp_managed_dir_for_lang(arbiter_home, lang_id),
             install_hint: default_install_hint(lang_id),
+            prereq_summary: None,
         }
     }
 
@@ -1423,6 +2067,7 @@ mod tests {
             curl: Some(PathBuf::from("/usr/bin/curl")),
             unzip: Some(PathBuf::from("/usr/bin/unzip")),
             gzip: Some(PathBuf::from("/usr/bin/gzip")),
+            brew: Some(PathBuf::from("/opt/homebrew/bin/brew")),
         }
     }
 
@@ -1752,6 +2397,81 @@ mod tests {
         assert!(rust_release_plan.command_preview.contains("rust-lang/rust-analyzer/releases/latest"));
         assert!(rust_release_plan.command_preview.contains("chmod +x"));
 
+        // SystemExternal + Upgrade installs managed GitHub Release even when rustup is present
+        let rust_ext_probe = base_probe(
+            &home,
+            LspLangId::Rust,
+            LspInstallSource::SystemExternal,
+            Some(PathBuf::from("/usr/local/bin/rust-analyzer")),
+        );
+        let rust_ext_upgrade = plan_lsp_install_action_with_env(
+            &home,
+            LspLangId::Rust,
+            LspInstallAction::Upgrade,
+            &rust_ext_probe,
+            None,
+            &with_npm,
+        );
+        assert_eq!(rust_ext_upgrade.source_label, LspInstallSource::ArbiterManaged.label());
+        assert_eq!(
+            rust_ext_upgrade.target_path,
+            home.join("tools/lsp/rust/bin").join(bin_name("rust-analyzer", false))
+        );
+        assert!(rust_ext_upgrade.command_preview.contains("rust-lang/rust-analyzer/releases/latest"));
+        assert!(!rust_ext_upgrade.command_preview.contains("rustup component add"));
+        #[cfg(not(target_os = "windows"))]
+        assert!(rust_ext_upgrade.shell_command.is_some());
+
+        // Homebrew + Upgrade runs `brew upgrade rust-analyzer` when brew exists, and blocks without falling back to rustup when brew is missing
+        let rust_brew_probe = base_probe(
+            &home,
+            LspLangId::Rust,
+            LspInstallSource::Homebrew,
+            Some(PathBuf::from("/opt/homebrew/bin/rust-analyzer")),
+        );
+        let rust_brew_upgrade = plan_lsp_install_action_with_env(
+            &home,
+            LspLangId::Rust,
+            LspInstallAction::Upgrade,
+            &rust_brew_probe,
+            None,
+            &with_npm,
+        );
+        assert_eq!(rust_brew_upgrade.source_label, LspInstallSource::Homebrew.label());
+        assert_eq!(rust_brew_upgrade.command_preview, "brew upgrade rust-analyzer");
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            rust_brew_upgrade
+                .shell_command
+                .as_deref()
+                .is_some_and(|s| s.contains("upgrade rust-analyzer"))
+        );
+
+        let mut no_brew = full_prereq_env();
+        no_brew.brew = None;
+        let rust_brew_missing = plan_lsp_install_action_with_env(
+            &home,
+            LspLangId::Rust,
+            LspInstallAction::Upgrade,
+            &rust_brew_probe,
+            None,
+            &no_brew,
+        );
+        assert_eq!(rust_brew_missing.command_preview, "brew upgrade rust-analyzer");
+        assert!(rust_brew_missing.shell_command.is_none());
+        assert!(rust_brew_missing.missing_prereq.is_some());
+
+        // Rustup + Upgrade continues to use rustup component add
+        let rust_rustup_upgrade = plan_lsp_install_action_with_env(
+            &home,
+            LspLangId::Rust,
+            LspInstallAction::Upgrade,
+            &rust_probe_rustup,
+            None,
+            &with_npm,
+        );
+        assert_eq!(rust_rustup_upgrade.command_preview, "rustup component add rust-analyzer");
+
         // 5. Cpp clangd supports unzip or python3 -m zipfile
         let cpp_probe_none = base_probe(&home, LspLangId::Cpp, LspInstallSource::NotInstalled, None);
         let mut no_unzip = full_prereq_env();
@@ -1837,6 +2557,317 @@ mod tests {
                 String::from_utf8_lossy(&syntax.stderr)
             );
         }
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn checks_all_language_remote_versions_and_enforces_source_boundaries() {
+        let sandbox = make_temp_dir("remote-versions");
+        let home = sandbox.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // Prepare fake jdtls with core jar for build timestamp extraction
+        let jdtls_bin = home.join("tools/jdtls/bin/jdtls");
+        fs::create_dir_all(jdtls_bin.parent().unwrap()).unwrap();
+        fs::write(&jdtls_bin, "#!/bin/sh\n").unwrap();
+        let jdtls_plugins = home.join("tools/jdtls/plugins");
+        fs::create_dir_all(&jdtls_plugins).unwrap();
+        fs::write(
+            jdtls_plugins.join("org.eclipse.jdt.ls.core_1.46.0.v20250327-1314.jar"),
+            b"jar",
+        )
+        .unwrap();
+
+        // Prepare fake rust-analyzer printing date in --version output
+        let ra_bin = home.join("tools/lsp/rust/bin/rust-analyzer");
+        fs::create_dir_all(ra_bin.parent().unwrap()).unwrap();
+        fs::write(
+            &ra_bin,
+            "#!/bin/sh\necho 'rust-analyzer 0.3.2371-standalone (3b14d9f1b9 2025-03-30)'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&ra_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&ra_bin, perms).unwrap();
+        }
+
+        let mut probes = vec![
+            {
+                let mut p = base_probe(&home, LspLangId::Java, LspInstallSource::ArbiterManaged, Some(jdtls_bin));
+                p.version = Some("1.46.0".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::TypeScript,
+                    LspInstallSource::ArbiterManaged,
+                    Some(home.join("tools/lsp/node/node_modules/.bin/vtsls")),
+                );
+                p.version = Some("0.2.6".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::Vue,
+                    LspInstallSource::ArbiterManaged,
+                    Some(home.join("tools/lsp/node/node_modules/.bin/vue-language-server")),
+                );
+                p.version = Some("2.2.8".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::Php,
+                    LspInstallSource::ArbiterManaged,
+                    Some(home.join("tools/lsp/node/node_modules/.bin/intelephense")),
+                );
+                p.version = Some("1.14.0".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::Python,
+                    LspInstallSource::ArbiterManaged,
+                    Some(home.join("tools/lsp/python/bin/basedpyright-langserver")),
+                );
+                p.version = Some("1.28.0".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::Go,
+                    LspInstallSource::ArbiterManaged,
+                    Some(home.join("tools/lsp/go/bin/gopls")),
+                );
+                p.version = Some("0.18.1".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(
+                    &home,
+                    LspLangId::Cpp,
+                    LspInstallSource::SystemExternal,
+                    Some(PathBuf::from("/usr/bin/clangd")),
+                );
+                p.version = Some("18.1.3".to_string());
+                p
+            },
+            {
+                let mut p = base_probe(&home, LspLangId::Rust, LspInstallSource::ArbiterManaged, Some(ra_bin.clone()));
+                p.version = Some("0.3.2371-standalone".to_string());
+                p
+            },
+        ];
+
+        let cfg = MultiLspConfig::default();
+        let results = check_updates_with_fetcher(&home, &cfg, &probes, true, 1_700_000_000, |url| {
+            match url {
+                "https://download.eclipse.org/jdtls/snapshots/latest.txt" => {
+                    Some("jdt-language-server-1.46.0-202504011532.tar.gz\n".to_string())
+                }
+                "https://registry.npmjs.org/%40vtsls%2Flanguage-server/latest" => {
+                    Some(r#"{"version":"0.2.9"}"#.to_string())
+                }
+                "https://registry.npmjs.org/%40vue%2Flanguage-server/latest" => {
+                    Some(r#"{"version":"2.2.8"}"#.to_string())
+                }
+                // Simulate single-language HTTP failure / 403 for PHP
+                "https://registry.npmjs.org/intelephense/latest" => None,
+                "https://pypi.org/pypi/basedpyright/json" => {
+                    Some(r#"{"info":{"version":"1.29.0"}}"#.to_string())
+                }
+                "https://proxy.golang.org/golang.org/x/tools/gopls/@latest" => {
+                    Some(r#"{"Version":"v0.18.1"}"#.to_string())
+                }
+                "https://api.github.com/repos/clangd/clangd/releases/latest" => {
+                    Some(r#"{"tag_name":"19.1.2"}"#.to_string())
+                }
+                "https://api.github.com/repos/rust-lang/rust-analyzer/releases/latest" => {
+                    Some(r#"{"tag_name":"2025-04-07"}"#.to_string())
+                }
+                _ => None,
+            }
+        });
+
+        // jdtls: same display version 1.46.0, newer build timestamp 202504011532 > 202503271314
+        let j = &results[&LspLangId::Java];
+        assert_eq!(j.current_version.as_deref(), Some("1.46.0"));
+        assert_eq!(j.current_build_id.as_deref(), Some("202503271314"));
+        assert_eq!(j.latest_version.as_deref(), Some("1.46.0"));
+        assert_eq!(j.latest_build_id.as_deref(), Some("202504011532"));
+        assert!(j.update_available);
+
+        // TS: 0.2.9 > 0.2.6
+        assert!(results[&LspLangId::TypeScript].update_available);
+        assert_eq!(results[&LspLangId::TypeScript].latest_version.as_deref(), Some("0.2.9"));
+
+        // Vue: 2.2.8 == 2.2.8
+        assert!(!results[&LspLangId::Vue].update_available);
+        assert_eq!(results[&LspLangId::Vue].latest_version.as_deref(), Some("2.2.8"));
+
+        // PHP: failed fetch does not block others, sets latest_version = None, update_available = false
+        assert!(!results[&LspLangId::Php].update_available);
+        assert_eq!(results[&LspLangId::Php].latest_version, None);
+
+        // Python venv -> PyPI 1.29.0 > 1.28.0
+        assert!(results[&LspLangId::Python].update_available);
+        assert_eq!(results[&LspLangId::Python].latest_version.as_deref(), Some("1.29.0"));
+
+        // Go: v0.18.1 stripped to 0.18.1 == 0.18.1
+        assert!(!results[&LspLangId::Go].update_available);
+        assert_eq!(results[&LspLangId::Go].latest_version.as_deref(), Some("0.18.1"));
+
+        // Cpp: SystemExternal 19.1.2 > 18.1.3
+        assert!(results[&LspLangId::Cpp].update_available);
+        assert_eq!(results[&LspLangId::Cpp].latest_version.as_deref(), Some("19.1.2"));
+
+        // Rust: date 2025-04-07 > 2025-03-30
+        let r = &results[&LspLangId::Rust];
+        assert_eq!(r.current_build_id.as_deref(), Some("2025-03-30"));
+        assert_eq!(r.latest_build_id.as_deref(), Some("2025-04-07"));
+        assert!(r.update_available);
+
+        // Boundary 1: Rustup source suppresses update and sets remote_note
+        probes[7].install_source = LspInstallSource::Rustup;
+        let rustup_res = check_updates_with_fetcher(&home, &cfg, &probes, true, 1_700_000_010, |_| {
+            panic!("Rustup should not query remote")
+        });
+        assert!(!rustup_res[&LspLangId::Rust].update_available);
+        assert_eq!(rustup_res[&LspLangId::Rust].latest_version, None);
+        assert!(
+            rustup_res[&LspLangId::Rust]
+                .remote_note
+                .as_deref()
+                .is_some_and(|n| n.contains("rustup update"))
+        );
+
+        // Boundary 2: Non-Jdtls Java backend suppresses jdtls update
+        let mut non_jdtls_cfg = cfg.clone();
+        non_jdtls_cfg.java.backend = JavaBackendKind::JavaAnalyzer;
+        let non_jdtls_res = check_updates_with_fetcher(
+            &home,
+            &non_jdtls_cfg,
+            &probes[0..1],
+            true,
+            1_700_000_020,
+            |_| panic!("non-jdtls backend should not query jdtls remote"),
+        );
+        assert!(!non_jdtls_res[&LspLangId::Java].update_available);
+        assert_eq!(non_jdtls_res[&LspLangId::Java].latest_version, None);
+        assert!(non_jdtls_res[&LspLangId::Java].remote_note.is_some());
+
+        // Boundary 3: Custom command override skips remote check
+        let mut custom_ts_cfg = cfg.clone();
+        custom_ts_cfg.typescript.command = Some("/custom/bin/vtsls".to_string());
+        let custom_ts_res = check_updates_with_fetcher(
+            &home,
+            &custom_ts_cfg,
+            &probes[1..2],
+            true,
+            1_700_000_030,
+            |_| panic!("custom command should skip remote"),
+        );
+        assert!(!custom_ts_res[&LspLangId::TypeScript].update_available);
+        assert_eq!(custom_ts_res[&LspLangId::TypeScript].latest_version, None);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn lsp_version_status_cache_persists_and_respects_ttl_and_force_refresh() {
+        let sandbox = make_temp_dir("version-cache");
+        let home = sandbox.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let mut go_probe = base_probe(
+            &home,
+            LspLangId::Go,
+            LspInstallSource::ArbiterManaged,
+            Some(home.join("tools/lsp/go/bin/gopls")),
+        );
+        go_probe.version = Some("0.18.0".to_string());
+
+        let mut py_node_probe = base_probe(
+            &home,
+            LspLangId::Python,
+            LspInstallSource::ArbiterManaged,
+            Some(home.join("tools/lsp/node/node_modules/.bin/basedpyright-langserver")),
+        );
+        py_node_probe.version = Some("1.28.0".to_string());
+
+        let probes = vec![go_probe.clone(), py_node_probe];
+        let cfg = MultiLspConfig::default();
+
+        // Initial check populates cache on disk
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = check_updates_with_fetcher(&home, &cfg, &probes, false, 1_000, |url| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match url {
+                "https://proxy.golang.org/golang.org/x/tools/gopls/@latest" => {
+                    Some(r#"{"Version":"v0.18.1"}"#.to_string())
+                }
+                "https://registry.npmjs.org/basedpyright/latest" => {
+                    Some(r#"{"version":"1.28.0"}"#.to_string())
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(first[&LspLangId::Go].update_available);
+        assert!(!first[&LspLangId::Python].update_available);
+
+        // Reload from disk succeeds
+        let loaded = load_cached_lsp_version_statuses(&home);
+        assert_eq!(loaded, first);
+
+        // Within 6h TTL and !force_remote, cached results are reused without invoking fetcher
+        let within_ttl =
+            check_updates_with_fetcher(&home, &cfg, &probes, false, 1_000 + 3_600, |_| {
+                panic!("should reuse valid TTL cache");
+            });
+        assert_eq!(within_ttl, first);
+
+        // force_remote = true bypasses TTL cache
+        let forced =
+            check_updates_with_fetcher(&home, &cfg, &probes, true, 1_000 + 3_600, |url| match url {
+                "https://proxy.golang.org/golang.org/x/tools/gopls/@latest" => {
+                    Some(r#"{"Version":"v0.19.0"}"#.to_string())
+                }
+                "https://registry.npmjs.org/basedpyright/latest" => {
+                    Some(r#"{"version":"1.29.1"}"#.to_string())
+                }
+                _ => None,
+            });
+        assert_eq!(forced[&LspLangId::Go].latest_version.as_deref(), Some("0.19.0"));
+        assert!(forced[&LspLangId::Python].update_available);
+
+        // After TTL expires (6 * 3600s), refreshes automatically even with force_remote = false
+        let expired = check_updates_with_fetcher(
+            &home,
+            &cfg,
+            &probes,
+            false,
+            1_000 + 3_600 + 6 * 3600,
+            |url| match url {
+                "https://proxy.golang.org/golang.org/x/tools/gopls/@latest" => {
+                    Some(r#"{"Version":"v0.20.0"}"#.to_string())
+                }
+                "https://registry.npmjs.org/basedpyright/latest" => {
+                    Some(r#"{"version":"1.29.1"}"#.to_string())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(expired[&LspLangId::Go].latest_version.as_deref(), Some("0.20.0"));
 
         let _ = fs::remove_dir_all(&sandbox);
     }

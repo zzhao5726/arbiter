@@ -21,8 +21,12 @@ pub use lsp_client::{
     AsyncLspClient, DocumentSymbolNode, LspKey, LspPhase, LspServerCapabilities,
     LspStatusSnapshot, WorkspaceSymbolHit,
 };
+pub use lsp_installer::{
+    LspVersionStatus, load_cached_lsp_version_statuses, probe_and_check_lsp_updates,
+};
 pub use lsp_installer::*;
 pub use lsp_manager::{LspManager, LspPoolEntrySummary, SharedLspManager};
+pub use lsp_registry::{resolve_executable_with_prefix, set_extra_search_paths};
 pub use lsp_registry::*;
 pub use lsp_uri::*;
 pub use maven_pom::{

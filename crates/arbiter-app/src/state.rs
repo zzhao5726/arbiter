@@ -26,17 +26,18 @@ use arbiter_git::{
 use arbiter_index::{
     DocumentSymbolNode, FileOutlineItem, HierarchyGutterMark, HierarchyMarkKind, IndexedFile,
     JavaBackendKind, JavaLspConfig, JavaLspEnvStatus, JavaRuntimeConfig, LanguageProbeStatus,
-    LspInstallAction, LspInstallSource, LspLangId, LspManager, LspPhase, LspTargetUri,
-    MultiLspConfig, NavAction, NavCandidate, NavResolution, ProjectBaseIndex, SharedLspManager,
-    SymbolDef, WorkspaceIndexView, WorktreeOverlayIndex, compute_overlay_fingerprint,
-    compute_project_fingerprint, detect_install_source_for_path, detect_lsp_language_id,
-    extract_file_outline, java_ee_name_for_major, load_cached_base_index,
-    load_cached_overlay_index, load_java_lsp_config, load_multi_lsp_config, lsp_managed_bin_dirs,
-    lsp_managed_dir_for_lang, normalize_jdk_home, parse_lsp_uri, plan_lsp_install_action,
-    probe_all_lsp_languages, probe_java_lsp_env, read_jar_entry, resolve_jdk21_install_cmd,
+    LspInstallAction, LspInstallSource, LspKey, LspLangId, LspManager, LspPhase, LspTargetUri,
+    LspVersionStatus, MultiLspConfig, NavAction, NavCandidate, NavResolution, ProjectBaseIndex,
+    SharedLspManager, SymbolDef, WorkspaceIndexView, WorktreeOverlayIndex,
+    compute_overlay_fingerprint, compute_project_fingerprint, detect_install_source_for_path,
+    detect_lsp_language_id, extract_file_outline, java_ee_name_for_major, load_cached_base_index,
+    load_cached_lsp_version_statuses, load_cached_overlay_index, load_java_lsp_config,
+    load_multi_lsp_config, lsp_managed_bin_dirs, lsp_managed_dir_for_lang, normalize_jdk_home,
+    parse_lsp_uri, plan_lsp_install_action, probe_all_lsp_languages,
+    probe_and_check_lsp_updates, probe_java_lsp_env, read_jar_entry, resolve_jdk21_install_cmd,
     resolve_jdtls_install_cmd, resolve_jdtls_upgrade_cmd, save_cached_base_index,
-    save_cached_overlay_index, save_java_lsp_config, save_multi_lsp_config, validate_jdk_home,
-    validate_jdtls_bin,
+    save_cached_overlay_index, save_java_lsp_config, save_multi_lsp_config,
+    set_extra_search_paths, validate_jdk_home, validate_jdtls_bin,
 };
 use arbiter_plugin::{
     AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult, NativeCliSession,
@@ -54,7 +55,7 @@ use arbiter_plugin::{
     init_openspec_repo, init_unqueried_agent_cards, list_openspec_change_summaries,
     list_openspec_stores, load_cached_cli_version_statuses, load_openspec_cli_config,
     load_openspec_workspace_with_change_id, native_session_exists, parse_proposal_version_header,
-    precheck_plan_repos, prepare_openspec_amend_explore_dispatch,
+    precheck_plan_repos, prepare_openspec_amend_explore_dispatch_with_prompt_dir,
     prepare_openspec_bug_design_revision_dispatch, prepare_openspec_bug_triage_dispatch,
     prepare_openspec_incremental_recompute_dispatch_with_scope,
     prepare_openspec_parallel_apply_dispatch_ex,
@@ -258,6 +259,92 @@ pub struct BaselineRestorePreview {
     pub added_lines: usize,
     pub removed_lines: usize,
     pub diff_unified: String,
+}
+
+/// 拍板/变更/新建需求弹窗打开时捕获锁定的目标工作区与变更上下文
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModalTargetContext {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub spec_root: Option<PathBuf>,
+    pub change_slug: Option<String>,
+}
+
+fn should_apply_workspace_seq_response(
+    active_ws_id: Option<WorkspaceId>,
+    target_ws_id: WorkspaceId,
+    current_seq: u64,
+    req_seq: u64,
+) -> bool {
+    active_ws_id == Some(target_ws_id) && current_seq == req_seq
+}
+
+fn resolve_board_sub_view_pure(
+    remembered: Option<BoardSubView>,
+    is_amend_explore: bool,
+    is_scratch: bool,
+    has_nonempty_proposal: bool,
+) -> BoardSubView {
+    if let Some(view) = remembered {
+        return view;
+    }
+    if is_amend_explore {
+        return BoardSubView::Requirement;
+    }
+    if is_scratch {
+        return BoardSubView::Tasks;
+    }
+    if !has_nonempty_proposal {
+        return BoardSubView::Requirement;
+    }
+    BoardSubView::default()
+}
+
+fn resolve_active_spec_root_and_change_pure(
+    snapshot: Option<&OpenSpecWorkspaceSnapshot>,
+    snapshot_ws_id: Option<WorkspaceId>,
+    ws_id: WorkspaceId,
+    flow_mode: FlowMode,
+    cfg_spec_root: Option<PathBuf>,
+    cfg_active_change: Option<String>,
+) -> Option<(PathBuf, String)> {
+    if snapshot_ws_id == Some(ws_id)
+        && let Some(snap) = snapshot
+        && let (Some(root), Some(change)) =
+            (snap.spec_root.as_ref(), snap.selected_change.as_ref())
+    {
+        return Some((root.clone(), change.clone()));
+    }
+    if flow_mode != FlowMode::Scratch {
+        Some((cfg_spec_root?, cfg_active_change?))
+    } else {
+        None
+    }
+}
+
+fn validate_modal_target_context(
+    target: Option<&ModalTargetContext>,
+    ws_id: WorkspaceId,
+    resolved: Option<(&Path, &str)>,
+    require_same_change: bool,
+) -> Result<(), &'static str> {
+    let Some(ctx) = target else {
+        return Ok(());
+    };
+    if ctx.workspace_id != ws_id {
+        return Err("目标工作区上下文已变更，请重新打开弹窗确认");
+    }
+    if require_same_change && let Some((root, change)) = resolved {
+        if ctx
+            .spec_root
+            .as_deref()
+            .is_some_and(|r| !same_normalized_path(r, root))
+            || ctx.change_slug.as_deref().is_some_and(|c| c != change)
+        {
+            return Err("目标需求变更上下文已变更，请重新打开弹窗确认");
+        }
+    }
+    Ok(())
 }
 
 /// 阶段交付弹窗与顶栏角标复用的单仓变动摘要
@@ -498,6 +585,15 @@ pub enum CliFilterTab {
     All,
     Installed,
     NotInstalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum LspSettingsTab {
+    #[default]
+    Services,
+    Diagnostics,
+    Scheduling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1409,6 +1505,14 @@ pub struct ArbiterApp {
 
     // Java 语义引擎（jdtls + JDK）与独立 LSP 服务管理中心
     pub show_lsp_settings: bool,
+    pub lsp_settings_tab: LspSettingsTab,
+    pub lsp_selected_lang: LspLangId,
+    pub lsp_selected_diag_key: Option<LspKey>,
+    pub lsp_java_runtimes_expanded: bool,
+    pub lsp_advanced_expanded: HashSet<LspLangId>,
+    pub lsp_version_statuses: HashMap<LspLangId, LspVersionStatus>,
+    pub lsp_checking_updates: bool,
+    pub lsp_batch_upgrade_queue: Vec<LspLangId>,
     pub java_lsp_config: JavaLspConfig,
     pub java_lsp_status: Option<JavaLspEnvStatus>,
     pub java_lsp_checking: bool,
@@ -1493,6 +1597,8 @@ pub struct ArbiterApp {
     pub plan_precheck_prompt: Option<PlanPrecheckPrompt>,
     pub show_design_repo_adjust_popover: bool,
     pub openspec_snapshot: Option<OpenSpecWorkspaceSnapshot>,
+    pub openspec_snapshot_ws_id: Option<WorkspaceId>,
+    pub openspec_refresh_seq: u64,
     pub openspec_loading: bool,
     pub openspec_selected_root: Option<PathBuf>,
     pub openspec_selected_change: Option<String>,
@@ -1501,7 +1607,7 @@ pub struct ArbiterApp {
     pub board_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     pub board_apply_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
-    pub board_sub_view: BoardSubView,
+    pub board_sub_views: HashMap<WorkspaceId, BoardSubView>,
     pub tasks_checks_expanded: bool,
     pub stage_history_expanded: bool,
     pub stage_action_menu_open: bool,
@@ -1526,6 +1632,7 @@ pub struct ArbiterApp {
     pub board_editing_task_key: Option<String>,
     pub board_edit_task_input: Entity<InputState>,
     pub show_new_req_modal: bool,
+    pub new_req_modal_target: Option<ModalTargetContext>,
     pub new_req_mode: NewRequirementMode,
     pub new_req_selected_spec_root: Option<PathBuf>,
     pub promoting_discovery_id: Option<String>,
@@ -1535,7 +1642,9 @@ pub struct ArbiterApp {
     pub board_selected_artifact_file: Option<PathBuf>,
     pub board_overview_changes: Vec<OpenSpecChangeSummary>,
     pub show_amend_modal: bool,
+    pub amend_modal_target: Option<ModalTargetContext>,
     pub amend_modal_input: Entity<EditorState>,
+    pub pending_amend_input_clear: bool,
     pub amend_draft_has_text: bool,
     pub amend_modal_attachments: Vec<PathBuf>,
     pub amend_modal_view_mode: DiscoveryEditorViewMode,
@@ -1558,11 +1667,13 @@ pub struct ArbiterApp {
     last_brief_paste_at: Option<std::time::Instant>,
     pub external_proposal_drift: Option<ExternalProposalDriftState>,
     pub external_drift_probing: bool,
+    pub external_drift_probe_seq: u64,
     pub show_external_drift_diff_modal: bool,
     pub show_full_regenerate_confirm_modal: bool,
     pub board_design_regen_menu_open: bool,
     pub board_tasks_group_dropdown_open: bool,
     pub board_discovery_input: Entity<EditorState>,
+    pub pending_discovery_input_clear: bool,
     discovery_draft_has_text: bool,
     pub board_discovery_attachments: Vec<PathBuf>,
     pub board_discovery_view_mode: DiscoveryEditorViewMode,
@@ -1573,7 +1684,7 @@ pub struct ArbiterApp {
     pub confirming_delete_discovery_id: Option<String>,
     pub confirming_clear_discovery_history: bool,
     pub board_dispatch_session: HashMap<WorkspaceId, BoardSessionChoice>,
-    pub amend_explore_session_choice: Option<BoardSessionChoice>,
+    pub amend_explore_session_choices: HashMap<WorkspaceId, BoardSessionChoice>,
     pub global_stage_routes: StageAgentRoutes,
     pub stage_dispatch_overrides: HashMap<(WorkspaceId, &'static str), StageDispatchOverride>,
     pub global_stage_model_inputs: [Entity<InputState>; 3],
@@ -1813,6 +1924,7 @@ impl ArbiterApp {
         let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
         let plugin_host =
             Arc::new(PluginHost::load_from_home(&home).expect("初始化 Arbiter 插件宿主失败"));
+        set_extra_search_paths(collect_search_paths());
         let selected_provider_id = plugin_host
             .available_providers()
             .first()
@@ -2167,7 +2279,7 @@ impl ArbiterApp {
         box_sizes.insert("add-project", (480.0, 200.0));
         box_sizes.insert("new-workspace", (680.0, 640.0));
         box_sizes.insert("cli-settings", (760.0, 560.0));
-        box_sizes.insert("lsp-settings", (820.0, 620.0));
+        box_sizes.insert("lsp-settings", (900.0, 640.0));
         box_sizes.insert("cli-edit", (560.0, 520.0));
         box_sizes.insert("usage", (740.0, 540.0));
         box_sizes.insert("git-ops", (760.0, 540.0));
@@ -2748,6 +2860,14 @@ impl ArbiterApp {
             openspec_uninstall_cmd_input,
             openspec_registry_input,
             show_lsp_settings: false,
+            lsp_settings_tab: LspSettingsTab::default(),
+            lsp_selected_lang: LspLangId::Java,
+            lsp_selected_diag_key: None,
+            lsp_java_runtimes_expanded: false,
+            lsp_advanced_expanded: HashSet::new(),
+            lsp_version_statuses: HashMap::new(),
+            lsp_checking_updates: false,
+            lsp_batch_upgrade_queue: Vec::new(),
             java_lsp_config,
             java_lsp_status: None,
             java_lsp_checking: false,
@@ -2823,6 +2943,8 @@ impl ArbiterApp {
             plan_precheck_prompt: None,
             show_design_repo_adjust_popover: false,
             openspec_snapshot: None,
+            openspec_snapshot_ws_id: None,
+            openspec_refresh_seq: 0,
             openspec_loading: false,
             openspec_selected_root: None,
             openspec_selected_change: None,
@@ -2831,7 +2953,7 @@ impl ArbiterApp {
             board_dispatch_state: HashMap::new(),
             board_apply_dispatch_state: HashMap::new(),
             last_tasks_poll_hash: HashMap::new(),
-            board_sub_view: BoardSubView::default(),
+            board_sub_views: HashMap::new(),
             tasks_checks_expanded: false,
             stage_history_expanded: false,
             stage_action_menu_open: false,
@@ -2856,6 +2978,7 @@ impl ArbiterApp {
             board_editing_task_key: None,
             board_edit_task_input,
             show_new_req_modal: false,
+            new_req_modal_target: None,
             new_req_mode: NewRequirementMode::default(),
             new_req_selected_spec_root: None,
             promoting_discovery_id: None,
@@ -2865,7 +2988,9 @@ impl ArbiterApp {
             board_selected_artifact_file: None,
             board_overview_changes: Vec::new(),
             show_amend_modal: false,
+            amend_modal_target: None,
             amend_modal_input,
+            pending_amend_input_clear: false,
             amend_draft_has_text: false,
             amend_modal_attachments: Vec::new(),
             amend_modal_view_mode: DiscoveryEditorViewMode::default(),
@@ -2887,11 +3012,13 @@ impl ArbiterApp {
             last_brief_paste_at: None,
             external_proposal_drift: None,
             external_drift_probing: false,
+            external_drift_probe_seq: 0,
             show_external_drift_diff_modal: false,
             show_full_regenerate_confirm_modal: false,
             board_design_regen_menu_open: false,
             board_tasks_group_dropdown_open: false,
             board_discovery_input,
+            pending_discovery_input_clear: false,
             discovery_draft_has_text: false,
             board_discovery_attachments: Vec::new(),
             board_discovery_view_mode: DiscoveryEditorViewMode::default(),
@@ -2902,7 +3029,7 @@ impl ArbiterApp {
             confirming_delete_discovery_id: None,
             confirming_clear_discovery_history: false,
             board_dispatch_session: HashMap::new(),
-            amend_explore_session_choice: None,
+            amend_explore_session_choices: HashMap::new(),
             global_stage_routes,
             stage_dispatch_overrides: HashMap::new(),
             global_stage_model_inputs,
@@ -3734,10 +3861,10 @@ impl ArbiterApp {
                 .insert(prev_ws, (prev_tabs, prev_active));
             self.discard_uncommitted_discovery_draft_dir();
             self.discard_uncommitted_amend_draft_dir();
+            self.discard_uncommitted_bug_draft_dir();
             self.confirming_delete_discovery_id = None;
             self.confirming_clear_discovery_history = false;
             self.confirming_manual_complete_task = None;
-            self.amend_explore_session_choice = None;
         }
         self.active_project_id = Some(project_id);
         self.active_workspace_id = Some(workspace_id);
@@ -3811,6 +3938,9 @@ impl ArbiterApp {
             self.editor_hierarchy_gutters.set(Vec::new(), cx);
             let flow_cfg = self.hub.workspace_flow_config(workspace_id);
             self.openspec_snapshot = None;
+            self.openspec_snapshot_ws_id = None;
+            self.openspec_loading = false;
+            self.openspec_refresh_seq = self.openspec_refresh_seq.wrapping_add(1);
             self.openspec_selected_root = flow_cfg.spec_root.clone();
             self.openspec_selected_change = flow_cfg.active_change.clone();
             self.new_req_selected_spec_root = None;
@@ -3835,14 +3965,10 @@ impl ArbiterApp {
             self.board_assignee_filter = None;
             self.board_selected_artifact_id = None;
             self.board_selected_artifact_file = None;
-            self.show_amend_modal = false;
-            self.bug_modal_open = false;
-            self.bug_pending_action = None;
-            self.amend_modal_attachments.clear();
-            self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
-            self.attachment_image_preview = None;
+            self.reset_cross_workspace_modal_and_draft_state();
             self.external_proposal_drift = None;
             self.external_drift_probing = false;
+            self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
             self.show_external_drift_diff_modal = false;
             self.show_full_regenerate_confirm_modal = false;
             self.board_design_regen_menu_open = false;
@@ -4990,7 +5116,9 @@ impl ArbiterApp {
         };
         let flow_cfg = self.hub.workspace_flow_config(ws_id);
         let wt_spec = ws.worktree_spec();
-        let slug = if self.active_workspace_id == Some(ws_id) {
+        let slug = if self.active_workspace_id == Some(ws_id)
+            && self.openspec_snapshot_ws_id == Some(ws_id)
+        {
             self.openspec_snapshot
                 .as_ref()
                 .and_then(|s| s.selected_change.clone())
@@ -5007,7 +5135,9 @@ impl ArbiterApp {
                 })
                 .flatten()
         })?;
-        let spec_root = if self.active_workspace_id == Some(ws_id) {
+        let spec_root = if self.active_workspace_id == Some(ws_id)
+            && self.openspec_snapshot_ws_id == Some(ws_id)
+        {
             self.openspec_snapshot
                 .as_ref()
                 .and_then(|s| s.spec_root.clone())
@@ -6336,10 +6466,12 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         let msg = if newly_spawned {
                             short_msg
@@ -6723,9 +6855,11 @@ impl ArbiterApp {
         self.show_new_workspace = false;
         self.pending_specs_modal_project_id = None;
         self.show_new_req_modal = false;
+        self.new_req_modal_target = None;
         self.promoting_discovery_id = None;
         self.force_delete_ws_confirm = None;
         self.show_amend_modal = false;
+        self.amend_modal_target = None;
         self.attachment_image_preview = None;
         self.show_external_drift_diff_modal = false;
         self.show_full_regenerate_confirm_modal = false;
@@ -6798,10 +6932,49 @@ impl ArbiterApp {
     pub fn open_lsp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.show_lsp_settings = true;
+        self.lsp_version_statuses = load_cached_lsp_version_statuses(&arbiter_home());
         self.refresh_java_lsp_status(cx);
         self.sync_multi_lsp_inputs_from_config(window, cx);
         self.refresh_multi_lsp_probes(cx);
+        self.check_lsp_updates_async(false, cx);
         cx.notify();
+    }
+
+    pub fn check_lsp_updates_async(&mut self, force_remote: bool, cx: &mut Context<Self>) {
+        if self.lsp_checking_updates {
+            return;
+        }
+        self.lsp_checking_updates = true;
+        cx.notify();
+        let home = arbiter_home();
+        let cfg = self.current_synced_multi_lsp_config();
+        let probes = self.lsp_probe_statuses.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (fresh_probes, statuses) = cx
+                .background_executor()
+                .spawn(async move {
+                    let fresh_probes = if probes.is_empty() || force_remote {
+                        Some(probe_all_lsp_languages(&home, &cfg))
+                    } else {
+                        None
+                    };
+                    let effective_probes = fresh_probes.as_deref().unwrap_or(&probes);
+                    let statuses =
+                        probe_and_check_lsp_updates(&home, &cfg, effective_probes, force_remote);
+                    (fresh_probes, statuses)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.lsp_checking_updates = false;
+                if let Some(p) = fresh_probes {
+                    app.lsp_probe_statuses = p;
+                }
+                app.lsp_version_statuses = statuses;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn sync_multi_lsp_inputs_from_config(
@@ -7092,6 +7265,7 @@ impl ArbiterApp {
                 .background_executor()
                 .spawn(async move {
                     let out = run_provider_shell_task(&cmd_str, &home, &all_bins)?;
+                    set_extra_search_paths(collect_search_paths());
                     let fresh_status = probe_openspec_cli_status(false);
                     Ok::<_, anyhow::Error>((out, fresh_status))
                 })
@@ -7618,6 +7792,7 @@ impl ArbiterApp {
                 version: js.effective_jdtls.as_ref().and_then(|d| d.version.clone()),
                 managed_dir: lsp_managed_dir_for_lang(&home, LspLangId::Java),
                 install_hint: String::new(),
+                prereq_summary: None,
             };
             (jdtls_probe, Some(js))
         } else {
@@ -7691,6 +7866,7 @@ impl ArbiterApp {
             pending.display_name,
             pending.exec_cmd,
             pending.command_preview,
+            false,
             cx,
         );
     }
@@ -7722,36 +7898,29 @@ impl ArbiterApp {
             self.java_lsp_status.as_ref(),
         );
         let Some(exec_cmd) = plan.shell_command else {
-            let mut detail_parts = Vec::new();
-            if let Some(prereq) = plan.missing_prereq.as_deref().filter(|s| !s.trim().is_empty()) {
-                detail_parts.push(format!("缺失前置依赖：{prereq}"));
-            }
-            if let Some(guide) = plan.manual_guide.as_deref().filter(|s| !s.trim().is_empty()) {
-                detail_parts.push(guide.to_string());
-            }
-            if !plan.command_preview.trim().is_empty() {
-                detail_parts.push(format!("手动执行命令：\n{}", plan.command_preview));
-                self.lsp_last_failed_cmd =
-                    Some((plan.target_label.clone(), plan.command_preview.clone()));
-            } else {
-                self.lsp_last_failed_cmd = None;
-            }
+            self.lsp_last_failed_cmd = (!plan.command_preview.trim().is_empty())
+                .then(|| (plan.target_label.clone(), plan.command_preview.clone()));
             let action_label = match action {
                 LspInstallAction::Install => "安装",
                 LspInstallAction::Upgrade => "升级",
                 LspInstallAction::Uninstall => "卸载",
             };
             let title = format!("{} {action_label}前置检查未通过", plan.target_label);
-            let detail = if detail_parts.is_empty() {
-                "当前环境不支持一键执行，请按指引手动处理".to_string()
-            } else {
-                detail_parts.join("\n\n")
-            };
+            let detail = format_lsp_install_failure_detail(
+                plan.missing_prereq.as_deref(),
+                plan.manual_guide.as_deref(),
+                &plan.command_preview,
+            );
             self.lsp_task_log = Some((true, title.clone(), detail));
             self.set_notice(true, title, cx);
             cx.notify();
             return;
         };
+
+        let clear_java_selected_bin = lang_id == LspLangId::Java
+            && action == LspInstallAction::Upgrade
+            && probe.install_source != LspInstallSource::Homebrew
+            && plan.source_label == LspInstallSource::ArbiterManaged.label();
 
         self.execute_lsp_plan_task(
             lang_id,
@@ -7759,10 +7928,12 @@ impl ArbiterApp {
             plan.target_label,
             exec_cmd,
             plan.command_preview,
+            clear_java_selected_bin,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_lsp_plan_task(
         &mut self,
         lang_id: LspLangId,
@@ -7770,6 +7941,7 @@ impl ArbiterApp {
         target_label: String,
         exec_cmd: String,
         command_preview: String,
+        clear_java_selected_bin: bool,
         cx: &mut Context<Self>,
     ) {
         let action_label = match action {
@@ -7806,6 +7978,7 @@ impl ArbiterApp {
                         lsp.stop_lang_async(lang_id).await;
                     }
                     let out = run_provider_shell_task(&cmd_for_exec, &home, &all_bins)?;
+                    set_extra_search_paths(collect_search_paths());
 
                     if action == LspInstallAction::Uninstall {
                         if lang_id == LspLangId::Java {
@@ -7839,6 +8012,10 @@ impl ArbiterApp {
                         let _ = save_multi_lsp_config(&home, &next_multi_cfg);
                     } else if lang_id == LspLangId::Java {
                         let mut java_cfg_changed = false;
+                        if clear_java_selected_bin && next_java_cfg.selected_jdtls_bin.is_some() {
+                            next_java_cfg.selected_jdtls_bin = None;
+                            java_cfg_changed = true;
+                        }
                         if next_java_cfg
                             .selected_jdtls_bin
                             .as_ref()
@@ -7869,12 +8046,15 @@ impl ArbiterApp {
                         None
                     };
                     let fresh_probes = probe_all_lsp_languages(&home, &next_multi_cfg);
+                    let fresh_versions =
+                        probe_and_check_lsp_updates(&home, &next_multi_cfg, &fresh_probes, false);
                     Ok::<_, anyhow::Error>((
                         out,
                         next_java_cfg,
                         next_multi_cfg,
                         fresh_java_status,
                         fresh_probes,
+                        fresh_versions,
                     ))
                 })
                 .await;
@@ -7882,13 +8062,21 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| {
                 app.lsp_task_busy = None;
                 match res {
-                    Ok((out, updated_java_cfg, updated_multi_cfg, fresh_java, fresh_probes)) => {
+                    Ok((
+                        out,
+                        updated_java_cfg,
+                        updated_multi_cfg,
+                        fresh_java,
+                        fresh_probes,
+                        fresh_versions,
+                    )) => {
                         app.java_lsp_config = updated_java_cfg;
                         app.multi_lsp_config = updated_multi_cfg.clone();
                         if let Some(js) = fresh_java {
                             app.java_lsp_status = Some(js);
                         }
                         app.lsp_probe_statuses = fresh_probes;
+                        app.lsp_version_statuses = fresh_versions;
                         app.lsp.update_config(updated_multi_cfg);
                         app.lsp_last_failed_cmd = None;
                         app.lsp_task_log = Some((
@@ -7962,6 +8150,234 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 串行一键批量升级已检测到新版且来源受管的可自动升级 LSP
+    #[allow(dead_code)]
+    pub fn run_lsp_batch_upgrade(&mut self, cx: &mut Context<Self>) {
+        if self.lsp_task_busy.is_some() {
+            self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
+            return;
+        }
+        let cfg = self.current_synced_multi_lsp_config();
+        let queue = collect_batch_upgrade_langs(&self.lsp_version_statuses, &cfg);
+        if queue.is_empty() {
+            self.lsp_batch_upgrade_queue.clear();
+            self.set_notice(false, "当前没有可一键升级的受管 LSP", cx);
+            cx.notify();
+            return;
+        }
+
+        let total = queue.len();
+        self.lsp_batch_upgrade_queue = queue.clone();
+        self.lsp_task_log = None;
+        self.lsp_last_failed_cmd = None;
+        self.lsp_task_busy = Some((
+            format!("batch-{}", queue[0].id_str()),
+            format!("正在批量升级 LSP (1/{total})：{}...", queue[0].display_name()),
+        ));
+        cx.notify();
+
+        let home = arbiter_home();
+        let lsp = self.lsp.clone();
+        let mut next_java_cfg = self.java_lsp_config.clone();
+        let mut next_multi_cfg = cfg;
+        let mut java_status_opt = self.java_lsp_status.clone();
+        let mut probes_cache = self.lsp_probe_statuses.clone();
+        let all_bins = self.lsp_shell_probe_bins();
+
+        cx.spawn(async move |this, cx| {
+            let mut ok_count = 0usize;
+            let mut logs: Vec<String> = Vec::with_capacity(total);
+            let mut stopped_langs: Vec<LspLangId> = Vec::new();
+            let mut failed: Option<(String, String, String)> = None;
+
+            for (idx, lang_id) in queue.into_iter().enumerate() {
+                let _ = this.update(cx, |app, cx| {
+                    app.lsp_task_busy = Some((
+                        format!("batch-{}", lang_id.id_str()),
+                        format!(
+                            "正在批量升级 LSP ({}/{total})：{}...",
+                            idx + 1,
+                            lang_id.display_name()
+                        ),
+                    ));
+                    cx.notify();
+                });
+
+                let home_i = home.clone();
+                let lsp_i = lsp.clone();
+                let java_cfg_i = next_java_cfg.clone();
+                let multi_cfg_i = next_multi_cfg.clone();
+                let all_bins_i = all_bins.clone();
+                let mut java_status_i = java_status_opt.clone();
+                let mut probes_i = probes_cache.clone();
+
+                let (step_res, updated_probes, updated_java_status) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if probes_i.is_empty() {
+                            probes_i = probe_all_lsp_languages(&home_i, &multi_cfg_i);
+                        }
+                        if lang_id == LspLangId::Java && java_status_i.is_none() {
+                            java_status_i = Some(probe_java_lsp_env(&home_i, &java_cfg_i));
+                        }
+                        let Some(probe) = probes_i.iter().find(|p| p.lang_id == lang_id).cloned()
+                        else {
+                            return (
+                                Err((
+                                    lang_id.display_name().to_string(),
+                                    String::new(),
+                                    format!("未找到 {} 的环境探测状态", lang_id.display_name()),
+                                )),
+                                probes_i,
+                                java_status_i,
+                            );
+                        };
+                        let plan = plan_lsp_install_action(
+                            &home_i,
+                            lang_id,
+                            LspInstallAction::Upgrade,
+                            &probe,
+                            java_status_i.as_ref(),
+                        );
+                        let Some(exec_cmd) = plan.shell_command else {
+                            let detail = format_lsp_install_failure_detail(
+                                plan.missing_prereq.as_deref(),
+                                plan.manual_guide.as_deref(),
+                                &plan.command_preview,
+                            );
+                            return (
+                                Err((plan.target_label, plan.command_preview, detail)),
+                                probes_i,
+                                java_status_i,
+                            );
+                        };
+
+                        lsp_i.stop_lang_async(lang_id).await;
+                        let cmd_for_exec = Self::build_lsp_shell_exec_cmd(&exec_cmd, &home_i);
+                        let fallback_cmd = if plan.command_preview.trim().is_empty() {
+                            exec_cmd
+                        } else {
+                            plan.command_preview
+                        };
+                        let step = match run_provider_shell_task(&cmd_for_exec, &home_i, &all_bins_i)
+                        {
+                            Ok(out) => {
+                                set_extra_search_paths(collect_search_paths());
+                                Ok((plan.target_label, out))
+                            }
+                            Err(e) => Err((plan.target_label, fallback_cmd, format!("{e:#}"))),
+                        };
+                        (step, probes_i, java_status_i)
+                    })
+                    .await;
+
+                probes_cache = updated_probes;
+                java_status_opt = updated_java_status;
+
+                match step_res {
+                    Ok((target_label, out)) => {
+                        ok_count += 1;
+                        stopped_langs.push(lang_id);
+                        let tail = out
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("升级完成")
+                            .trim();
+                        logs.push(format!("[✓] {target_label}：{tail}"));
+                        let _ = this.update(cx, |app, cx| {
+                            app.lsp_batch_upgrade_queue.retain(|&l| l != lang_id);
+                            cx.notify();
+                        });
+                    }
+                    Err((target_label, fallback_cmd, err_detail)) => {
+                        stopped_langs.push(lang_id);
+                        logs.push(format!("[✗] {target_label}：升级失败"));
+                        failed = Some((target_label, fallback_cmd, err_detail));
+                        break;
+                    }
+                }
+            }
+
+            let (updated_java_cfg, updated_multi_cfg, fresh_java, fresh_probes, fresh_versions) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut java_cfg_changed = false;
+                    if next_java_cfg
+                        .selected_jdtls_bin
+                        .as_ref()
+                        .is_some_and(|p| !p.exists())
+                    {
+                        next_java_cfg.selected_jdtls_bin = None;
+                        java_cfg_changed = true;
+                    }
+                    if next_java_cfg
+                        .selected_java_home
+                        .as_ref()
+                        .is_some_and(|p| !p.exists())
+                    {
+                        next_java_cfg.selected_java_home = None;
+                        java_cfg_changed = true;
+                    }
+                    if java_cfg_changed {
+                        let _ = save_java_lsp_config(&home, &next_java_cfg);
+                    }
+                    next_multi_cfg.java.java_home = next_java_cfg.selected_java_home.clone();
+                    next_multi_cfg.java.jdtls_bin = next_java_cfg.selected_jdtls_bin.clone();
+                    let _ = save_multi_lsp_config(&home, &next_multi_cfg);
+
+                    let fresh_java = probe_java_lsp_env(&home, &next_java_cfg);
+                    let fresh_probes = probe_all_lsp_languages(&home, &next_multi_cfg);
+                    let fresh_versions =
+                        probe_and_check_lsp_updates(&home, &next_multi_cfg, &fresh_probes, false);
+                    (
+                        next_java_cfg,
+                        next_multi_cfg,
+                        fresh_java,
+                        fresh_probes,
+                        fresh_versions,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.lsp_task_busy = None;
+                app.lsp_batch_upgrade_queue.clear();
+                app.java_lsp_config = updated_java_cfg;
+                app.multi_lsp_config = updated_multi_cfg.clone();
+                app.java_lsp_status = Some(fresh_java);
+                app.lsp_probe_statuses = fresh_probes;
+                app.lsp_version_statuses = fresh_versions;
+                app.lsp.update_config(updated_multi_cfg);
+                if !stopped_langs.is_empty() {
+                    app.lsp_synced_doc_versions.retain(|p, _| {
+                        LspLangId::from_path(p).is_none_or(|l| !stopped_langs.contains(&l))
+                    });
+                    app.lsp_doc_versions.retain(|p, _| {
+                        LspLangId::from_path(p).is_none_or(|l| !stopped_langs.contains(&l))
+                    });
+                }
+
+                if let Some((target_label, fallback_cmd, err_detail)) = failed {
+                    app.lsp_last_failed_cmd =
+                        (!fallback_cmd.trim().is_empty()).then_some((target_label.clone(), fallback_cmd));
+                    let summary =
+                        format!("批量升级中断（已完成 {ok_count}/{total}，失败：{target_label}）");
+                    let detail = format!("{}\n\n失败详情：\n{}", logs.join("\n"), err_detail);
+                    app.lsp_task_log = Some((true, summary.clone(), detail));
+                    app.set_notice(true, summary, cx);
+                } else {
+                    app.lsp_last_failed_cmd = None;
+                    let summary = format!("已完成 {ok_count}/{total} 个受管 LSP 一键升级");
+                    app.lsp_task_log = Some((false, summary.clone(), logs.join("\n")));
+                    app.set_notice(false, summary, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn run_java_lsp_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
         if self.lsp_task_busy.is_some() {
             self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
@@ -8007,6 +8423,7 @@ impl ArbiterApp {
                         lsp.stop_lang_async(LspLangId::Java).await;
                     }
                     let out = run_provider_shell_task(&cmd_for_exec, &home, &all_bins)?;
+                    set_extra_search_paths(collect_search_paths());
                     if action == "uninstall_jdtls" {
                         if let Some(sel) = next_cfg.selected_jdtls_bin.as_ref()
                             && !sel.exists()
@@ -8029,18 +8446,35 @@ impl ArbiterApp {
                     let _ = save_multi_lsp_config(&home, &next_multi_cfg);
                     let fresh_status = probe_java_lsp_env(&home, &next_cfg);
                     let fresh_probes = probe_all_lsp_languages(&home, &next_multi_cfg);
-                    Ok::<_, anyhow::Error>((out, next_cfg, next_multi_cfg, fresh_status, fresh_probes))
+                    let fresh_versions =
+                        probe_and_check_lsp_updates(&home, &next_multi_cfg, &fresh_probes, false);
+                    Ok::<_, anyhow::Error>((
+                        out,
+                        next_cfg,
+                        next_multi_cfg,
+                        fresh_status,
+                        fresh_probes,
+                        fresh_versions,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.lsp_task_busy = None;
                 match res {
-                    Ok((out, updated_cfg, updated_multi_cfg, fresh_status, fresh_probes)) => {
+                    Ok((
+                        out,
+                        updated_cfg,
+                        updated_multi_cfg,
+                        fresh_status,
+                        fresh_probes,
+                        fresh_versions,
+                    )) => {
                         app.java_lsp_config = updated_cfg;
                         app.multi_lsp_config = updated_multi_cfg.clone();
                         app.lsp.update_config(updated_multi_cfg);
                         app.java_lsp_status = Some(fresh_status);
                         app.lsp_probe_statuses = fresh_probes;
+                        app.lsp_version_statuses = fresh_versions;
                         app.lsp_last_failed_cmd = None;
                         app.lsp_task_log = Some((
                             false,
@@ -8417,6 +8851,7 @@ impl ArbiterApp {
     pub fn refresh_cli_detection(&mut self, cx: &mut Context<Self>) {
         match self.plugin_host.reload_providers() {
             Ok(()) => {
+                set_extra_search_paths(collect_search_paths());
                 self.sync_selected_provider();
                 self.check_cli_updates_async(true, cx);
                 let count = self.plugin_host.available_providers().len();
@@ -8535,7 +8970,11 @@ impl ArbiterApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { run_provider_shell_task(&cmd_str, &home, &all_bins) })
+                .spawn(async move {
+                    let r = run_provider_shell_task(&cmd_str, &home, &all_bins);
+                    set_extra_search_paths(collect_search_paths());
+                    r
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.cli_task_busy = None;
@@ -8640,7 +9079,11 @@ impl ArbiterApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { run_provider_shell_task(&cmd_str, &home, &all_bins) })
+                .spawn(async move {
+                    let r = run_provider_shell_task(&cmd_str, &home, &all_bins);
+                    set_extra_search_paths(collect_search_paths());
+                    r
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.cli_task_busy = None;
@@ -8768,6 +9211,7 @@ impl ArbiterApp {
             cx.background_executor()
                 .spawn(async move {
                     refresh_env_probe_disk(&home, &all_bins);
+                    set_extra_search_paths(collect_search_paths());
                 })
                 .await;
 
@@ -12034,6 +12478,7 @@ impl ArbiterApp {
     ) {
         let Some(ws) = self.active_workspace() else {
             self.openspec_snapshot = None;
+            self.openspec_snapshot_ws_id = None;
             self.board_overview_changes.clear();
             return;
         };
@@ -12081,6 +12526,8 @@ impl ArbiterApp {
             .worktree_spec()
             .and_then(|s| s.change_id.clone())
             .or_else(|| flow_cfg.change_id.clone());
+        self.openspec_refresh_seq = self.openspec_refresh_seq.wrapping_add(1);
+        let req_seq = self.openspec_refresh_seq;
         self.openspec_loading = true;
         cx.notify();
 
@@ -12156,7 +12603,12 @@ impl ArbiterApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.active_workspace_id == Some(ws_id) {
+                if should_apply_workspace_seq_response(
+                    app.active_workspace_id,
+                    ws_id,
+                    app.openspec_refresh_seq,
+                    req_seq,
+                ) {
                     app.openspec_loading = false;
                     app.openspec_stores = stores;
                     app.board_overview_changes = summaries;
@@ -12301,6 +12753,7 @@ impl ArbiterApp {
                         }
                     }
                     app.openspec_snapshot = Some(snap);
+                    app.openspec_snapshot_ws_id = Some(ws_id);
                     if has_active_change {
                         app.check_external_proposal_drift(false, cx);
                     } else {
@@ -12338,7 +12791,7 @@ impl ArbiterApp {
         };
         if let Some(prev) = self.board_dispatch_state.remove(&ws_id) {
             if prev.active_phase.as_deref() == Some("amend_explore") {
-                self.amend_explore_session_choice = None;
+                self.amend_explore_session_choices.remove(&ws_id);
             }
             cx.notify();
         }
@@ -12446,9 +12899,9 @@ impl ArbiterApp {
         } else if cfg.active_change.is_none() {
             Vec::new()
         } else {
-            let md_tasks = self
-                .openspec_snapshot
-                .as_ref()
+            let md_tasks = (self.openspec_snapshot_ws_id == Some(ws_id))
+                .then_some(self.openspec_snapshot.as_ref())
+                .flatten()
                 .filter(|s| s.selected_change == cfg.active_change)
                 .map(|s| s.tasks.as_slice());
             self.hub.sync_and_get_flow_tasks(ws_id, md_tasks)
@@ -12464,7 +12917,9 @@ impl ArbiterApp {
         cfg.active_change = None;
         self.hub.set_workspace_flow_config(ws_id, cfg);
         self.openspec_selected_change = None;
-        if let Some(snap) = self.openspec_snapshot.as_mut() {
+        if self.openspec_snapshot_ws_id == Some(ws_id)
+            && let Some(snap) = self.openspec_snapshot.as_mut()
+        {
             snap.selected_change = None;
             snap.artifacts.clear();
             snap.tasks.clear();
@@ -12487,6 +12942,7 @@ impl ArbiterApp {
         self.show_full_regenerate_confirm_modal = false;
         self.external_proposal_drift = None;
         self.external_drift_probing = false;
+        self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
         self.show_external_drift_diff_modal = false;
         self.stage_history_expanded = false;
         self.stage_action_menu_open = false;
@@ -12497,7 +12953,7 @@ impl ArbiterApp {
         self.last_archive_report = None;
         self.show_baseline_restore_confirm = false;
         self.baseline_restore_preview = None;
-        self.board_sub_view = BoardSubView::Tasks;
+        self.set_board_sub_view_for(ws_id, BoardSubView::Tasks);
         self.set_notice(false, "已切换至「临时任务 (Scratch)」模式", cx);
         cx.notify();
     }
@@ -12528,11 +12984,21 @@ impl ArbiterApp {
         cfg.active_change = Some(change.clone());
         self.hub.set_workspace_flow_config(ws_id, cfg);
 
+        self.discard_uncommitted_discovery_draft_dir();
+        self.discard_uncommitted_amend_draft_dir();
+        self.discard_uncommitted_bug_draft_dir();
+        self.reset_cross_workspace_modal_and_draft_state();
+        self.openspec_snapshot = None;
+        self.openspec_snapshot_ws_id = None;
+        self.openspec_loading = false;
+        self.openspec_refresh_seq = self.openspec_refresh_seq.wrapping_add(1);
         self.openspec_selected_root = Some(root);
         self.openspec_selected_change = Some(change.clone());
         self.board_validate_reports.remove(&ws_id);
         self.board_dispatch_state.remove(&ws_id);
         self.board_apply_dispatch_state.remove(&ws_id);
+        self.amend_explore_session_choices.remove(&ws_id);
+        self.board_sub_views.remove(&ws_id);
         self.last_tasks_poll_hash.remove(&ws_id);
         self.board_selected_task_key = None;
         self.board_selected_artifact_id = None;
@@ -12544,6 +13010,7 @@ impl ArbiterApp {
         self.show_full_regenerate_confirm_modal = false;
         self.external_proposal_drift = None;
         self.external_drift_probing = false;
+        self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
         self.show_external_drift_diff_modal = false;
         self.stage_history_expanded = false;
         self.stage_action_menu_open = false;
@@ -12728,6 +13195,7 @@ impl ArbiterApp {
         self.openspec_selected_change = None;
         self.external_proposal_drift = None;
         self.external_drift_probing = false;
+        self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
         self.show_external_drift_diff_modal = false;
         self.show_full_regenerate_confirm_modal = false;
         self.board_design_regen_menu_open = false;
@@ -12789,11 +13257,13 @@ impl ArbiterApp {
             push_unique(format!("{name} [推荐]"), hub.path.clone());
         }
 
-        if let Some(sel) = self
-            .openspec_selected_root
-            .clone()
-            .or_else(|| self.openspec_snapshot.as_ref().and_then(|s| s.spec_root.clone()))
-        {
+        if let Some(sel) = self.openspec_selected_root.clone().or_else(|| {
+            (self.openspec_snapshot_ws_id == self.active_workspace_id
+                && self.active_workspace_id.is_some())
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
+            .and_then(|s| s.spec_root.clone())
+        }) {
             let name = sel
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -12837,9 +13307,11 @@ impl ArbiterApp {
             })
             .or_else(|| self.openspec_selected_root.clone())
             .or_else(|| {
-                self.openspec_snapshot
-                    .as_ref()
-                    .and_then(|s| s.spec_root.clone())
+                (self.openspec_snapshot_ws_id == self.active_workspace_id
+                    && self.active_workspace_id.is_some())
+                .then_some(self.openspec_snapshot.as_ref())
+                .flatten()
+                .and_then(|s| s.spec_root.clone())
             })
             .or_else(|| self.openspec_stores.first().map(|s| s.path.clone()))
             .or_else(|| self.active_workspace_ctx_paths().map(|(ws_cwd, _, _)| ws_cwd))
@@ -12980,6 +13452,13 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
+        if let Err(msg) =
+            validate_modal_target_context(self.new_req_modal_target.as_ref(), ws_id, None, false)
+        {
+            self.set_notice(true, msg, cx);
+            return;
+        }
+        self.consume_pending_discovery_input_clear(window, cx);
         let desc = self
             .board_discovery_input
             .read(cx)
@@ -13011,16 +13490,31 @@ impl ArbiterApp {
             suggest_change_slug("")
         };
         let is_quick = self.board_quick_mode == FlowMode::Quick;
+        let attachments = self.board_discovery_attachments.clone();
+        let promoting_disc_id = self.promoting_discovery_id.clone();
+        let active_draft_id = if !attachments.is_empty() {
+            self.active_discovery_draft_id.take()
+        } else {
+            self.active_discovery_draft_id.clone()
+        };
         let chosen_root = self.resolve_selected_new_req_spec_root();
         let Some((target_ws_id, root, created_hub_branch)) =
             self.resolve_or_create_root_for_new_change(ws_id, &slug, chosen_root, true, cx)
         else {
+            if self.active_workspace_id == Some(ws_id) && self.active_discovery_draft_id.is_none() {
+                self.active_discovery_draft_id = active_draft_id;
+            }
             return;
         };
 
         let created = match create_openspec_change_ex(&root, &slug, is_quick) {
             Ok(c) => c,
             Err(e) => {
+                if self.active_workspace_id == Some(ws_id)
+                    && self.active_discovery_draft_id.is_none()
+                {
+                    self.active_discovery_draft_id = active_draft_id;
+                }
                 self.set_notice(true, format!("创建变更失败: {e:#}"), cx);
                 return;
             }
@@ -13036,7 +13530,7 @@ impl ArbiterApp {
         cfg.active_change = Some(created.clone());
         self.hub.set_workspace_flow_config(target_ws_id, cfg);
 
-        let full_brief = compose_brief_with_attachments(&desc, &self.board_discovery_attachments);
+        let full_brief = compose_brief_with_attachments(&desc, &attachments);
         let prop_path = root
             .join("openspec")
             .join("changes")
@@ -13078,14 +13572,13 @@ impl ArbiterApp {
             .hub
             .flow_set_proposal_baseline(target_ws_id, baseline, &clean_md);
 
-        if let Some(disc_id) = self.promoting_discovery_id.take() {
+        if let Some(ref disc_id) = promoting_disc_id {
             self.ensure_discovery_history_loaded(ws_id);
-            let active_draft_dir = self
-                .active_discovery_draft_id
+            let active_draft_dir = active_draft_id
                 .as_deref()
                 .map(|did| Self::discovery_prompts_root(ws_id).join(discovery_dir_name_for_id(did)));
             if let Some(list) = self.board_discovery_history.get_mut(&ws_id)
-                && let Some(rec) = list.iter_mut().find(|r| r.id == disc_id)
+                && let Some(rec) = list.iter_mut().find(|r| r.id == *disc_id)
             {
                 rec.promoted_change = Some(created.clone());
                 rec.status = "promoted".to_string();
@@ -13102,9 +13595,15 @@ impl ArbiterApp {
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
         self.show_new_req_modal = false;
+        self.new_req_modal_target = None;
+        self.promoting_discovery_id = None;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
         self.board_discovery_selected_id = None;
-        self.active_discovery_draft_id = None;
+        if attachments.is_empty() && promoting_disc_id.is_none() {
+            self.discard_uncommitted_discovery_draft_dir();
+        } else {
+            self.active_discovery_draft_id = None;
+        }
         self.board_discovery_attachments.clear();
         self.board_discovery_input
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -13161,7 +13660,7 @@ impl ArbiterApp {
                             else {
                                 return;
                             };
-                            if newly_spawned {
+                            if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                                 app.active_tab = MainTab::Swarm;
                                 app.activate_workspace_terminal(
                                     target_ws_id,
@@ -13259,6 +13758,18 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
+        if self.show_new_req_modal
+            && let Err(msg) = validate_modal_target_context(
+                self.new_req_modal_target.as_ref(),
+                ws_id,
+                None,
+                false,
+            )
+        {
+            self.set_notice(true, msg, cx);
+            return;
+        }
+        self.consume_pending_discovery_input_clear(window, cx);
 
         let target_disc_id = discovery_id
             .or_else(|| self.promoting_discovery_id.clone())
@@ -13279,18 +13790,7 @@ impl ArbiterApp {
             None
         };
 
-        let existing_active = self
-            .openspec_snapshot
-            .as_ref()
-            .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
-            .or_else(|| {
-                let cfg = self.hub.workspace_flow_config(ws_id);
-                if cfg.mode != FlowMode::Scratch {
-                    Some((cfg.spec_root?, cfg.active_change?))
-                } else {
-                    None
-                }
-            });
+        let existing_active = self.resolve_active_spec_root_and_change(ws_id);
 
         let modal_desc = self
             .board_discovery_input
@@ -13304,6 +13804,8 @@ impl ArbiterApp {
             .value()
             .trim()
             .to_string();
+        let attachments = self.board_discovery_attachments.clone();
+        let active_draft_id = self.active_discovery_draft_id.clone();
         let from_board_existing = target_disc_id.is_none()
             && !self.show_new_req_modal
             && existing_active.is_some();
@@ -13318,7 +13820,7 @@ impl ArbiterApp {
                     .join("proposal.md");
                 let existing_body = fs::read_to_string(&prop_path).unwrap_or_default();
                 let ctx = if !modal_desc.is_empty() {
-                    compose_brief_with_attachments(&modal_desc, &self.board_discovery_attachments)
+                    compose_brief_with_attachments(&modal_desc, &attachments)
                 } else {
                     existing_body
                 };
@@ -13332,7 +13834,7 @@ impl ArbiterApp {
                         brief
                     }
                 } else {
-                    compose_brief_with_attachments(&modal_desc, &self.board_discovery_attachments)
+                    compose_brief_with_attachments(&modal_desc, &attachments)
                 };
 
                 let slug = if let Some(promoted) = disc_rec
@@ -13362,6 +13864,11 @@ impl ArbiterApp {
                 let change_already_exists = chosen_root
                     .as_ref()
                     .is_some_and(|r| r.join("openspec").join("changes").join(&slug).is_dir());
+                let taken_draft_id = if disc_rec.is_none() && !attachments.is_empty() {
+                    self.active_discovery_draft_id.take()
+                } else {
+                    None
+                };
                 let Some((t_ws, root, branch)) = self.resolve_or_create_root_for_new_change(
                     ws_id,
                     &slug,
@@ -13369,6 +13876,11 @@ impl ArbiterApp {
                     !change_already_exists,
                     cx,
                 ) else {
+                    if self.active_workspace_id == Some(ws_id)
+                        && self.active_discovery_draft_id.is_none()
+                    {
+                        self.active_discovery_draft_id = taken_draft_id;
+                    }
                     return;
                 };
                 let final_slug = if !root.join("openspec").join("changes").join(&slug).is_dir() {
@@ -13376,6 +13888,11 @@ impl ArbiterApp {
                     match create_openspec_change_ex(&root, &slug, is_quick) {
                         Ok(c) => c,
                         Err(e) => {
+                            if self.active_workspace_id == Some(ws_id)
+                                && self.active_discovery_draft_id.is_none()
+                            {
+                                self.active_discovery_draft_id = taken_draft_id;
+                            }
                             self.set_notice(true, format!("创建变更目录失败: {e:#}"), cx);
                             return;
                         }
@@ -13456,8 +13973,7 @@ impl ArbiterApp {
 
         if let Some(ref disc_id) = target_disc_id {
             self.ensure_discovery_history_loaded(ws_id);
-            let active_draft_dir = self
-                .active_discovery_draft_id
+            let active_draft_dir = active_draft_id
                 .as_deref()
                 .map(|did| Self::discovery_prompts_root(ws_id).join(discovery_dir_name_for_id(did)));
             if let Some(list) = self.board_discovery_history.get_mut(&ws_id)
@@ -13480,10 +13996,15 @@ impl ArbiterApp {
         self.board_selected_artifact_file = None;
         if self.show_new_req_modal {
             self.show_new_req_modal = false;
+            self.new_req_modal_target = None;
             self.promoting_discovery_id = None;
             self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
             self.board_discovery_selected_id = None;
-            self.active_discovery_draft_id = None;
+            if attachments.is_empty() && target_disc_id.is_none() {
+                self.discard_uncommitted_discovery_draft_dir();
+            } else {
+                self.active_discovery_draft_id = None;
+            }
             self.board_discovery_attachments.clear();
             self.board_discovery_input
                 .update(cx, |i, cx| i.set_value("", window, cx));
@@ -13536,7 +14057,7 @@ impl ArbiterApp {
                         ) else {
                             return;
                         };
-                        if newly_spawned {
+                        if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                             app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(target_ws_id, Some(planner.clone()));
                             let fh = app.ensure_terminal_focus_handle(target_ws_id, &planner, cx);
@@ -13600,8 +14121,9 @@ impl ArbiterApp {
             return;
         };
         let root = if let Some(r) = self.openspec_selected_root.clone().or_else(|| {
-            self.openspec_snapshot
-                .as_ref()
+            (self.openspec_snapshot_ws_id == Some(ws_id))
+                .then_some(self.openspec_snapshot.as_ref())
+                .flatten()
                 .and_then(|s| s.spec_root.clone())
         }) {
             r
@@ -13782,10 +14304,11 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
-        let Some((root, change)) = self
-            .openspec_snapshot
-            .as_ref()
+        let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
+            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
             self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
             return;
@@ -13929,11 +14452,13 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh =
-                                app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh =
+                                    app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -14306,7 +14831,7 @@ impl ArbiterApp {
             == Some("amend_explore")
         {
             self.board_dispatch_state.remove(&ws_id);
-            self.amend_explore_session_choice = None;
+            self.amend_explore_session_choices.remove(&ws_id);
             cx.notify();
         }
     }
@@ -14324,15 +14849,15 @@ impl ArbiterApp {
         let cur_ver = overlay.proposal_version.max(disk_version).max(1);
         if amend_explore_proposal_updated(ds, cur_ver, disk_sha256) {
             self.board_dispatch_state.remove(&ws_id);
-            if self.active_workspace_id == Some(ws_id) {
-                self.amend_explore_session_choice = None;
-            }
+            self.amend_explore_session_choices.remove(&ws_id);
         }
     }
 
     pub fn open_amend_requirement_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
+        self.consume_pending_amend_input_clear(window, cx);
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+        self.amend_modal_target = self.capture_modal_target_context();
         if let Some(ws_id) = self.active_workspace_id
             && let Some(ds) = self.board_dispatch_state.get(&ws_id).cloned()
             && ds.active_phase.as_deref() == Some("amend_explore")
@@ -14351,8 +14876,10 @@ impl ArbiterApp {
                     t.is_alive() && t.provider_id != "shell" && t.agent_name == target_agent
                 });
                 if alive {
-                    self.amend_explore_session_choice =
-                        Some(BoardSessionChoice::Existing(target_agent.to_string()));
+                    self.amend_explore_session_choices.insert(
+                        ws_id,
+                        BoardSessionChoice::Existing(target_agent.to_string()),
+                    );
                 }
             }
         }
@@ -14386,6 +14913,19 @@ impl ArbiterApp {
             self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更", cx);
             return;
         };
+        if !close_drift_modal
+            && let Err(msg) = validate_modal_target_context(
+                self.amend_modal_target.as_ref(),
+                ws_id,
+                Some((&root, &change)),
+                true,
+            )
+        {
+            self.set_notice(true, msg, cx);
+            return;
+        }
+        let target_ws_id = ws_id;
+        let prompt_dir = Self::discovery_prompts_root(target_ws_id);
         let prop_path = root
             .join("openspec")
             .join("changes")
@@ -14393,15 +14933,16 @@ impl ArbiterApp {
             .join("proposal.md");
         let proposal_content = fs::read_to_string(&prop_path).unwrap_or_default();
         let explore_proposal_sha256 = compute_sha256_hex(&proposal_content);
-        let overlay = self.hub.flow_get_overlay(ws_id);
+        let overlay = self.hub.flow_get_overlay(target_ws_id);
         let explore_proposal_version = overlay
             .proposal_version
             .max(parse_proposal_version_header(&proposal_content).version)
             .max(1);
-        let git_diff_stat = self.collect_workspace_git_diff_stat(ws_id);
-        let tasks_summary = self.format_tasks_status_summary(ws_id);
-        let rev = self.hub.workspace_flow_config(ws_id).revision.max(1);
-        let choice = session_choice.unwrap_or_else(|| self.amend_explore_session_choice_for(ws_id));
+        let git_diff_stat = self.collect_workspace_git_diff_stat(target_ws_id);
+        let tasks_summary = self.format_tasks_status_summary(target_ws_id);
+        let rev = self.hub.workspace_flow_config(target_ws_id).revision.max(1);
+        let choice =
+            session_choice.unwrap_or_else(|| self.amend_explore_session_choice_for(target_ws_id));
         let change_clone = change.clone();
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -14411,6 +14952,7 @@ impl ArbiterApp {
             self.show_external_drift_diff_modal = false;
         } else {
             self.show_amend_modal = false;
+            self.amend_modal_target = None;
         }
         cx.notify();
 
@@ -14418,7 +14960,8 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_amend_explore_dispatch(
+                    prepare_openspec_amend_explore_dispatch_with_prompt_dir(
+                        Some(&prompt_dir),
                         Some(&root),
                         &change_clone,
                         rev,
@@ -14437,21 +14980,30 @@ impl ArbiterApp {
                             .parent()
                             .map(|dir| amend_explore_summary_file_path(dir, &change_for_title, rev));
                         let Some((target_agent, _newly_spawned)) = app
-                            .resolve_planner_or_active_non_shell(ws_id, &choice, window, cx)
+                            .resolve_planner_or_active_non_shell(target_ws_id, &choice, window, cx)
                         else {
                             return;
                         };
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message(target_ws_id, &target_agent, short_msg)
                         {
                             Ok(()) => {
-                                app.active_tab = MainTab::Swarm;
-                                app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                                let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                                fh.focus(window, cx);
+                                app.activate_workspace_terminal(
+                                    target_ws_id,
+                                    Some(target_agent.clone()),
+                                );
+                                if app.active_workspace_id == Some(target_ws_id) {
+                                    app.active_tab = MainTab::Swarm;
+                                    let fh = app.ensure_terminal_focus_handle(
+                                        target_ws_id,
+                                        &target_agent,
+                                        cx,
+                                    );
+                                    fh.focus(window, cx);
+                                }
                                 app.board_dispatch_state.insert(
-                                    ws_id,
+                                    target_ws_id,
                                     OpenSpecDispatchState {
                                         active_phase: Some("amend_explore".to_string()),
                                         target_agent: Some(target_agent.clone()),
@@ -14464,17 +15016,19 @@ impl ArbiterApp {
                                         explore_summary_path,
                                     },
                                 );
-                                app.amend_explore_session_choice =
-                                    Some(BoardSessionChoice::Existing(target_agent.clone()));
+                                app.amend_explore_session_choices.insert(
+                                    target_ws_id,
+                                    BoardSessionChoice::Existing(target_agent.clone()),
+                                );
                                 let zh_title = app.resolve_change_display_title(
                                     Some(&root_for_title),
                                     &change_for_title,
                                 );
                                 app.maybe_set_auto_chinese_session_title(
-                                    ws_id,
+                                    target_ws_id,
                                     &target_agent,
                                     format_auto_session_title(
-                                        app.is_workspace_worktree(ws_id),
+                                        app.is_workspace_worktree(target_ws_id),
                                         "影响探索",
                                         &zh_title,
                                     ),
@@ -14500,6 +15054,7 @@ impl ArbiterApp {
 
     /// 两段式需求变更 · 阶段一：派发只读影响探索（不改代码与方案/任务）
     pub fn submit_amend_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.consume_pending_amend_input_clear(window, cx);
         let reason_raw = self.amend_modal_input.read(cx).value().trim().to_string();
         let full_reason =
             compose_brief_with_attachments(&reason_raw, &self.amend_modal_attachments);
@@ -14525,13 +15080,24 @@ impl ArbiterApp {
             self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更", cx);
             return;
         };
+        if let Err(msg) = validate_modal_target_context(
+            self.amend_modal_target.as_ref(),
+            ws_id,
+            Some((&root, &change)),
+            true,
+        ) {
+            self.set_notice(true, msg, cx);
+            return;
+        }
+        self.consume_pending_amend_input_clear(window, cx);
+        let target_ws_id = ws_id;
         let active_explore = self
             .board_dispatch_state
-            .get(&ws_id)
+            .get(&target_ws_id)
             .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
             .cloned();
-        let online_explore_target =
-            self.amend_modal_two_phase && self.is_amend_finalize_targeting_online_explore(ws_id);
+        let online_explore_target = self.amend_modal_two_phase
+            && self.is_amend_finalize_targeting_online_explore(target_ws_id);
         let explore_summary = active_explore
             .as_ref()
             .and_then(|ds| ds.explore_summary_path.as_ref())
@@ -14556,15 +15122,19 @@ impl ArbiterApp {
         }
 
         let raw_choice = if active_explore.is_some() || self.amend_modal_two_phase {
-            self.amend_explore_session_choice_for(ws_id)
+            self.amend_explore_session_choice_for(target_ws_id)
         } else {
-            self.board_dispatch_session_for(ws_id)
+            self.board_dispatch_session_for(target_ws_id)
         };
         let choice = match raw_choice {
             BoardSessionChoice::Existing(ref agent_name) => {
-                let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
-                    t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent_name
-                });
+                let alive = self
+                    .hub
+                    .workspace_terminals(target_ws_id)
+                    .into_iter()
+                    .any(|t| {
+                        t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent_name
+                    });
                 if alive {
                     BoardSessionChoice::Existing(agent_name.clone())
                 } else {
@@ -14591,7 +15161,7 @@ impl ArbiterApp {
             .join("proposal.md");
         let existing_prop = fs::read_to_string(&prop_path).unwrap_or_default();
         let parsed = parse_proposal_version_header(&existing_prop);
-        let overlay = self.hub.flow_get_overlay(ws_id);
+        let overlay = self.hub.flow_get_overlay(target_ws_id);
         let old_ver = overlay.proposal_version.max(parsed.version).max(1);
         let next_ver = old_ver + 1;
         let short_summary = extract_amend_short_summary(&full_reason);
@@ -14615,7 +15185,7 @@ impl ArbiterApp {
         };
 
         let rev = match self.hub.flow_amend_requirement_ex(
-            ws_id,
+            target_ws_id,
             full_reason.clone(),
             "user",
             true,
@@ -14635,10 +15205,11 @@ impl ArbiterApp {
                 || change_dir.join("specs").is_dir()
                 || change_dir.join("test-plan.md").is_file()
                 || change_dir.join("overall-design.md").is_file()
-                || self.openspec_snapshot.as_ref().is_some_and(|s| {
-                    s.selected_change.as_deref() == Some(change.as_str())
-                        && s.artifacts.iter().any(|a| a.id != "proposal" && a.exists)
-                });
+                || (self.openspec_snapshot_ws_id == Some(target_ws_id)
+                    && self.openspec_snapshot.as_ref().is_some_and(|s| {
+                        s.selected_change.as_deref() == Some(change.as_str())
+                            && s.artifacts.iter().any(|a| a.id != "proposal" && a.exists)
+                    }));
             if !has_design_artifacts {
                 let new_baseline = ProposalBaseline {
                     content_sha256: compute_sha256_hex(&current_prop),
@@ -14647,9 +15218,11 @@ impl ArbiterApp {
                     recorded_at: now_unix_i64(),
                     snapshot_rel_path: String::new(),
                 };
-                let _ = self
-                    .hub
-                    .flow_set_proposal_baseline(ws_id, new_baseline, &current_prop);
+                let _ = self.hub.flow_set_proposal_baseline(
+                    target_ws_id,
+                    new_baseline,
+                    &current_prop,
+                );
             } else if !existing_prop.trim().is_empty() {
                 let old_baseline = ProposalBaseline {
                     content_sha256: compute_sha256_hex(&existing_prop),
@@ -14658,17 +15231,20 @@ impl ArbiterApp {
                     recorded_at: now_unix_i64(),
                     snapshot_rel_path: String::new(),
                 };
-                let _ = self
-                    .hub
-                    .flow_set_proposal_baseline(ws_id, old_baseline, &existing_prop);
+                let _ = self.hub.flow_set_proposal_baseline(
+                    target_ws_id,
+                    old_baseline,
+                    &existing_prop,
+                );
             }
         }
 
         if active_explore.is_some() {
-            self.board_dispatch_state.remove(&ws_id);
+            self.board_dispatch_state.remove(&target_ws_id);
         }
-        self.amend_explore_session_choice = None;
+        self.amend_explore_session_choices.remove(&target_ws_id);
         self.show_amend_modal = false;
+        self.amend_modal_target = None;
         if self.amend_modal_attachments.is_empty() {
             self.discard_uncommitted_amend_draft_dir();
         } else {
@@ -14685,6 +15261,7 @@ impl ArbiterApp {
         self.refresh_rail_spec_overview(cx);
 
         let prop_sha = compute_sha256_hex(&current_prop);
+        let prompt_dir = Self::discovery_prompts_root(target_ws_id);
         let change_clone = change.clone();
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -14694,7 +15271,7 @@ impl ArbiterApp {
                 .background_executor()
                 .spawn(async move {
                     prepare_openspec_proposal_finalize_dispatch(
-                        Some(&root),
+                        Some(&prompt_dir),
                         &change_clone,
                         &dispatch_context,
                         &root,
@@ -14708,20 +15285,33 @@ impl ArbiterApp {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
                         if let Some((target_agent, newly_spawned)) = app
-                            .resolve_planner_or_active_non_shell(ws_id, &choice, window, cx)
+                            .resolve_planner_or_active_non_shell(
+                                target_ws_id,
+                                &choice,
+                                window,
+                                cx,
+                            )
                         {
-                            if newly_spawned {
+                            if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                                 app.active_tab = MainTab::Swarm;
-                                app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                                let fh =
-                                    app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                app.activate_workspace_terminal(
+                                    target_ws_id,
+                                    Some(target_agent.clone()),
+                                );
+                                let fh = app.ensure_terminal_focus_handle(
+                                    target_ws_id,
+                                    &target_agent,
+                                    cx,
+                                );
                                 fh.focus(window, cx);
                             }
-                            let _ = app
-                                .hub
-                                .dispatch_human_message(ws_id, &target_agent, short_msg);
+                            let _ = app.hub.dispatch_human_message(
+                                target_ws_id,
+                                &target_agent,
+                                short_msg,
+                            );
                             app.board_dispatch_state.insert(
-                                ws_id,
+                                target_ws_id,
                                 OpenSpecDispatchState {
                                     active_phase: Some("proposal_finalize".to_string()),
                                     target_agent: Some(target_agent.clone()),
@@ -14736,10 +15326,10 @@ impl ArbiterApp {
                                 &change_for_title,
                             );
                             app.maybe_set_auto_chinese_session_title(
-                                ws_id,
+                                target_ws_id,
                                 &target_agent,
                                 format_auto_session_title(
-                                    app.is_workspace_worktree(ws_id),
+                                    app.is_workspace_worktree(target_ws_id),
                                     "需求修订",
                                     &zh_title,
                                 ),
@@ -15060,6 +15650,8 @@ impl ArbiterApp {
         });
 
         if !self.external_drift_probing {
+            self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
+            let probe_seq = self.external_drift_probe_seq;
             self.external_drift_probing = true;
             let sr_clone = spec_root.clone();
             let slug_clone = slug.clone();
@@ -15071,23 +15663,29 @@ impl ArbiterApp {
                     })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    app.external_drift_probing = false;
-                    if app.active_workspace_id == Some(ws_id)
-                        && let Some(state) = app.external_proposal_drift.as_mut()
-                        && state.change_slug == slug
-                        && same_normalized_path(&state.spec_root, &spec_root)
-                    {
-                        if state.diff_unified.trim().is_empty()
-                            && (!probe.default_branch_proposal_diff.trim().is_empty()
-                                || probe.default_branch_behind_count > 0)
-                            && let Some(ref dref) = probe.default_branch_ref
+                    if should_apply_workspace_seq_response(
+                        app.active_workspace_id,
+                        ws_id,
+                        app.external_drift_probe_seq,
+                        probe_seq,
+                    ) {
+                        app.external_drift_probing = false;
+                        if let Some(state) = app.external_proposal_drift.as_mut()
+                            && state.change_slug == slug
+                            && same_normalized_path(&state.spec_root, &spec_root)
                         {
-                            state.diff_source_label = format!("远端默认分支 {dref}");
+                            if state.diff_unified.trim().is_empty()
+                                && (!probe.default_branch_proposal_diff.trim().is_empty()
+                                    || probe.default_branch_behind_count > 0)
+                                && let Some(ref dref) = probe.default_branch_ref
+                            {
+                                state.diff_source_label = format!("远端默认分支 {dref}");
+                            }
+                            state.remote_probe = Some(probe);
+                            state.checked_at = now_unix_i64();
                         }
-                        state.remote_probe = Some(probe);
-                        state.checked_at = now_unix_i64();
+                        cx.notify();
                     }
-                    cx.notify();
                 });
             })
             .detach();
@@ -15218,7 +15816,10 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.amend_explore_session_choice = Some(choice.clone());
+        if let Some(ws_id) = self.active_workspace_id {
+            self.amend_explore_session_choices
+                .insert(ws_id, choice.clone());
+        }
         self.external_drift_explore_impl(Some(choice), window, cx);
     }
 
@@ -15487,7 +16088,7 @@ impl ArbiterApp {
                     == Some("amend_explore")
                 {
                     self.board_dispatch_state.remove(&ws_id);
-                    self.amend_explore_session_choice = None;
+                    self.amend_explore_session_choices.remove(&ws_id);
                 }
                 self.refresh_openspec_snapshot(cx);
                 self.refresh_rail_spec_overview(cx);
@@ -15516,7 +16117,7 @@ impl ArbiterApp {
             Some("amend_explore" | "proposal_finalize")
         ) {
             self.board_dispatch_state.remove(&ws_id);
-            self.amend_explore_session_choice = None;
+            self.amend_explore_session_choices.remove(&ws_id);
             self.stage_action_menu_open = false;
             let _ = self.hub.flow_record_stage_event(
                 ws_id,
@@ -16239,7 +16840,7 @@ impl ArbiterApp {
                 self.show_amend_modal = false;
                 self.attachment_image_preview = None;
                 self.bug_fold_expanded = true;
-                self.board_sub_view = BoardSubView::Tasks;
+                self.set_board_sub_view_for(ws_id, BoardSubView::Tasks);
                 self.refresh_openspec_snapshot(cx);
                 self.set_notice(
                     false,
@@ -16310,10 +16911,12 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -16537,10 +17140,12 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh = app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -16637,9 +17242,11 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.close_all_modals();
+        self.consume_pending_discovery_input_clear(window, cx);
         if let Some(ws_id) = self.active_workspace_id {
             self.ensure_discovery_history_loaded(ws_id);
         }
+        self.new_req_modal_target = self.capture_modal_target_context();
         self.new_req_mode = mode;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
         self.board_discovery_session = BoardSessionChoice::NewSession(None);
@@ -16831,6 +17438,7 @@ impl ArbiterApp {
             .filter(|s| !s.trim().is_empty())
         {
             self.show_new_req_modal = false;
+            self.new_req_modal_target = None;
             let mut cfg = self.hub.workspace_flow_config(ws_id);
             cfg.active_change = Some(existing_chg.clone());
             if cfg.mode == FlowMode::Scratch {
@@ -16838,7 +17446,7 @@ impl ArbiterApp {
             }
             self.hub.set_workspace_flow_config(ws_id, cfg);
             self.openspec_selected_change = Some(existing_chg);
-            self.board_sub_view = BoardSubView::Requirement;
+            self.set_board_sub_view_for(ws_id, BoardSubView::Requirement);
             self.switch_main_tab(MainTab::Board, false, cx);
             cx.notify();
             return;
@@ -16969,11 +17577,12 @@ impl ArbiterApp {
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
         self.show_new_req_modal = false;
+        self.new_req_modal_target = None;
         self.promoting_discovery_id = None;
         self.board_discovery_selected_id = None;
         self.refresh_openspec_snapshot(cx);
         self.refresh_rail_spec_overview(cx);
-        self.board_sub_view = BoardSubView::Requirement;
+        self.set_board_sub_view_for(target_ws_id, BoardSubView::Requirement);
         self.switch_main_tab(MainTab::Board, false, cx);
 
         let branch_tip = created_hub_branch
@@ -17005,6 +17614,7 @@ impl ArbiterApp {
             return;
         };
         self.discard_uncommitted_discovery_draft_dir();
+        self.consume_pending_discovery_input_clear(window, cx);
         let slug = if !rec.body.trim().is_empty() {
             suggest_change_slug(&rec.body)
         } else if let Some(first_name) = rec
@@ -17025,12 +17635,132 @@ impl ArbiterApp {
         if !slug.is_empty() {
             self.board_quick_slug_input
                 .update(cx, |i, cx| i.set_value(&slug, window, cx));
+        } else {
+            self.board_quick_slug_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
         }
         self.promoting_discovery_id = Some(rec.id);
+        self.new_req_modal_target = self.capture_modal_target_context();
         self.new_req_mode = NewRequirementMode::DirectChange;
         self.show_new_req_modal = true;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
         cx.notify();
+    }
+
+    pub fn active_board_sub_view(&self) -> BoardSubView {
+        let Some(ws_id) = self.active_workspace_id else {
+            return BoardSubView::default();
+        };
+        self.board_sub_view_for(ws_id)
+    }
+
+    pub fn board_sub_view_for(&self, ws_id: WorkspaceId) -> BoardSubView {
+        let remembered = self.board_sub_views.get(&ws_id).copied();
+        let is_amend_explore = self
+            .board_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.active_phase.as_deref())
+            == Some("amend_explore");
+        let is_scratch = self.hub.workspace_flow_config(ws_id).mode == FlowMode::Scratch;
+        let has_nonempty_proposal =
+            remembered.is_none() && !is_amend_explore && !is_scratch && self.has_nonempty_proposal_for(ws_id);
+        resolve_board_sub_view_pure(
+            remembered,
+            is_amend_explore,
+            is_scratch,
+            has_nonempty_proposal,
+        )
+    }
+
+    pub fn set_board_sub_view_for(&mut self, ws_id: WorkspaceId, view: BoardSubView) {
+        self.board_sub_views.insert(ws_id, view);
+    }
+
+    pub fn set_active_board_sub_view(&mut self, view: BoardSubView) {
+        if let Some(ws_id) = self.active_workspace_id {
+            self.set_board_sub_view_for(ws_id, view);
+        }
+    }
+
+    fn has_nonempty_proposal_for(&self, ws_id: WorkspaceId) -> bool {
+        let Some((spec_root, slug)) = self.resolve_active_spec_root_and_change(ws_id) else {
+            return false;
+        };
+        let prop_path = spec_root
+            .join("openspec")
+            .join("changes")
+            .join(&slug)
+            .join("proposal.md");
+        fs::read_to_string(&prop_path)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    fn capture_modal_target_context(&self) -> Option<ModalTargetContext> {
+        let ws = self.active_workspace()?;
+        let (spec_root, change_slug) = self
+            .resolve_active_spec_root_and_change(ws.id)
+            .map(|(r, c)| (Some(r), Some(c)))
+            .unwrap_or_else(|| {
+                let cfg = self.hub.workspace_flow_config(ws.id);
+                (cfg.spec_root, cfg.active_change)
+            });
+        Some(ModalTargetContext {
+            workspace_id: ws.id,
+            workspace_name: ws.name.clone(),
+            spec_root,
+            change_slug,
+        })
+    }
+
+    fn reset_cross_workspace_modal_and_draft_state(&mut self) {
+        self.show_amend_modal = false;
+        self.show_new_req_modal = false;
+        self.bug_modal_open = false;
+        self.bug_pending_action = None;
+        self.amend_modal_two_phase = true;
+        self.amend_draft_has_text = false;
+        self.discovery_draft_has_text = false;
+        self.amend_modal_attachments.clear();
+        self.board_discovery_attachments.clear();
+        self.promoting_discovery_id = None;
+        self.board_discovery_selected_id = None;
+        self.active_amend_draft_id = None;
+        self.active_discovery_draft_id = None;
+        self.amend_modal_target = None;
+        self.new_req_modal_target = None;
+        self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
+        self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
+        self.attachment_image_preview = None;
+        self.confirming_delete_discovery_id = None;
+        self.confirming_clear_discovery_history = false;
+        self.board_overview_changes.clear();
+        self.pending_amend_input_clear = true;
+        self.pending_discovery_input_clear = true;
+    }
+
+    fn consume_pending_amend_input_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pending_amend_input_clear) {
+            self.amend_modal_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.amend_draft_has_text = false;
+            self.amend_modal_attachments.clear();
+            self.active_amend_draft_id = None;
+        }
+    }
+
+    fn consume_pending_discovery_input_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pending_discovery_input_clear) {
+            self.board_discovery_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.board_quick_slug_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.discovery_draft_has_text = false;
+            self.board_discovery_attachments.clear();
+            self.promoting_discovery_id = None;
+            self.board_discovery_selected_id = None;
+            self.active_discovery_draft_id = None;
+        }
     }
 
     pub fn board_dispatch_session_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
@@ -17051,7 +17781,7 @@ impl ArbiterApp {
     }
 
     pub fn amend_explore_session_choice_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
-        if let Some(choice) = &self.amend_explore_session_choice {
+        if let Some(choice) = self.amend_explore_session_choices.get(&ws_id) {
             match choice {
                 BoardSessionChoice::FollowRole => return BoardSessionChoice::NewSession(None),
                 BoardSessionChoice::Existing(agent) => {
@@ -17073,7 +17803,9 @@ impl ArbiterApp {
         choice: BoardSessionChoice,
         cx: &mut Context<Self>,
     ) {
-        self.amend_explore_session_choice = Some(choice);
+        if let Some(ws_id) = self.active_workspace_id {
+            self.amend_explore_session_choices.insert(ws_id, choice);
+        }
         cx.notify();
     }
 
@@ -17474,15 +18206,6 @@ impl ArbiterApp {
                 model_override,
                 ..
             } => {
-                if self.active_workspace_id != Some(ws_id)
-                    && let Some(proj_id) = self
-                        .store
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.get_workspace(ws_id).map(|w| w.project_id))
-                {
-                    self.select_workspace(proj_id, ws_id, cx);
-                }
                 let existing = self.hub.workspace_terminals(ws_id);
                 let mut idx = 1usize;
                 let agent_name = loop {
@@ -17514,8 +18237,10 @@ impl ArbiterApp {
                 ) {
                     Ok(term) => {
                         self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
-                        let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
-                        fh.focus(window, cx);
+                        if self.active_workspace_id == Some(ws_id) {
+                            let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
+                            fh.focus(window, cx);
+                        }
                         cx.notify();
                         Some((term.agent_name.clone(), true))
                     }
@@ -17563,6 +18288,13 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
+        if let Err(msg) =
+            validate_modal_target_context(self.new_req_modal_target.as_ref(), ws_id, None, false)
+        {
+            self.set_notice(true, msg, cx);
+            return;
+        }
+        self.consume_pending_discovery_input_clear(window, cx);
         let idea = self
             .board_discovery_input
             .read(cx)
@@ -17669,6 +18401,7 @@ impl ArbiterApp {
                     ),
                 );
                 self.show_new_req_modal = false;
+                self.new_req_modal_target = None;
                 self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
                 self.board_discovery_selected_id = None;
                 self.board_discovery_attachments.clear();
@@ -18647,10 +19380,11 @@ impl ArbiterApp {
         if self.busy_validate_ws.contains(&ws_id) {
             return;
         }
-        let Some((root, change)) = self
-            .openspec_snapshot
-            .as_ref()
+        let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
+            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
             self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
             return;
@@ -18720,10 +19454,11 @@ impl ArbiterApp {
         if self.busy_archive_ws.contains(&ws_id) {
             return;
         }
-        let Some((root, change)) = self
-            .openspec_snapshot
-            .as_ref()
+        let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
+            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
             self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 变更", cx);
             return;
@@ -18913,18 +19648,19 @@ impl ArbiterApp {
         self.ship_archive_workspace_specs(cx);
     }
 
-    fn resolve_active_spec_root_and_change(&self, ws_id: WorkspaceId) -> Option<(PathBuf, String)> {
-        self.openspec_snapshot
-            .as_ref()
-            .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
-            .or_else(|| {
-                let cfg = self.hub.workspace_flow_config(ws_id);
-                if cfg.mode != FlowMode::Scratch {
-                    Some((cfg.spec_root?, cfg.active_change?))
-                } else {
-                    None
-                }
-            })
+    pub fn resolve_active_spec_root_and_change(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Option<(PathBuf, String)> {
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        resolve_active_spec_root_and_change_pure(
+            self.openspec_snapshot.as_ref(),
+            self.openspec_snapshot_ws_id,
+            ws_id,
+            cfg.mode,
+            cfg.spec_root,
+            cfg.active_change,
+        )
     }
 
     fn collect_active_business_repos_and_change_id(
@@ -19106,10 +19842,11 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
-        let Some((root, change)) = self
-            .openspec_snapshot
-            .as_ref()
+        let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
+            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
             self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
             return;
@@ -19202,11 +19939,13 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh =
-                                app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh =
+                                    app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -19316,10 +20055,11 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
-        let Some((root, change)) = self
-            .openspec_snapshot
-            .as_ref()
+        let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
+            .then_some(self.openspec_snapshot.as_ref())
+            .flatten()
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
+            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
             self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
             return;
@@ -19396,7 +20136,7 @@ impl ArbiterApp {
                 &unmounted_non_ref,
             );
             if precheck.zero_business_repos {
-                self.board_sub_view = BoardSubView::Design;
+                self.set_board_sub_view_for(ws_id, BoardSubView::Design);
                 self.show_design_repo_adjust_popover = true;
                 self.set_notice(
                     true,
@@ -19412,7 +20152,7 @@ impl ArbiterApp {
                     .iter()
                     .map(|c| c.name.clone())
                     .collect::<HashSet<_>>();
-                self.board_sub_view = BoardSubView::Design;
+                self.set_board_sub_view_for(ws_id, BoardSubView::Design);
                 self.plan_precheck_prompt = Some(PlanPrecheckPrompt {
                     ws_id,
                     candidates: precheck.mentioned_unmounted_repos,
@@ -19470,11 +20210,13 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh =
-                                app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh =
+                                    app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -19647,11 +20389,13 @@ impl ArbiterApp {
                             return;
                         };
                         if newly_spawned {
-                            app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
-                            let fh =
-                                app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
-                            fh.focus(window, cx);
+                            if app.active_workspace_id == Some(ws_id) {
+                                app.active_tab = MainTab::Swarm;
+                                let fh =
+                                    app.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
+                                fh.focus(window, cx);
+                            }
                         }
                         match app
                             .hub
@@ -20256,7 +21000,7 @@ impl ArbiterApp {
             self.reload_discovery_records_for_active_ws();
             self.refresh_openspec_snapshot(cx);
             if matches!(
-                self.board_sub_view,
+                self.active_board_sub_view(),
                 BoardSubView::Requirement | BoardSubView::Design
             ) {
                 self.check_external_proposal_drift(false, cx);
@@ -25712,6 +26456,62 @@ pub(crate) fn visible_repo_scope_suggestions(
         .collect()
 }
 
+/// 格式化 LSP 安装/升级前置检查失败详情，避免 `manual_guide` 已含 `command_preview` 时重复拼接
+pub fn format_lsp_install_failure_detail(
+    missing_prereq: Option<&str>,
+    manual_guide: Option<&str>,
+    command_preview: &str,
+) -> String {
+    let mut detail_parts = Vec::new();
+    if let Some(prereq) = missing_prereq.map(str::trim).filter(|s| !s.is_empty()) {
+        detail_parts.push(format!("缺失前置依赖：{prereq}"));
+    }
+    if let Some(guide) = manual_guide.map(str::trim).filter(|s| !s.is_empty()) {
+        detail_parts.push(guide.to_string());
+    }
+    let cmd_preview = command_preview.trim();
+    if !cmd_preview.is_empty() && !detail_parts.iter().any(|p| p.contains(cmd_preview)) {
+        detail_parts.push(format!("手动执行命令：\n{cmd_preview}"));
+    }
+    if detail_parts.is_empty() {
+        "当前环境不支持一键执行，请按指引手动处理".to_string()
+    } else {
+        detail_parts.join("\n\n")
+    }
+}
+
+/// 筛选可用于顶栏「一键升级」的语言队列：仅保留已确认有新版、来源受管且当前后端支持的语言
+pub fn collect_batch_upgrade_langs(
+    statuses: &HashMap<LspLangId, LspVersionStatus>,
+    cfg: &MultiLspConfig,
+) -> Vec<LspLangId> {
+    LspLangId::all()
+        .iter()
+        .copied()
+        .filter(|&lang_id| {
+            if lang_id == LspLangId::Java && cfg.java.backend != JavaBackendKind::Jdtls {
+                return false;
+            }
+            if lang_id != LspLangId::Java
+                && cfg
+                    .lang_config(lang_id)
+                    .and_then(|c| c.command.as_deref())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return false;
+            }
+            statuses.get(&lang_id).is_some_and(|st| {
+                st.update_available
+                    && matches!(
+                        st.source,
+                        LspInstallSource::ArbiterManaged | LspInstallSource::Homebrew
+                    )
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26703,5 +27503,197 @@ mod tests {
         );
         assert_eq!(truncate_preview_chars("Claude Code · sonnet-4-5", 20).chars().count(), 20);
         assert!(truncate_preview_chars("Claude Code · sonnet-4-5", 20).ends_with('…'));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_snapshot_and_drift_seq_ws_guards() {
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+
+        // 1. 快照 / 漂移探测代次与工作区归属守卫：仅 active_workspace_id 与 seq 均匹配时允许写回
+        assert!(should_apply_workspace_seq_response(Some(ws_b), ws_b, 10, 10));
+        assert!(!should_apply_workspace_seq_response(Some(ws_b), ws_a, 10, 10));
+        assert!(!should_apply_workspace_seq_response(Some(ws_b), ws_b, 10, 9));
+        assert!(!should_apply_workspace_seq_response(None, ws_b, 10, 10));
+
+        // 2. resolve_active_spec_root_and_change_pure 仅在 openspec_snapshot_ws_id == ws_id 时读取快照，否则回退 flow_config
+        let mut snap_a = OpenSpecWorkspaceSnapshot::default();
+        snap_a.spec_root = Some(PathBuf::from("/tmp/repo-a"));
+        snap_a.selected_change = Some("change-a".to_string());
+
+        let hit_a = resolve_active_spec_root_and_change_pure(
+            Some(&snap_a),
+            Some(ws_a),
+            ws_a,
+            FlowMode::SpecDriven,
+            Some(PathBuf::from("/tmp/cfg-a")),
+            Some("cfg-change-a".to_string()),
+        );
+        assert_eq!(
+            hit_a,
+            Some((PathBuf::from("/tmp/repo-a"), "change-a".to_string()))
+        );
+
+        // 快照属于 ws_a，查询 ws_b 时必须忽略快照并回退 ws_b 的 flow_config
+        let fallback_b = resolve_active_spec_root_and_change_pure(
+            Some(&snap_a),
+            Some(ws_a),
+            ws_b,
+            FlowMode::SpecDriven,
+            Some(PathBuf::from("/tmp/cfg-b")),
+            Some("change-b".to_string()),
+        );
+        assert_eq!(
+            fallback_b,
+            Some((PathBuf::from("/tmp/cfg-b"), "change-b".to_string()))
+        );
+
+        // 无归属快照 (snapshot_ws_id = None) 同样回退 flow_config
+        let unowned = resolve_active_spec_root_and_change_pure(
+            Some(&snap_a),
+            None,
+            ws_b,
+            FlowMode::Quick,
+            Some(PathBuf::from("/tmp/cfg-b")),
+            Some("change-b".to_string()),
+        );
+        assert_eq!(
+            unowned,
+            Some((PathBuf::from("/tmp/cfg-b"), "change-b".to_string()))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_board_sub_view_isolation_and_modal_target_validation() {
+        // 1. 首次切入无记忆工作区：处于 amend_explore 或尚无非空 proposal.md 时默认落到 Requirement
+        assert_eq!(
+            resolve_board_sub_view_pure(None, true, false, true),
+            BoardSubView::Requirement
+        );
+        assert_eq!(
+            resolve_board_sub_view_pure(None, false, false, false),
+            BoardSubView::Requirement
+        );
+        assert_eq!(
+            resolve_board_sub_view_pure(None, false, true, false),
+            BoardSubView::Tasks
+        );
+        // 已有记忆则直接还原上次停留子视图（例如切回留在 Tasks 的需求 A）
+        assert_eq!(
+            resolve_board_sub_view_pure(Some(BoardSubView::Tasks), false, false, true),
+            BoardSubView::Tasks
+        );
+        assert_eq!(
+            resolve_board_sub_view_pure(Some(BoardSubView::Design), true, false, false),
+            BoardSubView::Design
+        );
+
+        // 2. ModalTargetContext 强校验拒绝跨工作区或跨变更串台提交
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let ctx = ModalTargetContext {
+            workspace_id: ws_a,
+            workspace_name: "ws-a".to_string(),
+            spec_root: Some(PathBuf::from("/tmp/spec-a")),
+            change_slug: Some("chg-a".to_string()),
+        };
+        assert!(
+            validate_modal_target_context(
+                Some(&ctx),
+                ws_a,
+                Some((Path::new("/tmp/spec-a"), "chg-a")),
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_modal_target_context(
+                Some(&ctx),
+                ws_b,
+                Some((Path::new("/tmp/spec-a"), "chg-a")),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_modal_target_context(
+                Some(&ctx),
+                ws_a,
+                Some((Path::new("/tmp/spec-a"), "chg-other")),
+                true,
+            )
+            .is_err()
+        );
+        assert!(validate_modal_target_context(Some(&ctx), ws_a, None, false).is_ok());
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_format_lsp_install_failure_detail_deduplicates_command_preview() {
+        let cmd = "GOBIN='/tmp/arbiter/tools/lsp/go/bin' go install golang.org/x/tools/gopls@latest";
+        let guide_with_cmd = format!(
+            "未检测到 `go` 工具链。请先安装 Go，再在终端运行：\n{cmd}"
+        );
+        let deduped = format_lsp_install_failure_detail(
+            Some("未检测到 Go 工具链 (`go` 命令)"),
+            Some(&guide_with_cmd),
+            cmd,
+        );
+        assert_eq!(deduped.matches(cmd).count(), 1);
+        assert!(!deduped.contains("手动执行命令："));
+
+        let without_cmd = format_lsp_install_failure_detail(
+            Some("未检测到 npm"),
+            Some("请先安装 Node.js"),
+            "npm --prefix /tmp/node install --no-save @vtsls/language-server@latest",
+        );
+        assert!(without_cmd.contains("缺失前置依赖：未检测到 npm"));
+        assert!(without_cmd.contains("手动执行命令：\nnpm --prefix /tmp/node"));
+
+        let fallback = format_lsp_install_failure_detail(None, None, "");
+        assert_eq!(fallback, "当前环境不支持一键执行，请按指引手动处理");
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_collect_batch_upgrade_langs_filters_sources_and_java_backend() {
+        let make_status = |lang_id: LspLangId, source: LspInstallSource, update_available: bool| {
+            (
+                lang_id,
+                LspVersionStatus {
+                    lang_id,
+                    current_version: Some("1.0.0".to_string()),
+                    current_build_id: None,
+                    latest_version: Some("2.0.0".to_string()),
+                    latest_build_id: None,
+                    update_available,
+                    source,
+                    checked_at_unix: 1_700_000_000,
+                    remote_note: None,
+                },
+            )
+        };
+
+        let statuses: HashMap<LspLangId, LspVersionStatus> = [
+            make_status(LspLangId::Java, LspInstallSource::Homebrew, true),
+            make_status(LspLangId::Go, LspInstallSource::ArbiterManaged, true),
+            make_status(LspLangId::Cpp, LspInstallSource::SystemExternal, true),
+            make_status(LspLangId::Rust, LspInstallSource::Rustup, true),
+            make_status(LspLangId::Python, LspInstallSource::NotInstalled, true),
+            make_status(LspLangId::TypeScript, LspInstallSource::ArbiterManaged, false),
+        ]
+        .into_iter()
+        .collect();
+
+        let cfg_jdtls = MultiLspConfig::default();
+        assert_eq!(
+            collect_batch_upgrade_langs(&statuses, &cfg_jdtls),
+            vec![LspLangId::Java, LspLangId::Go]
+        );
+
+        let mut cfg_non_jdtls = MultiLspConfig::default();
+        cfg_non_jdtls.java.backend = JavaBackendKind::IntellijServer;
+        assert_eq!(
+            collect_batch_upgrade_langs(&statuses, &cfg_non_jdtls),
+            vec![LspLangId::Go]
+        );
     }
 }

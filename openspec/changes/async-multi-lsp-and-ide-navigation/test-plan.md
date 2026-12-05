@@ -8,11 +8,11 @@
 # 1. 全工作区静态编译检查
 cargo check --workspace
 
-# 2. arbiter-index 与 arbiter-workspace 单元测试（URI/JAR/LSP池/按仓停机、Worktree 守卫与预清理/主仓锁定/去重）
+# 2. arbiter-index 与 arbiter-workspace 单元测试（URI/JAR/LSP池/按仓停机、统一登录Shell PATH/可执行位校验、全语言远端版本比对与6h缓存、jdtls/rust-analyzer版本提取、Worktree 守卫与预清理/主仓锁定/去重）
 cargo test -p arbiter-index
 cargo test -p arbiter-workspace
 
-# 3. arbiter-plugin、arbiter-swarm、arbiter-ctl 与 arbiter-app 校验（模型参数注入/纯模型探测、phase_tag 路由/时间线快照、阶段策略/派发防滞留/标题精简、挑刺结论上报/校验快照持久化/Bug 流转与回归沉淀、流程条完成判定、会话创建时间排序）
+# 3. arbiter-plugin、arbiter-swarm、arbiter-ctl 与 arbiter-app 校验（模型参数注入/纯模型探测、工作区隔离Prompt路径、phase_tag 路由/时间线快照、阶段策略/派发防滞留/标题精简、挑刺结论上报/校验快照持久化/Bug 流转与回归沉淀、流程条完成判定、会话创建时间排序、并行看板工作区隔离/seq守卫/报错去重）
 cargo test -p arbiter-plugin
 cargo test -p arbiter-swarm
 cargo check -p arbiter-ctl
@@ -189,6 +189,19 @@ openspec validate async-multi-lsp-and-ide-navigation --strict --no-interactive
 | TC-V8-08 | 验证与回归沉淀 | 修复任务进入审查后，提报人分别点击「验证不通过」与「验证通过」 | 不通过附原因打回且审查轮次 +1；通过后任务完成、Bug 关闭，并向 `test-plan.md`「Bug 回归用例（测试反馈）」追加回归用例；已完成原任务勾选状态不变 |
 | TC-V8-09 | Bug 计数与归档软提示 | 存在待归因 / 修复中 / 待验证 Bug，打开流程条、阶段交付弹窗与归档收尾 | 「③ 任务」与交付弹窗展示对应计数，「② 方案」展示「待修订（Bug N）」；归档收尾软提示未关闭 Bug，但允许继续 |
 | TC-V8-10 | 会话排序稳定 | 依次新建 3 个会话后重启 Arbiter，再退出并重新启动其中一个会话；另加载不含创建时间的存量 `terminals.json` | 新建时最新会话在最上方；重启后顺序不变；重新启动的会话保持原位置；存量会话按终端序号兜底，会话探测不受影响 |
+
+### 2.16 统一环境 PATH 探测、LSP 远端版本检测与管理中心重构，及多需求并行看板拍板工作区隔离（v9 新增）
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期可观察结果 |
+|---|---|---|---|
+| TC-V9-01 | GUI 启动探测本机 `npm` 与 Node 系 LSP 运行期继承 | 在 `node`/`npm` 安装于 `/Library/soft/node/24/bin`（或 nvm/fnm/volta/mise）的 macOS 环境由 GUI 启动 Arbiter；构造含同名不可执行文件的干扰目录并测试 `npm` 前置探测与 Node 系 LSP（`vtsls`/`vue-language-server`）启动 | `PrereqEnv::probe_system` 与版本读取准确识别本机 `npm`（不再误报不存在）；Unix 跳过无 `0o111` 权限的普通文件；Node 系 LSP 运行期子进程继承完整 `PATH` 正常启动；前置检查失败详情不重复打印 `command_preview` |
+| TC-V9-02 | 全语言远端版本探测、6h 缓存与精确比对 | 预置或清空 `~/.arbiter/cache/lsp_version_status.json`，打开独立 LSP 管理中心并触发「检查更新」，覆盖 npm/PyPI/Go proxy/GitHub Releases/Eclipse `jdtls` snapshots 与 `rust-analyzer` 日期型 `--version` | 打开弹窗立即渲染本地缓存并在后台异步刷新；`detect_jdtls_version_from_bin` 保留构建时间戳可精确比对 snapshots；`rust-analyzer` 提取括号日期对比 GitHub `tag_name`；单语言网络超时或限流降级为 `latest_version = None`，不误报「已是最新」 |
+| TC-V9-03 | 升级按钮显隐与外部/Rustup/非 `jdtls` 后端边界 | 构造 4 类状态：① 托管语言确认已是最新；② 离线查询失败；③ 外部 `/usr/bin/clangd` 且远端有新版；④ `Rustup` 来源 `rust-analyzer` 及 Java 切换至 `intellij_server` | ① 显示弱化 `已是最新` 并隐藏主「升级」按钮（强装收纳在折叠「高级配置」）；② 仅展示本地版本不常驻主「升级」；③ 明确标为「安装托管版 vX.Y.Z」；④ `Rustup` 提示由 `rustup update` 维护，Java 非 `jdtls` 后端抑制 `jdtls` 升级提示；顶栏「一键升级 (K)」仅串行升级托管新版 |
+| TC-V9-04 | 独立 LSP 管理中心 3 分段与 Master-Detail 双栏重构 | 打开 LSP 管理中心（`900×640` 可调）依次检查「语言服务 (8)」「运行与诊断 (N)」「调度设置」，在 Java 切换 `jdtls` 与 `intellij_server`，多实例并行时在「运行与诊断」点击切换实例 | 左侧 ~220px 8 语言导航一屏全览启用态/运行点/来源版本/新版角标；右侧移除灰色禁用「外部已有」假按钮与多处重复保存按钮；Java 仅在 `jdtls` 后端渲染 jdtls/JDK≥21/可折叠限高项目 JDK 池/Lombok 区块；有 `Error` 实例时「运行与诊断」带红点且可按实例切换查看 200 行 stderr；「调度设置」一键重探本机 Shell 同步刷新 `arbiter-index` PATH |
+| TC-V9-05 | 多工作区 `board_sub_view` 与探索会话选择隔离 | 在工作区 A 停留「③ 任务」，切入尚无记忆且待拍板（`amend_explore` 或无 `proposal.md`）的工作区 B；分别在 A/B 预选不同 `amend_explore_session_choice` 并来回切换 | 首次切入 B 默认落到「① 需求」，切回 A 还原「③ 任务」；A 与 B 的 `amend_explore_session_choice` 各自独立互不覆盖 |
+| TC-V9-06 | 快照加载空窗期防误触与 `seq`/归属守卫 | 切入已有 `proposal.md` 的工作区并立即点击进入「看板」（模拟慢速快照返回）；快速在工作区 A/B 间连续切换使旧 `openspec_refresh_seq` / `external_drift_probe_seq` 乱序返回 | `openspec_loading` 期间 `render_stage_stepper` 回退 `cfg` 正确判定 `proposal.md` 存在性、抑制误显「拍板生成 proposal.md」，`render_requirement_subview` 显示加载态而非「尚未加载 OpenSpec 规范目录」；旧工作区或旧 `seq` 回包被丢弃不覆盖当前工作区 |
+| TC-V9-07 | 切换清理未提交草稿与拍板弹窗目标强绑定 | 在工作区 A 的变更拍板弹窗或新建需求弹窗输入草稿文字后不提交，直接切换工作区到 B（或切换活跃变更）再打开对应弹窗；随后打开弹窗查看头部并提交 | 切换时原弹窗关闭且 `amend_modal_input` / `board_discovery_input` / `board_quick_slug_input` / `promoting_discovery_id` 等草稿清空不串入 B；弹窗头部明确展示目标工作区与变更徽标，提交严格校验并作用于锁定 `target_ws_id` |
+| TC-V9-08 | 异步回调焦点防劫持与工作区私有 Prompt 落盘 | 在工作区 A 发起探索或拍板提交后，在异步回调返回前切到工作区 B；同时并行在 A/B 对同名变更发起探索与拍板 | 回调返回时不越权把用户当前所在的 B 切换到 `Swarm` Tab 或抢夺终端焦点；两段式阶段一与阶段二探索/拍板文件分别落盘至各自 `~/.arbiter/workspaces/{ws_id}/prompts/`，互不覆盖 |
 
 ## 3. Bug 回归用例（测试反馈）
 

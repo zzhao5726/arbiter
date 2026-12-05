@@ -55,7 +55,11 @@ pub fn render_board_view(
     let cfg = app.hub.workspace_flow_config(ws_id);
     let tasks = app.active_flow_tasks(ws_id);
     let terminals = app.hub.workspace_terminals(ws_id);
-    let snap = app.openspec_snapshot.clone();
+    let snap = app
+        .openspec_snapshot
+        .as_ref()
+        .filter(|_| app.openspec_snapshot_ws_id == Some(ws_id))
+        .cloned();
 
     let mut root = v_flex()
         .flex_1()
@@ -83,7 +87,7 @@ pub fn render_board_view(
         cx,
     ));
 
-    let body: AnyElement = match app.board_sub_view {
+    let body: AnyElement = match app.active_board_sub_view() {
         BoardSubView::Requirement => {
             render_requirement_subview(app, ws_id, &cfg, snap.as_ref(), &theme, cx)
         }
@@ -706,7 +710,7 @@ fn render_stepper_drift_strip(
                         .label("去 ② 方案同步 →")
                         .tooltip("前往「② 方案」工作台同步更新技术方案、协议与任务")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.board_sub_view = BoardSubView::Design;
+                            this.set_active_board_sub_view(BoardSubView::Design);
                             this.check_external_proposal_drift(false, cx);
                             cx.notify();
                         })),
@@ -1014,10 +1018,17 @@ fn render_stage_stepper(
     let overlay = app.hub.flow_get_overlay(ws_id);
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
+    let cur_sub_view = app.active_board_sub_view();
+    let loading_snapshot = app.openspec_loading && snap_opt.is_none();
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
 
     let prop_path = snap_opt
         .and_then(|s| Some((s.spec_root.as_ref()?, s.selected_change.as_ref()?)))
+        .or_else(|| {
+            has_active_change
+                .then_some(())
+                .and_then(|_| Some((cfg.spec_root.as_ref()?, cfg.active_change.as_ref()?)))
+        })
         .map(|(root, slug)| resolve_proposal_path(root, slug, snap_opt));
     let proposal_content = prop_path
         .as_ref()
@@ -1160,7 +1171,7 @@ fn render_stage_stepper(
         .filter(|d| d.active_phase.as_deref() == Some("apply"))
         .map(|d| build_stepper_dispatch_badge(d, "并行中", true));
 
-    let steps: Vec<StepperNode> = match app.board_sub_view {
+    let steps: Vec<StepperNode> = match cur_sub_view {
         BoardSubView::Requirement => {
             let s1 = if exploring_amend || (!has_active_change && has_unpromoted_discovery) {
                 StepperNodeState::Active
@@ -1496,7 +1507,7 @@ fn render_stage_stepper(
             .when(clickable, |el| el.cursor_pointer())
             .when_some(target_view, |el, tv| {
                 el.on_click(cx.listener(move |this, _, _, cx| {
-                    this.board_sub_view = tv;
+                    this.set_active_board_sub_view(tv);
                     this.stage_action_menu_open = false;
                     if matches!(tv, BoardSubView::Requirement | BoardSubView::Design) {
                         this.check_external_proposal_drift(false, cx);
@@ -1625,7 +1636,7 @@ fn render_stage_stepper(
                     ),
             );
         }
-        if app.board_sub_view == BoardSubView::Design && idx == 2 {
+        if cur_sub_view == BoardSubView::Design && idx == 2 {
             if let Some(vb) = validate_badge {
                 pill = pill.child(
                     div()
@@ -1693,7 +1704,7 @@ fn render_stage_stepper(
     }
 
     // 唯一 1 个动态主推进按钮
-    let primary_cta: AnyElement = match app.board_sub_view {
+    let primary_cta: AnyElement = match cur_sub_view {
         BoardSubView::Requirement => {
             if !has_active_change {
                 if let Some(rid) = ready_discovery_id.clone() {
@@ -1730,6 +1741,15 @@ fn render_stage_stepper(
                         this.open_amend_requirement_modal(window, cx);
                     }))
                     .into_any_element()
+            } else if loading_snapshot && !prop_exists_nonempty {
+                Button::new("stepper-primary-req-loading")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::RefreshCw)
+                    .label("正在加载 OpenSpec...")
+                    .disabled(true)
+                    .tooltip("正在异步加载当前工作区的 OpenSpec 规范快照")
+                    .into_any_element()
             } else if !prop_exists_nonempty {
                 Button::new("stepper-primary-req-finalize")
                     .primary()
@@ -1757,7 +1777,7 @@ fn render_stage_stepper(
                             "从 ① 需求进入 ② 方案同步",
                             cx,
                         );
-                        this.board_sub_view = BoardSubView::Design;
+                        this.set_active_board_sub_view(BoardSubView::Design);
                         this.check_external_proposal_drift(false, cx);
                         cx.notify();
                     }))
@@ -1778,7 +1798,7 @@ fn render_stage_stepper(
                             "从 ① 需求进入 ② 方案",
                             cx,
                         );
-                        this.board_sub_view = BoardSubView::Design;
+                        this.set_active_board_sub_view(BoardSubView::Design);
                         this.check_external_proposal_drift(false, cx);
                         cx.notify();
                     }))
@@ -1794,9 +1814,18 @@ fn render_stage_stepper(
                     .label("前往 ① 需求")
                     .tooltip("先在「① 需求」选择或新建 OpenSpec 变更")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Requirement;
+                        this.set_active_board_sub_view(BoardSubView::Requirement);
                         cx.notify();
                     }))
+                    .into_any_element()
+            } else if loading_snapshot && !prop_exists_nonempty {
+                Button::new("stepper-primary-design-loading")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::RefreshCw)
+                    .label("正在加载 OpenSpec...")
+                    .disabled(true)
+                    .tooltip("正在异步加载当前工作区的 OpenSpec 规范快照")
                     .into_any_element()
             } else if !prop_exists_nonempty {
                 Button::new("stepper-primary-design-fill-prop")
@@ -1806,7 +1835,7 @@ fn render_stage_stepper(
                     .label("前往 ① 需求完善提案")
                     .tooltip("当前 proposal.md 尚未生成，前往「① 需求」拍板生成")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Requirement;
+                        this.set_active_board_sub_view(BoardSubView::Requirement);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1866,6 +1895,15 @@ fn render_stage_stepper(
                     theme,
                     cx,
                 )
+            } else if loading_snapshot && !has_existing_plan {
+                Button::new("stepper-primary-design-loading-plan")
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::RefreshCw)
+                    .label("正在加载 OpenSpec...")
+                    .disabled(true)
+                    .tooltip("正在异步加载当前工作区的 OpenSpec 规范快照")
+                    .into_any_element()
             } else if !has_existing_plan {
                 render_primary_cta_with_stage_preview(
                     app,
@@ -1892,7 +1930,7 @@ fn render_stage_stepper(
                     .label("进入 ③ 任务 →")
                     .tooltip("进入「③ 任务」看板继续开发与自检")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Tasks;
+                        this.set_active_board_sub_view(BoardSubView::Tasks);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1944,7 +1982,7 @@ fn render_stage_stepper(
                             "方案就绪，进入 ③ 任务",
                             cx,
                         );
-                        this.board_sub_view = BoardSubView::Tasks;
+                        this.set_active_board_sub_view(BoardSubView::Tasks);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1959,7 +1997,7 @@ fn render_stage_stepper(
                     .label("前往 ① 需求")
                     .tooltip("先选择或新建需求变更，或切换至 Scratch 临时任务")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Requirement;
+                        this.set_active_board_sub_view(BoardSubView::Requirement);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -2027,7 +2065,6 @@ fn render_stage_stepper(
     // 次级动作 & 非破坏性阶段回退下拉菜单（绑定 app.stage_action_menu_open）
     let w_menu_open = cx.weak_entity();
     let w_menu_act = cx.weak_entity();
-    let cur_sub_view = app.board_sub_view;
     let is_scratch = cfg.mode == FlowMode::Scratch;
     let has_baseline = overlay.proposal_baseline.is_some();
     let has_critic_mark = overlay.design_critic_reviewed_version.is_some();
@@ -2255,7 +2292,7 @@ fn render_stage_stepper(
                                         critic_skip_note(current_design_ver),
                                         cx,
                                     );
-                                    this.board_sub_view = BoardSubView::Tasks;
+                                    this.set_active_board_sub_view(BoardSubView::Tasks);
                                     cx.notify();
                                 });
                             }
@@ -2495,7 +2532,7 @@ fn render_stage_stepper(
                                                 "从 ③ 任务跳转 ② 方案修订",
                                                 cx,
                                             );
-                                            this.board_sub_view = BoardSubView::Design;
+                                            this.set_active_board_sub_view(BoardSubView::Design);
                                             this.check_external_proposal_drift(false, cx);
                                             cx.notify();
                                         });
@@ -2527,7 +2564,7 @@ fn render_stage_stepper(
                                                 "从 ③ 任务跳转 ① 需求修订",
                                                 cx,
                                             );
-                                            this.board_sub_view = BoardSubView::Requirement;
+                                            this.set_active_board_sub_view(BoardSubView::Requirement);
                                             this.check_external_proposal_drift(false, cx);
                                             cx.notify();
                                         });
@@ -2554,7 +2591,7 @@ fn render_stage_stepper(
             cx.notify();
         }));
 
-    let bug_cluster: Option<AnyElement> = (app.board_sub_view == BoardSubView::Tasks
+    let bug_cluster: Option<AnyElement> = (cur_sub_view == BoardSubView::Tasks
         && has_active_change)
         .then(|| {
             let (mut pending_triage, mut fixing, mut verifying) = (0usize, 0usize, 0usize);
@@ -2642,7 +2679,7 @@ fn render_stage_stepper(
         .child(bar_row);
 
     // 统一收口探索进行态横幅（① 需求，保留任务 8.2 手动关闭与拍板入口可达）
-    if app.board_sub_view == BoardSubView::Requirement && exploring_amend && has_active_change {
+    if cur_sub_view == BoardSubView::Requirement && exploring_amend && has_active_change {
         let live_terms = app.hub.workspace_terminals(ws_id);
         let agent_txt = ds
             .and_then(|d| d.target_agent.as_deref())
@@ -2708,10 +2745,10 @@ fn render_stage_stepper(
 
     // 统一收口需求漂移/同步状态条（① 需求 / ② 方案，单主按钮原则不重复渲染蓝色主推进按钮）
     if has_active_change
-        && matches!(app.board_sub_view, BoardSubView::Requirement | BoardSubView::Design)
+        && matches!(cur_sub_view, BoardSubView::Requirement | BoardSubView::Design)
         && let Some(snap) = snap_opt
     {
-        let is_design = app.board_sub_view == BoardSubView::Design;
+        let is_design = cur_sub_view == BoardSubView::Design;
         let include_primary_cta = if is_design {
             false
         } else {
@@ -3462,7 +3499,7 @@ fn render_board_top_bar(
                             move |_, _, cx| {
                                 if let Some(ent) = w7.upgrade() {
                                     ent.update(cx, |this, cx| {
-                                        this.board_sub_view = BoardSubView::Design;
+                                        this.set_active_board_sub_view(BoardSubView::Design);
                                         this.check_external_proposal_drift(false, cx);
                                         cx.notify();
                                     });
@@ -3583,7 +3620,7 @@ fn render_board_top_bar(
             ]
             .into_iter()
             .map(|(view, lbl)| {
-                let active = app.board_sub_view == view;
+                let active = app.active_board_sub_view() == view;
                 let dispatch_dot = if !active {
                     active_dispatch_for_tab(view)
                 } else {
@@ -3609,7 +3646,7 @@ fn render_board_top_bar(
                     .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(warn_dot_color))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.board_sub_view = view;
+                    this.set_active_board_sub_view(view);
                     this.stage_action_menu_open = false;
                     if matches!(view, BoardSubView::Requirement | BoardSubView::Design) {
                         this.check_external_proposal_drift(false, cx);
@@ -3639,7 +3676,10 @@ fn render_board_top_bar(
         .label(deliver_label)
         .tooltip(deliver_tip)
         .on_click(cx.listener(|this, _, _, cx| {
-            this.open_deliver_modal(DeliverScope::from_board_sub_view(this.board_sub_view), cx);
+            this.open_deliver_modal(
+                DeliverScope::from_board_sub_view(this.active_board_sub_view()),
+                cx,
+            );
         }));
 
     let all_tasks_done = !tasks.is_empty() && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done);
@@ -7106,6 +7146,26 @@ fn render_requirement_subview(
             .into_any_element();
     }
     let Some(snap) = snap_opt else {
+        if app.openspec_loading {
+            return v_flex()
+                .size_full()
+                .p_4()
+                .gap_3()
+                .when_some(discovery_banner, |el, b| el.child(b))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_tokens::empty_state_view(
+                            LucideIcon::RefreshCw,
+                            "正在加载 OpenSpec 规范目录…",
+                            "正在异步读取工作区 OpenSpec 规范与变更快照，请稍候。",
+                            theme,
+                        )),
+                )
+                .into_any_element();
+        }
         return v_flex()
             .size_full()
             .items_center()
@@ -7519,6 +7579,19 @@ fn render_design_subview(
             .into_any_element();
     }
     let Some(snap) = snap_opt else {
+        if app.openspec_loading {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(ui_tokens::empty_state_view(
+                    LucideIcon::RefreshCw,
+                    "正在加载 OpenSpec 规范目录…",
+                    "正在异步读取工作区 OpenSpec 规范与变更快照，请稍候。",
+                    theme,
+                ))
+                .into_any_element();
+        }
         return v_flex()
             .size_full()
             .items_center()
