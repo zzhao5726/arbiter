@@ -30,7 +30,7 @@ use crate::state::{
     ArbiterApp, ArchiveConfirmStep, BatchMergeOutcomeStatus, BoardSubView, CliFilterTab,
     CodeSubMode, DeliverRepoSummary, DeliverScope, DiscoveryEditorViewMode,
     ForceDeleteWorkspacePrompt, GitOpsBatchMode, MainTab, NewRequirementMode,
-    PendingDeleteBranchTarget, RenameTarget, compose_brief_with_attachments, is_image_preview_file,
+    PendingDeleteBranchTarget, RenameTarget, RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
     provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
@@ -148,6 +148,8 @@ pub fn render_modal_overlay(
         render_rename_modal(app, cx)
     } else if app.pending_specs_modal_project_id.is_some() {
         render_pending_specs_modal(app, cx)
+    } else if app.show_amend_modal && app.bug_modal_open {
+        render_bug_modal(app, cx)
     } else if app.show_amend_modal {
         render_amend_requirement_modal(app, cx)
     } else if app.show_full_regenerate_confirm_modal {
@@ -8254,18 +8256,6 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         .into_any_element()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RichBriefTarget {
-    Discovery,
-    Amend,
-}
-
-impl RichBriefTarget {
-    fn is_discovery(self) -> bool {
-        matches!(self, Self::Discovery)
-    }
-}
-
 fn is_image_attachment(path: &std::path::Path) -> bool {
     is_image_preview_file(path)
         || matches!(
@@ -8296,7 +8286,6 @@ fn render_rich_brief_editor(
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> Div {
-    let is_discovery = target.is_discovery();
     let body_text = editor.read(cx).value().to_string();
     let preview_md = compose_brief_with_attachments(&body_text, attachments);
     let preview_empty = preview_md.trim().is_empty();
@@ -8306,18 +8295,17 @@ fn render_rich_brief_editor(
                               focus: bool,
                               window: &mut Window,
                               cx: &mut Context<ArbiterApp>| {
-        if is_discovery {
-            this.board_discovery_view_mode = mode;
-            if focus {
-                this.board_discovery_input
-                    .update(cx, |i, cx| i.focus_handle(cx).focus(window, cx));
-            }
-        } else {
-            this.amend_modal_view_mode = mode;
-            if focus {
-                this.amend_modal_input
-                    .update(cx, |i, cx| i.focus_handle(cx).focus(window, cx));
-            }
+        let (view_mode_slot, input) = match target {
+            RichBriefTarget::Discovery => (
+                &mut this.board_discovery_view_mode,
+                this.board_discovery_input.clone(),
+            ),
+            RichBriefTarget::Amend => (&mut this.amend_modal_view_mode, this.amend_modal_input.clone()),
+            RichBriefTarget::Bug => (&mut this.bug_modal_view_mode, this.bug_modal_input.clone()),
+        };
+        *view_mode_slot = mode;
+        if focus {
+            input.update(cx, |i, cx| i.focus_handle(cx).focus(window, cx));
         }
         cx.notify();
     };
@@ -8387,10 +8375,10 @@ fn render_rich_brief_editor(
                         .label("清空草稿")
                         .tooltip("清空当前编辑器正文、附件并回收未提交临时草稿目录")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if is_discovery {
-                                this.clear_discovery_draft(window, cx);
-                            } else {
-                                this.clear_amend_draft(window, cx);
+                            match target {
+                                RichBriefTarget::Discovery => this.clear_discovery_draft(window, cx),
+                                RichBriefTarget::Amend => this.clear_amend_draft(window, cx),
+                                RichBriefTarget::Bug => this.clear_bug_draft(window, cx),
                             }
                         })),
                 )
@@ -8420,7 +8408,7 @@ fn render_rich_brief_editor(
                                             if p.as_os_str().is_empty() {
                                                 continue;
                                             }
-                                            match app.copy_or_link_brief_attachment(is_discovery, &p) {
+                                            match app.copy_or_link_brief_attachment(target, &p) {
                                                 Ok((saved_path, _)) => {
                                                     let is_img = is_image_preview_file(&saved_path);
                                                     added_refs.push((saved_path, is_img));
@@ -8437,7 +8425,7 @@ fn render_rich_brief_editor(
                                         if !added_refs.is_empty() {
                                             let count = added_refs.len();
                                             app.insert_brief_markdown_refs(
-                                                is_discovery,
+                                                target,
                                                 &added_refs,
                                                 window,
                                                 cx,
@@ -8468,7 +8456,7 @@ fn render_rich_brief_editor(
                     if let Some(ent) = app_weak_paste.upgrade() {
                         ent.update(cx, |this, cx| {
                             this.record_brief_editor_paste_event();
-                            this.handle_brief_clipboard_paste(is_discovery, item, window, cx)
+                            this.handle_brief_clipboard_paste(target, item, window, cx)
                         })
                     } else {
                         false
@@ -8627,7 +8615,7 @@ fn render_rich_brief_editor(
                             .with_size(Size::XSmall)
                             .icon(LucideIcon::X)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_modal_attachment(is_discovery, idx, window, cx);
+                                this.remove_modal_attachment(target, idx, window, cx);
                             })),
                     ),
             );
@@ -8638,7 +8626,7 @@ fn render_rich_brief_editor(
                 .with_size(Size::XSmall)
                 .label("清空附件")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.clear_modal_attachments(is_discovery, window, cx);
+                    this.clear_modal_attachments(target, window, cx);
                 })),
         );
     }
@@ -9397,7 +9385,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 return;
             }
             if let Some(item) = cx.read_from_clipboard()
-                && this.handle_brief_clipboard_paste(true, &item, window, cx)
+                && this.handle_brief_clipboard_paste(RichBriefTarget::Discovery, &item, window, cx)
             {
                 cx.stop_propagation();
             }
@@ -9408,7 +9396,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 if p.as_os_str().is_empty() {
                     continue;
                 }
-                match this.copy_or_link_brief_attachment(true, p) {
+                match this.copy_or_link_brief_attachment(RichBriefTarget::Discovery, p) {
                     Ok((saved_path, _)) => {
                         let is_img = is_image_preview_file(&saved_path);
                         added_refs.push((saved_path, is_img));
@@ -9420,7 +9408,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             }
             if !added_refs.is_empty() {
                 let count = added_refs.len();
-                this.insert_brief_markdown_refs(true, &added_refs, window, cx);
+                this.insert_brief_markdown_refs(RichBriefTarget::Discovery, &added_refs, window, cx);
                 this.set_notice(false, format!("已插入 {count} 个参考文件引用"), cx);
             }
         }))
@@ -9572,7 +9560,7 @@ fn render_amend_requirement_modal(
                 return;
             }
             if let Some(item) = cx.read_from_clipboard()
-                && this.handle_brief_clipboard_paste(false, &item, window, cx)
+                && this.handle_brief_clipboard_paste(RichBriefTarget::Amend, &item, window, cx)
             {
                 cx.stop_propagation();
             }
@@ -9583,7 +9571,7 @@ fn render_amend_requirement_modal(
                 if p.as_os_str().is_empty() {
                     continue;
                 }
-                match this.copy_or_link_brief_attachment(false, p) {
+                match this.copy_or_link_brief_attachment(RichBriefTarget::Amend, p) {
                     Ok((saved_path, _)) => {
                         let is_img = is_image_preview_file(&saved_path);
                         added_refs.push((saved_path, is_img));
@@ -9595,7 +9583,7 @@ fn render_amend_requirement_modal(
             }
             if !added_refs.is_empty() {
                 let count = added_refs.len();
-                this.insert_brief_markdown_refs(false, &added_refs, window, cx);
+                this.insert_brief_markdown_refs(RichBriefTarget::Amend, &added_refs, window, cx);
                 this.set_notice(false, format!("已插入 {count} 个参考文件引用"), cx);
             }
         }))
@@ -9803,6 +9791,182 @@ fn render_amend_requirement_modal(
             "amend-req",
             (820.0, 560.0),
             (560.0, 400.0),
+            &theme,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// 「提 Bug」弹窗：复用富文本编辑器（粘贴截图 / 拖入文件），附件落在独立 `bug-<ts>/` 草稿目录
+fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let (w, h) = app.box_size("bug-modal", 820.0, 600.0);
+    let severity = app.bug_modal_severity;
+
+    let mut severity_bar = ui_tokens::segmented_bar(&theme);
+    for sev in [
+        arbiter_swarm::BugSeverity::P0,
+        arbiter_swarm::BugSeverity::P1,
+        arbiter_swarm::BugSeverity::P2,
+        arbiter_swarm::BugSeverity::P3,
+    ] {
+        severity_bar = severity_bar.child(
+            ui_tokens::segmented_item(
+                SharedString::from(format!("bug-sev-{}", sev.as_str())),
+                sev.as_str(),
+                severity == sev,
+                &theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bug_modal_severity = sev;
+                cx.notify();
+            })),
+        );
+    }
+
+    v_flex()
+        .id("modal-bug-card")
+        .relative()
+        .occlude()
+        .overflow_hidden()
+        .w(px(w))
+        .h(px(h))
+        .min_w(px(560.))
+        .min_h(px(420.))
+        .max_w(px(1120.))
+        .max_h(px(780.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, window, cx| {
+            if this.consume_recent_brief_editor_paste_event() {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(item) = cx.read_from_clipboard()
+                && this.handle_brief_clipboard_paste(RichBriefTarget::Bug, &item, window, cx)
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            let mut added_refs: Vec<(PathBuf, bool)> = Vec::new();
+            for p in paths.paths() {
+                if p.as_os_str().is_empty() {
+                    continue;
+                }
+                match this.copy_or_link_brief_attachment(RichBriefTarget::Bug, p) {
+                    Ok((saved_path, _)) => {
+                        let is_img = is_image_preview_file(&saved_path);
+                        added_refs.push((saved_path, is_img));
+                    }
+                    Err(e) => {
+                        this.set_notice(true, format!("添加拖拽文件失败: {e}"), cx);
+                    }
+                }
+            }
+            if !added_refs.is_empty() {
+                let count = added_refs.len();
+                this.insert_brief_markdown_refs(RichBriefTarget::Bug, &added_refs, window, cx);
+                this.set_notice(false, format!("已插入 {count} 个参考文件引用"), cx);
+            }
+        }))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(16.))
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("提 Bug（测试缺陷，提报后由 AI 归因、用户确认）"),
+                        ),
+                )
+                .child(
+                    Button::new("modal-bug-close")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_bug_modal(cx);
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(&app.bug_title_input)),
+                )
+                .child(severity_bar)
+                .child(
+                    div()
+                        .w(px(190.))
+                        .flex_shrink_0()
+                        .child(Input::new(&app.bug_task_input)),
+                ),
+        )
+        .child(render_rich_brief_editor(
+            "bug-modal",
+            RichBriefTarget::Bug,
+            &app.bug_modal_input.clone(),
+            &app.bug_modal_attachments.clone(),
+            app.bug_modal_view_mode,
+            &theme,
+            cx,
+        ))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("modal-bug-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_bug_modal(cx);
+                        })),
+                )
+                .child(
+                    Button::new("modal-bug-submit")
+                        .primary()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::Check)
+                        .label("提交 Bug")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_bug(window, cx);
+                        })),
+                ),
+        )
+        .child(render_box_resize_grip(
+            "bug-modal",
+            (820.0, 600.0),
+            (560.0, 420.0),
             &theme,
             cx,
         ))
@@ -11645,6 +11809,16 @@ fn render_deliver_modal(
         .map(|ws_id| app.hub.flow_checks(ws_id))
         .unwrap_or_default();
     let repo_names: Vec<String> = repos.iter().map(|r| r.repo_name.clone()).collect();
+    let open_bug_cnt = ws_id_opt
+        .map(|ws_id| {
+            app.hub
+                .flow_bugs(ws_id)
+                .0
+                .iter()
+                .filter(|b| b.closed_at.is_none())
+                .count()
+        })
+        .unwrap_or(0);
     let busy_git_repos = app.busy_git_repos.clone();
     let git_busy_label = app.git_busy_label.clone();
 
@@ -12137,7 +12311,13 @@ fn render_deliver_modal(
                             } else {
                                 &tokens.success
                             },
-                        )),
+                        ))
+                        .when(open_bug_cnt > 0, |el| {
+                            el.child(ui_tokens::status_pill(
+                                format!("未关闭 Bug {open_bug_cnt}"),
+                                &tokens.warning,
+                            ))
+                        }),
                 )
                 .child(
                     h_flex()
@@ -12508,6 +12688,36 @@ fn render_archive_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child("全部任务已完成且无失败自检，可继续执行 OpenSpec 归档、推送/MR 与工作区清理。"),
+        );
+    }
+    let (archive_bugs, _) = app.hub.flow_bugs(ws_id);
+    let open_bug_cnt = archive_bugs.iter().filter(|b| b.closed_at.is_none()).count();
+    let unsynced_bug_ids: Vec<String> = archive_bugs
+        .iter()
+        .filter(|b| b.closed_at.is_none() && b.revision_pending)
+        .map(|b| b.id.to_string())
+        .collect();
+    if open_bug_cnt > 0 || !unsynced_bug_ids.is_empty() {
+        let mut hints = Vec::new();
+        if open_bug_cnt > 0 {
+            hints.push(format!("尚有 {open_bug_cnt} 个未关闭 Bug"));
+        }
+        if !unsynced_bug_ids.is_empty() {
+            hints.push(format!(
+                "方案缺陷（BUG-{}）对应的方案/需求文档尚未同步修订",
+                unsynced_bug_ids.join("/")
+            ));
+        }
+        step1_card = step1_card.child(
+            div()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(tokens.warning.border)
+                .bg(tokens.warning.bg)
+                .text_xs()
+                .text_color(tokens.warning.fg)
+                .child(format!("软提示（不阻断归档）：{}", hints.join("；"))),
         );
     }
     scroll = scroll.child(step1_card);

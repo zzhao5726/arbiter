@@ -215,6 +215,8 @@ pub struct TerminalSpawnConfig {
     pub initial_first_message_sent: bool,
     pub cols: u16,
     pub rows: u16,
+    /// 会话首次创建时间（秒）；`0` 表示未知，spawn 时填当前时间
+    pub created_at_unix: u64,
 }
 
 /// 托管原生交互式 CLI 终端实例（portable-pty + alacritty_terminal）
@@ -228,6 +230,8 @@ pub struct ManagedTerminal {
     phase_tag: Mutex<Option<String>>,
     pub cwd: PathBuf,
     pub spawned_unix: u64,
+    /// 会话首次创建时间（秒，跨重启保持），仅用于侧栏排序，与 `spawned_unix` 解耦
+    pub created_at_unix: u64,
     pub use_first_message_hint: bool,
     first_message_hint: Mutex<String>,
     session_id: Mutex<Option<String>>,
@@ -443,6 +447,11 @@ impl ManagedTerminal {
             phase_tag: Mutex::new(clean_phase_tag),
             cwd: clean_cwd,
             spawned_unix,
+            created_at_unix: if cfg.created_at_unix == 0 {
+                spawned_unix
+            } else {
+                cfg.created_at_unix
+            },
             use_first_message_hint: cfg.use_first_message_hint,
             first_message_hint: Mutex::new(cfg.first_message_hint),
             session_id: Mutex::new(cfg.session_id),

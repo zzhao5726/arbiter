@@ -2298,6 +2298,10 @@ pub fn prepare_openspec_task_dispatch(
     md.push_str(&format!(
         "\n## 完成后回传\n执行：`arbiter-ctl spec submit {task_key} \"改动与验证摘要\"`\n"
     ));
+    let is_bug_task = task_text.trim_start().starts_with("[Bug]");
+    if is_bug_task {
+        md.push_str(&openspec_bug_fix_escalate_clause(None));
+    }
     fs::write(&prompt_path, md)?;
 
     let spec_hint = match (spec_root, change) {
@@ -2317,6 +2321,11 @@ pub fn prepare_openspec_task_dispatch(
          完成后请自测并执行：`arbiter-ctl spec submit {task_key} \"一句话改动与验证摘要\"`",
         prompt_path.display()
     );
+    let short_msg = if is_bug_task {
+        format!("{short_msg}\n严禁偏离现有方案直接改代码；发现方案问题必须执行 `arbiter-ctl spec bug escalate <id> --reason \"原因\"`。")
+    } else {
+        short_msg
+    };
     Ok((prompt_path, short_msg))
 }
 
@@ -3022,6 +3031,38 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
     change_id: Option<&str>,
     scope_ctx: Option<&RepoScopeDispatchContext>,
 ) -> Result<(PathBuf, String)> {
+    prepare_openspec_incremental_recompute_dispatch_with_bugs(
+        spec_root,
+        change,
+        old_version,
+        new_version,
+        diff_unified,
+        git_diff_stat,
+        tasks_status_summary,
+        business_repos,
+        primary_repo,
+        change_id,
+        scope_ctx,
+        &[],
+    )
+}
+
+/// 增量重算指令（附未关闭的 requirement 类 Bug 清单 `(bug_id, 标题)`，清单为空时与 `_with_scope` 输出一致）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs(
+    spec_root: Option<&Path>,
+    change: &str,
+    old_version: u32,
+    new_version: u32,
+    diff_unified: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+    requirement_bugs: &[(u32, String)],
+) -> Result<(PathBuf, String)> {
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path =
@@ -3071,6 +3112,17 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
         resolve_effective_spec_root(spec_root),
         business_repos,
     ));
+
+    if !requirement_bugs.is_empty() {
+        let mut sec = String::from(
+            "\n## 未关闭的需求类 Bug（requirement，本次增量重算必须一并覆盖）\n\n",
+        );
+        for (id, title) in requirement_bugs {
+            let _ = writeln!(sec, "- BUG-{id}：{title}（详情见 `bugs/BUG-{id}.md`）");
+        }
+        sec.push_str("\n需求修订并同步下游方案/任务后，请逐项说明上述 Bug 在新版本中的处理结论。");
+        md.push(sec);
+    }
 
     if let Some(ctx) = scope_ctx {
         md.push(openspec_repo_scope_audit_section(ctx));
@@ -3134,6 +3186,137 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
         prompt_path.display()
     );
     Ok((prompt_path, short_msg))
+}
+
+/// 方案挑刺指令末尾必须追加的结论上报要求（hub 构造挑刺指令时拼接）
+pub fn openspec_critic_report_clause() -> &'static str {
+    "\n\n审查完成后必须执行 `arbiter-ctl spec critic pass \"结论\"`（无阻塞缺陷）或 `arbiter-ctl spec critic block \"结论\"`（存在必须先修订方案的缺陷）上报挑刺结论；未上报视为挑刺未完成。"
+}
+
+/// `[Bug]` 修复任务派发指令追加的 escalate 纪律（`bug_id` 未知时用 `<id>` 占位）
+pub fn openspec_bug_fix_escalate_clause(bug_id: Option<u32>) -> String {
+    let id = bug_id.map_or_else(|| "<id>".to_string(), |n| n.to_string());
+    format!(
+        "\n\n## Bug 修复纪律\n严禁偏离现有方案（`design.md` / `specs/`）直接改代码；若修复必须偏离方案或发现方案本身有缺陷，立即停止改码并执行 `arbiter-ctl spec bug escalate {id} --reason \"原因\"` 升级为方案缺陷，待方案修订同步后再继续。"
+    )
+}
+
+fn bug_change_context(
+    spec_root: Option<&Path>,
+    change: &str,
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+    md: &mut Vec<String>,
+) {
+    if let Some(sr) = resolve_effective_spec_root(spec_root) {
+        md.push(format!(
+            "- 总需求提案目录: `{}`",
+            sr.join("openspec").join("changes").join(change).display()
+        ));
+    }
+    for (repo_name, repo_path) in business_repos {
+        let sub_dir = resolve_subrepo_change_dir(repo_path, change, change_id);
+        md.push(format!(
+            "- `{repo_name}`: 代码目录 `{}` · 变更目录 `{}`（Bug 详情 `bugs/BUG-N.md`）",
+            repo_path.display(),
+            sub_dir.display()
+        ));
+    }
+}
+
+/// 测试缺陷归因分流指令（交规划槽位）：对照 Bug、现有方案与代码给出归因类型与证据，并执行 `spec bug triage`
+pub fn prepare_openspec_bug_triage_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    bug_id: u32,
+    bug_title: &str,
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    fs::create_dir_all(&prompt_dir)?;
+    let prompt_path = prompt_dir.join(format!("bug-triage-{change}-bug{bug_id}.md"));
+    let mut md = vec![format!("# 测试缺陷归因分流指令 · BUG-{bug_id} · {change}\n")];
+    md.push(format!("- Bug 标题: {bug_title}"));
+    bug_change_context(spec_root, change, business_repos, change_id, &mut md);
+    md.push(
+        "\n## 归因要求（只读）\n\
+         1. 阅读 `bugs/BUG-N.md`，对照现有 `design.md` / `specs/` / `test-plan.md` 与真实代码，判断归因类型：`impl`（实现缺陷，方案正确）、`design`（方案缺陷）、`requirement`（需求缺陷）、`invalid`（非缺陷）；\n\
+         2. 必须给出可核对的证据（文件路径/行号/方案章节/需求条目）；\n\
+         3. 严禁修改业务代码与任何 OpenSpec 文档；归因仅为建议，最终类型由用户确认。\n\n\
+         ## 结论上报\n\
+         执行 `arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason \"证据与原因\"`。"
+            .to_string(),
+    );
+    md.push(openspec_chinese_doc_constraints_section().to_string());
+    fs::write(&prompt_path, md.join("\n"))?;
+    let short_msg = format!(
+        "[Bug 归因 · BUG-{bug_id} · Change: {change}] {bug_title}\n\
+         请阅读 `{}`，只读对照方案与代码给出归因类型与证据，并执行 `arbiter-ctl spec bug triage {bug_id} --kind impl|design|requirement|invalid --reason \"证据与原因\"`。",
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 方案缺陷批量增量修订指令（同一轮多个 `(bug_id, 标题)` 合并为一次修订，交规划槽位）
+pub fn prepare_openspec_bug_design_revision_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    bugs: &[(u32, String)],
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    fs::create_dir_all(&prompt_dir)?;
+    let prompt_path = prompt_dir.join(format!("bug-design-revision-{change}.md"));
+    let mut md = vec![format!("# 方案缺陷批量增量修订指令 · {change}\n")];
+    bug_change_context(spec_root, change, business_repos, change_id, &mut md);
+    md.push("\n## 本轮待修订的方案缺陷".to_string());
+    for (id, title) in bugs {
+        md.push(format!("- BUG-{id}：{title}（详情 `bugs/BUG-{id}.md`）"));
+    }
+    md.push(
+        "\n## 增量修订要求（必须严格遵守）\n\
+         1. **合并为一次增量修订**：上述 Bug 一并分析、一次修订，不得逐个重写整份方案；\n\
+         2. **原地修订受影响章节与 Mermaid 图表**：只改受影响的 `design.md`（多仓含主仓 `overall-design.md`）章节及对应 Mermaid 图、`specs/`、`tasks.md`、`test-plan.md`，禁止整文件重写，禁止新增补丁式章节；\n\
+         3. **严禁覆盖 `tasks.md` 已有 `[x]`**，新增任务只在文件末尾追加；\n\
+         4. **生成修复任务**：每个 Bug 通过 `arbiter-ctl spec add \"修复任务\" --bug <id>` 生成关联修复任务（动词 + 对象 + 涉及文件 + 关联 `design.md` 章节 + 验证方式）；\n\
+         5. **收尾**：依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`，并汇报修订摘要。"
+            .to_string(),
+    );
+    md.push(openspec_chinese_doc_constraints_section().to_string());
+    fs::write(&prompt_path, md.join("\n"))?;
+    let ids = bugs
+        .iter()
+        .map(|(id, _)| format!("BUG-{id}"))
+        .collect::<Vec<_>>()
+        .join("、");
+    let short_msg = format!(
+        "[方案缺陷增量修订 · Change: {change} · {ids}]\n\
+         请阅读 `{}`，合并增量修订受影响的 design/specs/tasks/test-plan（原地修订章节与 Mermaid 图），用 `arbiter-ctl spec add \"任务\" --bug <id>` 生成修复任务，最后依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`。",
+        prompt_path.display()
+    );
+    Ok((prompt_path, short_msg))
+}
+
+/// 渲染追加到 test-plan.md「## 3. Bug 回归用例（测试反馈）」的回归用例表行（以换行结尾）
+pub fn render_bug_regression_case(
+    bug_id: u32,
+    title: &str,
+    related_task: Option<&str>,
+    fix_task_key: Option<&str>,
+) -> String {
+    let title = title.replace('|', "\\|").replace('\n', " ");
+    let related = related_task.map_or(String::new(), |t| format!("，关联任务 #{t}"));
+    let fix = fix_task_key.map_or(String::new(), |t| format!("（修复任务 #{t}）"));
+    format!(
+        "| TC-BUG-{bug_id} | BUG-{bug_id} 回归：{title}{related}{fix} | 按 `bugs/BUG-{bug_id}.md` 复现步骤重放，并回归关联功能主流程 | 原缺陷不再复现，关联主流程无回退 |\n"
+    )
+}
+
+/// OpenSpec 文档指纹（change 目录 + 子仓变更目录），供 hub 与 UI 共用
+pub fn openspec_docs_fingerprint(spec_root: &Path, change: &str, extra_dirs: &[PathBuf]) -> u64 {
+    compute_change_dir_fingerprint_multi(spec_root, change, extra_dirs)
 }
 
 /// 根据用户输入（含中文需求描述）生成语义化的 OpenSpec Change slug
@@ -8159,6 +8342,69 @@ mod tests {
         assert!(body_inc.contains("`extra-svc`"));
         assert!(body_inc.contains("## 1. 系统边界与各子仓职责划分矩阵"));
         assert!(body_inc.contains("单→多仓自动扩展说明"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bug_loop_dispatches_regression_case_and_fingerprint() {
+        let base = std::env::temp_dir().join(format!("arbiter-bugloop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let change_dir = base.join("openspec").join("changes").join("chg");
+        fs::create_dir_all(&change_dir).unwrap();
+        fs::write(change_dir.join("tasks.md"), "- [ ] 1.1 a\n").unwrap();
+
+        let fp1 = openspec_docs_fingerprint(&base, "chg", &[]);
+        assert_ne!(fp1, 0);
+        assert_eq!(fp1, openspec_docs_fingerprint(&base, "chg", &[]));
+        assert_eq!(fp1, compute_change_dir_fingerprint(&base, "chg"));
+        fs::write(change_dir.join("tasks.md"), "- [ ] 1.1 a\n- [ ] 1.2 bb\n").unwrap();
+        assert_ne!(fp1, openspec_docs_fingerprint(&base, "chg", &[]));
+
+        assert!(openspec_critic_report_clause().contains("arbiter-ctl spec critic pass"));
+        assert!(openspec_critic_report_clause().contains("spec critic block"));
+
+        let prompt_dir = base.join("prompts");
+        let (_, msg) = prepare_openspec_task_dispatch(
+            None, None, "9.1", "Bug 修复", "[Bug][P1] 修复 BUG-3：x", None, &prompt_dir,
+        )
+        .unwrap();
+        assert!(msg.contains("spec bug escalate"));
+        let body = fs::read_to_string(prompt_dir.join("task-9.1.md")).unwrap();
+        assert!(body.contains("严禁偏离现有方案"));
+        let (_, msg_n) =
+            prepare_openspec_task_dispatch(None, None, "9.2", "g", "普通任务", None, &prompt_dir).unwrap();
+        assert!(!msg_n.contains("escalate"));
+
+        let (p_tri, m_tri) =
+            prepare_openspec_bug_triage_dispatch(Some(&base), "chg", 3, "列表错位", &[], None).unwrap();
+        assert!(fs::read_to_string(p_tri).unwrap().contains("--kind impl|design|requirement|invalid"));
+        assert!(m_tri.contains("spec bug triage 3"));
+
+        let bugs = vec![(3, "a".to_string()), (4, "b".to_string())];
+        let (p_rev, m_rev) =
+            prepare_openspec_bug_design_revision_dispatch(Some(&base), "chg", &bugs, &[], None).unwrap();
+        let rev = fs::read_to_string(p_rev).unwrap();
+        for k in ["BUG-3", "BUG-4", "--bug <id>", "Mermaid", "spec validate", "spec sync-design"] {
+            assert!(rev.contains(k), "{k}");
+        }
+        assert!(m_rev.contains("BUG-3、BUG-4"));
+
+        let (p_inc, _) = prepare_openspec_incremental_recompute_dispatch_with_bugs(
+            Some(&base), "chg", 1, 2, "", "", "", &[], None, None, None, &[(7, "需求缺".to_string())],
+        )
+        .unwrap();
+        assert!(fs::read_to_string(p_inc).unwrap().contains("BUG-7：需求缺"));
+        let (p_inc0, _) = prepare_openspec_incremental_recompute_dispatch_with_bugs(
+            Some(&base), "chg", 1, 3, "", "", "", &[], None, None, None, &[],
+        )
+        .unwrap();
+        assert!(!fs::read_to_string(p_inc0).unwrap().contains("未关闭的需求类 Bug"));
+
+        let row = render_bug_regression_case(3, "a|b", Some("2.1"), Some("9.1"));
+        assert!(row.starts_with("| TC-BUG-3 |") && row.ends_with("|\n"));
+        assert!(row.contains("a\\|b") && row.contains("#2.1") && row.contains("#9.1"));
+        assert!(!render_bug_regression_case(4, "t", None, None).contains("关联任务"));
 
         let _ = fs::remove_dir_all(&base);
     }

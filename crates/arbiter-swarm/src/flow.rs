@@ -568,6 +568,183 @@ pub struct FlowRuntimeOverlay {
     pub design_critic_reviewed_version: Option<u32>,
     #[serde(default)]
     pub repo_scope_suggestions: Vec<RepoScopeSuggestion>,
+    #[serde(default)]
+    pub design_critic_verdict: Option<CriticVerdict>,
+    #[serde(default)]
+    pub design_critic_dispatched_version: Option<u32>,
+    #[serde(default)]
+    pub validate_snapshot: Option<ValidateSnapshot>,
+    #[serde(default)]
+    pub bugs: Vec<BugRecord>,
+    #[serde(default = "default_next_id")]
+    pub next_bug_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticOutcome {
+    Pass,
+    Block,
+}
+
+/// 最近一次方案挑刺结论
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticVerdict {
+    pub version: u32,
+    pub outcome: CriticOutcome,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reporter: String,
+    pub at: i64,
+}
+
+/// 规范校验结果快照（source 为 `ui` 或 `ctl`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidateSnapshot {
+    pub ok: bool,
+    #[serde(default)]
+    pub report: String,
+    pub fingerprint: u64,
+    pub at: i64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BugSeverity {
+    P0,
+    P1,
+    #[default]
+    P2,
+    P3,
+}
+
+impl BugSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BugSeverity::P0 => "P0",
+            BugSeverity::P1 => "P1",
+            BugSeverity::P2 => "P2",
+            BugSeverity::P3 => "P3",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "P0" => Some(Self::P0),
+            "P1" => Some(Self::P1),
+            "P2" => Some(Self::P2),
+            "P3" => Some(Self::P3),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugKind {
+    Impl,
+    Design,
+    Requirement,
+    Invalid,
+}
+
+impl BugKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BugKind::Impl => "impl",
+            BugKind::Design => "design",
+            BugKind::Requirement => "requirement",
+            BugKind::Invalid => "invalid",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "impl" => Some(Self::Impl),
+            "design" => Some(Self::Design),
+            "requirement" => Some(Self::Requirement),
+            "invalid" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugTriage {
+    pub kind: BugKind,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub suggested_by: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub confirmed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugEvent {
+    pub at: i64,
+    pub action: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 测试缺陷记录（阶段由 `bug_stage` 推导，不持久化独立状态）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugRecord {
+    pub id: u32,
+    pub title: String,
+    #[serde(default)]
+    pub severity: BugSeverity,
+    #[serde(default)]
+    pub related_task: Option<String>,
+    #[serde(default)]
+    pub reporter: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    pub doc_path: String,
+    #[serde(default)]
+    pub triage: Option<BugTriage>,
+    #[serde(default)]
+    pub revision_pending: bool,
+    #[serde(default)]
+    pub revision_dispatched_at: Option<i64>,
+    #[serde(default)]
+    pub fix_task_key: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<i64>,
+    #[serde(default)]
+    pub close_reason: Option<String>,
+    #[serde(default)]
+    pub history: Vec<BugEvent>,
+}
+
+/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 修订中 / 待验证 / 修复中
+pub fn bug_stage(bug: &BugRecord, tasks: &[FlowTask]) -> &'static str {
+    if bug.closed_at.is_some() {
+        return "已关闭";
+    }
+    if !bug.triage.as_ref().is_some_and(|t| t.confirmed) {
+        return "待归因";
+    }
+    if bug.revision_pending {
+        return "修订中";
+    }
+    let fix_status = bug
+        .fix_task_key
+        .as_deref()
+        .and_then(|k| tasks.iter().find(|t| t.key == k))
+        .map(|t| t.status);
+    if fix_status == Some(SwarmTaskStatus::Review) {
+        "待验证"
+    } else {
+        "修复中"
+    }
 }
 
 fn default_next_id() -> u32 {
@@ -590,6 +767,11 @@ impl Default for FlowRuntimeOverlay {
             stage_history: Vec::new(),
             design_critic_reviewed_version: None,
             repo_scope_suggestions: Vec::new(),
+            design_critic_verdict: None,
+            design_critic_dispatched_version: None,
+            validate_snapshot: None,
+            bugs: Vec::new(),
+            next_bug_id: 1,
         }
     }
 }
@@ -748,6 +930,15 @@ pub fn is_task_blocked(task: &FlowTask, tasks: &[FlowTask]) -> bool {
 }
 
 /// 判断需求版本/内容与已同步技术方案是否发生漂移
+/// 挑刺/方案当前版本（UI 与 hub 统一口径）
+pub fn critic_version(overlay: &FlowRuntimeOverlay) -> u32 {
+    overlay
+        .design_synced_version
+        .max(overlay.proposal_version)
+        .max(overlay.proposal_baseline.as_ref().map_or(0, |b| b.version))
+        .max(1)
+}
+
 pub fn is_proposal_design_drifted(overlay: &FlowRuntimeOverlay) -> bool {
     overlay.proposal_content_drifted
         || (overlay.proposal_version > 0

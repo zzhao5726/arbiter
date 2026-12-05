@@ -1,4 +1,4 @@
-# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v5 增量更新）
+# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v8 增量更新）
 
 ## 1. 背景与现状卡死根因复盘
 
@@ -653,8 +653,8 @@ sequenceDiagram
 flowchart TD
     Top["看板顶栏：轻量阶段路由 Popover + 3 主 Tab（① 需求 | ② 方案 | ③ 任务 + 跨 Tab 6px 派发态点）+「交付 (N)」+「归档收尾」"]
     Tab1["① 需求 · 48px 4步流程条（唯一承载提案派发态 · 点击跳终端 / × 结束）<br/>① 孵化/变更探索 → ② 起草/修订提案 → ③ 定稿与阶段交付 → ④ 同步下游方案"]
-    Tab2["② 方案 · 48px 4步流程条（唯一承载规划/挑刺派发态 · 点击跳终端 / × 结束）<br/>① 对齐需求基线 → ② 生成/增量更新 → ③ 挑刺审查 & 校验 → ④ 就绪与阶段交付"]
-    Tab3["③ 任务 · 48px 4步流程条（唯一承载并行开发态 · 点击跳终端 / × 结束）<br/>① 波次就绪 → ② 并发实施 (Apply) → ③ 自检与独立审查 → ④ 阶段交付 / 完结归档"]
+    Tab2["② 方案 · 48px 4步流程条（唯一承载规划/挑刺派发态 · 点击跳终端 / × 结束）<br/>① 对齐需求基线 → ② 生成/增量更新 → ③ 挑刺审查 & 校验（v8 修订：挑刺结论通过即完成，校验为副徽标，详见 §15.4） → ④ 就绪与阶段交付"]
+    Tab3["③ 任务 · 48px 4步流程条（唯一承载并行开发态 · 点击跳终端 / × 结束）<br/>① 波次就绪 → ② 并发实施 (Apply) → ③ 自检与独立审查 → ④ 阶段交付 / 完结归档<br/>（v8 修订：②③ 排除 [人工验收] 任务并以「验收中 N」展示，④ 新增完成态，详见 §15.4）"]
     Deliver["横切「阶段交付弹窗」DeliverScope::{Requirement, Design, Tasks, All}<br/>按当前阶段自动预选仓库改动与提交模板 · ③ 任务内嵌本地自检 · commit/push/pull/合并"]
     Archive["独立「归档收尾弹窗」（终局不可逆操作隔离）<br/>完结总览 → OpenSpec 归档 & 知识沉淀 → 归档 MR → Worktree 与分支清理"]
 
@@ -672,7 +672,7 @@ stateDiagram-v2
     [*] --> 需求阶段: 新建/绑定变更
     需求阶段 --> 方案阶段: 定稿/同步
     方案阶段 --> 需求阶段: 撤销同步标脏 / 发起变更 (非破坏性软回退)
-    方案阶段 --> 任务阶段: 生成tasks / 跳过挑刺直接进入
+    方案阶段 --> 任务阶段: 生成tasks / 显式跳过或完成挑刺后进入（v8 修订：仅显式跳过记录才显示「已跳过」）
     任务阶段 --> 方案阶段: 切回修订 / 增量重算
     任务阶段 --> 阶段交付: 按波次自检与提交推送
     阶段交付 --> 任务阶段: 继续迭代开发
@@ -688,13 +688,13 @@ stateDiagram-v2
 2. **①/②/③ 统一 48px 顶部 4 步流程条（`render_stage_stepper`）**：
    - 在「① 需求」「② 方案」「③ 任务」内容区最顶部统一渲染单行 48px 紧凑横向 4 步流程条，由真实文件与 `FlowRuntimeOverlay` 自动推导活跃节点：
      - **「① 需求」4 步**：`① 孵化/变更探索` → `② 起草/修订提案` → `③ 定稿与阶段交付 (vN · 可选提交)` → `④ 同步下游方案`；
-     - **「② 方案」4 步**：`① 对齐需求基线` → `② 生成/增量更新方案` → `③ 挑刺审查 & 规范校验` → `④ 就绪与阶段交付 (可选提交 → ③ 任务)`；
-     - **「③ 任务」4 步**：`① 波次就绪` → `② 并发实施 (Apply)` → `③ 自检与独立审查` → `④ 阶段交付 / 完结进入归档`（原 ④ 交付中的折叠「本地自检（命令检查/等待门禁/人工验收）」同步迁入 ③ 任务与阶段交付弹窗）；
+     - **「② 方案」4 步**：`① 对齐需求基线` → `② 生成/增量更新方案` → `③ 挑刺审查 & 规范校验` → `④ 就绪与阶段交付 (可选提交 → ③ 任务)`；**v8 修订**：第 3 步以「挑刺结论为通过且版本对齐」为完成条件（不再要求校验同时通过），规范校验以副徽标（通过 / 失败 / 已过期）展示；「已跳过」仅在 `stage_history` 存在当前版本显式跳过记录时展示，否则按真实状态显示「已挑刺·待确认 / 挑刺阻塞 / 未审查」，节点内联「✓ 标记通过 / 重新挑刺 / 校验规范」常驻，详见 §15.4；
+     - **「③ 任务」4 步**：`① 波次就绪` → `② 并发实施 (Apply)` → `③ 自检与独立审查` → `④ 阶段交付 / 完结进入归档`（**v8 修订**：② ③ 步排除纯 `[人工验收]` 任务并以「验收中 N」徽标单列，③ 步完成需审查队列为空且自检项全部通过或未配置，④ 步新增完成态——已归档或全部任务完成且无待交付仓库，详见 §15.4；原 ④ 交付中的折叠「本地自检（命令检查/等待门禁/人工验收）」同步迁入 ③ 任务与阶段交付弹窗）；
    - 流程条右侧统一收口为 **1 个动态主推进按钮（旁侧透出落点摘要与 `▾` 单次微调）+ 次级动作/阶段回退下拉菜单 + 默认折叠的「流转历史 (N)」开关**（展开后在流程条下方呈现时间线）；v7 删除顶栏 2 漂浮派发胶囊与「② 方案」左侧栏 2 派发大框，活跃派发态唯一收口至流程条对应步骤节点内（支持点击跳转终端与 `×` 手动结束），非当前 Tab 仅保留 6px 状态点；原散落的探索提示横幅与漂移横幅统一并入流程条体系，消除多行告警堆叠，详见 §14.3–§14.4；
-   - **软门禁原则**：仅展示推荐推进路径与缺失/漂移提示，绝不强行阻塞跨步访问或跳过挑刺审查等非必选环节。
+   - **软门禁原则**：仅展示推荐推进路径与缺失/漂移提示，绝不强行阻塞跨步访问或跳过挑刺审查等非必选环节（v8 修订：允许跳过，但跳过必须是显式动作并写入 `stage_history`，不再由「任务已开始」推断）。
 3. **非破坏性阶段回退与横切/终局弹窗设计（`modals.rs`、`state.rs`、`main.rs`）**：
    - **① 需求软回退**：取消进行中探索、从已定稿退回发起变更探索/修订、对比并经二次确认恢复至 `proposal_baseline` 快照；
-   - **② 方案软回退**：撤销「已同步」状态重新标脏退回「① 对齐需求基线」、清除 `design_critic_reviewed_version` 退回「③ 重新挑刺审查」、中止卡住同步态或经二次确认触发全量重算；
+   - **② 方案软回退**：撤销「已同步」状态重新标脏退回「① 对齐需求基线」、清除 `design_critic_reviewed_version` 与 `design_critic_verdict`（v8）退回「③ 重新挑刺审查」、中止卡住同步态或经二次确认触发全量重算；
    - **③ 任务回退**：延续 `Done → Todo`、`Review → Doing`、`Doing → Todo`；
    - **横切「阶段交付弹窗」**：定义 `pub enum DeliverScope { Requirement, Design, Tasks, All }`。从 ① 唤起默认预选 `Requirement`（聚焦需求仓/`proposal.md` 变动及提案提交模板）；从 ② 唤起默认预选 `Design`（聚焦业务仓方案/协议/任务/自测文档）；从 ③ 唤起默认预选 `Tasks`（展示全量业务仓代码改动并内嵌本地自检折叠区，支持按波次多次自检、提交、推送、拉取与分支合并，复用 `ship_commit_repo` 与 `git_ops_modal`）；
    - **独立「归档收尾弹窗」**：集中承载完结总览（任务完成率 + 自检状态）→ OpenSpec 归档 & 知识沉淀 → 归档分支推送/MR → Worktree 与本地分支安全清理；在执行归档/推送/合并/清理前允许退回 ③ 任务继续修改；已执行外部不可逆动作后在 UI 明确警示不可逆物理边界，禁止伪造一键回退；
@@ -724,7 +724,7 @@ stateDiagram-v2
    }
    ```
    - `FlowRuntimeOverlay` 新增两个带 `#[serde(default)]` 的向后兼容字段：`pub stage_history: Vec<StageFlowEvent>` 与 `pub design_critic_reviewed_version: Option<u32>`，确保存量工作区 overlay JSON 零冲突反序列化；
-   - `SwarmHub` 新增运行时接口：`flow_record_stage_event`（写入 `stage_history` 并刷盘）、`flow_mark_design_dirty_rollback`（撤销已同步状态重新标脏退回基线对齐）、`flow_set_design_critic_reviewed`（设置或清除挑刺审查版本）与 `flow_restore_proposal_baseline_snapshot`（经前端二次确认后恢复基线快照并记录回退事件）。
+   - `SwarmHub` 新增运行时接口：`flow_record_stage_event`（写入 `stage_history` 并刷盘）、`flow_mark_design_dirty_rollback`（撤销已同步状态重新标脏退回基线对齐）、`flow_set_design_critic_reviewed`（设置或清除挑刺审查版本；v8 起同时承载 `arbiter-ctl spec critic pass|block` 上报与人工内联标记，写入 `design_critic_verdict`，详见 §15.1）与 `flow_restore_proposal_baseline_snapshot`（经前端二次确认后恢复基线快照并记录回退事件）。
    - v5 在此基础上进一步扩展了 `WorkspaceFlowConfig.auto_mount_missing_repos` 与 `FlowRuntimeOverlay.repo_scope_suggestions`，并将「② 方案」左侧栏升级为「涉及仓库」紧凑卡片与建议交互闭环，详见 §13。
 
 ---
@@ -1063,7 +1063,7 @@ stateDiagram-v2
     Dispatched --> ActiveBusy: "轮询观测目标终端进入 Busy / WaitingApproval (seen_busy=true)"
     Dispatched --> Cleared: "目标终端 Exited / 工件或提案达标 / 确认挑刺 / 用户点 ×"
     Dispatched --> Cleared: "轮询主动驱动：超过 15s 冷却期且终端持续 Idle 并满足阶段结束条件"
-    ActiveBusy --> Cleared: "critic 回 Idle、新一轮同步或确认通过 / apply 非人工验收清空且回 Idle / proposal_finalize 提案更新或回 Idle / 用户点 ×"
+    ActiveBusy --> Cleared: "critic 回 Idle、收到 spec critic 上报（v8）、新一轮同步或确认通过 / apply 非人工验收清空且回 Idle / proposal_finalize 提案更新或回 Idle / 用户点 ×"
     Cleared --> [*]
 ```
 
@@ -1160,7 +1160,7 @@ stateDiagram-v2
    - **激活 `proposal_finalize` 链路**：将 `state.rs:12445`、`12803`、`13952` 三处提案定稿/修订派发统一改为写入 `active_phase: Some("proposal_finalize")` 并记录派发起点 `explore_proposal_version` / `explore_proposal_sha256`（激活 `board_view.rs:904` `finalizing_proposal` 与 `state.rs:14737` `cancel_requirement_explore` 既有逻辑，彻底消除 `submit_amend_proposal_only` 首次刷新落入 `other` 分支瞬间误清缺陷），并在 `board_view.rs:2370` 与 `swarm_view.rs:1089` 补齐 `"proposal_finalize"` 阶段展示文案；
    - **轮询追踪 `seen_busy` 与主动驱动 15s 冷却期**：在 `OpenSpecDispatchState` 新增 `pub seen_busy: bool`（与 `dispatched_at: i64` 配合防派发瞬间竞态）；在 `state.rs:2704-2745` 轮询中观测到目标终端处于 `AgentState::Busy | AgentState::WaitingApproval` 时置 `seen_busy = true`，且当存在活跃 `"critic"` / `"apply"` / `"proposal_finalize"` 派发态而目标终端为 `Idle`/`Exited` 并满足 `seen_busy || elapsed >= 15s` 时**主动触发快照刷新或清除**（消除纯 `Idle` 无状态跳变导致 15s 冷却期永不触发的断路）；
    - **3 处滞留及挑刺确认/二次挑刺精准清除规则（`state.rs:11489-11546`、`14564`）**，全部分支均支持 `×` 手动结束：
-     - **`"critic"`**：`set_design_critic_reviewed`（`state.rs:14564`）在 `version.is_some()`（确认挑刺通过）与 `version.is_none()` 时均立即清除 `"critic"` 派发态；`refresh_openspec_snapshot` 对 `"critic"` 仅在 `agent_exited`、`overlay.design_sync_in_progress`（新一轮同步）或（`seen_busy || elapsed >= 15s`）且目标终端处于 `Idle` 时清除，**不再盲比存量 `design_critic_reviewed_version >= cur_ver`**，避免同版本再次发起挑刺时被首次刷新瞬间误清；
+     - **`"critic"`**（v8 修订：挑刺 Agent 通过 `arbiter-ctl spec critic pass|block` 上报结论同样立即清除该派发态并写入 `design_critic_verdict`，见 §15.2）：`set_design_critic_reviewed`（`state.rs:14564`）在 `version.is_some()`（确认挑刺通过）与 `version.is_none()` 时均立即清除 `"critic"` 派发态；`refresh_openspec_snapshot` 对 `"critic"` 仅在 `agent_exited`、`overlay.design_sync_in_progress`（新一轮同步）或（`seen_busy || elapsed >= 15s`）且目标终端处于 `Idle` 时清除，**不再盲比存量 `design_critic_reviewed_version >= cur_ver`**，避免同版本再次发起挑刺时被首次刷新瞬间误清；
      - **`"apply"`**：`agent_exited`、或所有**非 `[人工验收]`** 任务已完成且目标终端 `Idle`/`Exited`、或（`seen_busy || elapsed >= 15s`）且目标终端 `Idle` 且不存在非 `[人工验收]` `Doing` 任务时清除（不再被 `[人工验收]` 阻塞永留）；
      - **`"proposal_finalize"`**：补齐 `match phase` 分支，当检测到 `proposal.md` 内容/版本相对派发起点已更新、或目标终端 `Exited`、或（`seen_busy || elapsed >= 15s`）且目标终端回归 `Idle` 时清除。
 
@@ -1173,3 +1173,231 @@ stateDiagram-v2
 
 - **向后兼容**：`CliProvider.model_flag`、`WorkspaceFlowConfig.stage_agent_routes`、`SavedTerminalEntry.{model, phase_tag}`、`PeerInfo.{provider_name, model, phase_tag}` 与 `TimelineEvent.{from_label, to_label}` 均带 `#[serde(default)]`；历史 `~/.arbiter/providers/*.toml`、`terminals.json`、`spec_flow.json`（含旧 `role_bindings`）与 `swarm-timeline.jsonl` 均可零报错反序列化并平滑兼容（`arbiter` 子仓 `proposal.md` 与需求总仓同步对齐，以总仓为准）；
 - **明确不做**：不恢复旧版重型「协作设置 / 队形预设 / 手动绑定具体 `@agent` 实例」弹窗；不为未声明 `model_flag` 的 CLI 猜测并硬塞未知命令行参数，也不对已启动运行中的终端执行强制重启以切换模型；不修改普通物理目录与虚拟工作区的带变更短标题自动命名规则。
+
+## 15. 流程条完成闭环、测试缺陷归因分流回流与会话排序稳定设计（v8 新增）
+
+> **架构一致性声明**：本设计遵循 `docs/architecture.md` 的单进程轻量协调、本地 IPC（`arbiter-ctl` ↔ `arbiter-swarm`）与 JSON `#[serde(default)]` 向前兼容原则；所有新增运行时字段落在 `FlowRuntimeOverlay`（`~/.arbiter/workspaces/<ws>/flows/<slug>.json`），Bug 详情落盘在业务仓变更目录 `bugs/BUG-N.md`，不引入外部缺陷平台、不新增独立 Bug 状态机，也不改动 `architecture.md` 既定的 28 个 IPC 请求之外的传输协议（仅扩充 `IpcRequest` 变体）。
+
+```mermaid
+flowchart TD
+    A["测试提报 Bug（UI「提 Bug」或 arbiter-ctl spec bug add）"] --> B["AI 归因并给出证据（spec bug triage，仅写建议）"]
+    B --> C{"用户确认归因类型"}
+    C -- "实现缺陷 impl" --> D["hub 在「Bug 修复（测试反馈）」分组生成 [Bug][Px] 修复任务"]
+    C -- "方案缺陷 design" --> E["② 方案按 Bug 批量增量修订 design/specs/tasks/test-plan"]
+    C -- "需求缺陷 requirement" --> F["① 需求两段式变更并同步下游"]
+    C -- "非缺陷 invalid" --> G["填写原因关闭"]
+    F --> E
+    E --> D
+    D --> H["派发修复或一键并行开发认领"]
+    H --> I{"修复中是否需偏离方案?"}
+    I -- "是" --> J["spec bug escalate 升级为方案缺陷"]
+    J --> E
+    I -- "否" --> K["修复任务进入 Review"]
+    K --> L{"提报人验证"}
+    L -- "不通过（审查轮次 +1）" --> H
+    L -- "通过" --> M["任务完成、Bug 关闭并向 test-plan.md 追加回归用例"]
+```
+
+```mermaid
+sequenceDiagram
+    participant Critic as "挑刺 Agent (arbiter-ctl)"
+    participant Tester as "测试 / 提报人 (UI 或 arbiter-ctl)"
+    participant Planner as "规划槽位 Agent"
+    participant Fixer as "实施槽位 Agent"
+    participant Hub as "SwarmHub / IPC (arbiter-swarm)"
+    participant UI as "看板流程条 (arbiter-app)"
+    participant Doc as "变更目录 (bugs/ test-plan.md tasks.md)"
+
+    Critic->>Hub: "spec critic pass|block \"结论\"（SpecCritic）"
+    Hub->>Hub: "写 design_critic_verdict；pass 同步 design_critic_reviewed_version，block 置 None；清除 critic 派发态"
+    Hub-->>UI: "轮询 overlay → 第 3 步 完成 / 挑刺阻塞"
+    Tester->>Hub: "spec validate（或 UI 校验）"
+    Hub->>Hub: "写 validate_snapshot（含 openspec_docs_fingerprint）"
+    UI->>Hub: "刷新时读取快照，指纹不一致标记「已过期」"
+    Tester->>Hub: "spec bug add（标题 / 严重级别 / 关联任务 / 附件）"
+    Hub->>Doc: "写 bugs/BUG-N.md，overlay.bugs 追加记录"
+    Hub->>Planner: "派发归因指令（prepare_openspec_bug_triage_dispatch）"
+    Planner->>Hub: "spec bug triage N --kind ... --reason ...（confirmed=false）"
+    Tester->>UI: "确认或改判归因"
+    UI->>Hub: "确认归因（confirmed=true）"
+    alt "impl"
+        Hub->>Doc: "tasks.md 追加 [Bug][Px] 修复任务，记录 fix_task_key"
+    else "design 或 requirement"
+        Hub->>Hub: "revision_pending=true，待 ② 方案批量增量修订"
+        Hub->>Planner: "派发方案修订指令（清除挑刺确认与 verdict）"
+        Planner->>Hub: "spec add --bug N 生成修复任务；validate；sync-design"
+        Hub->>Hub: "SpecSyncDesign 清除 revision_pending"
+    else "invalid"
+        Hub->>Doc: "close_reason 必填，关闭并追加修订记录"
+    end
+    Hub->>Fixer: "派发修复任务（拒绝待归因/修订中的 Bug）"
+    opt "修复中需偏离方案"
+        Fixer->>Hub: "spec bug escalate N --reason ..."
+        Hub->>Hub: "kind=design, confirmed=true, revision_pending=true"
+    end
+    Fixer->>Hub: "spec submit（进入 Review）"
+    Tester->>Hub: "验证通过（approve）或不通过（reject，轮次 +1）"
+    Hub->>Doc: "approve：关闭 Bug，向 test-plan.md「Bug 回归用例」追加一行"
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 待归因: "bug add"
+    待归因 --> 修复中: "确认 impl（生成修复任务）"
+    待归因 --> 修订中: "确认 design 或 requirement"
+    待归因 --> 已关闭: "确认 invalid（原因必填）"
+    修订中 --> 修复中: "方案修订完成并 sync-design，修复任务就绪"
+    修复中 --> 修订中: "spec bug escalate"
+    修复中 --> 待验证: "修复任务进入 Review"
+    待验证 --> 修复中: "验证不通过（轮次 +1）"
+    待验证 --> 已关闭: "验证通过（追加回归用例）"
+    已关闭 --> 待归因: "必要时重新打开"
+```
+
+| 推导阶段 | 推导条件（`bug_stage(bug, tasks)`，非独立持久化状态） | 允许的后续动作 |
+| --- | --- | --- |
+| 已关闭 | `closed_at` 有值 | 必要时重新打开（清除 `closed_at`，回到待归因） |
+| 待归因 | `triage` 为空或 `triage.confirmed == false` | AI 归因上报、用户确认或改判；**禁止派发修复** |
+| 修订中 | 已确认且 `revision_pending == true` | 完成增量修订或需求变更后生成修复任务 |
+| 待验证 | `fix_task_key` 对应任务处于 `Review` | 提报人验证通过 / 不通过 |
+| 修复中 | 其余：修复任务处于 `Todo`/`Doing`，或 impl 类 Bug 尚未生成修复任务 | 派发或认领修复；需偏离方案时 escalate |
+
+### 15.1 数据模型（`crates/arbiter-swarm/src/flow.rs`、`terminal.rs`、`hub.rs`）
+
+`FlowRuntimeOverlay` 新增字段（全部 `#[serde(default)]`，存量 `flows/<slug>.json` 零报错反序列化）：
+
+| 字段名 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `design_critic_verdict` | `Option<CriticVerdict>` | 否 | `None` | 最近一次挑刺结论；`pass` 时同时写 `design_critic_reviewed_version = Some(version)`，`block` 时将其置 `None` |
+| `design_critic_dispatched_version` | `Option<u32>` | 否 | `None` | 最近一次挑刺派发对应的方案版本；所有挑刺派发路径（`flow_dispatch_design_critic` 与 UI 写 `active_phase: "critic"` 处）均写入，用于「已挑刺·待确认」 |
+| `validate_snapshot` | `Option<ValidateSnapshot>` | 否 | `None` | 规范校验结果快照，重启保留 |
+| `bugs` | `Vec<BugRecord>` | 否 | 空 | 测试缺陷记录 |
+| `next_bug_id` | `u32` | 否 | `1`（`default_next_id`） | 下一个 Bug 编号，只增不复用 |
+
+`CriticVerdict`：
+
+| 字段名 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `version` | `u32` | 是 | 无 | 对应方案版本，语义与 UI `set_design_critic_reviewed` 传入的 `cur_ver` 一致 |
+| `outcome` | `CriticOutcome`（`Pass` / `Block`） | 是 | 无 | 挑刺结论 |
+| `summary` | `String` | 否 | 空 | 结论摘要 |
+| `reporter` | `String` | 否 | 空 | `@agy-N` 或 `user` |
+| `at` | `i64` | 是 | 无 | 上报时间戳 |
+
+`ValidateSnapshot`：
+
+| 字段名 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `ok` | `bool` | 是 | 无 | 校验是否通过 |
+| `report` | `String` | 否 | 空 | 校验报告原文 |
+| `fingerprint` | `u64` | 是 | 无 | 由 `arbiter-plugin::openspec_docs_fingerprint` 计算的方案文档内容指纹（由 `state.rs` 既有 `fp_opt` 逻辑下沉，hub 与 UI 共用） |
+| `at` | `i64` | 是 | 无 | 校验时间戳 |
+| `source` | `String` | 是 | 无 | `ui` 或 `ctl` |
+
+`BugRecord`（`BugSeverity`：`P0`~`P3`；`BugKind`：`Impl` / `Design` / `Requirement` / `Invalid`）：
+
+| 字段名 | 类型 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | `u32` | 是 | 无 | 取自 `next_bug_id` |
+| `title` | `String` | 是 | 无 | 缺陷标题 |
+| `severity` | `BugSeverity` | 否 | `P2` | 严重级别 |
+| `related_task` | `Option<String>` | 否 | `None` | 关联原任务 key，仅关联不改写其勾选状态 |
+| `reporter` | `String` | 否 | 空 | 提报人 |
+| `created_at` | `i64` | 是 | 无 | 提报时间 |
+| `attachments` | `Vec<String>` | 否 | 空 | 附件路径（位于 `bug-<ts>/`） |
+| `doc_path` | `String` | 是 | 无 | `bugs/BUG-N.md` 相对路径 |
+| `triage` | `Option<BugTriage>` | 否 | `None` | 归因：`kind`、`reason`、`suggested_by`、`confirmed: bool`、`confirmed_at: Option<i64>` |
+| `revision_pending` | `bool` | 否 | `false` | 方案 / 需求缺陷的文档修订未完成 |
+| `revision_dispatched_at` | `Option<i64>` | 否 | `None` | 方案修订派发时间，`SpecSyncDesign` 据此清除 `revision_pending` |
+| `fix_task_key` | `Option<String>` | 否 | `None` | 修复任务 key（`spec add --bug N` 或 hub 自动生成时回填） |
+| `closed_at` / `close_reason` | `Option<i64>` / `Option<String>` | 否 | `None` | 关闭时间与原因（invalid 必填原因） |
+| `history` | `Vec<BugEvent>` | 否 | 空 | 修订记录：`at`、`action`、`actor`、`note` |
+
+- **显式跳过挑刺**：沿用 `StageFlowEvent { kind: Skip, stage: "design" }`，`note` 写入 `critic_skip:v{N}`；「已跳过」徽标仅依据当前方案版本的该记录。
+- **会话创建时间**：`TerminalSpawnConfig`、`ManagedTerminal`（`terminal.rs`）与 `SavedTerminalEntry`（`hub.rs`）新增 `created_at_unix: u64`（存盘字段 `#[serde(default)]`，`0` 表示未知）；spawn 时为 `0` 则填当前时间；`spawned_unix` 保持不变，仅供 CLI 会话探测使用，二者解耦。
+
+### 15.2 IPC 与 `arbiter-ctl` 协议（`protocol.rs`、`hub.rs`、`crates/arbiter-ctl/src/main.rs`）
+
+```bash
+arbiter-ctl spec critic pass|block "<结论>"
+arbiter-ctl spec bug add <标题...> [--severity P0|P1|P2|P3] [--task <key>] [--body <md> | --stdin] [--attach <path>...]
+arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason "<原因>"
+arbiter-ctl spec bug escalate <id> --reason "<原因>"
+arbiter-ctl spec bug list
+arbiter-ctl spec add <任务标题...> [--group <分组>] [--bug <id>]
+```
+
+| IPC 变体 / 字段 | 说明 |
+| --- | --- |
+| `SpecCritic { verdict, summary }` | 写 `design_critic_verdict`；`pass` 同步 `design_critic_reviewed_version`，`block` 置 `None`；清除 `"critic"` 派发态 |
+| `SpecBugAdd` / `SpecBugTriage` / `SpecBugEscalate` / `SpecBugList` | Bug 提报、归因建议（`confirmed=false`）、升级（直接 `kind=Design`、`confirmed=true`、`revision_pending=true`）与列表 |
+| `TaskAdd.bug_id: Option<u32>`（`#[serde(default)]`） | 关联 Bug 并回填 `fix_task_key` |
+| `SpecValidate` 扩展 | 执行完成后写入 `validate_snapshot`（`source = "ctl"`）；UI 校验经 `set_validate_snapshot` 写入（`source = "ui"`） |
+
+hub 规则：
+
+1. 用户确认 impl 后，hub 在 `tasks.md`「Bug 修复（测试反馈）」分组追加 `[Bug][Px] 修复 BUG-N：<标题>（关联 #task）`（只在文件末尾追加，沿用 `TaskAdd` 原子追加路径）；
+2. 确认 design / requirement 后置 `revision_pending = true`；确认 invalid 后必须填原因并关闭；
+3. `flow_dispatch_task_locked` 拒绝派发关联 Bug 处于待归因或修订中的任务；
+4. 记录方案修订派发时，清除 `design_critic_verdict` 与 `design_critic_reviewed_version`，并写入 `revision_dispatched_at`；`SpecSyncDesign` 时清除 `revision_dispatched_at` 有值的 Bug 的 `revision_pending`；
+5. 关联任务被 `approve`（即提报人验证通过）时关闭 Bug，并向 `test-plan.md`「## 3. Bug 回归用例（测试反馈）」追加一行回归用例；`reject` 沿用既有审查轮次 +1；
+6. `bugs/BUG-N.md` 仅由 hub 写入主业务仓变更目录，内容含描述、附件引用、归因结论与修订记录，每次状态变化追加一条。
+
+### 15.3 Plugin 指令（`crates/arbiter-plugin/src/openspec.rs`、`lib.rs`）
+
+- **挑刺指令**：末尾明确要求审查完成后执行 `arbiter-ctl spec critic pass|block "结论"`；
+- **`prepare_openspec_bug_triage_dispatch`**：交给规划槽位，要求对照 Bug、现有方案与代码给出归因类型与证据，并执行 `spec bug triage`；
+- **`prepare_openspec_bug_design_revision_dispatch(bugs)`**：同一轮多个方案缺陷合并为一次增量修订，原地修订受影响的 `design.md` 章节与 Mermaid 图、`specs/`、`tasks.md`、`test-plan.md`，用 `spec add --bug N` 生成修复任务，最后依次执行 `validate` 与 `sync-design`；
+- **`[Bug]` 任务派发指令**：追加 escalate 纪律——严禁偏离现有方案直接改代码，发现方案问题必须 `spec bug escalate`；
+- **`render_bug_regression_case`**：回归用例追加模板；
+- **增量重算指令**：附未关闭的 requirement 类 Bug 清单；
+- **`openspec_docs_fingerprint`**：由 `state.rs` 既有指纹计算下沉，供 hub 与 UI 共用。
+
+### 15.4 流程条完成判定（`crates/arbiter-app/src/board_view.rs`、`state.rs`）
+
+```text
+// ② 方案 第 3 步（挑刺审查 & 规范校验）
+verdict_ok   = overlay.design_critic_verdict.outcome == Pass && verdict.version == cur_ver
+skip_marked  = stage_history 存在 kind == Skip && note == "critic_skip:v{cur_ver}"
+step3_done   = verdict_ok || skip_marked
+badge        = if critic_running            -> None（节点展示派发态）
+               elif skip_marked             -> "已跳过"
+               elif verdict.outcome == Block && 版本对齐 -> "挑刺阻塞"（不算完成）
+               elif verdict_ok              -> "已通过"
+               elif design_critic_dispatched_version == Some(cur_ver) -> "已挑刺·待确认"
+               else                         -> "未审查"
+validate_badge = validate_snapshot: ok && 指纹一致 -> "校验通过"; !ok -> "校验失败"; 指纹不一致 -> "已过期"
+// 方案或需求版本升级、方案修订派发后：verdict / reviewed_version 失效，重新审查
+
+// ③ 任务
+real_tasks   = tasks.filter(!is_manual_acceptance_task)
+manual_doing = tasks.filter(is_manual_acceptance_task && 未完成).count()   // 「验收中 N」
+step2_done   = real_tasks 无 Todo/Doing
+step3_done   = real_tasks 全部 Done && 审查队列为空 && (自检项全部通过 || 未配置自检项)
+step4_done   = 已执行归档 || (全部任务完成 && 无待交付仓库)
+// 另展示 Bug 计数：待归因 / 修复中 / 待验证；② 存在 revision_pending 的方案缺陷显示「待修订（Bug N）」
+```
+
+- 第 3 步节点常驻内联动作「✓ 标记通过 / 重新挑刺 / 校验规范」（进行中或任务已开始后均保留）；人工标记通过写入 `design_critic_verdict`（`reporter = "user"`）。任务已开始时，主推进按钮仍为「进入 ③ 任务」；
+- 校验结果由 `validate_snapshot` 恢复到 `board_validate_reports`，刷新时以 `openspec_docs_fingerprint` 比对，不一致置 `stale = true`；
+- 删除 `board_view.rs` 中「存在非 Todo 任务即推断为已跳过」的两处逻辑（`render_stage_stepper` 的 `s3_badge` 与方案阶段另一处徽标）。
+
+### 15.5 Bug UI、附件与归档联动（`modals.rs`、`board_view.rs`、`state.rs`、`swarm_view.rs`）
+
+- 「提 Bug」入口位于「③ 任务」流程条与筛选栏，打开富文本弹窗：复用 `render_rich_brief_editor`，`RichBriefTarget` 新增 `Bug`；填写标题、严重级别（P0–P3）、关联任务、复现步骤 / 期望 / 实际，支持粘贴截图与文件；
+- 附件目录 `bug-<ts>/`，生成规则与 `amend-<ts>`（`state.rs` 既有 `candidate_id` 逻辑）一致，与需求孵化 `disc-`、需求变更 `amend-` 目录严格隔离；
+- Bug 卡片提供：触发 AI 归因、确认 / 改判归因、关闭（invalid 须填原因）、派发修复、验证通过 / 不通过（复用任务 approve / reject，不新增独立 Bug 状态机）；
+- 阶段交付弹窗展示未关闭 Bug 数；「归档收尾」对存在未关闭 Bug 或方案缺陷对应文档未同步的情况给出软提示，**不阻断**；
+- 未经用户确认归因的 Bug，UI 与 hub 均不得派发修复。
+
+### 15.6 会话列表排序稳定（`state.rs`、`hub.rs`、`terminal.rs`）
+
+- 创建时间首次 spawn 时记录并持久化；`restore_saved_terminals_for` 与重新启动已退出会话时透传原 `created_at_unix`；
+- 侧栏 `RailSessionEntry.sort_ts` 在线会话取 `u64::MAX / 2 + (created_at_unix > 0 ? created_at_unix : 终端序号)`，不再使用 `spawned_unix`；在 `sort_ts` 相同时再按 `@agy-N` 序号倒序（新建在上）；
+- 存量会话 `created_at_unix == 0` 时按终端序号兜底；排序与 CLI 会话探测所用 `spawned_unix` 完全解耦，不影响既有会话识别。
+
+### 15.7 存量兼容与明确不做的边界
+
+- **向后兼容**：`FlowRuntimeOverlay` 新增字段、`SavedTerminalEntry.created_at_unix`、`TaskAdd.bug_id` 均带 `#[serde(default)]`；`bugs/` 目录不存在时按空处理；
+- **风险与降级**：挑刺 Agent 未上报结论时，节点显示「已挑刺·待确认」并保留内联人工兜底；`bugs/BUG-N.md` 写盘失败时不创建 overlay 记录，避免文档与状态脱节；
+- **明确不做**：不对接 TAPD / Jira 等外部缺陷平台；不新增独立 Bug 看板或独立 Bug 状态机（阶段由 `bug_stage` 推导）；不对未经用户确认归因的 Bug 自动派发修复；不改写已完成任务的勾选状态。

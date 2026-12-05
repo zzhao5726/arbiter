@@ -24,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{
-    ArbiterApp, BoardSessionChoice, BoardSubView, CodeSubMode, DeliverScope, MainTab,
+    ArbiterApp, BoardSessionChoice, BoardSubView, BugPendingAction, CodeSubMode, DeliverScope, MainTab,
     NewRequirementMode, StageDispatchOverride, has_remaining_paused_suggestions,
     provider_supports_model_flag, visible_repo_scope_suggestions,
 };
@@ -879,6 +879,127 @@ fn stage_menu_row(
         })
 }
 
+/// 显式跳过挑刺记录：仅当前方案版本的 `critic_skip:v{N}` 事件有效
+pub(crate) fn critic_skip_note(cur_ver: u32) -> String {
+    format!("critic_skip:v{cur_ver}")
+}
+
+/// 「② 方案」第 3 步挑刺侧输入
+pub(crate) struct CriticStepInput {
+    pub running: bool,
+    pub verdict: Option<(arbiter_swarm::CriticOutcome, u32)>,
+    pub skip_marked: bool,
+    pub dispatched_version: Option<u32>,
+    pub cur_ver: u32,
+}
+
+impl CriticStepInput {
+    fn verdict_ok(&self) -> bool {
+        self.verdict.is_some_and(|(o, v)| {
+            o == arbiter_swarm::CriticOutcome::Pass && v == self.cur_ver
+        })
+    }
+
+    /// 第 3 步完成：挑刺结论通过且版本对齐，或显式跳过记录
+    pub fn step_done(&self) -> bool {
+        self.verdict_ok() || self.skip_marked
+    }
+
+    /// 徽标优先级：派发中无徽标 > 已跳过 > 挑刺阻塞 > 已通过 > 已挑刺·待确认 > 未审查
+    pub fn badge(&self) -> Option<&'static str> {
+        if self.running {
+            None
+        } else if self.skip_marked {
+            Some("已跳过")
+        } else if self
+            .verdict
+            .is_some_and(|(o, v)| o == arbiter_swarm::CriticOutcome::Block && v == self.cur_ver)
+        {
+            Some("挑刺阻塞")
+        } else if self.verdict_ok() {
+            Some("已通过")
+        } else if self.dispatched_version == Some(self.cur_ver) {
+            Some("已挑刺·待确认")
+        } else {
+            Some("未审查")
+        }
+    }
+}
+
+/// 规范校验副徽标：`(ok, stale)`；通过且未过期 > 失败 > 已过期
+pub(crate) fn validate_sub_badge(report: Option<(bool, bool)>) -> Option<&'static str> {
+    report.map(|(ok, stale)| {
+        if ok && !stale {
+            "校验通过"
+        } else if !ok {
+            "校验失败"
+        } else {
+            "已过期"
+        }
+    })
+}
+
+/// 「③ 任务」流程条判定结果
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TasksStepFlags {
+    /// 第 2 步：非人工验收任务无 Todo/Doing
+    pub step2_done: bool,
+    /// 第 3 步：非人工验收任务全部 Done、审查队列为空、自检项（required）全部通过或未配置
+    pub step3_done: bool,
+    /// 第 4 步：全部任务完成且无待交付仓库
+    pub step4_done: bool,
+    /// 未完成的人工验收任务数（「验收中 N」）
+    pub manual_doing: usize,
+    pub real_total: usize,
+    pub real_done: usize,
+    pub review_cnt: usize,
+}
+
+pub(crate) fn tasks_step_flags(
+    tasks: &[FlowTask],
+    checks: &[FlowCheckItem],
+    pending_deliver: usize,
+    archived: bool,
+) -> TasksStepFlags {
+    let real: Vec<&FlowTask> = tasks
+        .iter()
+        .filter(|t| !crate::state::is_manual_acceptance_task(t))
+        .collect();
+    let manual_doing = tasks
+        .iter()
+        .filter(|t| {
+            crate::state::is_manual_acceptance_task(t) && t.status != SwarmTaskStatus::Done
+        })
+        .count();
+    let real_done = real
+        .iter()
+        .filter(|t| t.status == SwarmTaskStatus::Done)
+        .count();
+    let review_cnt = real
+        .iter()
+        .filter(|t| t.status == SwarmTaskStatus::Review)
+        .count();
+    let step2_done = !real.is_empty()
+        && !real
+            .iter()
+            .any(|t| matches!(t.status, SwarmTaskStatus::Todo | SwarmTaskStatus::Doing));
+    let all_done = !real.is_empty() && real_done == real.len();
+    let checks_ok = checks
+        .iter()
+        .filter(|c| c.required)
+        .all(|c| c.status == FlowCheckStatus::Passed);
+    let step3_done = all_done && review_cnt == 0 && checks_ok;
+    TasksStepFlags {
+        step2_done,
+        step3_done,
+        step4_done: archived || (all_done && pending_deliver == 0),
+        manual_doing,
+        real_total: real.len(),
+        real_done,
+        review_cnt,
+    }
+}
+
 /// ①/②/③ 内容区顶部统一 48px 4 步横向流程条（软门禁 + 动态主推 + 非破坏回退 + 流转历史 + 收口横幅）
 fn render_stage_stepper(
     app: &ArbiterApp,
@@ -951,39 +1072,72 @@ fn render_stage_stepper(
             || overlay.design_synced_version > 0);
 
     let val_rep = app.active_validate_report();
-    let validate_ok = val_rep.as_ref().is_some_and(|r| r.ok && !r.stale);
-    let current_design_ver = overlay.design_synced_version.max(proposal_ver).max(1);
-    let critic_ok = overlay
-        .design_critic_reviewed_version
-        .is_some_and(|v| v >= current_design_ver);
+    let current_design_ver = arbiter_swarm::critic_version(&overlay);
     let critic_running = active_phase == Some("critic");
+    let skip_note = critic_skip_note(current_design_ver);
+    let critic_in = CriticStepInput {
+        running: critic_running,
+        verdict: overlay
+            .design_critic_verdict
+            .as_ref()
+            .map(|v| (v.outcome, v.version)),
+        skip_marked: overlay.stage_history.iter().any(|e| {
+            e.stage == "design" && e.kind == StageFlowKind::Skip && e.note == skip_note
+        }),
+        dispatched_version: overlay.design_critic_dispatched_version,
+        cur_ver: current_design_ver,
+    };
+    let critic_ok = critic_in.step_done();
+    let validate_badge = validate_sub_badge(val_rep.as_ref().map(|r| (r.ok, r.stale)));
+    let revision_bug_ids: Vec<String> = overlay
+        .bugs
+        .iter()
+        .filter(|b| {
+            b.revision_pending
+                && b.closed_at.is_none()
+                && b.triage
+                    .as_ref()
+                    .is_some_and(|t| t.kind == arbiter_swarm::BugKind::Design)
+        })
+        .map(|b| b.id.to_string())
+        .collect();
 
-    let total_tasks = tasks.len();
-    let done_cnt = tasks
+    let bug_revise_cnt = overlay
+        .bugs
         .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Done)
+        .filter(|b| {
+            b.revision_pending
+                && b.closed_at.is_none()
+                && b.revision_dispatched_at.is_none()
+                && b.triage
+                    .as_ref()
+                    .is_some_and(|t| t.confirmed && t.kind == arbiter_swarm::BugKind::Design)
+        })
         .count();
-    let doing_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Doing)
-        .count();
-    let review_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Review)
-        .count();
+
+    let checks = app.hub.flow_checks(ws_id);
+    let pending_deliver = app.deliver_pending_repo_count();
+    let archived = overlay.stage_history.iter().any(|e| {
+        e.stage == "archive" && e.kind == StageFlowKind::Advance && e.to_step == 2
+    });
+    let tf = tasks_step_flags(tasks, &checks, pending_deliver, archived);
+    let total_tasks = tf.real_total;
+    let done_cnt = tf.real_done;
+    let review_cnt = tf.review_cnt;
     let ready_cnt = tasks
         .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, tasks))
+        .filter(|t| {
+            t.status == SwarmTaskStatus::Todo
+                && !crate::state::is_manual_acceptance_task(t)
+                && !is_task_blocked(t, tasks)
+        })
         .count();
     let all_tasks_done = total_tasks > 0 && done_cnt == total_tasks;
     let apply_active = app.has_active_parallel_dev(ws_id);
-
-    let checks = app.hub.flow_checks(ws_id);
     let failed_checks = checks
         .iter()
         .filter(|c| c.status == FlowCheckStatus::Failed)
         .count();
-    let pending_deliver = app.deliver_pending_repo_count();
 
     let apply_ds = app.active_board_apply_dispatch_state();
     let req_explore_dispatch = ds
@@ -1111,13 +1265,13 @@ fn render_stage_stepper(
             };
             let s3 = if !has_existing_plan || drifted || sync_in_progress {
                 StepperNodeState::Pending
-            } else if critic_ok && validate_ok {
+            } else if critic_ok {
                 StepperNodeState::Done
             } else {
                 StepperNodeState::Active
             };
             let s4 = if has_tasks_doc && !drifted && !sync_in_progress {
-                if critic_ok && validate_ok {
+                if critic_ok {
                     StepperNodeState::Done
                 } else {
                     StepperNodeState::Active
@@ -1125,19 +1279,7 @@ fn render_stage_stepper(
             } else {
                 StepperNodeState::Pending
             };
-            let s3_badge = if critic_running {
-                None
-            } else if critic_ok && validate_ok {
-                Some("已通过".to_string())
-            } else if critic_ok {
-                Some("已挑刺".to_string())
-            } else if validate_ok {
-                Some("已校验".to_string())
-            } else if has_tasks_doc && tasks.iter().any(|t| t.status != SwarmTaskStatus::Todo) {
-                Some("已跳过".to_string())
-            } else {
-                None
-            };
+            let s3_badge = critic_in.badge().map(str::to_string);
             let s2_badge = if design_plan_dispatch.is_some() {
                 None
             } else if has_paused_repo_scope {
@@ -1146,6 +1288,8 @@ fn render_stage_stepper(
                 Some("同步中".to_string())
             } else if plan_generating {
                 Some("生成中".to_string())
+            } else if !revision_bug_ids.is_empty() {
+                Some(format!("待修订（Bug {}）", revision_bug_ids.join("/")))
             } else {
                 None
             };
@@ -1198,23 +1342,23 @@ fn render_stage_stepper(
             };
             let s2 = if total_tasks == 0 {
                 StepperNodeState::Pending
-            } else if all_tasks_done || (review_cnt > 0 && doing_cnt == 0 && ready_cnt == 0) {
+            } else if tf.step2_done {
                 StepperNodeState::Done
             } else {
                 StepperNodeState::Active
             };
             let s3 = if total_tasks == 0 {
                 StepperNodeState::Pending
-            } else if all_tasks_done && failed_checks == 0 {
+            } else if tf.step3_done {
                 StepperNodeState::Done
-            } else if review_cnt > 0 || failed_checks > 0 || all_tasks_done {
+            } else if review_cnt > 0 || failed_checks > 0 || tf.step2_done {
                 StepperNodeState::Active
             } else {
                 StepperNodeState::Pending
             };
-            let s4 = if all_tasks_done && failed_checks == 0 {
-                StepperNodeState::Active
-            } else if done_cnt > 0 && pending_deliver > 0 {
+            let s4 = if tf.step4_done {
+                StepperNodeState::Done
+            } else if tf.step3_done || (done_cnt > 0 && pending_deliver > 0) {
                 StepperNodeState::Active
             } else {
                 StepperNodeState::Pending
@@ -1223,6 +1367,8 @@ fn render_stage_stepper(
                 None
             } else if apply_active {
                 Some("执行中".to_string())
+            } else if tf.manual_doing > 0 {
+                Some(format!("验收中 {}", tf.manual_doing))
             } else if ready_cnt > 0 {
                 Some(format!("就绪 {ready_cnt}"))
             } else {
@@ -1479,6 +1625,70 @@ fn render_stage_stepper(
                     ),
             );
         }
+        if app.board_sub_view == BoardSubView::Design && idx == 2 {
+            if let Some(vb) = validate_badge {
+                pill = pill.child(
+                    div()
+                        .px_1()
+                        .py(px(0.5))
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(match vb {
+                            "校验通过" => tokens.success.fg,
+                            "校验失败" => tokens.danger.fg,
+                            _ => theme.muted_foreground,
+                        })
+                        .child(vb),
+                );
+            }
+            if has_active_change && has_existing_plan {
+                let is_val = app.busy_validate_ws.contains(&ws_id);
+                let design_ver = current_design_ver;
+                pill = pill.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_0p5()
+                        .child(
+                            Button::new("stepper-critic-inline-pass")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("✓ 标记通过")
+                                .tooltip("人工确认当前方案版本挑刺通过")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_design_critic_reviewed(Some(design_ver), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("stepper-critic-inline-redo")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("重新挑刺")
+                                .disabled(critic_running)
+                                .tooltip("派发只读 Reviewer 重新挑刺当前方案")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.board_dispatch_design_critic(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("stepper-critic-inline-validate")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label(if is_val { "校验中..." } else { "校验规范" })
+                                .tooltip("运行 OpenSpec 规范校验并持久化结果")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !is_val {
+                                        this.validate_openspec_action(cx);
+                                    }
+                                })),
+                        ),
+                );
+            }
+        }
         steps_row = steps_row.child(pill);
     }
 
@@ -1620,6 +1830,24 @@ fn render_stage_stepper(
                         this.confirm_mark_design_synced(cx);
                     }))
                     .into_any_element()
+            } else if bug_revise_cnt > 0 && has_existing_plan {
+                render_primary_cta_with_stage_preview(
+                    app,
+                    ws_id,
+                    StageSlot::Planning,
+                    Button::new("stepper-primary-design-bug-revise")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Sparkles)
+                        .label(format!("按 Bug 增量修订方案 ({bug_revise_cnt})"))
+                        .tooltip("合并本轮已确认的方案缺陷，原地增量修订方案、协议、任务与自测并生成修复任务")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_bug_design_revision(window, cx);
+                        }))
+                        .into_any_element(),
+                    theme,
+                    cx,
+                )
             } else if drifted && has_existing_plan {
                 render_primary_cta_with_stage_preview(
                     app,
@@ -2024,7 +2252,7 @@ fn render_stage_stepper(
                                         3,
                                         4,
                                         StageFlowKind::Skip,
-                                        "跳过方案挑刺审查，直接进入 ③ 任务",
+                                        critic_skip_note(current_design_ver),
                                         cx,
                                     );
                                     this.board_sub_view = BoardSubView::Tasks;
@@ -2326,6 +2554,65 @@ fn render_stage_stepper(
             cx.notify();
         }));
 
+    let bug_cluster: Option<AnyElement> = (app.board_sub_view == BoardSubView::Tasks
+        && has_active_change)
+        .then(|| {
+            let (mut pending_triage, mut fixing, mut verifying) = (0usize, 0usize, 0usize);
+            for b in &overlay.bugs {
+                match arbiter_swarm::bug_stage(b, &overlay.tasks) {
+                    "待归因" => pending_triage += 1,
+                    "修复中" => fixing += 1,
+                    "待验证" => verifying += 1,
+                    _ => {}
+                }
+            }
+            let open_cnt = overlay.bugs.iter().filter(|b| b.closed_at.is_none()).count();
+            h_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .items_center()
+                .when(open_cnt > 0, |el| {
+                    el.child(
+                        h_flex()
+                            .id("stepper-bug-counts")
+                            .gap_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|window, cx| {
+                                Tooltip::new("展开/收起「③ 任务」底部 Bug 列表").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bug_fold_expanded = !this.bug_fold_expanded;
+                                cx.notify();
+                            }))
+                            .child(ui_tokens::status_pill(
+                                format!("Bug 待归因 {pending_triage}"),
+                                if pending_triage > 0 { &tokens.warning } else { &tokens.info },
+                            ))
+                            .child(ui_tokens::status_pill(
+                                format!("修复中 {fixing}"),
+                                &tokens.info,
+                            ))
+                            .child(ui_tokens::status_pill(
+                                format!("待验证 {verifying}"),
+                                if verifying > 0 { &tokens.success } else { &tokens.info },
+                            )),
+                    )
+                })
+                .child(
+                    Button::new("stepper-bug-report")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::TriangleAlert)
+                        .label("提 Bug")
+                        .tooltip("提报测试缺陷（支持粘贴截图与文件），由 AI 归因后经你确认再分流")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_bug_modal(window, cx);
+                        })),
+                )
+                .into_any_element()
+        });
+
     let bar_row = h_flex()
         .w_full()
         .min_h(px(48.))
@@ -2340,6 +2627,7 @@ fn render_stage_stepper(
                 .flex_shrink_0()
                 .gap_1p5()
                 .items_center()
+                .when_some(bug_cluster, |el, c| el.child(c))
                 .child(primary_cta)
                 .child(action_popover)
                 .child(history_btn),
@@ -4202,6 +4490,411 @@ pub(crate) fn render_board_session_selector(
         })
 }
 
+fn bug_kind_label(kind: arbiter_swarm::BugKind) -> &'static str {
+    match kind {
+        arbiter_swarm::BugKind::Impl => "实现缺陷",
+        arbiter_swarm::BugKind::Design => "方案缺陷",
+        arbiter_swarm::BugKind::Requirement => "需求缺陷",
+        arbiter_swarm::BugKind::Invalid => "非缺陷",
+    }
+}
+
+/// ③ 任务底部 Bug 列表折叠区：未关闭 Bug 卡片（AI 归因 / 确认改判 / invalid 关闭 / 派发修复 / 验证通过·不通过）
+fn render_tasks_bug_fold(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    theme: &gpui_kit::component::Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> Option<AnyElement> {
+    use arbiter_swarm::BugKind;
+    let (bugs, tasks) = app.hub.flow_bugs(ws_id);
+    if bugs.is_empty() {
+        return None;
+    }
+    let tokens = ui_tokens::UiTokens::from_theme(theme);
+    let open_bugs: Vec<_> = bugs.iter().filter(|b| b.closed_at.is_none()).collect();
+    let closed_cnt = bugs.len() - open_bugs.len();
+    let expanded = app.bug_fold_expanded;
+    let app_weak = cx.weak_entity();
+
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            Button::new("bug-fold-toggle")
+                .ghost()
+                .with_size(Size::XSmall)
+                .icon(if expanded {
+                    LucideIcon::ChevronDown
+                } else {
+                    LucideIcon::ChevronRight
+                })
+                .label(format!(
+                    "Bug 列表（未关闭 {} · 已关闭 {closed_cnt}）",
+                    open_bugs.len()
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bug_fold_expanded = !this.bug_fold_expanded;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("bug-fold-report")
+                .secondary()
+                .with_size(Size::XSmall)
+                .icon(LucideIcon::TriangleAlert)
+                .label("提 Bug")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_bug_modal(window, cx);
+                })),
+        );
+
+    let mut list = v_flex()
+        .id("bug-fold-scroll")
+        .max_h(px(280.))
+        .overflow_y_scroll()
+        .gap_2();
+    if open_bugs.is_empty() {
+        list = list.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("暂无未关闭 Bug"),
+        );
+    }
+    for bug in open_bugs {
+        let id = bug.id;
+        let stage = arbiter_swarm::bug_stage(bug, &tasks);
+        let confirmed = bug.triage.as_ref().is_some_and(|t| t.confirmed);
+        let suggested_kind = bug.triage.as_ref().map(|t| t.kind);
+        let fix_status = bug
+            .fix_task_key
+            .as_deref()
+            .and_then(|k| tasks.iter().find(|t| t.key == k))
+            .map(|t| t.status);
+        let stage_tone = match stage {
+            "待归因" | "修订中" => &tokens.warning,
+            "待验证" => &tokens.success,
+            _ => &tokens.info,
+        };
+        let triage_line = match bug.triage.as_ref() {
+            Some(t) => format!(
+                "归因：{}（{}）{}",
+                bug_kind_label(t.kind),
+                if t.confirmed {
+                    "已确认"
+                } else {
+                    "AI 建议·待你确认"
+                },
+                if t.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", t.reason)
+                }
+            ),
+            None => "归因：尚未归因，可触发 AI 归因或直接手动判定".to_string(),
+        };
+
+        // 派发修复禁用原因（hub 同样会拒绝）
+        let dispatch_block: Option<&str> = if !confirmed {
+            Some("归因未经你确认，不能派发修复")
+        } else if bug.revision_pending {
+            Some("方案/需求文档修订完成并生成修复任务后才可派发")
+        } else if bug.fix_task_key.is_none() {
+            Some("尚无修复任务")
+        } else if fix_status != Some(SwarmTaskStatus::Todo) {
+            Some("修复任务已在进行或已完成")
+        } else {
+            None
+        };
+
+        let w_menu = app_weak.clone();
+        let mut actions = h_flex().gap_1p5().items_center().flex_wrap();
+        if !confirmed {
+            actions = actions
+                .child(
+                    Button::new(SharedString::from(format!("bug-{id}-triage")))
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Sparkles)
+                        .label("触发 AI 归因")
+                        .tooltip("交给规划槽位对照方案与代码给出归因建议（需你确认后生效）")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.bug_dispatch_triage(id, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("bug-{id}-judge")))
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .label("确认 / 改判归因 ▾")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            if let Some(k) = suggested_kind {
+                                let w = w_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "确认 AI 建议：{}",
+                                        bug_kind_label(k)
+                                    ))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(ent) = w.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                if k == BugKind::Invalid {
+                                                    this.bug_start_pending_action(
+                                                        id,
+                                                        BugPendingAction::CloseInvalid,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.bug_confirm_triage(id, k, String::new(), cx);
+                                                }
+                                            });
+                                        }
+                                    }),
+                                );
+                            }
+                            for k in [BugKind::Impl, BugKind::Design, BugKind::Requirement] {
+                                if Some(k) == suggested_kind {
+                                    continue;
+                                }
+                                let w = w_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("改判为 {}", bug_kind_label(k)))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(ent) = w.upgrade() {
+                                                ent.update(cx, |this, cx| {
+                                                    this.bug_confirm_triage(
+                                                        id,
+                                                        k,
+                                                        format!("用户改判为 {}", bug_kind_label(k)),
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            if suggested_kind != Some(BugKind::Invalid) {
+                                let w = w_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("判定为非缺陷并关闭（须填原因）").on_click(
+                                        move |_, window, cx| {
+                                            if let Some(ent) = w.upgrade() {
+                                                ent.update(cx, |this, cx| {
+                                                    this.bug_start_pending_action(
+                                                        id,
+                                                        BugPendingAction::CloseInvalid,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                );
+        }
+        actions = actions.child(
+            Button::new(SharedString::from(format!("bug-{id}-dispatch")))
+                .primary()
+                .with_size(Size::XSmall)
+                .icon(LucideIcon::ArrowRight)
+                .label("派发修复")
+                .disabled(dispatch_block.is_some())
+                .tooltip(dispatch_block.unwrap_or("将修复任务派发给执行终端").to_string())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.bug_dispatch_fix(id, window, cx);
+                })),
+        );
+        if stage == "待验证" {
+            actions = actions
+                .child(
+                    Button::new(SharedString::from(format!("bug-{id}-pass")))
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::CircleCheck)
+                        .label("验证通过")
+                        .tooltip("复用任务验收通过：勾选修复任务并关闭 Bug，追加回归用例")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.bug_verify_pass(id, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("bug-{id}-fail")))
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Undo)
+                        .label("验证不通过")
+                        .tooltip("复用任务打回：须填写意见，修复任务返工")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.bug_start_pending_action(
+                                id,
+                                BugPendingAction::RejectFix,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+        }
+
+        let mut card = v_flex()
+            .p_2()
+            .gap_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("BUG-{id}")),
+                    )
+                    .child(ui_tokens::status_pill(
+                        bug.severity.as_str(),
+                        if matches!(
+                            bug.severity,
+                            arbiter_swarm::BugSeverity::P0 | arbiter_swarm::BugSeverity::P1
+                        ) {
+                            &tokens.danger
+                        } else {
+                            &tokens.info
+                        },
+                    ))
+                    .child(ui_tokens::status_pill(stage, stage_tone))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(bug.title.clone()),
+                    )
+                    .when_some(bug.related_task.clone(), |el, t| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("关联 #{t}")),
+                        )
+                    })
+                    .when_some(bug.fix_task_key.clone(), |el, t| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("修复 #{t}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(triage_line),
+            )
+            .child(actions);
+        if bug.revision_pending
+            && let Some(t) = bug.triage.as_ref()
+        {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.warning.fg)
+                    .child(match t.kind {
+                        BugKind::Design => "方案缺陷待修订：请在「② 方案」点击「按 Bug 增量修订方案」",
+                        _ => "需求缺陷待修订：请通过「发起需求变更」修订需求并增量重算",
+                    }),
+            );
+            if t.kind != BugKind::Design {
+                card = card.child(
+                    h_flex().child(
+                        Button::new(SharedString::from(format!("bug-{id}-amend-req")))
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .label("发起需求变更")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_amend_requirement_modal(window, cx);
+                            })),
+                    ),
+                );
+            }
+        }
+        if let Some((pid, action)) = app.bug_pending_action
+            && pid == id
+        {
+            let (hint, ok_label) = match action {
+                BugPendingAction::CloseInvalid => ("判定为非缺陷，填写关闭原因（必填）", "确认关闭"),
+                BugPendingAction::RejectFix => ("验证不通过，填写具体打回意见（必填）", "确认打回"),
+            };
+            card = card.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(hint),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Input::new(&app.bug_reason_input)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("bug-{id}-pending-ok")))
+                            .primary()
+                            .with_size(Size::XSmall)
+                            .label(ok_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.bug_submit_pending_action(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("bug-{id}-pending-cancel")))
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bug_pending_action = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        list = list.child(card);
+    }
+
+    Some(
+        v_flex()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(header)
+            .when(expanded, |el| el.child(list))
+            .into_any_element(),
+    )
+}
+
 fn render_tasks_subview(
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
@@ -4633,6 +5326,19 @@ fn render_tasks_subview(
                             }),
                     )
                 })
+                .when(cfg.mode != FlowMode::Scratch, |el| {
+                    el.child(
+                        Button::new("kanban-report-bug")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::TriangleAlert)
+                            .label("提 Bug")
+                            .tooltip("提报测试缺陷（支持粘贴截图与文件）")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_bug_modal(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("kanban-new-task-toggle")
                         .secondary()
@@ -4908,6 +5614,9 @@ fn render_tasks_subview(
         .overflow_hidden()
         .child(filter_area)
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(center_area))
+        .when_some(render_tasks_bug_fold(app, ws_id, theme, cx), |el, fold| {
+            el.child(fold)
+        })
         .child(
             div()
                 .flex_shrink_0()
@@ -8964,4 +9673,83 @@ fn render_tasks_checks_fold(
                 .child(list),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod stepper_tests {
+    use super::*;
+    use arbiter_swarm::CriticOutcome::{Block, Pass};
+
+    fn input(
+        running: bool,
+        verdict: Option<(arbiter_swarm::CriticOutcome, u32)>,
+        skip: bool,
+        dispatched: Option<u32>,
+    ) -> CriticStepInput {
+        CriticStepInput {
+            running,
+            verdict,
+            skip_marked: skip,
+            dispatched_version: dispatched,
+            cur_ver: 2,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn critic_badge_priority_and_done() {
+        assert_eq!(input(true, Some((Pass, 2)), true, None).badge(), None);
+        assert_eq!(input(false, Some((Block, 2)), true, None).badge(), Some("已跳过"));
+        assert!(input(false, None, true, None).step_done());
+        let blocked = input(false, Some((Block, 2)), false, Some(2));
+        assert_eq!(blocked.badge(), Some("挑刺阻塞"));
+        assert!(!blocked.step_done());
+        let passed = input(false, Some((Pass, 2)), false, Some(2));
+        assert_eq!(passed.badge(), Some("已通过"));
+        assert!(passed.step_done());
+        // 版本不对齐：结论失效，按派发版本回落
+        let stale_pass = input(false, Some((Pass, 1)), false, Some(2));
+        assert_eq!(stale_pass.badge(), Some("已挑刺·待确认"));
+        assert!(!stale_pass.step_done());
+        assert_eq!(input(false, Some((Block, 1)), false, None).badge(), Some("未审查"));
+        assert_eq!(input(false, None, false, Some(1)).badge(), Some("未审查"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn validate_badge_priority() {
+        assert_eq!(validate_sub_badge(None), None);
+        assert_eq!(validate_sub_badge(Some((true, false))), Some("校验通过"));
+        assert_eq!(validate_sub_badge(Some((false, false))), Some("校验失败"));
+        assert_eq!(validate_sub_badge(Some((false, true))), Some("校验失败"));
+        assert_eq!(validate_sub_badge(Some((true, true))), Some("已过期"));
+    }
+
+    fn task(key: &str, title: &str, status: SwarmTaskStatus) -> FlowTask {
+        serde_json::from_value(serde_json::json!({
+            "key": key, "title": title, "status": status,
+        }))
+        .unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn tasks_flags_exclude_manual_and_review_queue() {
+        let tasks = vec![
+            task("1.1", "a", SwarmTaskStatus::Done),
+            task("1.2", "b", SwarmTaskStatus::Review),
+            task("9.1", "[人工验收] x", SwarmTaskStatus::Todo),
+        ];
+        let f = tasks_step_flags(&tasks, &[], 0, false);
+        assert!(f.step2_done);
+        assert!(!f.step3_done);
+        assert_eq!(f.manual_doing, 1);
+        let tasks = vec![
+            task("1.1", "a", SwarmTaskStatus::Done),
+            task("9.1", "[人工验收] x", SwarmTaskStatus::Doing),
+        ];
+        let f = tasks_step_flags(&tasks, &[], 0, false);
+        assert!(f.step2_done && f.step3_done && f.step4_done);
+        assert_eq!(f.manual_doing, 1);
+        assert!(!tasks_step_flags(&tasks, &[], 2, false).step4_done);
+        assert!(!tasks_step_flags(&[], &[], 0, false).step2_done);
+        assert!(tasks_step_flags(&[], &[], 0, true).step4_done);
+    }
 }
