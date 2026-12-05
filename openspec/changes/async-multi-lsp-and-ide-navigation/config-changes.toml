@@ -1,0 +1,102 @@
+# Arbiter 多语言 LSP 配置模板 (对应 ~/.arbiter/lsp_servers.toml)
+#
+# 说明：
+# 1. 本文件描述升级后的全局与各语言 LSP 声明式配置 Schema（TOML 格式）。
+# 2. 首次启动若仅存在旧版 ~/.arbiter/java_lsp.json，系统将自动读取其中的
+#    selected_java_home 与 selected_jdtls_bin 并平滑迁移至本配置中的 [java] 段。
+# 3. 缺省情况下无需手动创建本文件，Arbiter 会使用内置默认值并自动探测本机工具链。
+# 4. v2 受管目录与解析优先级：
+#    - 除 Java 沿用 ~/.arbiter/tools/jdtls 与 ~/.arbiter/tools/jdk/temurin-21 外，
+#      其余语言受管隔离安装根目录为 ~/.arbiter/tools/lsp/（go/bin, node/node_modules/.bin, python/bin, rust/bin, clangd/bin）。
+#    - 命令解析与探测严格遵守：用户自定义覆写 > Arbiter 受管隔离目录 > 系统 PATH / Homebrew / Rustup / Xcode CLT。
+
+[global]
+# 同时存活的最大外部 LSP 进程数（按 LRU 自动异步回收最久未用实例，范围 1..=8）
+max_active_servers = 2
+# 外部 LSP 实例闲置超时自动回收时间（秒，默认 10 分钟）
+idle_timeout_secs = 600
+# 本地轻索引未访问自动卸载释放内存时间（秒，默认 5 分钟）
+light_index_idle_timeout_secs = 300
+# LSP 进入 Ready 状态后是否自动卸载本地轻索引释放 RAM
+unload_light_index_when_lsp_ready = true
+
+[java]
+enabled = true
+# 可插拔 Java 后端预设: "jdtls" | "java_analyzer" | "intellij_server" | "custom"
+backend = "jdtls"
+# 用于运行 jdtls 服务端进程自身的 JDK 21+ 主目录（留空则自动探测 ≥ 21 JDK）
+# java_home = "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"
+# 是否自动探测本机全部 JDK 并合并注册至 java.configuration.runtimes（默认 true）
+auto_detect_runtimes = true
+# 手动配置的项目目标 JDK 列表（同主版本优先覆盖自动探测；关闭 auto_detect_runtimes 时严格仅用此列表）
+# [[java.runtimes]]
+# name = "JavaSE-1.8"
+# path = "/Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home"
+# default = false
+#
+# [[java.runtimes]]
+# name = "JavaSE-25"
+# path = "/Users/xxx/.sdkman/candidates/java/25-tem"
+# default = false
+# 指定 jdtls 可执行路径（留空则自动探测 ~/.arbiter/tools/jdtls 或 Homebrew）
+# jdtls_bin = "/opt/homebrew/bin/jdtls"
+# jdtls 调优：自动注入 -javaagent:<lombok.jar>
+lombok_enabled = true
+# 自定义 lombok.jar 路径（留空则按 ~/.arbiter/tools/lombok/lombok.jar 与 ~/.m2 自动探测）
+# lombok_jar_path = ""
+# jdtls 调优：启用全局共享索引 (-Djdt.core.sharedIndexLocation)
+shared_index_enabled = true
+# 默认关闭后台全量自动构建、开启 Maven 源码下载以支撑 jdt:// 只读跳转
+autobuild_enabled = false
+maven_download_sources = true
+# 当 backend = "java_analyzer" / "intellij_server" / "custom" 时生效的命令与参数
+# custom_command = "java-analyzer"
+# custom_args = []
+root_markers = ["pom.xml", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts", ".git"]
+
+[go]
+enabled = true
+command = "gopls"
+args = []
+root_markers = ["go.work", "go.mod", ".git"]
+
+[cpp]
+enabled = true
+command = "clangd"
+args = ["--background-index"]
+root_markers = ["compile_commands.json", "CMakeLists.txt", "meson.build", ".git"]
+
+[php]
+enabled = true
+# 未显式指定时按顺序自动探测: intelephense --stdio -> phpactor language-server
+command = "intelephense"
+args = ["--stdio"]
+root_markers = ["composer.json", ".git"]
+
+[typescript]
+enabled = true
+# 未显式指定时按顺序自动探测: vtsls --stdio -> typescript-language-server --stdio
+command = "vtsls"
+args = ["--stdio"]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
+
+[vue]
+enabled = true
+command = "vue-language-server"
+args = ["--stdio"]
+root_markers = ["vite.config.ts", "nuxt.config.ts", "tsconfig.json", "package.json", ".git"]
+
+[python]
+enabled = true
+# 未显式指定时按顺序自动探测: basedpyright-langserver --stdio -> pyright-langserver --stdio
+# 启动时按 repo_root/.venv -> venv -> env（及 VIRTUAL_ENV / CONDA_PREFIX）自动注入 python.pythonPath
+# （若项目 pyrightconfig.json 已显式声明 venvPath/venv 则尊重项目配置）
+command = "basedpyright-langserver"
+args = ["--stdio"]
+root_markers = ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt", ".git"]
+
+[rust]
+enabled = true
+command = "rust-analyzer"
+args = []
+root_markers = ["Cargo.toml", ".git"]
