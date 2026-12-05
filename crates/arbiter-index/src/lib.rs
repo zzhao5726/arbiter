@@ -1,5 +1,6 @@
 pub mod lsp_bridge;
 pub mod lsp_client;
+pub mod lsp_installer;
 pub mod lsp_manager;
 pub mod lsp_registry;
 pub mod lsp_uri;
@@ -20,6 +21,7 @@ pub use lsp_client::{
     AsyncLspClient, DocumentSymbolNode, LspKey, LspPhase, LspServerCapabilities,
     LspStatusSnapshot, WorkspaceSymbolHit,
 };
+pub use lsp_installer::*;
 pub use lsp_manager::{LspManager, LspPoolEntrySummary, SharedLspManager};
 pub use lsp_registry::*;
 pub use lsp_uri::*;

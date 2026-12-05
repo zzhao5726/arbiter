@@ -25,15 +25,17 @@ use arbiter_git::{
 };
 use arbiter_index::{
     DocumentSymbolNode, FileOutlineItem, HierarchyGutterMark, HierarchyMarkKind, IndexedFile,
-    JavaLspConfig, JavaLspEnvStatus, LanguageProbeStatus, LspLangId, LspManager, LspPhase,
-    LspTargetUri, MultiLspConfig, NavAction, NavCandidate, NavResolution, ProjectBaseIndex,
-    SharedLspManager, SymbolDef, WorkspaceIndexView, WorktreeOverlayIndex,
-    compute_overlay_fingerprint, compute_project_fingerprint, detect_lsp_language_id,
-    extract_file_outline, load_cached_base_index, load_cached_overlay_index, load_java_lsp_config,
-    load_multi_lsp_config, parse_lsp_uri, probe_java_lsp_env, read_jar_entry,
-    resolve_jdk21_install_cmd, resolve_jdtls_install_cmd, resolve_jdtls_uninstall_cmd,
+    JavaBackendKind, JavaLspConfig, JavaLspEnvStatus, LanguageProbeStatus, LspInstallAction,
+    LspInstallSource, LspLangId, LspManager, LspPhase, LspTargetUri, MultiLspConfig, NavAction,
+    NavCandidate, NavResolution, ProjectBaseIndex, SharedLspManager, SymbolDef, WorkspaceIndexView,
+    WorktreeOverlayIndex, compute_overlay_fingerprint, compute_project_fingerprint,
+    detect_lsp_language_id, extract_file_outline, load_cached_base_index,
+    load_cached_overlay_index, load_java_lsp_config, load_multi_lsp_config, lsp_managed_bin_dirs,
+    lsp_managed_dir_for_lang, parse_lsp_uri, plan_lsp_install_action, probe_all_lsp_languages,
+    probe_java_lsp_env, read_jar_entry, resolve_jdk21_install_cmd, resolve_jdtls_install_cmd,
     resolve_jdtls_upgrade_cmd, save_cached_base_index, save_cached_overlay_index,
     save_java_lsp_config, save_multi_lsp_config, validate_jdk_home, validate_jdtls_bin,
+    detect_install_source_for_path,
 };
 use arbiter_plugin::{
     AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult, NativeCliSession,
@@ -812,6 +814,17 @@ pub struct OpenFileTab {
     pub doc_view_mode: DocViewMode,
 }
 
+/// 独立 LSP 管理中心卸载二次确认上下文
+#[derive(Debug, Clone)]
+pub struct PendingLspUninstall {
+    pub lang_id: LspLangId,
+    pub display_name: String,
+    pub source_label: String,
+    pub target_path: String,
+    pub command_preview: String,
+    pub exec_cmd: String,
+}
+
 /// 全局应用实体状态（由 ArbiterApp 唯一持有并与后台线程协同）
 pub struct ArbiterApp {
     pub store: Arc<Mutex<ProjectStore>>,
@@ -901,15 +914,21 @@ pub struct ArbiterApp {
     pub openspec_uninstall_cmd_input: Entity<InputState>,
     pub openspec_registry_input: Entity<InputState>,
 
-    // Java 语义引擎（jdtls + JDK）与多语言 LSP 工具链管理
+    // Java 语义引擎（jdtls + JDK）与独立 LSP 服务管理中心
+    pub show_lsp_settings: bool,
     pub java_lsp_config: JavaLspConfig,
     pub java_lsp_status: Option<JavaLspEnvStatus>,
     pub java_lsp_checking: bool,
     pub lsp_probe_statuses: Vec<LanguageProbeStatus>,
     pub lsp_toolbar_menu_open: bool,
     pub lsp_diag_expanded: bool,
+    pub lsp_task_busy: Option<(String, String)>,
+    pub lsp_task_log: Option<(bool, String, String)>,
+    pub lsp_last_failed_cmd: Option<(String, String)>,
+    pub pending_uninstall_lsp: Option<PendingLspUninstall>,
     pub lsp_custom_cmd_inputs: HashMap<LspLangId, Entity<InputState>>,
     pub lsp_custom_args_inputs: HashMap<LspLangId, Entity<InputState>>,
+    pub lsp_root_markers_inputs: HashMap<LspLangId, Entity<InputState>>,
     pub lsp_java_custom_cmd_input: Entity<InputState>,
     pub lsp_lombok_jar_input: Entity<InputState>,
 
@@ -1284,7 +1303,17 @@ impl ArbiterApp {
         });
         let mut lsp_custom_cmd_inputs = HashMap::new();
         let mut lsp_custom_args_inputs = HashMap::new();
+        let mut lsp_root_markers_inputs = HashMap::new();
         for &lang in LspLangId::all() {
+            let init_markers = multi_lsp_config.root_markers_for(lang).join(", ");
+            let markers_ent = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder("pom.xml, .git ...");
+                if !init_markers.is_empty() {
+                    s.set_value(&init_markers, window, cx);
+                }
+                s
+            });
+            lsp_root_markers_inputs.insert(lang, markers_ent);
             if lang == LspLangId::Java {
                 continue;
             }
@@ -1537,6 +1566,7 @@ impl ArbiterApp {
         box_sizes.insert("add-project", (480.0, 200.0));
         box_sizes.insert("new-workspace", (680.0, 640.0));
         box_sizes.insert("cli-settings", (760.0, 560.0));
+        box_sizes.insert("lsp-settings", (820.0, 620.0));
         box_sizes.insert("cli-edit", (560.0, 520.0));
         box_sizes.insert("usage", (740.0, 540.0));
         box_sizes.insert("git-ops", (760.0, 540.0));
@@ -2022,14 +2052,20 @@ impl ArbiterApp {
             openspec_upgrade_cmd_input,
             openspec_uninstall_cmd_input,
             openspec_registry_input,
+            show_lsp_settings: false,
             java_lsp_config,
             java_lsp_status: None,
             java_lsp_checking: false,
             lsp_probe_statuses: Vec::new(),
             lsp_toolbar_menu_open: false,
             lsp_diag_expanded: false,
+            lsp_task_busy: None,
+            lsp_task_log: None,
+            lsp_last_failed_cmd: None,
+            pending_uninstall_lsp: None,
             lsp_custom_cmd_inputs,
             lsp_custom_args_inputs,
+            lsp_root_markers_inputs,
             lsp_java_custom_cmd_input,
             lsp_lombok_jar_input,
             rail_pending_changes: HashMap::new(),
@@ -4321,6 +4357,8 @@ impl ArbiterApp {
         self.show_cli_settings = false;
         self.show_cli_edit_modal = false;
         self.pending_uninstall_cli = None;
+        self.show_lsp_settings = false;
+        self.pending_uninstall_lsp = None;
         self.show_sessions_modal = false;
         self.pending_delete_session = None;
         self.pending_rail_delete_sessions.clear();
@@ -4362,13 +4400,23 @@ impl ArbiterApp {
         self.reset_cli_form(window, cx);
         self.check_cli_updates_async(false, cx);
         self.refresh_openspec_cli_status(false, cx);
+        cx.notify();
+    }
+
+    pub fn open_lsp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.show_lsp_settings = true;
         self.refresh_java_lsp_status(cx);
         self.sync_multi_lsp_inputs_from_config(window, cx);
         self.refresh_multi_lsp_probes(cx);
         cx.notify();
     }
 
-    fn sync_multi_lsp_inputs_from_config(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_multi_lsp_inputs_from_config(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let java_cmd = self
             .multi_lsp_config
             .java
@@ -4387,6 +4435,10 @@ impl ArbiterApp {
         self.lsp_lombok_jar_input
             .update(cx, |i, cx| i.set_value(&lombok, window, cx));
         for &lang in LspLangId::all() {
+            let markers = self.multi_lsp_config.root_markers_for(lang).join(", ");
+            if let Some(ent) = self.lsp_root_markers_inputs.get(&lang) {
+                ent.update(cx, |i, cx| i.set_value(&markers, window, cx));
+            }
             if lang == LspLangId::Java {
                 continue;
             }
@@ -4840,115 +4892,413 @@ impl ArbiterApp {
         .detach();
     }
 
-    pub fn run_java_lsp_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
-        if self.cli_task_busy.is_some() {
-            self.set_notice(true, "已有安装或升级任务正在执行，请稍候", cx);
-            return;
-        }
-        let home = arbiter_home();
-        let cfg = self.java_lsp_config.clone();
-        let status = self
-            .java_lsp_status
-            .clone()
-            .unwrap_or_else(|| probe_java_lsp_env(&home, &cfg));
-        let (target_label, action_label, cmd_str) = match action {
-            "install_jdtls" => ("jdtls", "安装", resolve_jdtls_install_cmd(&home)),
-            "upgrade_jdtls" => ("jdtls", "升级", resolve_jdtls_upgrade_cmd(&home, &status)),
-            "uninstall_jdtls" => match resolve_jdtls_uninstall_cmd(&home, &status) {
-                Ok(c) => ("jdtls", "卸载", c),
-                Err(e) => {
-                    self.cli_task_log = Some((true, "无法卸载当前 jdtls".to_string(), format!("{e:#}")));
-                    self.set_notice(true, format!("{e:#}"), cx);
-                    cx.notify();
-                    return;
-                }
-            },
-            "install_jdk21" => ("JDK 21", "安装", resolve_jdk21_install_cmd(&home)),
-            _ => return,
-        };
+    fn current_synced_multi_lsp_config(&self) -> MultiLspConfig {
+        let mut cfg = self.multi_lsp_config.clone();
+        cfg.java.java_home = self.java_lsp_config.selected_java_home.clone();
+        cfg.java.jdtls_bin = self.java_lsp_config.selected_jdtls_bin.clone();
+        cfg
+    }
 
-        if action == "uninstall_jdtls" {
-            let java_keys: Vec<_> = self
-                .lsp
-                .all_statuses()
-                .into_iter()
-                .filter(|s| {
-                    s.key.lang_id == LspLangId::Java
-                        && !matches!(s.phase, LspPhase::Idle | LspPhase::Error { .. })
-                })
-                .map(|s| s.key)
-                .collect();
-            if !java_keys.is_empty() {
-                let lsp = self.lsp.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        for key in java_keys {
-                            lsp.stop_key(&key).await;
-                        }
-                    })
-                    .detach();
-            }
-        }
-
-        self.cli_task_busy = Some((
-            format!("java-{action}"),
-            format!("正在{action_label} {target_label}..."),
-        ));
-        self.cli_task_log = None;
-        self.cli_last_failed_cmd = None;
-        cx.notify();
-
-        let mut all_bins: Vec<String> = self
+    fn lsp_shell_probe_bins(&self) -> Vec<String> {
+        let mut bins: Vec<String> = self
             .plugin_host
             .providers()
             .into_iter()
             .map(|p| p.bin)
             .collect();
-        all_bins.push("jdtls".to_string());
-        let cmd_for_err = cmd_str.clone();
+        for extra in [
+            "jdtls",
+            "java",
+            "go",
+            "gopls",
+            "clangd",
+            "node",
+            "npm",
+            "vtsls",
+            "typescript-language-server",
+            "vue-language-server",
+            "intelephense",
+            "phpactor",
+            "python3",
+            "pip3",
+            "basedpyright-langserver",
+            "pyright-langserver",
+            "cargo",
+            "rustup",
+            "rust-analyzer",
+            "curl",
+            "unzip",
+            "tar",
+            "brew",
+        ] {
+            if !bins.iter().any(|b| b == extra) {
+                bins.push(extra.to_string());
+            }
+        }
+        bins
+    }
+
+    fn build_lsp_shell_exec_cmd(exec_cmd: &str, home: &Path) -> String {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let dirs: Vec<String> = lsp_managed_bin_dirs(home)
+                .into_iter()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| format!("'{}'", d.to_string_lossy().replace('\'', "'\\''")))
+                .collect();
+            if !dirs.is_empty() {
+                return format!("PATH={}:\"$PATH\"; export PATH\n{exec_cmd}", dirs.join(":"));
+            }
+        }
+        let _ = home;
+        exec_cmd.to_string()
+    }
+
+    fn ensure_probe_for_lang(
+        &mut self,
+        lang_id: LspLangId,
+        home: &Path,
+    ) -> Option<LanguageProbeStatus> {
+        if lang_id == LspLangId::Java && self.java_lsp_status.is_none() {
+            self.java_lsp_status = Some(probe_java_lsp_env(home, &self.java_lsp_config));
+        }
+        if let Some(existing) = self
+            .lsp_probe_statuses
+            .iter()
+            .find(|p| p.lang_id == lang_id)
+            .cloned()
+        {
+            return Some(existing);
+        }
+        let cfg = self.current_synced_multi_lsp_config();
+        let all = probe_all_lsp_languages(home, &cfg);
+        let found = all.iter().find(|p| p.lang_id == lang_id).cloned();
+        self.lsp_probe_statuses = all;
+        found
+    }
+
+    /// 统计头部 LSP 按钮徽章所需的活跃会话数（非 Idle 且非 Error）与是否存在 Error 会话
+    pub fn lsp_header_badge_summary(&self) -> (usize, bool) {
+        let mut active_count = 0usize;
+        let mut has_error = false;
+        for snap in self.lsp.all_statuses() {
+            match snap.phase {
+                LspPhase::Idle => {}
+                LspPhase::Error { .. } => has_error = true,
+                LspPhase::Starting | LspPhase::Indexing { .. } | LspPhase::Ready => {
+                    active_count += 1;
+                }
+            }
+        }
+        (active_count, has_error)
+    }
+
+    /// 发起单语言 LSP 安全卸载（含 Java jdtls），前置检查通过后写入统一二次确认状态
+    pub fn request_lsp_uninstall(&mut self, lang_id: LspLangId, cx: &mut Context<Self>) {
+        if self.lsp_task_busy.is_some() {
+            self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
+            return;
+        }
+        let home = arbiter_home();
+        let (probe, java_status_opt) = if lang_id == LspLangId::Java {
+            let js = probe_java_lsp_env(&home, &self.java_lsp_config);
+            self.java_lsp_status = Some(js.clone());
+            let jdtls_path = js.effective_jdtls.as_ref().map(|d| d.bin_path.clone());
+            let (install_source, can_uninstall) = detect_install_source_for_path(
+                &home,
+                LspLangId::Java,
+                jdtls_path.as_deref(),
+                Some(&js),
+            );
+            let jdtls_probe = LanguageProbeStatus {
+                lang_id: LspLangId::Java,
+                display_name: "Eclipse jdtls (Java)".to_string(),
+                enabled: self.multi_lsp_config.java.enabled,
+                installed: jdtls_path.is_some(),
+                resolved_command: jdtls_path,
+                effective_args: Vec::new(),
+                backend_label: "Eclipse jdtls".to_string(),
+                detail: String::new(),
+                lombok_jar: None,
+                install_source,
+                can_uninstall,
+                version: js.effective_jdtls.as_ref().and_then(|d| d.version.clone()),
+                managed_dir: lsp_managed_dir_for_lang(&home, LspLangId::Java),
+                install_hint: String::new(),
+            };
+            (jdtls_probe, Some(js))
+        } else {
+            let Some(p) = self.ensure_probe_for_lang(lang_id, &home) else {
+                return;
+            };
+            (p, self.java_lsp_status.clone())
+        };
+        let plan = plan_lsp_install_action(
+            &home,
+            lang_id,
+            LspInstallAction::Uninstall,
+            &probe,
+            java_status_opt.as_ref(),
+        );
+        let unsafe_source = !probe.installed
+            || !probe.can_uninstall
+            || matches!(
+                probe.install_source,
+                LspInstallSource::SystemExternal | LspInstallSource::NotInstalled
+            );
+        let Some(exec_cmd) = plan.shell_command.filter(|_| !unsafe_source) else {
+            let reason = plan
+                .manual_guide
+                .or(plan.missing_prereq)
+                .unwrap_or_else(|| {
+                    "当前路径为系统外部已有或手工配置路径，Arbiter 不会自动删除".to_string()
+                });
+            self.lsp_task_log = Some((
+                true,
+                format!("无法安全卸载 {} LSP", lang_id.display_name()),
+                reason,
+            ));
+            self.set_notice(
+                true,
+                format!("无法安全卸载 {} LSP", lang_id.display_name()),
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+
+        self.pending_uninstall_lsp = Some(PendingLspUninstall {
+            lang_id,
+            display_name: probe.display_name,
+            source_label: plan.source_label,
+            target_path: plan.target_path.display().to_string(),
+            command_preview: plan.command_preview,
+            exec_cmd,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_lsp_uninstall(&mut self, cx: &mut Context<Self>) {
+        self.pending_uninstall_lsp = None;
+        cx.notify();
+    }
+
+    pub fn confirm_lsp_uninstall(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_uninstall_lsp.take() else {
+            return;
+        };
+        if self.lsp_task_busy.is_some() {
+            self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
+            cx.notify();
+            return;
+        }
+        self.execute_lsp_plan_task(
+            pending.lang_id,
+            LspInstallAction::Uninstall,
+            pending.display_name,
+            pending.exec_cmd,
+            pending.command_preview,
+            cx,
+        );
+    }
+
+    /// 统一调度全 8 语言 LSP 安装 / 升级 / 卸载（卸载强制经 request_lsp_uninstall 二次确认）
+    pub fn run_lsp_install_action(
+        &mut self,
+        lang_id: LspLangId,
+        action: LspInstallAction,
+        cx: &mut Context<Self>,
+    ) {
+        if action == LspInstallAction::Uninstall {
+            self.request_lsp_uninstall(lang_id, cx);
+            return;
+        }
+        if self.lsp_task_busy.is_some() {
+            self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
+            return;
+        }
+        let home = arbiter_home();
+        let Some(probe) = self.ensure_probe_for_lang(lang_id, &home) else {
+            return;
+        };
+        let plan = plan_lsp_install_action(
+            &home,
+            lang_id,
+            action,
+            &probe,
+            self.java_lsp_status.as_ref(),
+        );
+        let Some(exec_cmd) = plan.shell_command else {
+            let mut detail_parts = Vec::new();
+            if let Some(prereq) = plan.missing_prereq.as_deref().filter(|s| !s.trim().is_empty()) {
+                detail_parts.push(format!("缺失前置依赖：{prereq}"));
+            }
+            if let Some(guide) = plan.manual_guide.as_deref().filter(|s| !s.trim().is_empty()) {
+                detail_parts.push(guide.to_string());
+            }
+            if !plan.command_preview.trim().is_empty() {
+                detail_parts.push(format!("手动执行命令：\n{}", plan.command_preview));
+                self.lsp_last_failed_cmd =
+                    Some((plan.target_label.clone(), plan.command_preview.clone()));
+            } else {
+                self.lsp_last_failed_cmd = None;
+            }
+            let action_label = match action {
+                LspInstallAction::Install => "安装",
+                LspInstallAction::Upgrade => "升级",
+                LspInstallAction::Uninstall => "卸载",
+            };
+            let title = format!("{} {action_label}前置检查未通过", plan.target_label);
+            let detail = if detail_parts.is_empty() {
+                "当前环境不支持一键执行，请按指引手动处理".to_string()
+            } else {
+                detail_parts.join("\n\n")
+            };
+            self.lsp_task_log = Some((true, title.clone(), detail));
+            self.set_notice(true, title, cx);
+            cx.notify();
+            return;
+        };
+
+        self.execute_lsp_plan_task(
+            lang_id,
+            action,
+            plan.target_label,
+            exec_cmd,
+            plan.command_preview,
+            cx,
+        );
+    }
+
+    fn execute_lsp_plan_task(
+        &mut self,
+        lang_id: LspLangId,
+        action: LspInstallAction,
+        target_label: String,
+        exec_cmd: String,
+        command_preview: String,
+        cx: &mut Context<Self>,
+    ) {
+        let action_label = match action {
+            LspInstallAction::Install => "安装",
+            LspInstallAction::Upgrade => "升级",
+            LspInstallAction::Uninstall => "卸载",
+        };
+        self.lsp_task_busy = Some((
+            format!("{}-{}", lang_id.id_str(), action_label),
+            format!("正在{action_label} {target_label}..."),
+        ));
+        self.lsp_task_log = None;
+        self.lsp_last_failed_cmd = None;
+        cx.notify();
+
+        let home = arbiter_home();
+        let lsp = self.lsp.clone();
+        let mut next_java_cfg = self.java_lsp_config.clone();
+        let mut next_multi_cfg = self.current_synced_multi_lsp_config();
+        let all_bins = self.lsp_shell_probe_bins();
+        let cmd_for_exec = Self::build_lsp_shell_exec_cmd(&exec_cmd, &home);
+        let cmd_for_fallback = if command_preview.trim().is_empty() {
+            exec_cmd
+        } else {
+            command_preview
+        };
 
         cx.spawn(async move |this, cx| {
-            let mut next_cfg = cfg.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let out = run_provider_shell_task(&cmd_str, &home, &all_bins)?;
-                    if action == "uninstall_jdtls" {
-                        if let Some(sel) = next_cfg.selected_jdtls_bin.as_ref()
-                            && !sel.exists()
-                        {
-                            next_cfg.selected_jdtls_bin = None;
-                            let _ = save_java_lsp_config(&home, &next_cfg);
-                        }
-                    } else if action == "install_jdtls" && next_cfg.selected_jdtls_bin.is_none() {
-                        // 自动优先走托管路径或由 probe 自动发现
-                    } else if action == "install_jdk21" {
-                        let managed_jdk = home.join("tools/jdk/temurin-21");
-                        if let Ok(jdk) = validate_jdk_home(&managed_jdk)
-                            && (!next_cfg.selected_java_home.as_ref().is_some_and(|p| p.exists())
-                                || !probe_java_lsp_env(&home, &next_cfg).jdk_ready_for_jdtls)
-                        {
-                            next_cfg.selected_java_home = Some(jdk.home);
-                            let _ = save_java_lsp_config(&home, &next_cfg);
-                        }
+                    // 升级或卸载前先串行停机释放文件句柄，防止并发写删竞争
+                    if matches!(action, LspInstallAction::Upgrade | LspInstallAction::Uninstall) {
+                        lsp.stop_lang_async(lang_id).await;
                     }
-                    let fresh_status = probe_java_lsp_env(&home, &next_cfg);
-                    Ok::<_, anyhow::Error>((out, next_cfg, fresh_status))
+                    let out = run_provider_shell_task(&cmd_for_exec, &home, &all_bins)?;
+
+                    if action == LspInstallAction::Uninstall {
+                        if lang_id == LspLangId::Java {
+                            if next_java_cfg
+                                .selected_jdtls_bin
+                                .as_ref()
+                                .is_some_and(|p| !p.exists())
+                            {
+                                next_java_cfg.selected_jdtls_bin = None;
+                                next_multi_cfg.java.jdtls_bin = None;
+                                let _ = save_java_lsp_config(&home, &next_java_cfg);
+                            }
+                            if let Some(cmd) = next_multi_cfg.java.custom_command.as_deref() {
+                                let p = Path::new(cmd.trim());
+                                if (p.is_absolute() || cmd.contains('/') || cmd.contains('\\'))
+                                    && !p.exists()
+                                {
+                                    next_multi_cfg.java.custom_command = None;
+                                }
+                            }
+                        } else if let Some(lang_cfg) = next_multi_cfg.lang_config_mut(lang_id)
+                            && let Some(cmd) = lang_cfg.command.as_deref()
+                        {
+                            let p = Path::new(cmd.trim());
+                            if (p.is_absolute() || cmd.contains('/') || cmd.contains('\\'))
+                                && !p.exists()
+                            {
+                                lang_cfg.command = None;
+                            }
+                        }
+                        let _ = save_multi_lsp_config(&home, &next_multi_cfg);
+                    } else if lang_id == LspLangId::Java {
+                        let mut java_cfg_changed = false;
+                        if next_java_cfg
+                            .selected_jdtls_bin
+                            .as_ref()
+                            .is_some_and(|p| !p.exists())
+                        {
+                            next_java_cfg.selected_jdtls_bin = None;
+                            java_cfg_changed = true;
+                        }
+                        if next_java_cfg
+                            .selected_java_home
+                            .as_ref()
+                            .is_some_and(|p| !p.exists())
+                        {
+                            next_java_cfg.selected_java_home = None;
+                            java_cfg_changed = true;
+                        }
+                        if java_cfg_changed {
+                            let _ = save_java_lsp_config(&home, &next_java_cfg);
+                        }
+                        next_multi_cfg.java.java_home = next_java_cfg.selected_java_home.clone();
+                        next_multi_cfg.java.jdtls_bin = next_java_cfg.selected_jdtls_bin.clone();
+                        let _ = save_multi_lsp_config(&home, &next_multi_cfg);
+                    }
+
+                    let fresh_java_status = if lang_id == LspLangId::Java {
+                        Some(probe_java_lsp_env(&home, &next_java_cfg))
+                    } else {
+                        None
+                    };
+                    let fresh_probes = probe_all_lsp_languages(&home, &next_multi_cfg);
+                    Ok::<_, anyhow::Error>((
+                        out,
+                        next_java_cfg,
+                        next_multi_cfg,
+                        fresh_java_status,
+                        fresh_probes,
+                    ))
                 })
                 .await;
+
             let _ = this.update(cx, |app, cx| {
-                app.cli_task_busy = None;
+                app.lsp_task_busy = None;
                 match res {
-                    Ok((out, updated_cfg, fresh_status)) => {
-                        app.java_lsp_config = updated_cfg.clone();
-                        app.multi_lsp_config.java.java_home = updated_cfg.selected_java_home;
-                        app.multi_lsp_config.java.jdtls_bin = updated_cfg.selected_jdtls_bin;
-                        let _ = save_multi_lsp_config(&arbiter_home(), &app.multi_lsp_config);
-                        app.lsp.update_config(app.multi_lsp_config.clone());
-                        app.java_lsp_status = Some(fresh_status);
-                        app.refresh_multi_lsp_probes(cx);
-                        app.cli_last_failed_cmd = None;
-                        app.cli_task_log = Some((
+                    Ok((out, updated_java_cfg, updated_multi_cfg, fresh_java, fresh_probes)) => {
+                        app.java_lsp_config = updated_java_cfg;
+                        app.multi_lsp_config = updated_multi_cfg.clone();
+                        if let Some(js) = fresh_java {
+                            app.java_lsp_status = Some(js);
+                        }
+                        app.lsp_probe_statuses = fresh_probes;
+                        app.lsp.update_config(updated_multi_cfg);
+                        app.lsp_last_failed_cmd = None;
+                        app.lsp_task_log = Some((
                             false,
                             format!("{target_label} {action_label}成功"),
                             if out.trim().is_empty() {
@@ -4961,10 +5311,161 @@ impl ArbiterApp {
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        app.cli_last_failed_cmd = Some((target_label.to_string(), cmd_for_err));
-                        app.cli_task_log = Some((
+                        app.lsp_last_failed_cmd = Some((target_label.clone(), cmd_for_fallback));
+                        app.lsp_task_log = Some((
                             true,
-                            format!("{target_label} {action_label}失败（可展开点「在终端运行」）"),
+                            format!("{target_label} {action_label}失败（可点击「在终端运行」）"),
+                            msg,
+                        ));
+                        app.set_notice(true, format!("{target_label} {action_label}失败"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 清空指定语言的自定义命令、参数与 Root Markers 覆盖并恢复自动探测
+    pub fn reset_lsp_lang_to_auto_probe(
+        &mut self,
+        lang_id: LspLangId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.current_synced_multi_lsp_config();
+        let default_cfg = MultiLspConfig::default();
+        if lang_id == LspLangId::Java {
+            cfg.java.custom_command = None;
+            cfg.java.custom_args.clear();
+            cfg.java.root_markers = default_cfg.java.root_markers.clone();
+            if cfg.java.backend == JavaBackendKind::Custom {
+                cfg.java.backend = JavaBackendKind::Jdtls;
+            }
+        } else if let Some(lang_cfg) = cfg.lang_config_mut(lang_id) {
+            lang_cfg.command = None;
+            lang_cfg.args.clear();
+            lang_cfg.root_markers = default_cfg.root_markers_for(lang_id).to_vec();
+        } else {
+            return;
+        }
+
+        if let Err(e) = save_multi_lsp_config(&arbiter_home(), &cfg) {
+            self.set_notice(true, format!("保存多语言 LSP 配置失败: {e:#}"), cx);
+            return;
+        }
+        self.multi_lsp_config = cfg.clone();
+        self.lsp.update_config(cfg);
+        self.sync_multi_lsp_inputs_from_config(window, cx);
+        self.refresh_multi_lsp_probes(cx);
+        if lang_id == LspLangId::Java {
+            self.refresh_java_lsp_status(cx);
+        }
+        self.set_notice(
+            false,
+            format!("{} LSP 已恢复自动探测", lang_id.display_name()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn run_java_lsp_action(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        if self.lsp_task_busy.is_some() {
+            self.set_notice(true, "已有 LSP 安装、升级或卸载任务正在执行，请稍候", cx);
+            return;
+        }
+        let home = arbiter_home();
+        let cfg = self.java_lsp_config.clone();
+        let status = self
+            .java_lsp_status
+            .clone()
+            .unwrap_or_else(|| probe_java_lsp_env(&home, &cfg));
+        let (target_label, action_label, cmd_str) = match action {
+            "install_jdtls" => ("jdtls", "安装", resolve_jdtls_install_cmd(&home)),
+            "upgrade_jdtls" => ("jdtls", "升级", resolve_jdtls_upgrade_cmd(&home, &status)),
+            "uninstall_jdtls" => {
+                self.request_lsp_uninstall(LspLangId::Java, cx);
+                return;
+            }
+            "install_jdk21" => ("JDK 21", "安装", resolve_jdk21_install_cmd(&home)),
+            _ => return,
+        };
+
+        self.lsp_task_busy = Some((
+            format!("java-{action}"),
+            format!("正在{action_label} {target_label}..."),
+        ));
+        self.lsp_task_log = None;
+        self.lsp_last_failed_cmd = None;
+        cx.notify();
+
+        let lsp = self.lsp.clone();
+        let all_bins = self.lsp_shell_probe_bins();
+        let cmd_for_err = cmd_str.clone();
+        let cmd_for_exec = Self::build_lsp_shell_exec_cmd(&cmd_str, &home);
+        let mut next_multi_cfg = self.current_synced_multi_lsp_config();
+
+        cx.spawn(async move |this, cx| {
+            let mut next_cfg = cfg.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if matches!(action, "upgrade_jdtls" | "uninstall_jdtls") {
+                        lsp.stop_lang_async(LspLangId::Java).await;
+                    }
+                    let out = run_provider_shell_task(&cmd_for_exec, &home, &all_bins)?;
+                    if action == "uninstall_jdtls" {
+                        if let Some(sel) = next_cfg.selected_jdtls_bin.as_ref()
+                            && !sel.exists()
+                        {
+                            next_cfg.selected_jdtls_bin = None;
+                            let _ = save_java_lsp_config(&home, &next_cfg);
+                        }
+                    } else if action == "install_jdk21" {
+                        let managed_jdk = home.join("tools/jdk/temurin-21");
+                        if let Ok(jdk) = validate_jdk_home(&managed_jdk)
+                            && (!next_cfg.selected_java_home.as_ref().is_some_and(|p| p.exists())
+                                || !probe_java_lsp_env(&home, &next_cfg).jdk_ready_for_jdtls)
+                        {
+                            next_cfg.selected_java_home = Some(jdk.home);
+                            let _ = save_java_lsp_config(&home, &next_cfg);
+                        }
+                    }
+                    next_multi_cfg.java.java_home = next_cfg.selected_java_home.clone();
+                    next_multi_cfg.java.jdtls_bin = next_cfg.selected_jdtls_bin.clone();
+                    let _ = save_multi_lsp_config(&home, &next_multi_cfg);
+                    let fresh_status = probe_java_lsp_env(&home, &next_cfg);
+                    let fresh_probes = probe_all_lsp_languages(&home, &next_multi_cfg);
+                    Ok::<_, anyhow::Error>((out, next_cfg, next_multi_cfg, fresh_status, fresh_probes))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.lsp_task_busy = None;
+                match res {
+                    Ok((out, updated_cfg, updated_multi_cfg, fresh_status, fresh_probes)) => {
+                        app.java_lsp_config = updated_cfg;
+                        app.multi_lsp_config = updated_multi_cfg.clone();
+                        app.lsp.update_config(updated_multi_cfg);
+                        app.java_lsp_status = Some(fresh_status);
+                        app.lsp_probe_statuses = fresh_probes;
+                        app.lsp_last_failed_cmd = None;
+                        app.lsp_task_log = Some((
+                            false,
+                            format!("{target_label} {action_label}成功"),
+                            if out.trim().is_empty() {
+                                "执行完成".to_string()
+                            } else {
+                                out
+                            },
+                        ));
+                        app.set_notice(false, format!("{target_label} {action_label}完成"), cx);
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        app.lsp_last_failed_cmd = Some((target_label.to_string(), cmd_for_err));
+                        app.lsp_task_log = Some((
+                            true,
+                            format!("{target_label} {action_label}失败（可点击「在终端运行」）"),
                             msg,
                         ));
                         app.set_notice(true, format!("{target_label} {action_label}失败"), cx);
@@ -5703,10 +6204,9 @@ impl ArbiterApp {
         .detach();
     }
 
-    /// 在当前工作区打开 Shell 终端并直接注入执行安装/升级命令（适配需交互输入密码或确认的场景）
-    pub fn run_cli_cmd_in_terminal(
+    fn run_shell_cmd_in_terminal(
         &mut self,
-        provider_name: String,
+        tab_title: String,
         cmd: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5741,7 +6241,7 @@ impl ArbiterApp {
                 self.close_all_modals();
                 self.switch_main_tab(MainTab::Swarm, false, cx);
                 self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
-                let _ = term.set_custom_title(Some(format!("安装/升级 {provider_name}")));
+                let _ = term.set_custom_title(Some(tab_title));
                 let _ = term.inject_bracketed_paste(cmd);
                 let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
                 fh.focus(window, cx);
@@ -5749,6 +6249,28 @@ impl ArbiterApp {
             }
             Err(e) => self.set_notice(true, format!("打开终端失败: {e:#}"), cx),
         }
+    }
+
+    /// 在当前工作区打开 Shell 终端并直接注入执行安装/升级命令（适配需交互输入密码或确认的场景）
+    pub fn run_cli_cmd_in_terminal(
+        &mut self,
+        provider_name: String,
+        cmd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_shell_cmd_in_terminal(format!("安装/升级 {provider_name}"), cmd, window, cx);
+    }
+
+    /// 在当前工作区打开 Shell 终端并直接注入执行 LSP 安装/升级/卸载命令（关闭模态弹窗后聚焦终端）
+    pub fn run_lsp_cmd_in_terminal(
+        &mut self,
+        title: String,
+        cmd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_shell_cmd_in_terminal(format!("LSP · {title}"), cmd, window, cx);
     }
 
     /// 同步已启用 Agent 卡片骨架（保留本次会话已点击查询过的余量缓存，绝不自动发起外部余量 RPC）

@@ -645,9 +645,9 @@ pub fn render_code_view(
                                         .ghost()
                                         .with_size(Size::XSmall)
                                         .icon(LucideIcon::Settings)
-                                        .tooltip("配置 jdtls 与 JDK（一键安装/升级/卸载/选择本地）")
+                                        .tooltip("配置 jdtls 与 JDK（打开 LSP 语言服务管理中心）")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_cli_settings(window, cx);
+                                            this.open_lsp_settings(window, cx);
                                         })),
                                 )
                             })

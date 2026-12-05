@@ -377,6 +377,22 @@ impl Drop for AsyncLspClient {
 impl AsyncLspClient {
     /// 启动子进程、拉起异步双工 Actor 线程并完成 `initialize` / `initialized` 握手。
     pub async fn spawn_and_initialize(key: LspKey, spec: LspServerSpec) -> Result<Arc<Self>> {
+        Self::spawn_and_initialize_cancellable(key, spec, None).await
+    }
+
+    /// 启动子进程、拉起异步双工 Actor 线程并完成 `initialize` / `initialized` 握手（支持外部取消信号提前终止子进程）。
+    pub async fn spawn_and_initialize_cancellable(
+        key: LspKey,
+        spec: LspServerSpec,
+        cancel_rx: Option<async_channel::Receiver<()>>,
+    ) -> Result<Arc<Self>> {
+        if cancel_rx
+            .as_ref()
+            .is_some_and(|rx| rx.is_closed() || !rx.is_empty())
+        {
+            return Err(anyhow!("LSP 启动在启动子进程前已取消"));
+        }
+
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
             .current_dir(&key.repo_root)
@@ -461,9 +477,37 @@ impl AsyncLspClient {
 
         let init_timeout = Duration::from_millis(spec.init_timeout_ms.max(100));
         let init_params = build_initialize_params(&key.repo_root, &spec.initialization_options);
-        let init_res = client
-            .send_request_raw("initialize", init_params, true, init_timeout, false)
-            .await;
+        let init_res = if let Some(ref cancel_rx) = cancel_rx {
+            enum InitRace {
+                Rpc(Result<Value>),
+                Cancelled,
+            }
+            match futures_lite::future::or(
+                async {
+                    InitRace::Rpc(
+                        client
+                            .send_request_raw("initialize", init_params, true, init_timeout, false)
+                            .await,
+                    )
+                },
+                async {
+                    let _ = cancel_rx.recv().await;
+                    InitRace::Cancelled
+                },
+            )
+            .await
+            {
+                InitRace::Rpc(res) => res,
+                InitRace::Cancelled => {
+                    client.shutdown_handle.shutdown_async(false, true).await;
+                    return Err(anyhow!("LSP 启动在初始化阶段被取消"));
+                }
+            }
+        } else {
+            client
+                .send_request_raw("initialize", init_params, true, init_timeout, false)
+                .await
+        };
 
         let init_val = match init_res {
             Ok(val) => val,

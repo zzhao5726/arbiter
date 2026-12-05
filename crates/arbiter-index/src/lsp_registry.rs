@@ -1,6 +1,10 @@
 use crate::lsp_bridge::{
     JavaLspConfig, load_java_lsp_config, probe_java_lsp_env, save_java_lsp_config,
 };
+use crate::lsp_installer::{
+    LspInstallSource, default_install_hint, detect_install_source_for_path, is_path_under,
+    is_rustup_proxy, lsp_managed_bin_dirs, lsp_managed_dir_for_lang, lsp_managed_root,
+};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,8 +12,9 @@ use std::cmp::Ordering as CmpOrdering;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const MIN_ACTIVE_SERVERS: usize = 1;
 const MAX_ACTIVE_SERVERS: usize = 8;
@@ -513,6 +518,11 @@ pub struct LanguageProbeStatus {
     pub backend_label: String,
     pub detail: String,
     pub lombok_jar: Option<PathBuf>,
+    pub install_source: LspInstallSource,
+    pub can_uninstall: bool,
+    pub version: Option<String>,
+    pub managed_dir: PathBuf,
+    pub install_hint: String,
 }
 
 /// 声明式多语言 LSP 注册表。
@@ -576,7 +586,7 @@ fn preset_candidates_for_lang(lang: LspLangId) -> &'static [LangPresetCandidate]
     }
 }
 
-fn user_home_dir() -> PathBuf {
+pub(crate) fn user_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -585,15 +595,21 @@ fn user_home_dir() -> PathBuf {
 fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
     let home = user_home_dir();
     let mut dirs: Vec<PathBuf> = prefix.to_vec();
-    let extra = [
+    let mut extra = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/local/go/bin"),
         home.join(".cargo/bin"),
         home.join(".local/bin"),
         home.join("go/bin"),
         PathBuf::from("/usr/bin"),
         PathBuf::from("/bin"),
     ];
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        && !cargo_home.is_empty()
+    {
+        extra.push(PathBuf::from(cargo_home).join("bin"));
+    }
     for p in extra {
         if !dirs.contains(&p) {
             dirs.push(p);
@@ -614,18 +630,140 @@ fn build_enriched_path(prefix: &[PathBuf]) -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
-fn resolve_executable_in_enriched_path(cmd: &str) -> Option<PathBuf> {
+fn resolve_explicit_executable(p: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if p.extension().is_none() {
+        let base = p.to_string_lossy();
+        for ext in ["exe", "cmd", "bat"] {
+            let cand = PathBuf::from(format!("{base}.{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    None
+}
+
+fn resolve_candidate_in_dir(dir: &Path, cmd: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if Path::new(cmd).extension().is_none() {
+        for ext in ["exe", "cmd", "bat"] {
+            let cand = dir.join(format!("{cmd}.{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let direct = dir.join(cmd);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+fn run_command_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    path_env: Option<&OsString>,
+    timeout: Duration,
+) -> Option<(bool, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(p) = path_env {
+        cmd.env("PATH", p);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().ok()?;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Some((status.success(), format!("{stdout}\n{stderr}")));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn rustup_proxy_has_binary(proxy_path: &Path, tool_name: &str, prefix: &[PathBuf]) -> bool {
+    let rustup_bin = proxy_path
+        .parent()
+        .map(|p| p.join("rustup"))
+        .filter(|p| p.is_file())
+        .or_else(|| resolve_executable_with_prefix("rustup", prefix));
+    let Some(rustup) = rustup_bin else {
+        return false;
+    };
+    let enriched = build_enriched_path(prefix);
+    run_command_with_timeout(
+        &rustup,
+        &["which", tool_name],
+        Some(&enriched),
+        Duration::from_millis(800),
+    )
+    .is_some_and(|(ok, _)| ok)
+}
+
+pub(crate) fn resolve_executable_with_prefix(cmd: &str, prefix: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
     }
     let p = Path::new(trimmed);
     if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
-        return p.is_file().then(|| p.to_path_buf());
+        return resolve_explicit_executable(p);
     }
-    for dir in enriched_search_dirs(&[]) {
-        let cand = dir.join(trimmed);
-        if cand.is_file() {
+    for dir in enriched_search_dirs(prefix) {
+        if let Some(cand) = resolve_candidate_in_dir(&dir, trimmed) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_executable_for_lang(
+    lang_id: LspLangId,
+    cmd: &str,
+    prefix: &[PathBuf],
+    is_custom: bool,
+) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        return resolve_explicit_executable(p);
+    }
+    for dir in enriched_search_dirs(prefix) {
+        if let Some(cand) = resolve_candidate_in_dir(&dir, trimmed) {
+            if !is_custom
+                && lang_id == LspLangId::Rust
+                && is_rustup_proxy(&cand)
+                && !rustup_proxy_has_binary(&cand, "rust-analyzer", prefix)
+            {
+                continue;
+            }
             return Some(cand);
         }
     }
@@ -875,7 +1013,9 @@ fn resolve_java_launch_spec(
                 "java": java_settings
             });
 
-            let enriched_path = build_enriched_path(&[eff_jdk.home.join("bin")]);
+            let mut path_prefix = vec![eff_jdk.home.join("bin")];
+            path_prefix.extend(lsp_managed_bin_dirs(arbiter_home));
+            let enriched_path = build_enriched_path(&path_prefix);
             let env = vec![
                 (
                     "JAVA_HOME".to_string(),
@@ -900,18 +1040,19 @@ fn resolve_java_launch_spec(
             })
         }
         JavaBackendKind::JavaAnalyzer => {
+            let managed_bins = lsp_managed_bin_dirs(arbiter_home);
             let custom_cmd = cfg
                 .custom_command
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let (resolved, label) = if let Some(cmd) = custom_cmd {
-                let path = resolve_executable_in_enriched_path(cmd)
+                let path = resolve_executable_with_prefix(cmd, &managed_bins)
                     .ok_or_else(|| anyhow!("未找到指定的 Java Analyzer 命令: {cmd}"))?;
                 (path, cmd.to_string())
-            } else if let Some(path) = resolve_executable_in_enriched_path("java-analyzer") {
+            } else if let Some(path) = resolve_executable_with_prefix("java-analyzer", &managed_bins) {
                 (path, "java-analyzer".to_string())
-            } else if let Some(path) = resolve_executable_in_enriched_path("lathe") {
+            } else if let Some(path) = resolve_executable_with_prefix("lathe", &managed_bins) {
                 (path, "lathe".to_string())
             } else {
                 return Err(anyhow!(
@@ -920,6 +1061,7 @@ fn resolve_java_launch_spec(
             };
 
             Ok(build_non_jdtls_java_spec(
+                arbiter_home,
                 resolved,
                 label,
                 cfg.custom_args.clone(),
@@ -927,15 +1069,17 @@ fn resolve_java_launch_spec(
             ))
         }
         JavaBackendKind::IntellijServer => {
+            let managed_bins = lsp_managed_bin_dirs(arbiter_home);
             let cmd = cfg
                 .custom_command
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("intellij-server");
-            let resolved = resolve_executable_in_enriched_path(cmd)
+            let resolved = resolve_executable_with_prefix(cmd, &managed_bins)
                 .ok_or_else(|| anyhow!("未检测到 IntelliJ Server 命令: {cmd}"))?;
             Ok(build_non_jdtls_java_spec(
+                arbiter_home,
                 resolved,
                 "intellij-server".to_string(),
                 cfg.custom_args.clone(),
@@ -943,13 +1087,14 @@ fn resolve_java_launch_spec(
             ))
         }
         JavaBackendKind::Custom => {
+            let managed_bins = lsp_managed_bin_dirs(arbiter_home);
             let cmd = cfg
                 .custom_command
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("Java 自定义后端未配置命令（custom_command 为空）"))?;
-            let resolved = resolve_executable_in_enriched_path(cmd)
+            let resolved = resolve_executable_with_prefix(cmd, &managed_bins)
                 .ok_or_else(|| anyhow!("未找到 Java 自定义后端命令: {cmd}"))?;
             let label = Path::new(cmd)
                 .file_name()
@@ -957,6 +1102,7 @@ fn resolve_java_launch_spec(
                 .unwrap_or(cmd)
                 .to_string();
             Ok(build_non_jdtls_java_spec(
+                arbiter_home,
                 resolved,
                 label,
                 cfg.custom_args.clone(),
@@ -967,13 +1113,15 @@ fn resolve_java_launch_spec(
 }
 
 fn build_non_jdtls_java_spec(
+    arbiter_home: &Path,
     command: PathBuf,
     server_label: String,
     args: Vec<String>,
     jdk_home: Option<PathBuf>,
 ) -> LspServerSpec {
     let mut env = Vec::new();
-    let prefix: Vec<PathBuf> = jdk_home.iter().map(|h| h.join("bin")).collect();
+    let mut prefix: Vec<PathBuf> = jdk_home.iter().map(|h| h.join("bin")).collect();
+    prefix.extend(lsp_managed_bin_dirs(arbiter_home));
     if let Some(jh) = &jdk_home {
         env.push(("JAVA_HOME".to_string(), jh.to_string_lossy().to_string()));
     }
@@ -996,8 +1144,10 @@ fn build_non_jdtls_java_spec(
 
 fn resolve_generic_lang_spec(
     lang_id: LspLangId,
+    arbiter_home: &Path,
     lang_cfg: &LangLspServerConfig,
 ) -> Result<LspServerSpec> {
+    let managed_bins = lsp_managed_bin_dirs(arbiter_home);
     let custom_cmd = lang_cfg
         .command
         .as_deref()
@@ -1005,7 +1155,7 @@ fn resolve_generic_lang_spec(
         .filter(|s| !s.is_empty());
 
     let (command, args, server_label) = if let Some(cmd) = custom_cmd {
-        let resolved = resolve_executable_in_enriched_path(cmd)
+        let resolved = resolve_executable_for_lang(lang_id, cmd, &managed_bins, true)
             .ok_or_else(|| anyhow!("未找到 {} LSP 命令: {}", lang_id.display_name(), cmd))?;
         let label = Path::new(cmd)
             .file_name()
@@ -1017,7 +1167,9 @@ fn resolve_generic_lang_spec(
         let candidates = preset_candidates_for_lang(lang_id);
         let mut matched: Option<(PathBuf, Vec<String>, String)> = None;
         for cand in candidates {
-            if let Some(resolved) = resolve_executable_in_enriched_path(cand.command) {
+            if let Some(resolved) =
+                resolve_executable_for_lang(lang_id, cand.command, &managed_bins, false)
+            {
                 let effective_args = if lang_cfg.args.is_empty() {
                     cand.args.iter().map(|s| (*s).to_string()).collect()
                 } else {
@@ -1040,7 +1192,9 @@ fn resolve_generic_lang_spec(
 
     let env = vec![(
         "PATH".to_string(),
-        build_enriched_path(&[]).to_string_lossy().to_string(),
+        build_enriched_path(&managed_bins)
+            .to_string_lossy()
+            .to_string(),
     )];
 
     Ok(LspServerSpec {
@@ -1073,7 +1227,7 @@ impl LspRegistry {
                 let lang_cfg = cfg
                     .lang_config(lang_id)
                     .ok_or_else(|| anyhow!("缺少 {} 语言配置", lang_id.display_name()))?;
-                resolve_generic_lang_spec(lang_id, lang_cfg)
+                resolve_generic_lang_spec(lang_id, arbiter_home, lang_cfg)
             }
         }
     }
@@ -1202,6 +1356,171 @@ pub fn resolve_lsp_root(file: &Path, workspace_roots: &[PathBuf], markers: &[Str
         .unwrap_or_else(|| boundary.clone())
 }
 
+fn read_package_json_version(pkg_json: &Path) -> Option<String> {
+    let text = fs::read_to_string(pkg_json).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_npm_package_version_for_bin(
+    arbiter_home: &Path,
+    lang_id: LspLangId,
+    bin_path: &Path,
+) -> Option<String> {
+    let pkg_names: &[&str] = match lang_id {
+        LspLangId::TypeScript => &["@vtsls/language-server", "typescript-language-server"],
+        LspLangId::Vue => &["@vue/language-server"],
+        LspLangId::Php => &["intelephense"],
+        LspLangId::Python => &["basedpyright", "pyright"],
+        _ => &[],
+    };
+    if pkg_names.is_empty() {
+        return None;
+    }
+
+    let managed_node_modules = lsp_managed_root(arbiter_home).join("node/node_modules");
+    if is_path_under(bin_path, &managed_node_modules) {
+        for pkg in pkg_names {
+            if let Some(ver) = read_package_json_version(&managed_node_modules.join(pkg).join("package.json")) {
+                return Some(ver);
+            }
+        }
+    }
+
+    if let Some(bin_dir) = bin_path.parent()
+        && bin_dir.file_name().and_then(|n| n.to_str()) == Some(".bin")
+        && let Some(node_modules) = bin_dir.parent()
+    {
+        for pkg in pkg_names {
+            if let Some(ver) = read_package_json_version(&node_modules.join(pkg).join("package.json")) {
+                return Some(ver);
+            }
+        }
+    }
+
+    if let Ok(canon) = fs::canonicalize(bin_path) {
+        let mut cur = canon.parent();
+        for _ in 0..4 {
+            let Some(dir) = cur else {
+                break;
+            };
+            let pj = dir.join("package.json");
+            if pj.is_file()
+                && let Some(ver) = read_package_json_version(&pj)
+            {
+                return Some(ver);
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+fn read_python_venv_version(arbiter_home: &Path, bin_path: &Path) -> Option<String> {
+    let py_dir = lsp_managed_dir_for_lang(arbiter_home, LspLangId::Python);
+    if !is_path_under(bin_path, &py_dir) {
+        return None;
+    }
+    let lib_dir = py_dir.join("lib");
+    let Ok(py_vers) = fs::read_dir(&lib_dir) else {
+        return None;
+    };
+    for ent in py_vers.flatten() {
+        let site_pkgs = ent.path().join("site-packages");
+        let Ok(pkgs) = fs::read_dir(&site_pkgs) else {
+            continue;
+        };
+        for pkg_ent in pkgs.flatten() {
+            let name = pkg_ent.file_name().to_string_lossy().to_string();
+            if (name.starts_with("basedpyright-") || name.starts_with("pyright-"))
+                && name.ends_with(".dist-info")
+                && let Ok(meta) = fs::read_to_string(pkg_ent.path().join("METADATA"))
+            {
+                for line in meta.lines() {
+                    if let Some(ver) = line.strip_prefix("Version:") {
+                        let trimmed = ver.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_version_token(output: &str) -> Option<String> {
+    for line in output.lines() {
+        for raw in line.split_whitespace() {
+            let token = raw.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'));
+            let stripped = token.strip_prefix('v').unwrap_or(token);
+            if stripped.starts_with(|c: char| c.is_ascii_digit())
+                && stripped.contains('.')
+                && stripped
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+            {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn probe_binary_version(arbiter_home: &Path, lang_id: LspLangId, bin_path: &Path) -> Option<String> {
+    if let Some(ver) = read_npm_package_version_for_bin(arbiter_home, lang_id, bin_path) {
+        return Some(ver);
+    }
+    if lang_id == LspLangId::Python
+        && let Some(ver) = read_python_venv_version(arbiter_home, bin_path)
+    {
+        return Some(ver);
+    }
+
+    let file_name = bin_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".cmd"))
+        .or_else(|| file_name.strip_suffix(".bat"))
+        .unwrap_or(&file_name);
+
+    let args: &[&str] = match stem {
+        "gopls" => &["version"],
+        "clangd"
+        | "rust-analyzer"
+        | "basedpyright-langserver"
+        | "pyright-langserver"
+        | "vtsls"
+        | "vue-language-server"
+        | "typescript-language-server"
+        | "intelephense"
+        | "phpactor" => &["--version"],
+        _ => return None,
+    };
+
+    let managed_bins = lsp_managed_bin_dirs(arbiter_home);
+    let path_env = build_enriched_path(&managed_bins);
+    let (ok, output) = run_command_with_timeout(
+        bin_path,
+        args,
+        Some(&path_env),
+        Duration::from_millis(800),
+    )?;
+    if !ok && output.trim().is_empty() {
+        return None;
+    }
+    extract_version_token(&output)
+}
+
 /// 探测全部 8 类语言在本机的可用性、解析命令、有效参数与 Lombok 状态（无磁盘写入副作用）。
 pub fn probe_all_lsp_languages(
     arbiter_home: &Path,
@@ -1220,6 +1539,8 @@ fn probe_single_language(
 ) -> LanguageProbeStatus {
     let enabled = cfg.is_lang_enabled(lang_id);
     let display_name = lang_id.display_name().to_string();
+    let managed_dir = lsp_managed_dir_for_lang(arbiter_home, lang_id);
+    let install_hint = default_install_hint(lang_id);
 
     if lang_id == LspLangId::Java {
         let lombok_jar = if cfg.java.lombok_enabled {
@@ -1228,26 +1549,36 @@ fn probe_single_language(
             None
         };
         let backend_label = cfg.java.backend.label().to_string();
+        let java_cfg = JavaLspConfig {
+            selected_java_home: cfg.java.java_home.clone(),
+            selected_jdtls_bin: cfg.java.jdtls_bin.clone(),
+        };
+        let env_status = if cfg.java.backend == JavaBackendKind::Jdtls {
+            Some(probe_java_lsp_env(arbiter_home, &java_cfg))
+        } else {
+            None
+        };
+
         return match resolve_java_launch_spec(arbiter_home, arbiter_home, &cfg.java, false) {
             Ok(spec) => {
-                let detail = if cfg.java.backend == JavaBackendKind::Jdtls {
-                    let java_cfg = JavaLspConfig {
-                        selected_java_home: cfg.java.java_home.clone(),
-                        selected_jdtls_bin: cfg.java.jdtls_bin.clone(),
-                    };
-                    let env_status = probe_java_lsp_env(arbiter_home, &java_cfg);
-                    let jdtls_ver = env_status
-                        .effective_jdtls
-                        .and_then(|d| d.version)
-                        .unwrap_or_else(|| "已安装".to_string());
-                    let jdk_desc = env_status
+                let (detail, version) = if let Some(ref env_s) = env_status {
+                    let ver = env_s.effective_jdtls.as_ref().and_then(|d| d.version.clone());
+                    let jdtls_ver = ver.clone().unwrap_or_else(|| "已安装".to_string());
+                    let jdk_desc = env_s
                         .effective_jdk
+                        .as_ref()
                         .map(|j| format!("JDK {} ({})", j.major, j.source))
                         .unwrap_or_else(|| "JDK 21+".to_string());
-                    format!("jdtls {jdtls_ver} · {jdk_desc}")
+                    (format!("jdtls {jdtls_ver} · {jdk_desc}"), ver)
                 } else {
-                    format!("已就绪: {}", spec.command.display())
+                    (format!("已就绪: {}", spec.command.display()), None)
                 };
+                let (install_source, can_uninstall) = detect_install_source_for_path(
+                    arbiter_home,
+                    LspLangId::Java,
+                    Some(&spec.command),
+                    env_status.as_ref(),
+                );
                 LanguageProbeStatus {
                     lang_id,
                     display_name,
@@ -1258,20 +1589,28 @@ fn probe_single_language(
                     backend_label,
                     detail,
                     lombok_jar,
+                    install_source,
+                    can_uninstall,
+                    version,
+                    managed_dir,
+                    install_hint,
                 }
             }
             Err(err) => {
-                let resolved_cmd = if cfg.java.backend == JavaBackendKind::Jdtls {
-                    let java_cfg = JavaLspConfig {
-                        selected_java_home: cfg.java.java_home.clone(),
-                        selected_jdtls_bin: cfg.java.jdtls_bin.clone(),
-                    };
-                    probe_java_lsp_env(arbiter_home, &java_cfg)
-                        .effective_jdtls
-                        .map(|d| d.bin_path)
+                let (resolved_cmd, version) = if let Some(ref env_s) = env_status {
+                    (
+                        env_s.effective_jdtls.as_ref().map(|d| d.bin_path.clone()),
+                        env_s.effective_jdtls.as_ref().and_then(|d| d.version.clone()),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
+                let (install_source, can_uninstall) = detect_install_source_for_path(
+                    arbiter_home,
+                    LspLangId::Java,
+                    resolved_cmd.as_deref(),
+                    env_status.as_ref(),
+                );
                 LanguageProbeStatus {
                     lang_id,
                     display_name,
@@ -1286,6 +1625,11 @@ fn probe_single_language(
                     backend_label,
                     detail: err.to_string(),
                     lombok_jar,
+                    install_source,
+                    can_uninstall,
+                    version,
+                    managed_dir,
+                    install_hint,
                 }
             }
         };
@@ -1308,18 +1652,32 @@ fn probe_single_language(
             .join(" / ")
     };
 
-    match resolve_generic_lang_spec(lang_id, &lang_cfg) {
-        Ok(spec) => LanguageProbeStatus {
-            lang_id,
-            display_name,
-            enabled,
-            installed: true,
-            detail: format!("已检测到: {}", spec.command.display()),
-            resolved_command: Some(spec.command),
-            effective_args: spec.args,
-            backend_label,
-            lombok_jar: None,
-        },
+    match resolve_generic_lang_spec(lang_id, arbiter_home, &lang_cfg) {
+        Ok(spec) => {
+            let (install_source, can_uninstall) = detect_install_source_for_path(
+                arbiter_home,
+                lang_id,
+                Some(&spec.command),
+                None,
+            );
+            let version = probe_binary_version(arbiter_home, lang_id, &spec.command);
+            LanguageProbeStatus {
+                lang_id,
+                display_name,
+                enabled,
+                installed: true,
+                detail: format!("已检测到: {}", spec.command.display()),
+                resolved_command: Some(spec.command),
+                effective_args: spec.args,
+                backend_label,
+                lombok_jar: None,
+                install_source,
+                can_uninstall,
+                version,
+                managed_dir,
+                install_hint,
+            }
+        }
         Err(err) => {
             let default_args = if custom_cmd.is_some() || !lang_cfg.args.is_empty() {
                 lang_cfg.args
@@ -1339,6 +1697,11 @@ fn probe_single_language(
                 backend_label,
                 detail: err.to_string(),
                 lombok_jar: None,
+                install_source: LspInstallSource::NotInstalled,
+                can_uninstall: false,
+                version: None,
+                managed_dir,
+                install_hint,
             }
         }
     }
@@ -1347,7 +1710,7 @@ fn probe_single_language(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn make_temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1742,6 +2105,137 @@ args = ["--stdio"]
             cfg.root_markers_for(LspLangId::Go),
         );
         assert_eq!(resolved_outside, outside.parent().unwrap());
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn resolves_custom_over_managed_over_system_and_detects_install_source() {
+        let sandbox = make_temp_dir("priority-order");
+        let arbiter_home = sandbox.join("arbiter_home");
+        let repo_root = sandbox.join("repo");
+        fs::create_dir_all(&repo_root).unwrap();
+
+        let managed_gopls = arbiter_home.join("tools/lsp/go/bin/gopls");
+        let custom_gopls = sandbox.join("custom/bin/gopls");
+        write_dummy_file(&managed_gopls, "#!/bin/sh\nexit 0\n");
+        write_dummy_file(&custom_gopls, "#!/bin/sh\nexit 0\n");
+
+        // 1. Auto-detect prefers Arbiter managed dir over any system PATH gopls
+        let mut cfg = MultiLspConfig::default();
+        let spec_managed =
+            LspRegistry::resolve_launch_spec(LspLangId::Go, &repo_root, &arbiter_home, &cfg)
+                .expect("managed gopls resolves");
+        assert_eq!(spec_managed.command, managed_gopls);
+        let path_env = spec_managed
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(
+            path_env.contains(
+                &arbiter_home
+                    .join("tools/lsp/go/bin")
+                    .to_string_lossy()
+                    .to_string()
+            ),
+            "PATH must inject managed bin dirs"
+        );
+
+        let probes = probe_all_lsp_languages(&arbiter_home, &cfg);
+        let go_probe = probes.iter().find(|p| p.lang_id == LspLangId::Go).unwrap();
+        assert!(go_probe.installed);
+        assert_eq!(go_probe.resolved_command.as_ref(), Some(&managed_gopls));
+        assert_eq!(go_probe.install_source, LspInstallSource::ArbiterManaged);
+        assert!(go_probe.can_uninstall);
+        assert_eq!(
+            go_probe.managed_dir,
+            lsp_managed_dir_for_lang(&arbiter_home, LspLangId::Go)
+        );
+        assert!(!go_probe.install_hint.is_empty());
+
+        // 2. Custom override takes precedence over managed dir
+        cfg.go.command = Some(custom_gopls.to_string_lossy().to_string());
+        let spec_custom =
+            LspRegistry::resolve_launch_spec(LspLangId::Go, &repo_root, &arbiter_home, &cfg)
+                .expect("custom gopls resolves");
+        assert_eq!(spec_custom.command, custom_gopls);
+
+        let probes_custom = probe_all_lsp_languages(&arbiter_home, &cfg);
+        let go_custom = probes_custom
+            .iter()
+            .find(|p| p.lang_id == LspLangId::Go)
+            .unwrap();
+        assert_eq!(go_custom.resolved_command.as_ref(), Some(&custom_gopls));
+        assert_eq!(go_custom.install_source, LspInstallSource::SystemExternal);
+        assert!(!go_custom.can_uninstall);
+
+        // 3. Clearing custom override restores managed priority
+        cfg.go.command = None;
+        let spec_restored =
+            LspRegistry::resolve_launch_spec(LspLangId::Go, &repo_root, &arbiter_home, &cfg)
+                .expect("restored managed gopls resolves");
+        assert_eq!(spec_restored.command, managed_gopls);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn probes_lightweight_versions_and_nested_clangd_dir() {
+        let sandbox = make_temp_dir("lightweight-versions");
+        let arbiter_home = sandbox.join("arbiter_home");
+        fs::create_dir_all(&arbiter_home).unwrap();
+
+        // Node-managed TypeScript (vtsls) with package.json
+        let vtsls_bin = arbiter_home.join("tools/lsp/node/node_modules/.bin/vtsls");
+        write_dummy_file(&vtsls_bin, "#!/bin/sh\nexit 0\n");
+        write_dummy_file(
+            &arbiter_home.join("tools/lsp/node/node_modules/@vtsls/language-server/package.json"),
+            r#"{"name":"@vtsls/language-server","version":"0.2.6"}"#,
+        );
+
+        // Venv-managed Python (basedpyright) with dist-info METADATA
+        let py_bin = arbiter_home.join("tools/lsp/python/bin/basedpyright-langserver");
+        write_dummy_file(&py_bin, "#!/bin/sh\nexit 0\n");
+        write_dummy_file(
+            &arbiter_home.join(
+                "tools/lsp/python/lib/python3.12/site-packages/basedpyright-1.22.0.dist-info/METADATA",
+            ),
+            "Metadata-Version: 2.1\nName: basedpyright\nVersion: 1.22.0\n",
+        );
+
+        // Nested clangd/*/bin/clangd
+        let clangd_bin = arbiter_home.join("tools/lsp/clangd/clangd_19.1.2/bin/clangd");
+        write_dummy_file(&clangd_bin, "#!/bin/sh\nexit 0\n");
+
+        let probes = probe_all_lsp_languages(&arbiter_home, &MultiLspConfig::default());
+
+        let ts = probes
+            .iter()
+            .find(|p| p.lang_id == LspLangId::TypeScript)
+            .unwrap();
+        assert!(ts.installed);
+        assert_eq!(ts.resolved_command.as_ref(), Some(&vtsls_bin));
+        assert_eq!(ts.install_source, LspInstallSource::ArbiterManaged);
+        assert!(ts.can_uninstall);
+        assert_eq!(ts.version.as_deref(), Some("0.2.6"));
+
+        let py = probes
+            .iter()
+            .find(|p| p.lang_id == LspLangId::Python)
+            .unwrap();
+        assert!(py.installed);
+        assert_eq!(py.resolved_command.as_ref(), Some(&py_bin));
+        assert_eq!(py.install_source, LspInstallSource::ArbiterManaged);
+        assert!(py.can_uninstall);
+        assert_eq!(py.version.as_deref(), Some("1.22.0"));
+
+        let cpp = probes.iter().find(|p| p.lang_id == LspLangId::Cpp).unwrap();
+        assert!(cpp.installed);
+        assert_eq!(cpp.resolved_command.as_ref(), Some(&clangd_bin));
+        assert_eq!(cpp.install_source, LspInstallSource::ArbiterManaged);
+        assert!(cpp.can_uninstall);
 
         let _ = fs::remove_dir_all(&sandbox);
     }

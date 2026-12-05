@@ -29,7 +29,12 @@ pub struct LspPoolEntrySummary {
 
 type InflightWaiter = async_channel::Sender<std::result::Result<Arc<AsyncLspClient>, String>>;
 
-type InflightEntry = (u64, Vec<InflightWaiter>);
+struct InflightEntry {
+    epoch: u64,
+    waiters: Vec<InflightWaiter>,
+    cancel_tx: async_channel::Sender<()>,
+    done_rx: async_channel::Receiver<()>,
+}
 
 struct ManagerState {
     config: MultiLspConfig,
@@ -76,12 +81,12 @@ impl Drop for InflightCleanupGuard<'_> {
             if guard
                 .inflight
                 .get(&self.key)
-                .is_some_and(|(ep, _)| *ep == self.epoch)
+                .is_some_and(|ent| ent.epoch == self.epoch)
             {
                 guard
                     .inflight
                     .remove(&self.key)
-                    .map(|(_, w)| w)
+                    .map(|ent| ent.waiters)
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -252,7 +257,12 @@ impl LspManager {
         enum StartRole {
             Existing(Arc<AsyncLspClient>),
             Wait(async_channel::Receiver<std::result::Result<Arc<AsyncLspClient>, String>>),
-            Leader(MultiLspConfig, u64),
+            Leader(
+                MultiLspConfig,
+                u64,
+                async_channel::Receiver<()>,
+                async_channel::Sender<()>,
+            ),
         }
 
         let role = {
@@ -265,30 +275,50 @@ impl LspManager {
                     StartRole::Existing(existing)
                 } else {
                     guard.clients.remove(&key);
-                    if let Some((_, waiters)) = guard.inflight.get_mut(&key) {
+                    if let Some(ent) = guard.inflight.get_mut(&key) {
                         let (tx, rx) = async_channel::bounded(1);
-                        waiters.push(tx);
+                        ent.waiters.push(tx);
                         StartRole::Wait(rx)
                     } else {
                         guard.epoch = guard.epoch.wrapping_add(1);
                         let my_epoch = guard.epoch;
-                        guard.inflight.insert(key.clone(), (my_epoch, Vec::new()));
-                        StartRole::Leader(guard.config.clone(), my_epoch)
+                        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+                        let (done_tx, done_rx) = async_channel::bounded(1);
+                        guard.inflight.insert(
+                            key.clone(),
+                            InflightEntry {
+                                epoch: my_epoch,
+                                waiters: Vec::new(),
+                                cancel_tx,
+                                done_rx,
+                            },
+                        );
+                        StartRole::Leader(guard.config.clone(), my_epoch, cancel_rx, done_tx)
                     }
                 }
-            } else if let Some((_, waiters)) = guard.inflight.get_mut(&key) {
+            } else if let Some(ent) = guard.inflight.get_mut(&key) {
                 let (tx, rx) = async_channel::bounded(1);
-                waiters.push(tx);
+                ent.waiters.push(tx);
                 StartRole::Wait(rx)
             } else {
                 guard.epoch = guard.epoch.wrapping_add(1);
                 let my_epoch = guard.epoch;
-                guard.inflight.insert(key.clone(), (my_epoch, Vec::new()));
-                StartRole::Leader(guard.config.clone(), my_epoch)
+                let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+                let (done_tx, done_rx) = async_channel::bounded(1);
+                guard.inflight.insert(
+                    key.clone(),
+                    InflightEntry {
+                        epoch: my_epoch,
+                        waiters: Vec::new(),
+                        cancel_tx,
+                        done_rx,
+                    },
+                );
+                StartRole::Leader(guard.config.clone(), my_epoch, cancel_rx, done_tx)
             }
         };
 
-        let (config, my_epoch) = match role {
+        let (config, my_epoch, cancel_rx, _done_guard) = match role {
             StartRole::Existing(client) => {
                 client.touch();
                 return Ok(client);
@@ -303,7 +333,7 @@ impl LspManager {
                     Err(_) => Err(anyhow!("LSP single-flight channel closed")),
                 };
             }
-            StartRole::Leader(cfg, ep) => (cfg, ep),
+            StartRole::Leader(cfg, ep, cancel_rx, done_tx) => (cfg, ep, cancel_rx, done_tx),
         };
 
         let mut cleanup_guard = InflightCleanupGuard::new(self, key.clone(), my_epoch);
@@ -316,7 +346,7 @@ impl LspManager {
         ) {
             Ok(spec) => {
                 let fallback_label = spec.server_label.clone();
-                AsyncLspClient::spawn_and_initialize(key.clone(), spec)
+                AsyncLspClient::spawn_and_initialize_cancellable(key.clone(), spec, Some(cancel_rx))
                     .await
                     .map_err(|err| (err.to_string(), fallback_label))
             }
@@ -336,14 +366,14 @@ impl LspManager {
                     let epoch_valid = guard
                         .inflight
                         .get(&key)
-                        .is_some_and(|(ep, _)| *ep == my_epoch);
+                        .is_some_and(|ent| ent.epoch == my_epoch);
                     if !epoch_valid {
                         None
                     } else {
                         let waiters = guard
                             .inflight
                             .remove(&key)
-                            .map(|(_, w)| w)
+                            .map(|ent| ent.waiters)
                             .unwrap_or_default();
                         guard.last_errors.remove(&key);
                         guard.clients.insert(key.clone(), Arc::clone(&client));
@@ -406,12 +436,12 @@ impl LspManager {
                     if guard
                         .inflight
                         .get(&key)
-                        .is_some_and(|(ep, _)| *ep == my_epoch)
+                        .is_some_and(|ent| ent.epoch == my_epoch)
                     {
                         let waiters = guard
                             .inflight
                             .remove(&key)
-                            .map(|(_, w)| w)
+                            .map(|ent| ent.waiters)
                             .unwrap_or_default();
                         guard.last_errors.insert(
                             key.clone(),
@@ -444,24 +474,25 @@ impl LspManager {
 
     pub async fn restart_key(&self, key: LspKey) -> Result<Arc<AsyncLspClient>> {
         let key = normalize_key(key);
-        let (old_client, cancelled_waiters) = {
+        let (old_client, cancelled_inflight) = {
             let mut guard = self
                 .state
                 .write()
                 .map_err(|_| anyhow!("LSP manager lock poisoned"))?;
             guard.epoch = guard.epoch.wrapping_add(1);
             guard.last_errors.remove(&key);
-            let waiters = guard
-                .inflight
-                .remove(&key)
-                .map(|(_, w)| w)
-                .unwrap_or_default();
-            (guard.clients.remove(&key), waiters)
+            (guard.clients.remove(&key), guard.inflight.remove(&key))
         };
-        for tx in cancelled_waiters {
-            let _ = tx.try_send(Err("LSP 正在重启，旧启动任务已取消".to_string()));
-        }
-        if let Some(old) = old_client {
+        if let Some(ent) = cancelled_inflight {
+            ent.cancel_tx.close();
+            for tx in ent.waiters {
+                let _ = tx.try_send(Err("LSP 正在重启，旧启动任务已取消".to_string()));
+            }
+            if let Some(old) = old_client {
+                old.shutdown_async().await;
+            }
+            let _ = ent.done_rx.recv().await;
+        } else if let Some(old) = old_client {
             old.shutdown_async().await;
         }
         self.ensure_started(key).await
@@ -469,24 +500,82 @@ impl LspManager {
 
     pub async fn stop_key(&self, key: &LspKey) {
         let norm_key = normalize_key(key.clone());
-        let (old_client, cancelled_waiters) = if let Ok(mut guard) = self.state.write() {
+        let (old_client, cancelled_inflight) = if let Ok(mut guard) = self.state.write() {
             guard.epoch = guard.epoch.wrapping_add(1);
             guard.last_errors.remove(&norm_key);
-            let waiters = guard
-                .inflight
-                .remove(&norm_key)
-                .map(|(_, w)| w)
-                .unwrap_or_default();
-            (guard.clients.remove(&norm_key), waiters)
+            (guard.clients.remove(&norm_key), guard.inflight.remove(&norm_key))
         } else {
-            (None, Vec::new())
+            (None, None)
         };
-        for tx in cancelled_waiters {
-            let _ = tx.try_send(Err("LSP 已手动停止".to_string()));
-        }
-        if let Some(old) = old_client {
+        if let Some(ent) = cancelled_inflight {
+            ent.cancel_tx.close();
+            for tx in ent.waiters {
+                let _ = tx.try_send(Err("LSP 已手动停止".to_string()));
+            }
+            if let Some(old) = old_client {
+                old.shutdown_async().await;
+            }
+            let _ = ent.done_rx.recv().await;
+        } else if let Some(old) = old_client {
             old.shutdown_async().await;
         }
+    }
+
+    /// 异步停止指定语言的所有活跃与启动中会话、清理相关错误状态并返回停止的活跃实例数量。
+    pub async fn stop_lang_async(&self, lang_id: LspLangId) -> usize {
+        let (clients, cancelled_inflights) = {
+            let Ok(mut guard) = self.state.write() else {
+                return 0;
+            };
+            guard.epoch = guard.epoch.wrapping_add(1);
+
+            let client_keys: Vec<LspKey> = guard
+                .clients
+                .keys()
+                .filter(|k| k.lang_id == lang_id)
+                .cloned()
+                .collect();
+            let mut clients = Vec::with_capacity(client_keys.len());
+            for k in client_keys {
+                if let Some(c) = guard.clients.remove(&k) {
+                    clients.push(c);
+                }
+            }
+
+            let inflight_keys: Vec<LspKey> = guard
+                .inflight
+                .keys()
+                .filter(|k| k.lang_id == lang_id)
+                .cloned()
+                .collect();
+            let mut inflights = Vec::with_capacity(inflight_keys.len());
+            for k in inflight_keys {
+                if let Some(ent) = guard.inflight.remove(&k) {
+                    inflights.push(ent);
+                }
+            }
+
+            guard.last_errors.retain(|k, _| k.lang_id != lang_id);
+            (clients, inflights)
+        };
+
+        let mut inflight_done = Vec::with_capacity(cancelled_inflights.len());
+        for ent in cancelled_inflights {
+            ent.cancel_tx.close();
+            for tx in ent.waiters {
+                let _ = tx.try_send(Err("LSP 语言服务已停止".to_string()));
+            }
+            inflight_done.push(ent.done_rx);
+        }
+
+        let stopped_count = clients.len();
+        for client in clients {
+            client.shutdown_async().await;
+        }
+        for done_rx in inflight_done {
+            let _ = done_rx.recv().await;
+        }
+        stopped_count
     }
 
     /// 仅当对应会话已处于 `Ready` 且存活时刷新使用时间戳并返回；其余阶段零等待返回 `None`。
@@ -708,15 +797,18 @@ impl LspManager {
     }
 
     pub async fn shutdown_all_async(&self) {
-        let all = self.take_all_clients();
+        let (all, inflight_done) = self.take_all_clients_and_inflights();
         for client in all {
             client.shutdown_async().await;
+        }
+        for done_rx in inflight_done {
+            let _ = done_rx.recv().await;
         }
     }
 
     pub fn shutdown_all_detached(&self) {
-        let all = self.take_all_clients();
-        if all.is_empty() {
+        let (all, inflight_done) = self.take_all_clients_and_inflights();
+        if all.is_empty() && inflight_done.is_empty() {
             return;
         }
         std::thread::spawn(move || {
@@ -724,29 +816,35 @@ impl LspManager {
                 for client in all {
                     client.shutdown_async().await;
                 }
+                for done_rx in inflight_done {
+                    let _ = done_rx.recv().await;
+                }
             });
         });
     }
 
-    fn take_all_clients(&self) -> Vec<Arc<AsyncLspClient>> {
-        let (clients, cancelled_waiters) = {
+    fn take_all_clients_and_inflights(
+        &self,
+    ) -> (Vec<Arc<AsyncLspClient>>, Vec<async_channel::Receiver<()>>) {
+        let (clients, inflights) = {
             let Ok(mut guard) = self.state.write() else {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             guard.epoch = guard.epoch.wrapping_add(1);
             guard.last_errors.clear();
-            let waiters: Vec<InflightWaiter> = guard
-                .inflight
-                .drain()
-                .flat_map(|(_, (_, w))| w)
-                .collect();
+            let inflights: Vec<InflightEntry> = guard.inflight.drain().map(|(_, ent)| ent).collect();
             let clients: Vec<Arc<AsyncLspClient>> = guard.clients.drain().map(|(_, c)| c).collect();
-            (clients, waiters)
+            (clients, inflights)
         };
-        for tx in cancelled_waiters {
-            let _ = tx.try_send(Err("LSP 会话池已关闭".to_string()));
+        let mut inflight_done = Vec::with_capacity(inflights.len());
+        for ent in inflights {
+            ent.cancel_tx.close();
+            for tx in ent.waiters {
+                let _ = tx.try_send(Err("LSP 会话池已关闭".to_string()));
+            }
+            inflight_done.push(ent.done_rx);
         }
-        clients
+        (clients, inflight_done)
     }
 }
 
@@ -1074,5 +1172,162 @@ while True:
         let aborted = done_rx.recv_timeout(Duration::from_secs(3)).expect("leader finished");
         assert!(aborted, "stop_key during inflight must abort stale insertion");
         assert!(mgr.pool_summaries().is_empty(), "aborted client must not stay in pool");
+    }
+
+    #[test]
+    fn stop_lang_async_stops_only_target_language_and_clears_inflight_and_errors() {
+        let sandbox = TempDirGuard::new("stop-lang");
+        let arbiter_home = sandbox.0.join("home");
+        let r1 = sandbox.0.join("repo-1");
+        let r2 = sandbox.0.join("repo-2");
+        let go_f1 = r1.join("main.go");
+        let go_f2 = r2.join("main.go");
+        let rs_f1 = r1.join("src/lib.rs");
+        let py_f1 = r1.join("app.py");
+        write_file(&r1.join("go.mod"), "module r1\n");
+        write_file(&r2.join("go.mod"), "module r2\n");
+        write_file(&r1.join("Cargo.toml"), "[package]\nname = \"r1\"\n");
+        write_file(&r1.join("pyproject.toml"), "[project]\nname = \"r1\"\n");
+        write_file(&go_f1, "package main\n");
+        write_file(&go_f2, "package main\n");
+        write_file(&rs_f1, "pub fn ok() {}\n");
+        write_file(&py_f1, "x = 1\n");
+
+        let script = write_mock_lsp_script(&sandbox.0, "mock_lsp.py");
+        let count_file = sandbox.0.join("spawns.log");
+        let mut cfg = test_config_with_mock(&script, &count_file, 0);
+        cfg.global.max_active_servers = 4;
+        // Make python fail to populate last_errors for Python
+        cfg.python.command = Some(sandbox.0.join("missing-python-lsp").to_string_lossy().to_string());
+
+        let mgr = Arc::new(LspManager::new(arbiter_home, cfg));
+        let k_go_1 = mgr.resolve_key_for_file(&go_f1, &[r1.clone()]).unwrap();
+        let k_go_2 = mgr.resolve_key_for_file(&go_f2, &[r2.clone()]).unwrap();
+        let k_rs_1 = mgr.resolve_key_for_file(&rs_f1, &[r1.clone()]).unwrap();
+        let k_py_1 = mgr.resolve_key_for_file(&py_f1, &[r1.clone()]).unwrap();
+
+        smol::block_on(async {
+            let c_go_1 = mgr.ensure_started(k_go_1.clone()).await.expect("start go 1");
+            let c_go_2 = mgr.ensure_started(k_go_2.clone()).await.expect("start go 2");
+            let c_rs_1 = mgr.ensure_started(k_rs_1.clone()).await.expect("start rs 1");
+            let _ = mgr.ensure_started(k_py_1.clone()).await; // records last_errors for Python
+
+            // Also inject a Go last_errors entry + an inflight Go waiter under a synthetic key
+            let k_go_inflight = LspKey {
+                repo_root: sandbox.0.join("repo-3"),
+                lang_id: LspLangId::Go,
+            };
+            let (wait_tx, wait_rx) = async_channel::bounded(1);
+            let (cancel_tx, _cancel_rx) = async_channel::bounded(1);
+            let (done_tx, done_rx) = async_channel::bounded(1);
+            drop(done_tx);
+            let epoch_before = {
+                let mut guard = mgr.state.write().unwrap();
+                let ep = guard.epoch;
+                guard.inflight.insert(
+                    k_go_inflight.clone(),
+                    InflightEntry {
+                        epoch: ep,
+                        waiters: vec![wait_tx],
+                        cancel_tx,
+                        done_rx,
+                    },
+                );
+                guard.last_errors.insert(
+                    k_go_inflight.clone(),
+                    LspStatusSnapshot {
+                        key: k_go_inflight.clone(),
+                        server_label: "gopls".to_string(),
+                        phase: LspPhase::Error {
+                            message: "simulated".to_string(),
+                        },
+                        last_used_secs: 0,
+                        opened_doc_count: 0,
+                        consecutive_timeouts: 0,
+                        recent_stderr: Vec::new(),
+                    },
+                );
+                guard.epoch
+            };
+
+            let stopped = mgr.stop_lang_async(LspLangId::Go).await;
+            assert_eq!(stopped, 2, "must stop both active Go instances");
+            assert!(!c_go_1.is_alive());
+            assert!(!c_go_2.is_alive());
+            assert!(c_rs_1.is_alive(), "Rust client must remain untouched");
+
+            let waiter_res = wait_rx.recv().await.expect("waiter notified");
+            assert!(waiter_res.is_err());
+
+            {
+                let guard = mgr.state.read().unwrap();
+                assert!(guard.epoch > epoch_before, "epoch must advance");
+                assert!(guard.clients.keys().all(|k| k.lang_id != LspLangId::Go));
+                assert!(guard.clients.contains_key(&k_rs_1));
+                assert!(guard.inflight.is_empty());
+                assert!(guard.last_errors.keys().all(|k| k.lang_id != LspLangId::Go));
+                assert!(
+                    guard.last_errors.contains_key(&k_py_1),
+                    "other language errors must be preserved"
+                );
+            }
+
+            mgr.shutdown_all_async().await;
+        });
+    }
+
+    #[test]
+    fn stop_lang_async_cancels_and_awaits_starting_inflight_child_process() {
+        let sandbox = TempDirGuard::new("stop-lang-starting");
+        let arbiter_home = sandbox.0.join("home");
+        let r1 = sandbox.0.join("repo-go");
+        let go_f = r1.join("main.go");
+        write_file(&r1.join("go.mod"), "module r1\n");
+        write_file(&go_f, "package main\n");
+
+        let script = write_mock_lsp_script(&sandbox.0, "mock_lsp.py");
+        let count_file = sandbox.0.join("spawns.log");
+        // Slow initialize (5000ms) simulates a child process stuck in Starting/initialize
+        let cfg = test_config_with_mock(&script, &count_file, 5000);
+        let mgr = Arc::new(LspManager::new(arbiter_home, cfg));
+        let k_go = mgr.resolve_key_for_file(&go_f, &[r1.clone()]).unwrap();
+
+        let mgr_bg = Arc::clone(&mgr);
+        let k_bg = k_go.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = smol::block_on(mgr_bg.ensure_started(k_bg));
+            let _ = tx.send(res.is_err());
+        });
+
+        let mut saw_starting = false;
+        for _ in 0..80 {
+            if let Some(st) = mgr.status_for_file(&go_f, &[r1.clone()])
+                && st.phase == LspPhase::Starting
+            {
+                saw_starting = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_starting, "expected Go LSP to enter Starting state");
+
+        let t0 = std::time::Instant::now();
+        let stopped = smol::block_on(mgr.stop_lang_async(LspLangId::Go));
+        assert_eq!(stopped, 0, "no client had reached Ready/clients yet");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stop_lang_async must abort Starting child quickly, took {:?}",
+            t0.elapsed()
+        );
+        let leader_err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("leader must have exited before or with stop_lang_async");
+        assert!(leader_err, "cancelled ensure_started must fail cleanly");
+        assert!(mgr.pool_summaries().is_empty());
+        {
+            let guard = mgr.state.read().unwrap();
+            assert!(guard.inflight.is_empty());
+        }
     }
 }

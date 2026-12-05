@@ -55,6 +55,7 @@ actions!(
         AboutArbiter,
         CheckForUpdates,
         OpenCliSettings,
+        OpenLspSettings,
         OpenUsageModal,
         AddRootProject,
         NewWorkspace,
@@ -445,6 +446,28 @@ impl Render for ArbiterApp {
                                     this.open_cli_settings(window, cx);
                                 }))
                             })
+                            .child({
+                                let (lsp_active, lsp_has_err) = self.lsp_header_badge_summary();
+                                let btn = Button::new("header-open-lsp")
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Cpu);
+                                let btn = if lsp_has_err {
+                                    let lbl = if lsp_active > 0 {
+                                        format!("LSP ({lsp_active})")
+                                    } else {
+                                        "LSP (!)".to_string()
+                                    };
+                                    btn.danger().label(lbl)
+                                } else if lsp_active > 0 {
+                                    btn.secondary().label(format!("LSP ({lsp_active})"))
+                                } else {
+                                    btn.ghost().label("LSP")
+                                };
+                                btn.tooltip("LSP 语言服务管理与一键安装 / 升级 / 卸载")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_lsp_settings(window, cx);
+                                    }))
+                            })
                             .child(
                                 h_flex()
                                     .id("header-global-search")
@@ -773,6 +796,7 @@ impl Render for ArbiterApp {
                     && !this.show_full_regenerate_confirm_modal
                     && !this.board_design_regen_menu_open
                     && !this.show_cli_settings
+                    && !this.show_lsp_settings
                     && !this.show_git_ops_modal
                     && this.batch_merge_summary.is_none()
                     && !this.show_updater_modal
@@ -916,6 +940,7 @@ impl Render for ArbiterApp {
                         || this.show_full_regenerate_confirm_modal
                         || this.board_design_regen_menu_open
                         || this.show_cli_settings
+                        || this.show_lsp_settings
                         || this.show_git_ops_modal
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
@@ -952,6 +977,8 @@ impl Render for ArbiterApp {
                         }
                     } else if this.show_cli_edit_modal {
                         this.show_cli_edit_modal = false;
+                    } else if this.show_lsp_settings && this.pending_uninstall_lsp.is_some() {
+                        this.pending_uninstall_lsp = None;
                     } else if this.show_global_search
                         || this.force_delete_ws_confirm.is_some()
                         || this.show_unsaved_exit_modal
@@ -970,6 +997,7 @@ impl Render for ArbiterApp {
                         || this.show_full_regenerate_confirm_modal
                         || this.board_design_regen_menu_open
                         || this.show_cli_settings
+                        || this.show_lsp_settings
                         || this.show_git_ops_modal
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
@@ -1887,6 +1915,7 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::action("检查更新...", CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action("CLI 设置...", OpenCliSettings),
+        MenuItem::action("LSP 语言服务管理...", OpenLspSettings),
         MenuItem::action("会话管理...", OpenSessionsModal),
     ];
     #[cfg(target_os = "macos")]
@@ -1978,6 +2007,15 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &OpenCliSettings, cx| {
             let _ = wh.update(cx, |_, window, cx| {
                 a.update(cx, |state, cx| state.open_cli_settings(window, cx));
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &OpenLspSettings, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| state.open_lsp_settings(window, cx));
             });
         });
     }

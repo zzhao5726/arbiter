@@ -112,6 +112,7 @@ pub fn render_modal_overlay(
         && app.rename_target.is_none()
         && app.pending_rail_delete_sessions.is_empty()
         && !app.show_cli_settings
+        && !app.show_lsp_settings
         && !app.show_cli_edit_modal
         && !app.show_usage_modal
         && !app.show_sessions_modal
@@ -164,6 +165,8 @@ pub fn render_modal_overlay(
         render_about_modal(app, cx)
     } else if app.show_cli_settings {
         render_cli_settings_modal(app, cx)
+    } else if app.show_lsp_settings {
+        crate::lsp_ui::render_lsp_settings_modal(app, cx)
     } else {
         let results = app.batch_merge_summary.clone().unwrap_or_default();
         render_batch_merge_summary_modal(&results, cx)
@@ -2058,7 +2061,6 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         .overflow_y_scroll()
         .gap_2p5()
         .child(render_openspec_engine_card(app, &theme, cx))
-        .child(crate::lsp_ui::render_multi_lsp_card(app, &theme, cx))
         .child(list_box);
 
     card.child(body_scroll)
