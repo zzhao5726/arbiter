@@ -214,6 +214,8 @@ pub struct SpecAmendment {
     pub only_proposal: bool,
     #[serde(default)]
     pub proposal_version: u32,
+    #[serde(default)]
+    pub source_bug_ids: Vec<u32>,
 }
 
 /// 需求级共享决策记录（用于跨仓契约/接口对齐广播）
@@ -539,6 +541,33 @@ pub struct StageFlowEvent {
     pub note: String,
 }
 
+/// 多轮交付检查点记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub id: String,
+    pub timestamp: i64,
+    pub scope: String,
+    #[serde(default)]
+    pub proposal_version: u32,
+    #[serde(default)]
+    pub design_revision: u32,
+    pub repo_name: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub commit_subject: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub included_task_keys: Vec<String>,
+    #[serde(default)]
+    pub included_bug_ids: Vec<u32>,
+    #[serde(default)]
+    pub pushed: bool,
+}
+
 /// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowRuntimeOverlay {
@@ -555,6 +584,12 @@ pub struct FlowRuntimeOverlay {
     #[serde(default)]
     pub design_synced_version: u32,
     #[serde(default)]
+    pub design_revision: u32,
+    #[serde(default)]
+    pub design_docs_sha256: Option<String>,
+    #[serde(default)]
+    pub tasks_synced_design_rev: u32,
+    #[serde(default)]
     pub proposal_baseline: Option<ProposalBaseline>,
     #[serde(default)]
     pub proposal_content_drifted: bool,
@@ -567,17 +602,23 @@ pub struct FlowRuntimeOverlay {
     #[serde(default)]
     pub design_critic_reviewed_version: Option<u32>,
     #[serde(default)]
+    pub design_critic_reviewed_design_rev: Option<u32>,
+    #[serde(default)]
     pub repo_scope_suggestions: Vec<RepoScopeSuggestion>,
     #[serde(default)]
     pub design_critic_verdict: Option<CriticVerdict>,
     #[serde(default)]
     pub design_critic_dispatched_version: Option<u32>,
     #[serde(default)]
+    pub design_critic_dispatched_design_rev: Option<u32>,
+    #[serde(default)]
     pub validate_snapshot: Option<ValidateSnapshot>,
     #[serde(default)]
     pub bugs: Vec<BugRecord>,
     #[serde(default = "default_next_id")]
     pub next_bug_id: u32,
+    #[serde(default)]
+    pub deliveries: Vec<DeliveryRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +632,8 @@ pub enum CriticOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticVerdict {
     pub version: u32,
+    #[serde(default)]
+    pub design_revision: u32,
     pub outcome: CriticOutcome,
     #[serde(default)]
     pub summary: String,
@@ -693,6 +736,23 @@ pub struct BugEvent {
     pub note: String,
 }
 
+/// 需求类 Bug 需求变更来源路径
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugReqChangeSource {
+    DeveloperAmend,
+    ExternalPmUpdate,
+}
+
+/// 需求类 Bug 需求变更联动状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugReqChangeStatus {
+    LocalAmending,
+    ExternalPending,
+    ProposalSynced,
+}
+
 /// 测试缺陷记录（阶段由 `bug_stage` 推导，不持久化独立状态）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BugRecord {
@@ -722,15 +782,36 @@ pub struct BugRecord {
     pub close_reason: Option<String>,
     #[serde(default)]
     pub history: Vec<BugEvent>,
+    #[serde(default)]
+    pub req_change_source: Option<BugReqChangeSource>,
+    #[serde(default)]
+    pub req_change_status: Option<BugReqChangeStatus>,
+    #[serde(default)]
+    pub req_external_note: Option<String>,
+    #[serde(default)]
+    pub linked_proposal_version: Option<u32>,
+    #[serde(default)]
+    pub linked_amendment_rev: Option<u32>,
 }
 
-/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 修订中 / 待验证 / 修复中
+/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 待分流 / 等产品改需求 / 修订中 / 待验证 / 修复中
 pub fn bug_stage(bug: &BugRecord, tasks: &[FlowTask]) -> &'static str {
     if bug.closed_at.is_some() {
         return "已关闭";
     }
-    if !bug.triage.as_ref().is_some_and(|t| t.confirmed) {
+    let Some(triage) = bug.triage.as_ref().filter(|t| t.confirmed) else {
         return "待归因";
+    };
+    if triage.kind == BugKind::Requirement {
+        match bug.req_change_status {
+            Some(BugReqChangeStatus::ExternalPending) => return "等产品改需求",
+            None => return "待分流",
+            Some(BugReqChangeStatus::LocalAmending | BugReqChangeStatus::ProposalSynced) => {
+                if bug.revision_pending || bug.fix_task_key.is_none() {
+                    return "修订中";
+                }
+            }
+        }
     }
     if bug.revision_pending {
         return "修订中";
@@ -760,18 +841,24 @@ impl Default for FlowRuntimeOverlay {
             next_check_id: 1,
             proposal_version: 0,
             design_synced_version: 0,
+            design_revision: 0,
+            design_docs_sha256: None,
+            tasks_synced_design_rev: 0,
             proposal_baseline: None,
             proposal_content_drifted: false,
             design_sync_in_progress: false,
             last_drift_alert_sha256: None,
             stage_history: Vec::new(),
             design_critic_reviewed_version: None,
+            design_critic_reviewed_design_rev: None,
             repo_scope_suggestions: Vec::new(),
             design_critic_verdict: None,
             design_critic_dispatched_version: None,
+            design_critic_dispatched_design_rev: None,
             validate_snapshot: None,
             bugs: Vec::new(),
             next_bug_id: 1,
+            deliveries: Vec::new(),
         }
     }
 }
@@ -1414,5 +1501,189 @@ mod tests {
         assert_eq!(loaded, routes);
 
         let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn legacy_v2_models_deserialize_with_defaults() {
+        let legacy_overlay = r#"{
+            "next_scratch_id": 2,
+            "tasks": []
+        }"#;
+        let overlay: FlowRuntimeOverlay = serde_json::from_str(legacy_overlay).unwrap();
+        assert_eq!(overlay.design_revision, 0);
+        assert_eq!(overlay.design_docs_sha256, None);
+        assert_eq!(overlay.tasks_synced_design_rev, 0);
+        assert_eq!(overlay.design_critic_dispatched_design_rev, None);
+        assert_eq!(overlay.design_critic_reviewed_design_rev, None);
+        assert!(overlay.deliveries.is_empty());
+
+        let legacy_verdict = r#"{
+            "version": 3,
+            "outcome": "pass",
+            "at": 1700000000
+        }"#;
+        let verdict: CriticVerdict = serde_json::from_str(legacy_verdict).unwrap();
+        assert_eq!(verdict.version, 3);
+        assert_eq!(verdict.design_revision, 0);
+        assert_eq!(verdict.outcome, CriticOutcome::Pass);
+
+        let legacy_amend = r#"{
+            "revision": 1,
+            "timestamp": 1700000000,
+            "actor": "user",
+            "reason": "补充异常分支"
+        }"#;
+        let amend: SpecAmendment = serde_json::from_str(legacy_amend).unwrap();
+        assert!(amend.source_bug_ids.is_empty());
+
+        let legacy_bug = r#"{
+            "id": 7,
+            "title": "按钮无响应",
+            "created_at": 1700000000,
+            "doc_path": "bugs/BUG-7.md"
+        }"#;
+        let bug: BugRecord = serde_json::from_str(legacy_bug).unwrap();
+        assert_eq!(bug.id, 7);
+        assert_eq!(bug.req_change_source, None);
+        assert_eq!(bug.req_change_status, None);
+        assert_eq!(bug.req_external_note, None);
+        assert_eq!(bug.linked_proposal_version, None);
+        assert_eq!(bug.linked_amendment_rev, None);
+
+        let minimal_delivery = r#"{
+            "id": "deliv-1-1",
+            "timestamp": 1700000010,
+            "scope": "design",
+            "repo_name": "arbiter"
+        }"#;
+        let delivery: DeliveryRecord = serde_json::from_str(minimal_delivery).unwrap();
+        assert_eq!(delivery.proposal_version, 0);
+        assert_eq!(delivery.design_revision, 0);
+        assert_eq!(delivery.branch, "");
+        assert_eq!(delivery.commit_sha, None);
+        assert_eq!(delivery.commit_subject, "");
+        assert!(delivery.files.is_empty());
+        assert!(delivery.included_task_keys.is_empty());
+        assert!(delivery.included_bug_ids.is_empty());
+        assert!(!delivery.pushed);
+
+        let src: BugReqChangeSource = serde_json::from_str("\"developer_amend\"").unwrap();
+        assert_eq!(src, BugReqChangeSource::DeveloperAmend);
+        let src2: BugReqChangeSource = serde_json::from_str("\"external_pm_update\"").unwrap();
+        assert_eq!(src2, BugReqChangeSource::ExternalPmUpdate);
+
+        let st1: BugReqChangeStatus = serde_json::from_str("\"local_amending\"").unwrap();
+        assert_eq!(st1, BugReqChangeStatus::LocalAmending);
+        let st2: BugReqChangeStatus = serde_json::from_str("\"external_pending\"").unwrap();
+        assert_eq!(st2, BugReqChangeStatus::ExternalPending);
+        let st3: BugReqChangeStatus = serde_json::from_str("\"proposal_synced\"").unwrap();
+        assert_eq!(st3, BugReqChangeStatus::ProposalSynced);
+    }
+
+    #[test]
+    fn bug_stage_covers_all_branches() {
+        let mk_task = |key: &str, status: SwarmTaskStatus| FlowTask {
+            key: key.to_string(),
+            group: "1. Bug".to_string(),
+            title: "修复缺陷".to_string(),
+            status,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        };
+        let mk_bug = || BugRecord {
+            id: 1,
+            title: "demo".to_string(),
+            severity: BugSeverity::P1,
+            related_task: None,
+            reporter: "tester".to_string(),
+            created_at: 100,
+            attachments: Vec::new(),
+            doc_path: "bugs/BUG-1.md".to_string(),
+            triage: None,
+            revision_pending: false,
+            revision_dispatched_at: None,
+            fix_task_key: None,
+            closed_at: None,
+            close_reason: None,
+            history: Vec::new(),
+            req_change_source: None,
+            req_change_status: None,
+            req_external_note: None,
+            linked_proposal_version: None,
+            linked_amendment_rev: None,
+        };
+        let mk_triage = |kind: BugKind, confirmed: bool| BugTriage {
+            kind,
+            reason: "reason".to_string(),
+            suggested_by: "agy-1".to_string(),
+            confirmed,
+            confirmed_at: confirmed.then_some(101),
+        };
+
+        let tasks = vec![
+            mk_task("B-1", SwarmTaskStatus::Doing),
+            mk_task("B-2", SwarmTaskStatus::Review),
+        ];
+
+        // 1. 已关闭（优先级最高）
+        let mut bug = mk_bug();
+        bug.closed_at = Some(200);
+        assert_eq!(bug_stage(&bug, &tasks), "已关闭");
+
+        // 2. 待归因（无 triage 或未确认）
+        let bug = mk_bug();
+        assert_eq!(bug_stage(&bug, &tasks), "待归因");
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Impl, false));
+        assert_eq!(bug_stage(&bug, &tasks), "待归因");
+
+        // 3. Impl：修复中 / 待验证
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Impl, true));
+        bug.fix_task_key = Some("B-1".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "修复中");
+        bug.fix_task_key = Some("B-2".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "待验证");
+
+        // 4. Design：修订中
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Design, true));
+        bug.revision_pending = true;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        // 5. Requirement：待分流 / LocalAmending / ExternalPending / ProposalSynced
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Requirement, true));
+        assert_eq!(bug_stage(&bug, &tasks), "待分流");
+
+        bug.req_change_status = Some(BugReqChangeStatus::ExternalPending);
+        assert_eq!(bug_stage(&bug, &tasks), "等产品改需求");
+
+        bug.req_change_status = Some(BugReqChangeStatus::LocalAmending);
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        bug.req_change_status = Some(BugReqChangeStatus::ProposalSynced);
+        bug.fix_task_key = None;
+        bug.revision_pending = false;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        bug.fix_task_key = Some("B-1".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "修复中");
+
+        bug.fix_task_key = Some("B-2".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "待验证");
+
+        bug.revision_pending = true;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
     }
 }

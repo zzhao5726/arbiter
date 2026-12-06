@@ -7,12 +7,13 @@ pub mod protocol;
 pub mod terminal;
 
 pub use flow::{
-    AdvanceMode, BugEvent, BugKind, BugRecord, BugSeverity, BugTriage, CriticOutcome,
-    CriticVerdict, ValidateSnapshot, bug_stage, DecisionEntry, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
-    FlowRuntimeOverlay, FlowTask, FlowTaskEvent, ProposalBaseline, RepoScopeSuggestion,
-    RepoScopeSuggestionKind, RepoScopeSuggestionStatus, ReviewFinding, RoleBindings, SpecAmendment,
-    StageAgentRoutes, StageFlowEvent, StageFlowKind, StageRouteSlot, StageSessionPolicy,
-    StageSlot, TeamPreset, WorkspaceFlowConfig, has_stale_or_drifted_state, critic_version,
+    AdvanceMode, BugEvent, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
+    BugTriage, CriticOutcome, CriticVerdict, DecisionEntry, DeliveryRecord, FlowCheckItem,
+    FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask, FlowTaskEvent,
+    ProposalBaseline, RepoScopeSuggestion, RepoScopeSuggestionKind, RepoScopeSuggestionStatus,
+    ReviewFinding, RoleBindings, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
+    StageRouteSlot, StageSessionPolicy, StageSlot, TeamPreset, ValidateSnapshot,
+    WorkspaceFlowConfig, bug_stage, critic_version, has_stale_or_drifted_state,
     is_proposal_design_drifted, is_task_blocked, load_global_stage_agent_routes,
     merge_openspec_tasks, merge_openspec_tasks_with_revision, overlay_storage_key,
     resolve_effective_role_agent, save_global_stage_agent_routes, stage_agent_routes_path,

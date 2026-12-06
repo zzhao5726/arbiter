@@ -8,12 +8,25 @@ use gpui_kit::*;
 // 统一布局尺寸与圆角尺度
 // ---------------------------------------------------------------------------
 
-pub const TITLE_BAR_H: f32 = 38.0;
+pub const TITLE_BAR_H: f32 = 44.0;
 pub const TOOLBAR_H: f32 = 36.0;
 pub const FILE_TABS_H: f32 = 32.0;
 pub const RAIL_ROW_H: f32 = 28.0;
 pub const TREE_ROW_H: f32 = 26.0;
 pub const SEGMENT_H: f32 = 24.0;
+
+#[allow(dead_code)]
+pub const STAGE_BAR_H: f32 = 44.0;
+#[allow(dead_code)]
+pub const SUBBAR_H: f32 = 36.0;
+#[allow(dead_code)]
+pub const BANNER_H: f32 = 32.0;
+#[allow(dead_code)]
+pub const BOARD_LIST_W: f32 = 320.0;
+#[allow(dead_code)]
+pub const BOARD_ROW_H: f32 = 40.0;
+#[allow(dead_code)]
+pub const DELIVER_DRAWER_DEFAULT_W: f32 = 460.0;
 
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 6.0;
@@ -205,15 +218,47 @@ impl UiTokens {
         Self {
             is_dark: dark,
             surface_elevated: card_surface_bg(theme),
-            surface_overlay: theme.popover,
-            row_hover: theme.muted.opacity(if dark { 0.58 } else { 0.72 }),
+            surface_overlay: if dark {
+                theme.popover
+            } else {
+                rgb(0xffffff).into()
+            },
+            row_hover: if dark {
+                theme.muted.opacity(0.58)
+            } else {
+                rgb(0xf3f4f6).into()
+            },
             row_active: active_row_bg(theme),
-            border_subtle: theme.border.opacity(if dark { 0.55 } else { 0.65 }),
-            border_default: theme.border,
-            text_primary: theme.foreground,
-            text_secondary: theme.muted_foreground,
-            text_muted: theme.muted_foreground.opacity(0.68),
-            accent_soft: theme.primary.opacity(if dark { 0.16 } else { 0.10 }),
+            border_subtle: if dark {
+                theme.border.opacity(0.55)
+            } else {
+                rgb(0xf0f2f5).into()
+            },
+            border_default: if dark {
+                theme.border
+            } else {
+                rgb(0xe5e7eb).into()
+            },
+            text_primary: if dark {
+                theme.foreground
+            } else {
+                rgb(0x111827).into()
+            },
+            text_secondary: if dark {
+                theme.muted_foreground
+            } else {
+                rgb(0x6b7280).into()
+            },
+            text_muted: if dark {
+                theme.muted_foreground.opacity(0.68)
+            } else {
+                rgb(0x9ca3af).into()
+            },
+            accent_soft: if dark {
+                theme.primary.opacity(0.16)
+            } else {
+                rgb(0x2563eb).opacity(0.12).into()
+            },
             success,
             warning,
             danger,
@@ -348,7 +393,7 @@ pub fn semantic_success(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         rgb(0x4ade80).into()
     } else {
-        rgb(0x15803d).into()
+        rgb(0x10b981).into()
     }
 }
 
@@ -356,7 +401,7 @@ pub fn semantic_warning(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         rgb(0xfbbf24).into()
     } else {
-        rgb(0xb45309).into()
+        rgb(0xd97706).into()
     }
 }
 
@@ -399,7 +444,7 @@ pub fn active_row_bg(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         theme.primary.opacity(0.16)
     } else {
-        rgb(0xebf2ff).into()
+        rgb(0xeff6ff).into()
     }
 }
 
@@ -408,7 +453,47 @@ pub fn card_surface_bg(theme: &Theme) -> Hsla {
     if theme.is_dark() {
         rgb(0x1b1e25).into()
     } else {
+        rgb(0xffffff).into()
+    }
+}
+
+/// 应用画布底色（浅色 #F6F7F9 / 深色 #13151A）
+#[allow(dead_code)]
+pub fn surface_app(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        rgb(0x13151a).into()
+    } else {
         rgb(0xf6f7f9).into()
+    }
+}
+
+/// 主内容表面底色（浅色 #FFFFFF / 深色 #13151A）
+#[allow(dead_code)]
+pub fn surface_main(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        rgb(0x13151a).into()
+    } else {
+        rgb(0xffffff).into()
+    }
+}
+
+/// 侧栏与左清单底色（浅色 #F9FAFB / 深色 #0E1014）
+#[allow(dead_code)]
+pub fn surface_sidebar(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        rgb(0x0e1014).into()
+    } else {
+        rgb(0xf9fafb).into()
+    }
+}
+
+/// 单主色强调（浅色 #2563EB / 深色 #3B82F6）
+#[allow(dead_code)]
+pub fn accent_primary(theme: &Theme) -> Hsla {
+    if theme.is_dark() {
+        rgb(0x3b82f6).into()
+    } else {
+        rgb(0x2563eb).into()
     }
 }
 
@@ -442,20 +527,31 @@ pub fn segmented_bar(theme: &Theme) -> Div {
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(RADIUS_LG))
-        .bg(theme.muted.opacity(if dark { 0.85 } else { 0.92 }))
+        .bg(if dark {
+            theme.muted.opacity(0.85)
+        } else {
+            rgb(0xf3f4f6).into()
+        })
         .border_1()
-        .border_color(theme.border.opacity(if dark { 0.6 } else { 0.75 }))
+        .border_color(if dark {
+            theme.border.opacity(0.6)
+        } else {
+            rgb(0xe5e7eb).into()
+        })
 }
 
-/// 分段切换器单项（激活项为浮起微卡，非激活项悬停柔和过渡）
-pub fn segmented_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let label: SharedString = label.into();
+fn segmented_item_base(id: impl Into<ElementId>, active: bool, theme: &Theme) -> Stateful<Div> {
     let dark = theme.is_dark();
+    let active_text: Hsla = if dark {
+        theme.foreground
+    } else {
+        rgb(0x111827).into()
+    };
+    let inactive_text: Hsla = if dark {
+        theme.muted_foreground
+    } else {
+        rgb(0x6b7280).into()
+    };
     div()
         .id(id)
         .h(px(SEGMENT_H))
@@ -471,24 +567,41 @@ pub fn segmented_item(
         .cursor_pointer()
         .when(active, |this| {
             this.bg(if dark {
-                rgb(0x282d38).into()
+                rgb(0x282d38)
             } else {
-                theme.background
+                rgb(0xffffff)
             })
             .border_1()
-            .border_color(theme.border.opacity(if dark { 0.85 } else { 0.9 }))
-            .text_color(theme.foreground)
+            .border_color(if dark {
+                theme.border.opacity(0.85)
+            } else {
+                rgb(0xe5e7eb).into()
+            })
+            .text_color(active_text)
             .font_weight(FontWeight::SEMIBOLD)
         })
         .when(!active, |this| {
-            this.text_color(theme.muted_foreground)
+            this.text_color(inactive_text)
                 .font_weight(FontWeight::MEDIUM)
                 .hover(|s| {
-                    s.text_color(theme.foreground)
-                        .bg(theme.background.opacity(if dark { 0.35 } else { 0.55 }))
+                    s.text_color(active_text).bg(if dark {
+                        theme.background.opacity(0.35)
+                    } else {
+                        rgb(0xffffff).opacity(0.65).into()
+                    })
                 })
         })
-        .child(label)
+}
+
+/// 分段切换器单项（激活项为浮起微卡，非激活项悬停柔和过渡）
+pub fn segmented_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    segmented_item_base(id, active, theme).child(label)
 }
 
 /// 带图标的分段切换器单项
@@ -501,47 +614,18 @@ pub fn segmented_item_with_icon(
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
     let dark = theme.is_dark();
-    div()
-        .id(id)
-        .h(px(SEGMENT_H))
-        .px(px(10.0))
-        .rounded(px(RADIUS_MD))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .text_xs()
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .when(active, |this| {
-            this.bg(if dark {
-                rgb(0x282d38).into()
+    segmented_item_base(id, active, theme)
+        .child(Icon::new(icon).size(px(13.0)).text_color(if active {
+            if dark {
+                theme.primary
             } else {
-                theme.background
-            })
-            .border_1()
-            .border_color(theme.border.opacity(if dark { 0.85 } else { 0.9 }))
-            .text_color(theme.foreground)
-            .font_weight(FontWeight::SEMIBOLD)
-        })
-        .when(!active, |this| {
-            this.text_color(theme.muted_foreground)
-                .font_weight(FontWeight::MEDIUM)
-                .hover(|s| {
-                    s.text_color(theme.foreground)
-                        .bg(theme.background.opacity(if dark { 0.35 } else { 0.55 }))
-                })
-        })
-        .child(
-            Icon::new(icon)
-                .size(px(13.0))
-                .text_color(if active {
-                    theme.primary
-                } else {
-                    theme.muted_foreground
-                }),
-        )
+                rgb(0x2563eb).into()
+            }
+        } else if dark {
+            theme.muted_foreground
+        } else {
+            rgb(0x6b7280).into()
+        }))
         .child(label)
 }
 
@@ -580,14 +664,22 @@ pub fn kbd_badge(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .bg(if dark {
             theme.background.opacity(0.65)
         } else {
-            theme.background
+            rgb(0xffffff).into()
         })
         .border_1()
-        .border_color(theme.border)
+        .border_color(if dark {
+            theme.border
+        } else {
+            rgb(0xe5e7eb).into()
+        })
         .text_xs()
         .whitespace_nowrap()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.muted_foreground)
+        .text_color(if dark {
+            theme.muted_foreground
+        } else {
+            rgb(0x6b7280).into()
+        })
         .child(text)
 }
 

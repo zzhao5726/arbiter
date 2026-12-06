@@ -341,6 +341,15 @@ pub enum IpcRequest {
         reason: String,
     },
     SpecBugList,
+    SpecBugLinkProposal {
+        id: u32,
+        #[serde(default)]
+        external_note: Option<String>,
+        #[serde(default)]
+        sync: bool,
+        #[serde(default)]
+        absorbed_reason: Option<String>,
+    },
     DiscoverySync {
         #[serde(default)]
         discovery_id: Option<String>,
