@@ -972,6 +972,69 @@ fn save_editor_auto_save(home: &Path, auto_save: bool) {
     }
 }
 
+pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.0;
+pub const MIN_TERMINAL_FONT_SIZE: f32 = 9.0;
+pub const MAX_TERMINAL_FONT_SIZE: f32 = 28.0;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TerminalPrefsConfig {
+    #[serde(default = "default_terminal_font_size")]
+    pub font_size: f32,
+}
+
+fn default_terminal_font_size() -> f32 {
+    DEFAULT_TERMINAL_FONT_SIZE
+}
+
+impl Default for TerminalPrefsConfig {
+    fn default() -> Self {
+        Self {
+            font_size: DEFAULT_TERMINAL_FONT_SIZE,
+        }
+    }
+}
+
+pub fn clamp_terminal_font_size(v: f32) -> f32 {
+    if !v.is_finite() {
+        DEFAULT_TERMINAL_FONT_SIZE
+    } else {
+        v.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+    }
+}
+
+pub fn terminal_prefs_path() -> PathBuf {
+    arbiter_home().join("terminal.json")
+}
+
+pub fn load_terminal_prefs_from(path: &Path) -> TerminalPrefsConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return TerminalPrefsConfig::default();
+    };
+    let mut cfg = serde_json::from_str::<TerminalPrefsConfig>(&raw).unwrap_or_default();
+    cfg.font_size = clamp_terminal_font_size(cfg.font_size);
+    cfg
+}
+
+pub fn save_terminal_prefs_to(path: &Path, cfg: &TerminalPrefsConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let normalized = TerminalPrefsConfig {
+        font_size: clamp_terminal_font_size(cfg.font_size),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&normalized) {
+        let _ = fs::write(path, json);
+    }
+}
+
+pub fn load_terminal_prefs() -> TerminalPrefsConfig {
+    load_terminal_prefs_from(&terminal_prefs_path())
+}
+
+pub fn save_terminal_prefs(cfg: &TerminalPrefsConfig) {
+    save_terminal_prefs_to(&terminal_prefs_path(), cfg);
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct WorkspaceGitCacheFile {
     #[serde(default)]
@@ -1586,6 +1649,7 @@ pub struct ArbiterApp {
     pub collab_pair_names: Option<(String, String)>,
     pub terminal_focus_handles: HashMap<(WorkspaceId, String), FocusHandle>,
     pub terminal_views: HashMap<(WorkspaceId, String), Entity<TerminalView>>,
+    pub terminal_font_size: f32,
     pub show_timeline: bool,
     pub show_swarm_timeline_fold: bool,
     pub last_seen_spec_seq: u64,
@@ -2233,6 +2297,7 @@ impl ArbiterApp {
             let _ = save_updater_config(&updater_config);
         }
         let editor_auto_save = load_editor_auto_save(&home);
+        let terminal_font_size = load_terminal_prefs().font_size;
 
         let code_editor = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
@@ -2932,6 +2997,7 @@ impl ArbiterApp {
             collab_pair_names: None,
             terminal_focus_handles: HashMap::new(),
             terminal_views: HashMap::new(),
+            terminal_font_size,
             show_timeline: false,
             show_swarm_timeline_fold: false,
             last_seen_spec_seq: hub.spec_change_seq(),
@@ -3333,6 +3399,14 @@ impl ArbiterApp {
                             last_ui_meta.clear();
                         }
                         let terms = hub.workspace_terminals(ws_id);
+                        let visible_names = app.active_ws_visible_terminal_names(ws_id);
+                        for t in &terms {
+                            if visible_names.iter().any(|n| n == &t.agent_name)
+                                && let Some(text) = t.take_pending_clipboard_store()
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
                         let cur_revs: Vec<(String, u64)> = terms
                             .iter()
                             .map(|t| (t.agent_name.clone(), t.revision()))
@@ -3881,6 +3955,11 @@ impl ArbiterApp {
         }
 
         let terms = self.hub.workspace_terminals(workspace_id);
+        if ws_changed {
+            for t in &terms {
+                let _ = t.take_pending_clipboard_store();
+            }
+        }
         if let Some((cached_layout, cached_pair)) =
             self.ws_terminal_layout_cache.get(&workspace_id).cloned()
         {
@@ -4137,21 +4216,233 @@ impl ArbiterApp {
         let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
         let app_weak = cx.weak_entity();
         let key = (ws_id, term.agent_name.clone());
+        let font_size = self.terminal_font_size;
         if let Some(existing) = self.terminal_views.get(&key).cloned() {
             if !Arc::ptr_eq(&existing.read(cx).term, term) {
                 existing.update(cx, |tv, cx| {
                     tv.term = term.clone();
                     tv.focus_handle = fh.clone();
                     tv.app = app_weak.clone();
+                    tv.set_font_size(font_size, cx);
                     cx.notify();
                 });
             }
             return existing;
         }
-        let view =
-            cx.new(|_| TerminalView::new(ws_id, term.clone(), self.hub.clone(), fh, app_weak));
+        let view = cx.new(|cx| {
+            let mut tv = TerminalView::new(ws_id, term.clone(), self.hub.clone(), fh, app_weak);
+            tv.set_font_size(font_size, cx);
+            tv
+        });
         self.terminal_views.insert(key, view.clone());
         view
+    }
+
+    fn apply_terminal_font_size(&mut self, next: f32, cx: &mut Context<Self>) {
+        let next = clamp_terminal_font_size(next);
+        self.terminal_font_size = next;
+        save_terminal_prefs(&TerminalPrefsConfig { font_size: next });
+        for tv in self.terminal_views.values() {
+            tv.update(cx, |v, cx| v.set_font_size(next, cx));
+        }
+        self.set_notice(false, format!("终端字号 {:.0}px", next), cx);
+        cx.notify();
+    }
+
+    pub fn adjust_terminal_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.apply_terminal_font_size(self.terminal_font_size + delta, cx);
+    }
+
+    pub fn reset_terminal_font_size(&mut self, cx: &mut Context<Self>) {
+        self.apply_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+    }
+
+    pub fn active_ws_visible_terminal_names(&self, ws_id: WorkspaceId) -> Vec<String> {
+        if self.active_workspace_id != Some(ws_id) {
+            return Vec::new();
+        }
+        let terms = self.hub.workspace_terminals(ws_id);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let has_term = |name: &str| terms.iter().any(|t| t.agent_name == name);
+        let single_or_first = || -> Vec<String> {
+            if let Some(active) = self.active_terminal.as_deref()
+                && has_term(active)
+            {
+                vec![active.to_string()]
+            } else {
+                vec![terms[0].agent_name.clone()]
+            }
+        };
+        if matches!(self.active_tab, MainTab::Swarm) {
+            if self.terminal_layout == TerminalLayout::Dual && terms.len() >= 2 {
+                if let Some((a, b)) = &self.collab_pair_names
+                    && has_term(a)
+                    && has_term(b)
+                {
+                    return vec![a.clone(), b.clone()];
+                }
+                return terms
+                    .iter()
+                    .take(2)
+                    .map(|t| t.agent_name.clone())
+                    .collect();
+            }
+            return single_or_first();
+        }
+        if matches!(self.active_tab, MainTab::Code | MainTab::Diff) && self.code_terminal_open {
+            return single_or_first();
+        }
+        Vec::new()
+    }
+
+    pub fn target_terminal_view_for_shortcut(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<TerminalView>> {
+        if let Some(ws_id) = self.active_workspace_id
+            && let Some(tv) = self
+                .terminal_views
+                .iter()
+                .find(|((w, _), tv)| *w == ws_id && tv.read(cx).focus_handle.is_focused(window))
+                .map(|(_, tv)| tv.clone())
+        {
+            return Some(tv);
+        }
+        if let Some(tv) = self
+            .terminal_views
+            .values()
+            .find(|tv| tv.read(cx).focus_handle.is_focused(window))
+            .cloned()
+        {
+            return Some(tv);
+        }
+        if matches!(self.active_tab, MainTab::Swarm)
+            && let Some(ws_id) = self.active_workspace_id
+        {
+            if let Some(name) = &self.active_terminal
+                && let Some(tv) = self.terminal_views.get(&(ws_id, name.clone()))
+            {
+                return Some(tv.clone());
+            }
+            for t in self.hub.workspace_terminals(ws_id) {
+                if let Some(tv) = self.terminal_views.get(&(ws_id, t.agent_name.clone())) {
+                    return Some(tv.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_active_ws_terminal_context_menu(&self, cx: &App) -> bool {
+        let Some(ws_id) = self.active_workspace_id else {
+            return false;
+        };
+        self.terminal_views
+            .iter()
+            .any(|((w, _), tv)| *w == ws_id && tv.read(cx).has_open_context_menu())
+    }
+
+    pub fn close_active_ws_terminal_context_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(ws_id) = self.active_workspace_id else {
+            return false;
+        };
+        let targets: Vec<Entity<TerminalView>> = self
+            .terminal_views
+            .iter()
+            .filter(|((w, _), tv)| *w == ws_id && tv.read(cx).has_open_context_menu())
+            .map(|(_, tv)| tv.clone())
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        for tv in targets {
+            tv.update(cx, |v, cx| v.close_context_menu(cx));
+        }
+        true
+    }
+
+    pub fn has_active_ws_terminal_search_open(&self, cx: &App) -> bool {
+        let Some(ws_id) = self.active_workspace_id else {
+            return false;
+        };
+        self.terminal_views
+            .iter()
+            .any(|((w, _), tv)| *w == ws_id && tv.read(cx).is_search_open())
+    }
+
+    pub fn close_active_ws_terminal_search_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ws_id) = self.active_workspace_id else {
+            return false;
+        };
+        let targets: Vec<Entity<TerminalView>> = self
+            .terminal_views
+            .iter()
+            .filter(|((w, _), tv)| *w == ws_id && tv.read(cx).is_search_open())
+            .map(|(_, tv)| tv.clone())
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        for tv in targets {
+            tv.update(cx, |v, cx| v.close_search_bar(window, cx));
+        }
+        true
+    }
+
+    pub fn has_blocking_modal_for_terminal_shortcuts(&self) -> bool {
+        self.mermaid_lightbox.is_some()
+            || self.jump_chooser.is_some()
+            || self.file_outline_open
+            || self.show_global_search
+            || self.symbol_search.is_some()
+            || self.lsp_toolbar_menu_open
+            || self.breadcrumbs.open_dropdown_idx.is_some()
+            || self
+                .merge_resolver
+                .as_ref()
+                .is_some_and(|_| !self.merge_resolver_minimized)
+            || self.show_cli_edit_modal
+            || self.force_delete_ws_confirm.is_some()
+            || self.show_unsaved_exit_modal
+            || !self.pending_rail_delete_sessions.is_empty()
+            || self.show_sessions_modal
+            || self.show_usage_modal
+            || self.rename_target.is_some()
+            || self.show_add_project
+            || self.show_new_workspace
+            || self.pending_specs_modal_project_id.is_some()
+            || self.show_new_req_modal
+            || self.pending_delete_fs_target.is_some()
+            || self.show_amend_modal
+            || self.show_external_drift_diff_modal
+            || self.show_full_regenerate_confirm_modal
+            || self.board_design_regen_menu_open
+            || self.stage_action_menu_open
+            || self.show_cli_settings
+            || self.show_lsp_settings
+            || self.show_git_ops_modal
+            || self.show_deliver_modal
+            || self.show_archive_modal
+            || self.show_baseline_restore_confirm
+            || self.batch_merge_summary.is_some()
+            || self.show_updater_modal
+            || self.show_about_modal
+            || self.show_project_spec_settings
+            || self.attachment_image_preview.is_some()
+            || self.confirming_manual_complete_task.is_some()
+            || self.confirming_delete_discovery_id.is_some()
+            || self.confirming_clear_discovery_history
+            || self.pending_delete_session.is_some()
+            || self.pending_uninstall_cli.is_some()
+            || self.pending_uninstall_lsp.is_some()
+            || self.git_ops_pending_delete.is_some()
     }
 
     pub fn refresh_project_by_id(&mut self, pid: ProjectId, cx: &mut Context<Self>) {
@@ -27695,5 +27986,47 @@ mod tests {
             collect_batch_upgrade_langs(&statuses, &cfg_non_jdtls),
             vec![LspLangId::Go]
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_terminal_prefs_config_defaults_clamping_and_roundtrip() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-terminal-prefs-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("terminal.json");
+
+        // 1. 文件缺失时默认 13.0
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 13.0);
+
+        // 2. 损坏 JSON 回退 13.0
+        fs::write(&path, "{not valid json").unwrap();
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 13.0);
+
+        // 3. NaN / Inf / 越界夹紧
+        assert_eq!(clamp_terminal_font_size(f32::NAN), 13.0);
+        assert_eq!(clamp_terminal_font_size(f32::INFINITY), 13.0);
+        assert_eq!(clamp_terminal_font_size(f32::NEG_INFINITY), 13.0);
+        assert_eq!(clamp_terminal_font_size(4.0), 9.0);
+        assert_eq!(clamp_terminal_font_size(40.0), 28.0);
+
+        fs::write(&path, r#"{"font_size": 4.0}"#).unwrap();
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 9.0);
+        fs::write(&path, r#"{"font_size": 40.0}"#).unwrap();
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 28.0);
+        fs::write(&path, r#"{"font_size": null}"#).unwrap();
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 13.0);
+
+        // 4. 往返保存读取（含越界保存时夹紧）
+        save_terminal_prefs_to(&path, &TerminalPrefsConfig { font_size: 16.5 });
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 16.5);
+        save_terminal_prefs_to(&path, &TerminalPrefsConfig { font_size: 40.0 });
+        assert_eq!(load_terminal_prefs_from(&path).font_size, 28.0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

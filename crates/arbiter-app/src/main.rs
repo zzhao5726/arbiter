@@ -568,7 +568,9 @@ impl Render for ArbiterApp {
                 let selecting_views: Vec<_> = this
                     .terminal_views
                     .values()
-                    .filter(|tv| tv.read(cx).is_selecting())
+                    .filter(|tv| {
+                        tv.read(cx).is_selecting() || tv.read(cx).is_dragging_scrollbar()
+                    })
                     .cloned()
                     .collect();
                 for tv in selecting_views {
@@ -586,7 +588,9 @@ impl Render for ArbiterApp {
                     let selecting_views: Vec<_> = this
                         .terminal_views
                         .values()
-                        .filter(|tv| tv.read(cx).is_selecting())
+                        .filter(|tv| {
+                            tv.read(cx).is_selecting() || tv.read(cx).is_dragging_scrollbar()
+                        })
                         .cloned()
                         .collect();
                     for tv in selecting_views {
@@ -726,6 +730,19 @@ impl Render for ArbiterApp {
                     }
                 }
 
+                let any_terminal_focused = this
+                    .terminal_views
+                    .values()
+                    .any(|tv| tv.read(cx).focus_handle.is_focused(window));
+                let is_term_find = (cfg!(target_os = "macos")
+                    && primary_mod
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("f"))
+                    || (!cfg!(target_os = "macos")
+                        && primary_mod
+                        && ks.modifiers.shift
+                        && ks.key.eq_ignore_ascii_case("f"));
+
                 if primary_mod && ks.key.eq_ignore_ascii_case("s") {
                     if matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                         && this.current_file.is_some()
@@ -733,17 +750,36 @@ impl Render for ArbiterApp {
                         this.save_current_code_file(cx);
                         cx.stop_propagation();
                     }
+                } else if is_term_find
+                    && !this.has_blocking_modal_for_terminal_shortcuts()
+                    && (any_terminal_focused || matches!(this.active_tab, MainTab::Swarm))
+                    && let Some(tv) = this.target_terminal_view_for_shortcut(window, cx)
+                {
+                    tv.update(cx, |v, cx| v.open_search_bar(window, cx));
+                    cx.stop_propagation();
                 } else if primary_mod
                     && ks.key.eq_ignore_ascii_case("f")
                     && !ks.modifiers.alt
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                     && this.current_file.is_some()
-                    && !this
-                        .terminal_views
-                        .values()
-                        .any(|tv| tv.read(cx).focus_handle.is_focused(window))
+                    && !any_terminal_focused
                 {
                     this.trigger_editor_find_or_replace(ks.modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                } else if !this.has_blocking_modal_for_terminal_shortcuts()
+                    && primary_mod
+                    && !ks.modifiers.alt
+                    && (any_terminal_focused
+                        || (matches!(this.active_tab, MainTab::Swarm)
+                            && this.target_terminal_view_for_shortcut(window, cx).is_some()))
+                    && matches!(ks.key.as_str(), "=" | "+" | "-" | "0")
+                {
+                    match ks.key.as_str() {
+                        "=" | "+" => this.adjust_terminal_font_size(1.0, cx),
+                        "-" => this.adjust_terminal_font_size(-1.0, cx),
+                        "0" => this.reset_terminal_font_size(cx),
+                        _ => {}
+                    }
                     cx.stop_propagation();
                 } else if (cfg!(target_os = "macos")
                     && primary_mod
@@ -964,7 +1000,9 @@ impl Render for ArbiterApp {
                         || this.inline_create.is_some()
                         || this.file_find_open
                         || this.inline_peek.is_some()
-                        || this.rail_multiselect_ws.is_some())
+                        || this.rail_multiselect_ws.is_some()
+                        || this.has_active_ws_terminal_context_menu(cx)
+                        || this.has_active_ws_terminal_search_open(cx))
                 {
                     if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
@@ -974,6 +1012,7 @@ impl Render for ArbiterApp {
                         this.lsp_toolbar_menu_open = false;
                     } else if this.breadcrumbs.open_dropdown_idx.is_some() {
                         this.close_breadcrumb_dropdown(cx);
+                    } else if this.close_active_ws_terminal_context_menu(cx) {
                     } else if let Some(resolver) = this
                         .merge_resolver
                         .as_ref()
@@ -1031,6 +1070,7 @@ impl Render for ArbiterApp {
                         this.cancel_inline_create(cx);
                     } else if this.file_find_open {
                         this.close_file_find_bar(window, cx);
+                    } else if this.close_active_ws_terminal_search_bar(window, cx) {
                     } else if this.inline_peek.is_some() {
                         this.close_inline_peek(cx);
                         if this.current_file.is_some() {

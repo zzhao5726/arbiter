@@ -49,6 +49,13 @@ pub struct TerminalPalette {
     pub scrollback_badge_fg: Hsla,
     pub btn_bg: Hsla,
     pub btn_hover_bg: Hsla,
+    pub scrollbar_track_bg: Hsla,
+    pub scrollbar_thumb_bg: Hsla,
+    pub scrollbar_thumb_hover_bg: Hsla,
+    pub search_match_bg: Hsla,
+    pub search_current_bg: Hsla,
+    pub context_menu_bg: Hsla,
+    pub context_menu_border: Hsla,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +174,33 @@ impl UiTokens {
             scrollback_badge_fg: rgb(0x93c5fd).into(),
             btn_bg: rgb(0x262b36).into(),
             btn_hover_bg: rgb(0x323846).into(),
+            scrollbar_track_bg: if dark {
+                rgba(0xffffff0a).into()
+            } else {
+                rgba(0x0f172a0a).into()
+            },
+            scrollbar_thumb_bg: if dark {
+                rgba(0x9da7b34d).into()
+            } else {
+                rgba(0x64748b59).into()
+            },
+            scrollbar_thumb_hover_bg: if dark {
+                rgba(0xe6edf380).into()
+            } else {
+                rgba(0x33415580).into()
+            },
+            search_match_bg: if dark {
+                rgba(0xfbbf2444).into()
+            } else {
+                rgba(0xf59e0b44).into()
+            },
+            search_current_bg: if dark {
+                rgba(0xf9731699).into()
+            } else {
+                rgba(0xea580c88).into()
+            },
+            context_menu_bg: theme.popover,
+            context_menu_border: theme.border,
         };
         Self {
             is_dark: dark,

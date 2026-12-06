@@ -5,9 +5,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arbiter_swarm::{ManagedTerminal, SwarmHub, TerminalCursorShape, TerminalSnapshot};
+use arbiter_swarm::{
+    ManagedTerminal, SwarmHub, TerminalCursorShape, TerminalSearchMatch, TerminalSearchOptions,
+    TerminalSnapshot,
+};
 use arbiter_workspace::{WorkspaceId, arbiter_home};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -42,12 +50,22 @@ const TERMINAL_FONT_FAMILY: &str = "Consolas";
 const TERMINAL_FONT_FAMILY: &str = "monospace";
 
 const TERMINAL_FONT_SIZE: f32 = 13.0;
+const TERMINAL_FONT_SIZE_MIN: f32 = 9.0;
+const TERMINAL_FONT_SIZE_MAX: f32 = 28.0;
 const TERMINAL_LINE_HEIGHT: f32 = 19.0;
 const TERMINAL_PAD_X: f32 = 12.0;
 const TERMINAL_PAD_Y: f32 = 10.0;
+const INNER_EDGE_BAND_PX: f32 = 8.0;
+const SCROLLBAR_GUTTER_W: f32 = 10.0;
+const SCROLLBAR_MIN_THUMB_H: f32 = 24.0;
+const CONTEXT_MENU_W: f32 = 184.0;
+const CONTEXT_MENU_H: f32 = 220.0;
 
 struct TerminalPrepaint {
     snap: Arc<TerminalSnapshot>,
+    selection: Option<((isize, usize), (isize, usize))>,
+    search_matches: Vec<TerminalSearchMatch>,
+    search_current_match: Option<TerminalSearchMatch>,
     cell_w: f32,
     line_h: f32,
     pad_x: f32,
@@ -57,11 +75,26 @@ struct TerminalPrepaint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum TermLinkTarget {
+    File {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
+    Url(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HoveredTermLink {
-    path: PathBuf,
-    line: Option<u32>,
-    col: Option<u32>,
+    target: TermLinkTarget,
     segments: Vec<(usize, Range<usize>)>,
+}
+
+struct ScrollbarMetrics {
+    track_top_y: f32,
+    thumb_top: f32,
+    thumb_h: f32,
+    max_thumb_top: f32,
 }
 
 /// 基于 GPUI 原生文本系统与平台 IME 协议的终端视图（支持中文输入法、动态 Resize 与鼠标框选复制）
@@ -80,12 +113,32 @@ pub struct TerminalView {
     last_bounds: Option<Bounds<Pixels>>,
     sel_anchor: Option<(isize, usize)>,
     sel_head: Option<(isize, usize)>,
+    selection_active: bool,
     is_selecting: bool,
+    drag_start_y: Option<f32>,
     last_drag_pos: Option<Point<Pixels>>,
+    last_layout_epoch: u64,
     auto_scroll_task: Option<Task<()>>,
+    is_dragging_scrollbar: bool,
+    scrollbar_drag_grab_offset: f32,
     hovered_link: Option<HoveredTermLink>,
     last_hover_probe: Option<(usize, usize, u64)>,
+    last_mouse_pos: Option<Point<Pixels>>,
+    link_modifier_held: bool,
     scroll_pixel_remainder: f32,
+    font_size: f32,
+    multi_click_guard: bool,
+    context_menu_pos: Option<Point<Pixels>>,
+    search_open: bool,
+    search_input: Option<Entity<InputState>>,
+    _search_input_sub: Option<Subscription>,
+    search_case_sensitive: bool,
+    search_regex: bool,
+    search_matches: Vec<TerminalSearchMatch>,
+    search_current_idx: usize,
+    search_error: Option<String>,
+    search_last_revision: u64,
+    search_last_layout_epoch: u64,
 }
 
 impl TerminalView {
@@ -96,6 +149,7 @@ impl TerminalView {
         focus_handle: FocusHandle,
         app: WeakEntity<ArbiterApp>,
     ) -> Self {
+        let initial_layout_epoch = term.snapshot_arc().layout_epoch;
         Self {
             ws_id,
             agent_name: term.agent_name.clone(),
@@ -111,19 +165,196 @@ impl TerminalView {
             last_bounds: None,
             sel_anchor: None,
             sel_head: None,
+            selection_active: false,
             is_selecting: false,
+            drag_start_y: None,
             last_drag_pos: None,
+            last_layout_epoch: initial_layout_epoch,
             auto_scroll_task: None,
+            is_dragging_scrollbar: false,
+            scrollbar_drag_grab_offset: 0.0,
             hovered_link: None,
             last_hover_probe: None,
+            last_mouse_pos: None,
+            link_modifier_held: false,
             scroll_pixel_remainder: 0.0,
+            font_size: TERMINAL_FONT_SIZE,
+            multi_click_guard: false,
+            context_menu_pos: None,
+            search_open: false,
+            search_input: None,
+            _search_input_sub: None,
+            search_case_sensitive: false,
+            search_regex: false,
+            search_matches: Vec::new(),
+            search_current_idx: 0,
+            search_error: None,
+            search_last_revision: 0,
+            search_last_layout_epoch: initial_layout_epoch,
         }
+    }
+
+    pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        let next = clamp_terminal_font_size(font_size);
+        if (self.font_size - next).abs() > f32::EPSILON {
+            self.font_size = next;
+            cx.notify();
+        }
+    }
+
+    pub fn open_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu_pos = None;
+        if self.search_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索终端输出..."));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |this, _, ev: &InputEvent, _window, cx| match ev {
+                    InputEvent::Change => {
+                        this.recompute_search_matches(true, cx);
+                    }
+                    InputEvent::PressEnter { secondary, .. } => {
+                        this.step_search_match(if *secondary { -1 } else { 1 }, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.search_input = Some(input);
+            self._search_input_sub = Some(sub);
+        }
+        self.search_open = true;
+        let has_query = if let Some(input) = self.search_input.clone() {
+            let non_empty = !input.read(cx).value().is_empty();
+            input.update(cx, |i, cx| {
+                i.focus(window, cx);
+                if non_empty {
+                    i.select_all(window, cx);
+                }
+            });
+            non_empty
+        } else {
+            false
+        };
+        if has_query {
+            self.recompute_search_matches(true, cx);
+        } else {
+            let snap = self.term.snapshot_arc();
+            self.search_last_revision = snap.revision;
+            self.search_last_layout_epoch = snap.layout_epoch;
+            cx.notify();
+        }
+    }
+
+    pub fn close_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_current_idx = 0;
+        self.search_error = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    pub fn has_open_context_menu(&self) -> bool {
+        self.context_menu_pos.is_some()
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu_pos.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn refresh_search_matches_for_snap(
+        &mut self,
+        snap: &TerminalSnapshot,
+        jump_to_match: bool,
+        cx: &App,
+    ) {
+        self.search_last_revision = snap.revision;
+        self.search_last_layout_epoch = snap.layout_epoch;
+        let query = self
+            .search_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        if query.is_empty() {
+            self.search_matches.clear();
+            self.search_current_idx = 0;
+            self.search_error = None;
+            return;
+        }
+        let opts = TerminalSearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            use_regex: self.search_regex,
+        };
+        match self.term.search_scrollback(&query, opts, 5000) {
+            Ok(matches) => {
+                self.search_error = None;
+                if matches.is_empty() {
+                    self.search_matches.clear();
+                    self.search_current_idx = 0;
+                } else {
+                    if self.search_current_idx >= matches.len() {
+                        self.search_current_idx = 0;
+                    }
+                    self.search_matches = matches;
+                    if jump_to_match
+                        && let Some(m) = self.search_matches.get(self.search_current_idx)
+                    {
+                        self.term.scroll_to_abs_line_centered(m.abs_line);
+                        self.search_last_revision = self.term.revision();
+                    }
+                }
+            }
+            Err(err) => {
+                self.search_matches.clear();
+                self.search_current_idx = 0;
+                self.search_error = Some(err);
+            }
+        }
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_match: bool, cx: &mut Context<Self>) {
+        let snap = self.term.snapshot_arc();
+        self.refresh_search_matches_for_snap(&snap, jump_to_match, cx);
+        cx.notify();
+    }
+
+    fn step_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len() as isize;
+        let next = (self.search_current_idx as isize + delta).rem_euclid(len) as usize;
+        self.search_current_idx = next;
+        if let Some(m) = self.search_matches.get(next) {
+            self.term.scroll_to_abs_line_centered(m.abs_line);
+            self.search_last_revision = self.term.revision();
+        }
+        cx.notify();
+    }
+
+    fn clear_and_reset_history(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
+        self.hovered_link = None;
+        self.last_hover_probe = None;
+        self.search_matches.clear();
+        self.search_current_idx = 0;
+        self.search_error = None;
+        let _ = self.term.clear_scrollback_and_screen();
+        cx.notify();
     }
 
     pub fn clear_selection(&mut self) {
         self.sel_anchor = None;
         self.sel_head = None;
+        self.selection_active = false;
         self.is_selecting = false;
+        self.drag_start_y = None;
         self.last_drag_pos = None;
         self.auto_scroll_task = None;
     }
@@ -132,7 +363,80 @@ impl TerminalView {
         self.is_selecting
     }
 
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.is_dragging_scrollbar
+    }
+
+    fn sync_layout_epoch(&mut self, layout_epoch: u64) {
+        if layout_epoch != self.last_layout_epoch {
+            self.last_layout_epoch = layout_epoch;
+            self.sel_anchor = None;
+            self.sel_head = None;
+            self.selection_active = false;
+            self.is_selecting = false;
+            self.last_drag_pos = None;
+            self.auto_scroll_task = None;
+            self.drag_start_y = None;
+        }
+    }
+
+    fn copy_selection_with_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.clear_selection();
+            if let Some(app) = self.app.upgrade() {
+                app.update(cx, |app, cx| app.set_notice(false, "已复制到剪贴板", cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn scrollbar_metrics(&self, snap: &TerminalSnapshot) -> Option<ScrollbarMetrics> {
+        if snap.alt_screen || snap.history_size == 0 || snap.rows == 0 {
+            return None;
+        }
+        let pad_y = self.cell_metrics.3;
+        let line_h = self.cell_metrics.1.max(1.0);
+        let (track_top_y, track_h) = if let Some(bounds) = self.last_bounds {
+            (
+                f32::from(bounds.origin.y) + pad_y,
+                (f32::from(bounds.size.height) - pad_y * 2.0).max(SCROLLBAR_MIN_THUMB_H),
+            )
+        } else {
+            (pad_y, (snap.rows as f32 * line_h).max(SCROLLBAR_MIN_THUMB_H))
+        };
+        let total_lines = (snap.history_size + snap.rows) as f32;
+        let min_thumb = SCROLLBAR_MIN_THUMB_H.min(track_h);
+        let thumb_h = (track_h * snap.rows as f32 / total_lines).clamp(min_thumb, track_h);
+        let max_thumb_top = (track_h - thumb_h).max(0.0);
+        let ratio = (snap.display_offset as f32 / snap.history_size as f32).clamp(0.0, 1.0);
+        let thumb_top = max_thumb_top * (1.0 - ratio);
+        Some(ScrollbarMetrics {
+            track_top_y,
+            thumb_top,
+            thumb_h,
+            max_thumb_top,
+        })
+    }
+
     pub fn handle_window_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.is_dragging_scrollbar {
+            let snap = self.term.snapshot_arc();
+            if let Some(sb) = self.scrollbar_metrics(&snap)
+                && sb.max_thumb_top > 0.0
+            {
+                let y_in_track = f32::from(pos.y) - sb.track_top_y;
+                let desired_thumb_top =
+                    (y_in_track - self.scrollbar_drag_grab_offset).clamp(0.0, sb.max_thumb_top);
+                let ratio = 1.0 - (desired_thumb_top / sb.max_thumb_top).clamp(0.0, 1.0);
+                let target = (ratio * snap.history_size as f32).round() as usize;
+                if target != snap.display_offset {
+                    self.term.scroll_to_display_offset(target);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if !self.is_selecting {
             return;
         }
@@ -143,6 +447,9 @@ impl TerminalView {
             && self.sel_head != Some(cell)
         {
             self.sel_head = Some(cell);
+            if self.sel_head != self.sel_anchor {
+                self.selection_active = true;
+            }
             changed = true;
         }
         self.sync_auto_scroll(pos, cx);
@@ -152,22 +459,20 @@ impl TerminalView {
     }
 
     pub fn handle_window_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if !self.is_selecting {
+        self.multi_click_guard = false;
+        if !self.is_selecting && !self.is_dragging_scrollbar {
             return;
         }
         self.is_selecting = false;
+        self.is_dragging_scrollbar = false;
+        self.drag_start_y = None;
         self.last_drag_pos = None;
         self.auto_scroll_task = None;
         cx.notify();
     }
 
     fn normalized_selection(&self) -> Option<((isize, usize), (isize, usize))> {
-        let a = self.sel_anchor?;
-        let b = self.sel_head?;
-        if a == b {
-            return None;
-        }
-        if a <= b { Some((a, b)) } else { Some((b, a)) }
+        normalize_selection_coords(self.sel_anchor, self.sel_head, self.selection_active)
     }
 
     fn point_to_cell(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
@@ -190,7 +495,8 @@ impl TerminalView {
             return None;
         }
         let (vp_row, col) = self.point_to_cell(pos)?;
-        let vp_top_abs = snap.history_size as isize - snap.display_offset as isize;
+        let vp_top_abs =
+            snap.evicted_lines as isize + snap.history_size as isize - snap.display_offset as isize;
         Some((
             vp_top_abs + vp_row.min(snap.rows - 1) as isize,
             col.min(snap.cols - 1),
@@ -203,19 +509,25 @@ impl TerminalView {
         };
         let top = f32::from(bounds.origin.y);
         let bottom = top + f32::from(bounds.size.height);
-        let y = f32::from(pos.y);
+        let pad_y = self.cell_metrics.3;
         let line_h = self.cell_metrics.1.max(1.0);
-        if y < top {
-            (((top - y) / line_h).ceil() as i32).clamp(1, 8)
-        } else if y > bottom {
-            -((((y - bottom) / line_h).ceil() as i32).clamp(1, 8))
-        } else {
-            0
-        }
+        compute_auto_scroll_delta(
+            f32::from(pos.y),
+            top,
+            bottom,
+            pad_y,
+            line_h,
+            self.drag_start_y,
+        )
     }
 
     fn sync_auto_scroll(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.is_selecting || self.auto_scroll_delta(pos) == 0 {
+            self.auto_scroll_task = None;
+            return;
+        }
+        let snap = self.term.snapshot_arc();
+        if snap.alt_screen || snap.history_size == 0 {
             self.auto_scroll_task = None;
             return;
         }
@@ -231,6 +543,11 @@ impl TerminalView {
                         view.auto_scroll_task = None;
                         return;
                     }
+                    let before = view.term.snapshot_arc();
+                    if before.alt_screen || before.history_size == 0 {
+                        view.auto_scroll_task = None;
+                        return;
+                    }
                     let Some(pos) = view.last_drag_pos else {
                         view.auto_scroll_task = None;
                         return;
@@ -241,7 +558,6 @@ impl TerminalView {
                         return;
                     }
                     keep_running = true;
-                    let before = view.term.snapshot_arc();
                     let at_limit = (delta > 0 && before.display_offset >= before.history_size)
                         || (delta < 0 && before.display_offset == 0);
                     if !at_limit {
@@ -253,6 +569,9 @@ impl TerminalView {
                         && view.sel_head != Some(cell)
                     {
                         view.sel_head = Some(cell);
+                        if view.sel_head != view.sel_anchor {
+                            view.selection_active = true;
+                        }
                         changed = true;
                     }
                     if changed {
@@ -269,15 +588,83 @@ impl TerminalView {
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let snap = self.term.snapshot_arc();
         if snap.cols > 0 && (snap.history_size + snap.rows) > 0 {
-            self.sel_anchor = Some((0, 0));
+            self.sel_anchor = Some((snap.evicted_lines as isize, 0));
             self.sel_head = Some((
-                (snap.history_size + snap.rows).saturating_sub(1) as isize,
+                snap.evicted_lines as isize
+                    + (snap.history_size + snap.rows).saturating_sub(1) as isize,
                 snap.cols.saturating_sub(1),
             ));
+            self.selection_active = true;
             self.is_selecting = false;
+            self.drag_start_y = None;
             self.last_drag_pos = None;
             self.auto_scroll_task = None;
             cx.notify();
+        }
+    }
+
+    fn scroll_event_lines(&mut self, event: &ScrollEvent) -> i32 {
+        let line_h = self.cell_metrics.1.max(1.0);
+        match event.delta {
+            ScrollDelta::Lines(p) => p.y.round() as i32,
+            ScrollDelta::Pixels(p) => {
+                let dy = f32::from(p.y);
+                if event.touch_phase == TouchPhase::Started
+                    || (dy != 0.0
+                        && self.scroll_pixel_remainder != 0.0
+                        && dy.signum() != self.scroll_pixel_remainder.signum())
+                {
+                    self.scroll_pixel_remainder = 0.0;
+                }
+                self.scroll_pixel_remainder += dy;
+                let step = (self.scroll_pixel_remainder / line_h).trunc() as i32;
+                self.scroll_pixel_remainder -= step as f32 * line_h;
+                step
+            }
+        }
+    }
+
+    fn refresh_hovered_link(&mut self, cx: &mut Context<Self>) {
+        if !self.link_modifier_held || self.is_selecting || self.is_dragging_scrollbar {
+            self.last_hover_probe = None;
+            if self.hovered_link.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(pos) = self.last_mouse_pos else {
+            self.last_hover_probe = None;
+            if self.hovered_link.take().is_some() {
+                cx.notify();
+            }
+            return;
+        };
+        if !self.last_bounds.is_some_and(|b| b.contains(&pos)) {
+            self.last_hover_probe = None;
+            if self.hovered_link.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        match self.point_to_cell(pos) {
+            Some((r, c)) => {
+                let rev = self.term.revision();
+                if self.last_hover_probe != Some((r, c, rev)) {
+                    self.last_hover_probe = Some((r, c, rev));
+                    let snap = self.term.snapshot_arc();
+                    let next = self.detect_link_at_cell(r, c, &snap, cx);
+                    if self.hovered_link != next {
+                        self.hovered_link = next;
+                        cx.notify();
+                    }
+                }
+            }
+            None => {
+                self.last_hover_probe = None;
+                if self.hovered_link.take().is_some() {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -294,248 +681,34 @@ impl TerminalView {
         snap: &TerminalSnapshot,
         cx: &App,
     ) -> Option<HoveredTermLink> {
-        if row >= snap.lines.len() {
-            return None;
-        }
-        let target_cells = &snap.lines[row].cells;
-        if target_cells.is_empty() || col >= target_cells.len() {
-            return None;
-        }
+        match detect_link_candidate_in_snapshot(row, col, snap)? {
+            DetectedLinkCandidate::Url { url, segments } => Some(HoveredTermLink {
+                target: TermLinkTarget::Url(url),
+                segments,
+            }),
+            DetectedLinkCandidate::Path {
+                raw_path,
+                line,
+                col: col_num,
+                segments,
+            } => {
+                let search_roots = self
+                    .app
+                    .upgrade()
+                    .map(|ent| ent.read(cx).terminal_link_search_roots(&self.term.cwd))
+                    .unwrap_or_else(|| vec![self.term.cwd.clone()]);
+                let resolved = resolve_terminal_path(&raw_path, &search_roots)?;
 
-        let is_table_sep = |ch: char| matches!(ch, '│' | '┃' | '|' | '║');
-        let (clicked_ch, clicked_w) = target_cells[col];
-        if (clicked_ch == ' ' && clicked_w > 0) || is_table_sep(clicked_ch) {
-            return None;
-        }
-
-        // 若该行存在表格竖线分隔符，限定列边界 [col_min, col_max)，防止把邻列文本拼进来
-        let mut col_min = 0usize;
-        let mut col_max = snap.cols.max(target_cells.len());
-        for c in (0..col).rev() {
-            if c < target_cells.len() && is_table_sep(target_cells[c].0) {
-                col_min = c + 1;
-                break;
+                Some(HoveredTermLink {
+                    target: TermLinkTarget::File {
+                        path: resolved,
+                        line,
+                        col: col_num,
+                    },
+                    segments,
+                })
             }
         }
-        for c in (col + 1)..target_cells.len() {
-            if is_table_sep(target_cells[c].0) {
-                col_max = c;
-                break;
-            }
-        }
-
-        let slice_row = |r: usize| -> Option<(usize, usize, String, Vec<(usize, usize)>)> {
-            let line = snap.lines.get(r)?;
-            if line.cells.is_empty() || col_min >= line.cells.len() {
-                return None;
-            }
-            let r_end = col_max.min(line.cells.len());
-            if col_min > 0
-                && line
-                    .cells
-                    .get(col_min - 1)
-                    .is_some_and(|(ch, _)| !is_table_sep(*ch))
-            {
-                // 非同一表格结构行时放宽或中止拼接
-            }
-            // 找到该区间内去掉首尾空格的有效列范围
-            let mut first_non_space = None;
-            let mut last_non_space = None;
-            for c in col_min..r_end {
-                let (ch, w) = line.cells[c];
-                if w > 0 && ch != ' ' && !is_table_sep(ch) {
-                    if first_non_space.is_none() {
-                        first_non_space = Some(c);
-                    }
-                    last_non_space = Some(c);
-                }
-            }
-            let (s, e) = (first_non_space?, last_non_space?);
-            let mut text = String::new();
-            let mut coords = Vec::new();
-            for c in s..=e {
-                let (ch, w) = line.cells[c];
-                if w > 0 {
-                    text.push(ch);
-                    coords.push((r, c));
-                }
-            }
-            Some((s, e, text, coords))
-        };
-
-        let (_, _, _, _) = slice_row(row)?;
-        let is_path_cont_char = |ch: char| {
-            ch.is_ascii_alphanumeric()
-                || matches!(ch, '_' | '-' | '.' | '/' | '~' | ':' | '#' | '@')
-        };
-
-        // 向上最多回溯 6 行、向下最多延伸 6 行，收集同一列连续折行文本
-        let mut collected_rows: Vec<(usize, String, Vec<(usize, usize)>)> = Vec::new();
-        let (_, _, cur_txt, cur_coords) = slice_row(row)?;
-        collected_rows.push((row, cur_txt, cur_coords));
-
-        let mut prev_r = row;
-        for _ in 0..6 {
-            if prev_r == 0 {
-                break;
-            }
-            let up_r = prev_r - 1;
-            let Some((_, _, up_txt, up_coords)) = slice_row(up_r) else {
-                break;
-            };
-            // 若上一行是同表格行（当存在左侧竖线分隔符时验证其左侧仍为分隔符），否则允许自然软换行
-            if col_min > 0
-                && !snap.lines[up_r]
-                    .cells
-                    .get(col_min - 1)
-                    .is_some_and(|(ch, _)| is_table_sep(*ch))
-            {
-                break;
-            }
-            let up_last = up_txt.chars().last();
-            let cur_first = collected_rows
-                .first()
-                .and_then(|(_, t, _)| t.chars().next());
-            let joined = match (up_last, cur_first) {
-                (Some(a), Some(b)) => is_path_cont_char(a) && is_path_cont_char(b),
-                _ => false,
-            };
-            if !joined {
-                break;
-            }
-            collected_rows.insert(0, (up_r, up_txt, up_coords));
-            prev_r = up_r;
-        }
-
-        let mut next_r = row;
-        for _ in 0..6 {
-            let dn_r = next_r + 1;
-            if dn_r >= snap.lines.len() {
-                break;
-            }
-            let Some((_, _, dn_txt, dn_coords)) = slice_row(dn_r) else {
-                break;
-            };
-            if col_min > 0
-                && !snap.lines[dn_r]
-                    .cells
-                    .get(col_min - 1)
-                    .is_some_and(|(ch, _)| is_table_sep(*ch))
-            {
-                break;
-            }
-            let cur_last = collected_rows.last().and_then(|(_, t, _)| t.chars().last());
-            let dn_first = dn_txt.chars().next();
-            let joined = match (cur_last, dn_first) {
-                (Some(a), Some(b)) => is_path_cont_char(a) && is_path_cont_char(b),
-                _ => false,
-            };
-            if !joined {
-                break;
-            }
-            collected_rows.push((dn_r, dn_txt, dn_coords));
-            next_r = dn_r;
-        }
-
-        // 展平逻辑字符流，同时建立 char -> (row, col) 坐标数组（相邻两行之间若尾部非'/'且下一行首字符非'/'或'.'等也仅按紧邻无空格拼接）
-        let mut chars: Vec<char> = Vec::new();
-        let mut coords: Vec<(usize, usize)> = Vec::new();
-        let mut hit_idx: Option<usize> = None;
-        for (_, txt, row_coords) in collected_rows {
-            for (ch, (r, c)) in txt.chars().zip(row_coords.into_iter()) {
-                if r == row && c == col {
-                    hit_idx = Some(chars.len());
-                }
-                chars.push(ch);
-                coords.push((r, c));
-            }
-        }
-        let hit_idx = hit_idx?;
-
-        let is_token_char = |ch: char| {
-            !ch.is_whitespace()
-                && !matches!(
-                    ch,
-                    '(' | ')'
-                        | '['
-                        | ']'
-                        | '<'
-                        | '>'
-                        | '"'
-                        | '\''
-                        | '`'
-                        | ','
-                        | ';'
-                        | '│'
-                        | '┃'
-                        | '|'
-                        | '（'
-                        | '）'
-                        | '【'
-                        | '】'
-                        | '《'
-                        | '》'
-                        | '、'
-                        | '。'
-                        | '，'
-                        | '；'
-                        | '：'
-                )
-        };
-        if !is_token_char(chars[hit_idx]) {
-            return None;
-        }
-        let mut start = hit_idx;
-        while start > 0 && is_token_char(chars[start - 1]) {
-            start -= 1;
-        }
-        let mut end = hit_idx + 1;
-        while end < chars.len() && is_token_char(chars[end]) {
-            end += 1;
-        }
-
-        // 剥离首尾常见包裹符及句末标点
-        let raw_token: String = chars[start..end].iter().collect();
-        let trimmed = raw_token.trim_end_matches(|c| matches!(c, '.' | ':' | '?' | '!'));
-        if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return None;
-        }
-
-        let (raw_path, line, col_num) = split_path_and_location(trimmed);
-        if !raw_path.contains('/') && !raw_path.contains('\\') {
-            return None;
-        }
-
-        let search_roots = self
-            .app
-            .upgrade()
-            .map(|ent| ent.read(cx).terminal_link_search_roots(&self.term.cwd))
-            .unwrap_or_else(|| vec![self.term.cwd.clone()]);
-        let resolved = resolve_terminal_path(raw_path, &search_roots)?;
-
-        let trim_len = trimmed.chars().count();
-        let mut segments: Vec<(usize, Range<usize>)> = Vec::new();
-        for &(r, c) in coords[start..(start + trim_len).min(end)].iter() {
-            if let Some(last) = segments.last_mut()
-                && last.0 == r
-                && c >= last.1.end
-                && c <= last.1.end + 1
-            {
-                last.1.end = c + 1;
-            } else {
-                segments.push((r, c..(c + 1)));
-            }
-        }
-        if segments.is_empty() {
-            return None;
-        }
-
-        Some(HoveredTermLink {
-            path: resolved,
-            line,
-            col: col_num,
-            segments,
-        })
     }
 
     fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -592,11 +765,6 @@ impl TerminalView {
         }
     }
 
-    fn send_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        let is_submit = bytes == b"\r" || bytes == b"\n";
-        self.send_bytes_with_submit(bytes, is_submit, cx);
-    }
-
     fn send_bytes_with_submit(&mut self, bytes: &[u8], is_submit: bool, cx: &mut Context<Self>) {
         if bytes.is_empty() {
             return;
@@ -630,15 +798,30 @@ impl TerminalView {
             return;
         }
 
+        // 优先消费 Esc 关闭终端右键菜单或搜索栏，绝不向 PTY 透传 0x1b
+        if ks.key == "escape"
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && !ks.modifiers.shift
+        {
+            if self.context_menu_pos.is_some() {
+                self.close_context_menu(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.search_open {
+                self.close_search_bar(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // 复制快捷键始终由终端界面处理，避免无选区时误发中断。
         let is_copy = (ks.modifiers.platform && ks.key.eq_ignore_ascii_case("c"))
             || (ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("c"));
         if is_copy {
-            if let Some(text) = self.selected_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.clear_selection();
-                cx.notify();
-            }
+            self.copy_selection_with_toast(cx);
             cx.stop_propagation();
             return;
         }
@@ -657,9 +840,9 @@ impl TerminalView {
             return;
         }
 
-        // Cmd+K 清屏
+        // Cmd+K 真·清屏并清历史
         if ks.modifiers.platform && ks.key.eq_ignore_ascii_case("k") {
-            self.send_bytes(b"\x0c", cx);
+            self.clear_and_reset_history(cx);
             cx.stop_propagation();
             return;
         }
@@ -851,6 +1034,12 @@ impl TerminalView {
             }
             self.send_bytes_with_submit(b"\r", true, cx);
             cx.stop_propagation();
+            return;
+        }
+
+        // 非 macOS 下放行 Ctrl+Shift+F 与 Ctrl+=/-/+/0 到全局快捷键路由
+        #[cfg(not(target_os = "macos"))]
+        if should_passthrough_non_macos_ctrl_shortcut(ks) {
             return;
         }
 
@@ -1133,17 +1322,383 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+impl TerminalView {
+    fn render_search_opt_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tip: &'static str,
+        active: bool,
+        theme: &Theme,
+        on_click: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .h(px(22.0))
+            .px_1()
+            .items_center()
+            .justify_center()
+            .rounded(px(ui_tokens::RADIUS_SM))
+            .cursor_pointer()
+            .border_1()
+            .border_color(if active { theme.primary } else { theme.border })
+            .bg(if active {
+                theme.primary.opacity(0.14)
+            } else {
+                theme.background
+            })
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            })
+            .hover(|s| s.bg(theme.accent))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_click(this, cx);
+            }))
+            .child(label)
+    }
+
+    fn render_search_bar(
+        &self,
+        theme: &Theme,
+        term_pal: ui_tokens::TerminalPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(input) = self.search_input.as_ref() else {
+            return div().into_any_element();
+        };
+        let total = self.search_matches.len();
+        let has_matches = total > 0;
+        let count_text = if let Some(err) = &self.search_error {
+            err.clone()
+        } else if total == 0 {
+            "0 / 0".to_string()
+        } else {
+            let cur = (self.search_current_idx + 1).min(total);
+            format!("{cur} / {total}")
+        };
+
+        h_flex()
+            .id("terminal-search-bar")
+            .absolute()
+            .top(px(8.0))
+            .right(px(SCROLLBAR_GUTTER_W + 10.0))
+            .w(px(340.0))
+            .max_w(relative(0.92))
+            .px_2()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .rounded(px(ui_tokens::RADIUS_MD))
+            .border_1()
+            .border_color(term_pal.context_menu_border)
+            .bg(term_pal.context_menu_bg)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                if ks.key == "escape"
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.shift
+                {
+                    this.close_search_bar(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(110.0))
+                    .child(Input::new(input).small()),
+            )
+            .child(self.render_search_opt_btn(
+                "terminal-search-case",
+                "Aa",
+                "区分大小写",
+                self.search_case_sensitive,
+                theme,
+                |this, cx| {
+                    this.search_case_sensitive = !this.search_case_sensitive;
+                    this.recompute_search_matches(true, cx);
+                },
+                cx,
+            ))
+            .child(self.render_search_opt_btn(
+                "terminal-search-regex",
+                ".*",
+                "正则表达式",
+                self.search_regex,
+                theme,
+                |this, cx| {
+                    this.search_regex = !this.search_regex;
+                    this.recompute_search_matches(true, cx);
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .min_w(px(38.0))
+                    .max_w(px(68.0))
+                    .text_xs()
+                    .font_family(TERMINAL_FONT_FAMILY)
+                    .text_color(if self.search_error.is_some() {
+                        ui_tokens::semantic_danger(theme)
+                    } else if has_matches {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .truncate()
+                    .child(count_text),
+            )
+            .child(
+                Button::new("terminal-search-prev")
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .disabled(!has_matches)
+                    .icon(LucideIcon::ArrowUp)
+                    .tooltip("上一处匹配 (Shift+Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_search_match(-1, cx);
+                    })),
+            )
+            .child(
+                Button::new("terminal-search-next")
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .disabled(!has_matches)
+                    .icon(LucideIcon::ArrowDown)
+                    .tooltip("下一处匹配 (Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_search_match(1, cx);
+                    })),
+            )
+            .child(
+                Button::new("terminal-search-close")
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::X)
+                    .tooltip("关闭查找 (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_search_bar(window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_context_menu_item(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        shortcut: &'static str,
+        disabled: bool,
+        tokens: &ui_tokens::UiTokens,
+        on_click: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let row = h_flex()
+            .id(id)
+            .h(px(28.0))
+            .px_2()
+            .rounded(px(ui_tokens::RADIUS_SM))
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(if disabled {
+                tokens.text_muted
+            } else {
+                tokens.text_primary
+            })
+            .child(label)
+            .when(!shortcut.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_muted)
+                        .child(shortcut),
+                )
+            });
+
+        if disabled {
+            row.cursor_default()
+        } else {
+            let hover_bg = tokens.row_hover;
+            row.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    on_click(this, window, cx);
+                }))
+        }
+    }
+
+    fn render_context_menu(
+        &self,
+        menu_pos: Point<Pixels>,
+        has_selection: bool,
+        display_offset: usize,
+        tokens: &ui_tokens::UiTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let term_pal = tokens.terminal;
+        let copy_sc = if cfg!(target_os = "macos") {
+            "⌘C"
+        } else {
+            "Ctrl+Shift+C"
+        };
+        let paste_sc = if cfg!(target_os = "macos") {
+            "⌘V"
+        } else {
+            "Ctrl+Shift+V"
+        };
+        let select_all_sc = if cfg!(target_os = "macos") { "⌘A" } else { "" };
+        let find_sc = if cfg!(target_os = "macos") {
+            "⌘F"
+        } else {
+            "Ctrl+Shift+F"
+        };
+        let clear_sc = if cfg!(target_os = "macos") { "⌘K" } else { "" };
+
+        v_flex()
+            .id("terminal-context-menu")
+            .absolute()
+            .left(menu_pos.x)
+            .top(menu_pos.y)
+            .w(px(CONTEXT_MENU_W))
+            .p_1()
+            .gap_0p5()
+            .rounded(px(ui_tokens::RADIUS_MD))
+            .border_1()
+            .border_color(term_pal.context_menu_border)
+            .bg(term_pal.context_menu_bg)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(self.render_context_menu_item(
+                "terminal-ctx-copy",
+                "复制",
+                copy_sc,
+                !has_selection,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.copy_selection_with_toast(cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-paste",
+                "粘贴",
+                paste_sc,
+                false,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.paste_from_clipboard(cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-select-all",
+                "全选",
+                select_all_sc,
+                false,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.select_all(cx);
+                },
+                cx,
+            ))
+            .child(div().my_0p5().h(px(1.0)).bg(tokens.border_subtle))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-find",
+                "查找",
+                find_sc,
+                false,
+                tokens,
+                |this, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_search_bar(window, cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-clear",
+                "清屏并清历史",
+                clear_sc,
+                false,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.clear_and_reset_history(cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-scroll-bottom",
+                "回到底部",
+                "",
+                display_offset == 0,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.term.scroll_to_bottom();
+                    cx.notify();
+                },
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view_entity = cx.entity();
         let focus_handle = self.focus_handle.clone();
         let focused = focus_handle.is_focused(window);
-        let tokens = ui_tokens::UiTokens::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let tokens = ui_tokens::UiTokens::from_theme(&theme);
         let term_pal = tokens.terminal;
         let primary_color: Hsla = term_pal.cursor_bg;
         let link_color: Hsla = tokens.info.fg;
         let ime_preedit = self.ime_preedit.clone();
-        let selection = self.normalized_selection();
+        let snap_render = self.term.snapshot_arc();
+        self.sync_layout_epoch(snap_render.layout_epoch);
+        if self.search_open
+            && (snap_render.revision != self.search_last_revision
+                || snap_render.layout_epoch != self.search_last_layout_epoch)
+        {
+            self.refresh_search_matches_for_snap(&snap_render, false, cx);
+        }
+        let search_open = self.search_open;
+        let context_menu_pos = self.context_menu_pos;
+        let has_selection = self.normalized_selection().is_some();
+        let font_size_f = self.font_size;
+        let scrollbar_metrics = self.scrollbar_metrics(&snap_render);
+        let display_offset = snap_render.display_offset;
+        let is_dragging_scrollbar = self.is_dragging_scrollbar;
+        let pad_y_render = self.cell_metrics.3;
         let hovered_link = self.hovered_link.clone();
         let is_hovering_link = hovered_link.is_some();
         let term_prepaint = self.term.clone();
@@ -1151,6 +1706,7 @@ impl Render for TerminalView {
         let view_paint = view_entity.clone();
         let fh_paint = focus_handle.clone();
         let fh_mouse = focus_handle.clone();
+        let fh_right = focus_handle.clone();
         let fh_drop = focus_handle.clone();
 
         div()
@@ -1158,6 +1714,7 @@ impl Render for TerminalView {
                 "native-term-{}",
                 self.agent_name
             )))
+            .relative()
             .key_context(TERMINAL_KEY_CONTEXT)
             .track_focus(&focus_handle)
             .size_full()
@@ -1165,6 +1722,23 @@ impl Render for TerminalView {
             .bg(term_pal.canvas_bg)
             .when(is_hovering_link, |s| s.cursor_pointer())
             .when(!is_hovering_link, |s| s.cursor_text())
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.last_mouse_pos = None;
+                    this.last_hover_probe = None;
+                    if this.hovered_link.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                let active = is_link_modifier_active(&ev.modifiers);
+                if this.link_modifier_held != active {
+                    this.link_modifier_held = active;
+                    this.last_hover_probe = None;
+                    this.refresh_hovered_link(cx);
+                }
+            }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 fh_drop.focus(window, cx);
                 let items: Vec<PathBuf> = paths
@@ -1193,11 +1767,7 @@ impl Render for TerminalView {
             }))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
-                    if let Some(text) = this.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.clear_selection();
-                        cx.notify();
-                    }
+                    this.copy_selection_with_toast(cx);
                 }),
             )
             .on_action(
@@ -1214,76 +1784,139 @@ impl Render for TerminalView {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     fh_mouse.focus(window, cx);
+                    this.context_menu_pos = None;
                     let snap = this.term.snapshot_arc();
                     if let Some(cell) = this.point_to_abs_cell(ev.position, &snap) {
-                        this.sel_anchor = Some(cell);
-                        this.sel_head = Some(cell);
+                        if ev.click_count >= 3 {
+                            if let Some((start, end)) = this.term.logical_line_range_at(cell.0) {
+                                this.sel_anchor = Some(start);
+                                this.sel_head = Some(end);
+                                this.selection_active = true;
+                            } else {
+                                this.sel_anchor = Some(cell);
+                                this.sel_head = Some(cell);
+                                this.selection_active = false;
+                            }
+                            this.is_selecting = false;
+                            this.multi_click_guard = true;
+                            this.drag_start_y = None;
+                            this.last_drag_pos = None;
+                            this.auto_scroll_task = None;
+                            cx.notify();
+                            return;
+                        }
+                        if ev.click_count == 2 {
+                            if let Some((start, end)) = this.term.word_range_at(cell.0, cell.1) {
+                                this.sel_anchor = Some(start);
+                                this.sel_head = Some(end);
+                                this.selection_active = true;
+                            } else {
+                                this.sel_anchor = Some(cell);
+                                this.sel_head = Some(cell);
+                                this.selection_active = false;
+                            }
+                            this.is_selecting = false;
+                            this.multi_click_guard = true;
+                            this.drag_start_y = None;
+                            this.last_drag_pos = None;
+                            this.auto_scroll_task = None;
+                            cx.notify();
+                            return;
+                        }
+                        this.multi_click_guard = false;
+                        if ev.modifiers.shift && this.sel_anchor.is_some() {
+                            this.sel_head = Some(cell);
+                            this.selection_active = true;
+                        } else {
+                            this.sel_anchor = Some(cell);
+                            this.sel_head = Some(cell);
+                            this.selection_active = false;
+                        }
                         this.is_selecting = true;
+                        this.drag_start_y = Some(f32::from(ev.position.y));
                         this.last_drag_pos = Some(ev.position);
                         this.auto_scroll_task = None;
+                        cx.notify();
+                    } else {
+                        this.multi_click_guard = false;
                         cx.notify();
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    fh_right.focus(window, cx);
+                    let clamped = clamp_context_menu_pos(ev.position, this.last_bounds);
+                    this.context_menu_pos = Some(clamped);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.is_selecting {
+                this.last_mouse_pos = Some(ev.position);
+                this.link_modifier_held = is_link_modifier_active(&ev.modifiers);
+                if this.is_selecting || this.is_dragging_scrollbar {
                     if ev.dragging() {
                         this.handle_window_mouse_move(ev.position, cx);
                     } else {
                         this.handle_window_mouse_up(cx);
                     }
                 } else {
-                    match this.point_to_cell(ev.position) {
-                        Some((r, c)) => {
-                            let rev = this.term.revision();
-                            if this.last_hover_probe != Some((r, c, rev)) {
-                                this.last_hover_probe = Some((r, c, rev));
-                                let snap = this.term.snapshot_arc();
-                                let next = this.detect_link_at_cell(r, c, &snap, cx);
-                                if this.hovered_link != next {
-                                    this.hovered_link = next;
-                                    cx.notify();
-                                }
-                            }
-                        }
-                        None => {
-                            this.last_hover_probe = None;
-                            if this.hovered_link.take().is_some() {
-                                cx.notify();
-                            }
-                        }
-                    }
+                    this.refresh_hovered_link(cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    if this.is_dragging_scrollbar {
+                        this.handle_window_mouse_up(cx);
+                        return;
+                    }
+                    if this.multi_click_guard {
+                        this.multi_click_guard = false;
+                        this.is_selecting = false;
+                        this.drag_start_y = None;
+                        this.last_drag_pos = None;
+                        this.auto_scroll_task = None;
+                        return;
+                    }
                     if this.is_selecting {
                         let snap = this.term.snapshot_arc();
                         if let Some(cell) = this.point_to_abs_cell(ev.position, &snap) {
                             this.sel_head = Some(cell);
+                            if this.sel_head != this.sel_anchor {
+                                this.selection_active = true;
+                            }
                         }
                         let is_click = this.sel_anchor == this.sel_head;
                         this.is_selecting = false;
+                        this.drag_start_y = None;
                         this.last_drag_pos = None;
                         this.auto_scroll_task = None;
-                        if is_click {
+                        if is_click && is_link_modifier_active(&ev.modifiers) {
                             let link = this.hovered_link.clone().or_else(|| {
                                 this.point_to_cell(ev.position)
                                     .and_then(|(r, c)| this.detect_link_at_cell(r, c, &snap, cx))
                             });
-                            if let Some(link) = link
-                                && let Some(app_ent) = this.app.upgrade()
-                            {
+                            if let Some(link) = link {
                                 this.clear_selection();
-                                let path = link.path;
-                                let line = link.line;
-                                let col = link.col;
-                                window.defer(cx, move |window, cx| {
-                                    app_ent.update(cx, |app, cx| {
-                                        app.open_terminal_file_link(path, line, col, window, cx);
-                                    });
-                                });
+                                match link.target {
+                                    TermLinkTarget::Url(url) => {
+                                        cx.open_url(&url);
+                                    }
+                                    TermLinkTarget::File { path, line, col } => {
+                                        if let Some(app_ent) = this.app.upgrade() {
+                                            window.defer(cx, move |window, cx| {
+                                                app_ent.update(cx, |app, cx| {
+                                                    app.open_terminal_file_link(
+                                                        path, line, col, window, cx,
+                                                    );
+                                                });
+                                            });
+                                        }
+                                    }
+                                }
                                 cx.notify();
                                 return;
                             }
@@ -1294,24 +1927,7 @@ impl Render for TerminalView {
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 cx.stop_propagation();
-                let lines = match event.delta {
-                    ScrollDelta::Lines(p) => p.y.round() as i32,
-                    ScrollDelta::Pixels(p) => {
-                        let dy = f32::from(p.y);
-                        if event.touch_phase == TouchPhase::Started
-                            || (dy != 0.0
-                                && this.scroll_pixel_remainder != 0.0
-                                && dy.signum() != this.scroll_pixel_remainder.signum())
-                        {
-                            this.scroll_pixel_remainder = 0.0;
-                        }
-                        this.scroll_pixel_remainder += dy;
-                        let step = (this.scroll_pixel_remainder / TERMINAL_LINE_HEIGHT).trunc()
-                            as i32;
-                        this.scroll_pixel_remainder -= step as f32 * TERMINAL_LINE_HEIGHT;
-                        step
-                    }
-                };
+                let lines = this.scroll_event_lines(event);
                 if lines == 0 {
                     return;
                 }
@@ -1365,6 +1981,9 @@ impl Render for TerminalView {
                     let snap = this.term.snapshot_arc();
                     if let Some(cell) = this.point_to_abs_cell(pos, &snap) {
                         this.sel_head = Some(cell);
+                        if this.sel_head != this.sel_anchor {
+                            this.selection_active = true;
+                        }
                     }
                 }
                 cx.notify();
@@ -1373,17 +1992,19 @@ impl Render for TerminalView {
                 canvas(
                     move |bounds, window, cx| {
                         let base_font = font(TERMINAL_FONT_FAMILY);
-                        let font_size = px(TERMINAL_FONT_SIZE);
+                        let font_size = px(font_size_f);
                         let text_sys = window.text_system();
                         let font_id = text_sys.resolve_font(&base_font);
                         let cell_w =
                             f32::from(text_sys.layout_width(font_id, font_size, 'M')).max(6.0);
-                        let line_h = TERMINAL_LINE_HEIGHT;
+                        let line_h = compute_terminal_line_height(font_size_f);
                         let pad_x = TERMINAL_PAD_X;
                         let pad_y = TERMINAL_PAD_Y;
 
-                        let inner_w =
-                            (f32::from(bounds.size.width) - pad_x * 2.0).max(cell_w * 20.0);
+                        let inner_w = (f32::from(bounds.size.width)
+                            - pad_x * 2.0
+                            - SCROLLBAR_GUTTER_W)
+                            .max(cell_w * 20.0);
                         let inner_h =
                             (f32::from(bounds.size.height) - pad_y * 2.0).max(line_h * 6.0);
                         let target_cols = (inner_w / cell_w).floor().clamp(20.0, 400.0) as u16;
@@ -1403,8 +2024,34 @@ impl Render for TerminalView {
                             let _ = term_prepaint.resize(target_cols, target_rows);
                         }
 
+                        let snap = term_prepaint.snapshot_arc();
+                        let (selection, search_matches, search_current_match) =
+                            view_prepaint.update(cx, |this, cx| {
+                                this.sync_layout_epoch(snap.layout_epoch);
+                                if this.search_open
+                                    && (snap.revision != this.search_last_revision
+                                        || snap.layout_epoch != this.search_last_layout_epoch)
+                                {
+                                    this.refresh_search_matches_for_snap(&snap, false, cx);
+                                }
+                                let current = if this.search_open {
+                                    this.search_matches.get(this.search_current_idx).copied()
+                                } else {
+                                    None
+                                };
+                                let matches = if this.search_open {
+                                    this.search_matches.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                (this.normalized_selection(), matches, current)
+                            });
+
                         TerminalPrepaint {
-                            snap: term_prepaint.snapshot_arc(),
+                            snap,
+                            selection,
+                            search_matches,
+                            search_current_match,
                             cell_w,
                             line_h,
                             pad_x,
@@ -1420,7 +2067,37 @@ impl Render for TerminalView {
                             cx,
                         );
 
+                        let view_scroll = view_paint.clone();
+                        window.on_mouse_event::<ScrollEvent>(move |ev, phase, _, cx| {
+                            if phase != DispatchPhase::Capture || !view_scroll.read(cx).is_selecting
+                            {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            view_scroll.update(cx, |this, cx| {
+                                let lines = this.scroll_event_lines(ev);
+                                if lines == 0 {
+                                    return;
+                                }
+                                let snap = this.term.snapshot_arc();
+                                if !snap.alt_screen || ev.modifiers.shift {
+                                    this.term.scroll_display(lines);
+                                    if let Some(pos) = this.last_drag_pos {
+                                        let new_snap = this.term.snapshot_arc();
+                                        if let Some(cell) = this.point_to_abs_cell(pos, &new_snap) {
+                                            this.sel_head = Some(cell);
+                                            if this.sel_head != this.sel_anchor {
+                                                this.selection_active = true;
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        });
+
                         let snap = &prepaint.snap;
+                        let selection = prepaint.selection;
                         let cell_w = prepaint.cell_w;
                         let line_h = prepaint.line_h;
                         let pad_x = prepaint.pad_x;
@@ -1461,7 +2138,9 @@ impl Render for TerminalView {
 
                         // 2. 绘制单元格背景色 & 鼠标框选高亮
                         let max_cols = snap.cols.max(1);
-                        let vp_top_abs = snap.history_size as isize - snap.display_offset as isize;
+                        let vp_top_abs = snap.evicted_lines as isize
+                            + snap.history_size as isize
+                            - snap.display_offset as isize;
                         for (row_idx, row) in snap.lines.iter().enumerate() {
                             let row_y = origin_y + px(row_idx as f32 * line_h);
                             for span in &row.spans {
@@ -1491,6 +2170,27 @@ impl Render for TerminalView {
                                         size(px((ec - sc + 1) as f32 * cell_w), px(line_h)),
                                     );
                                     window.paint_quad(fill(sel_bounds, term_pal.selection_bg));
+                                }
+                            }
+
+                            for m in &prepaint.search_matches {
+                                if m.abs_line != abs_row {
+                                    continue;
+                                }
+                                let sc = m.start_col.min(max_cols);
+                                let ec = m.end_col.min(max_cols);
+                                if ec > sc {
+                                    let is_current = prepaint.search_current_match == Some(*m);
+                                    let bg = if is_current {
+                                        term_pal.search_current_bg
+                                    } else {
+                                        term_pal.search_match_bg
+                                    };
+                                    let match_bounds = Bounds::new(
+                                        point(origin_x + px(sc as f32 * cell_w), row_y),
+                                        size(px((ec - sc) as f32 * cell_w), px(line_h)),
+                                    );
+                                    window.paint_quad(fill(match_bounds, bg));
                                 }
                             }
                         }
@@ -1657,43 +2357,402 @@ impl Render for TerminalView {
                             }
                         }
 
-                        // 5. 若正在回看滚轮历史，在右上角绘制轻量提示角标
-                        if snap.display_offset > 0 {
-                            let badge_text = format!("↑ 历史 +{} 行", snap.display_offset);
-                            let badge_font = prepaint.base_font.clone();
-                            let run = TextRun {
-                                len: badge_text.len(),
-                                font: badge_font,
-                                color: term_pal.scrollback_badge_fg,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let shaped = window.text_system().shape_line(
-                                SharedString::from(badge_text),
-                                px(11.0),
-                                &[run],
-                                None,
-                            );
-                            let bw = f32::from(shaped.width()) + 14.0;
-                            let bx = bounds.origin.x + bounds.size.width - px(bw + 10.0);
-                            let by = bounds.origin.y + px(8.0);
-                            let badge_bounds = Bounds::new(point(bx, by), size(px(bw), px(20.0)));
-                            window.paint_quad(fill(badge_bounds, term_pal.scrollback_badge_bg));
-                            let _ = shaped.paint(
-                                point(bx + px(7.0), by + px(1.0)),
-                                px(18.0),
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
                     },
                 )
                 .size_full(),
             )
+            .when_some(scrollbar_metrics, |root, sb| {
+                root.child(
+                    div()
+                        .id("terminal-scrollbar-track")
+                        .absolute()
+                        .right(px(2.0))
+                        .top(px(pad_y_render))
+                        .bottom(px(pad_y_render))
+                        .w(px(SCROLLBAR_GUTTER_W))
+                        .rounded(px(ui_tokens::RADIUS_SM))
+                        .bg(term_pal.scrollbar_track_bg)
+                        .cursor_default()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let snap = this.term.snapshot_arc();
+                                let Some(sb) = this.scrollbar_metrics(&snap) else {
+                                    return;
+                                };
+                                let y_in_track = f32::from(ev.position.y) - sb.track_top_y;
+                                if y_in_track >= sb.thumb_top
+                                    && y_in_track <= sb.thumb_top + sb.thumb_h
+                                {
+                                    this.scrollbar_drag_grab_offset = y_in_track - sb.thumb_top;
+                                } else {
+                                    let desired_thumb_top = (y_in_track - sb.thumb_h * 0.5)
+                                        .clamp(0.0, sb.max_thumb_top);
+                                    this.scrollbar_drag_grab_offset =
+                                        (y_in_track - desired_thumb_top).clamp(0.0, sb.thumb_h);
+                                    if sb.max_thumb_top > 0.0 {
+                                        let ratio = 1.0
+                                            - (desired_thumb_top / sb.max_thumb_top)
+                                                .clamp(0.0, 1.0);
+                                        let target =
+                                            (ratio * snap.history_size as f32).round() as usize;
+                                        this.term.scroll_to_display_offset(target);
+                                    }
+                                }
+                                this.is_dragging_scrollbar = true;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id("terminal-scrollbar-thumb")
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(sb.thumb_top))
+                                .h(px(sb.thumb_h))
+                                .rounded(px(ui_tokens::RADIUS_SM))
+                                .bg(if is_dragging_scrollbar {
+                                    term_pal.scrollbar_thumb_hover_bg
+                                } else {
+                                    term_pal.scrollbar_thumb_bg
+                                })
+                                .hover(|s| s.bg(term_pal.scrollbar_thumb_hover_bg)),
+                        ),
+                )
+            })
+            .when(display_offset > 0, |root| {
+                root.child(
+                    div()
+                        .id("terminal-scrollback-bottom-btn")
+                        .absolute()
+                        .top(px(if search_open { 48.0 } else { 8.0 }))
+                        .right(px(SCROLLBAR_GUTTER_W + 10.0))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(ui_tokens::RADIUS_SM))
+                        .bg(term_pal.scrollback_badge_bg)
+                        .text_color(term_pal.scrollback_badge_fg)
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(term_pal.btn_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.term.scroll_to_bottom();
+                            cx.notify();
+                        }))
+                        .child(format!("↑ 历史 +{} 行 · 回到底部 ↓", display_offset)),
+                )
+            })
+            .when(search_open, |root| {
+                root.child(self.render_search_bar(&theme, term_pal, cx))
+            })
+            .when_some(context_menu_pos, |root, menu_pos| {
+                root.child(self.render_context_menu(
+                    menu_pos,
+                    has_selection,
+                    display_offset,
+                    &tokens,
+                    cx,
+                ))
+            })
     }
+}
+
+fn clamp_terminal_font_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        TERMINAL_FONT_SIZE
+    } else {
+        size.clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX)
+    }
+}
+
+fn compute_terminal_line_height(font_size: f32) -> f32 {
+    let clamped = clamp_terminal_font_size(font_size);
+    (clamped * (TERMINAL_LINE_HEIGHT / TERMINAL_FONT_SIZE))
+        .round()
+        .max(clamped + 4.0)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn should_passthrough_non_macos_ctrl_shortcut(ks: &Keystroke) -> bool {
+    if !ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        return false;
+    }
+    if ks.modifiers.shift && ks.key.eq_ignore_ascii_case("f") {
+        return true;
+    }
+    matches!(ks.key.as_str(), "=" | "+" | "-" | "0")
+}
+
+fn clamp_context_menu_pos(
+    ev_pos: Point<Pixels>,
+    bounds: Option<Bounds<Pixels>>,
+) -> Point<Pixels> {
+    let Some(bounds) = bounds else {
+        return point(px(8.0), px(8.0));
+    };
+    let rel_x = f32::from(ev_pos.x) - f32::from(bounds.origin.x);
+    let rel_y = f32::from(ev_pos.y) - f32::from(bounds.origin.y);
+    let max_x = (f32::from(bounds.size.width) - CONTEXT_MENU_W - 6.0).max(4.0);
+    let max_y = (f32::from(bounds.size.height) - CONTEXT_MENU_H - 6.0).max(4.0);
+    point(px(rel_x.clamp(4.0, max_x)), px(rel_y.clamp(4.0, max_y)))
+}
+
+fn normalize_selection_coords(
+    anchor: Option<(isize, usize)>,
+    head: Option<(isize, usize)>,
+    selection_active: bool,
+) -> Option<((isize, usize), (isize, usize))> {
+    let a = anchor?;
+    let b = head?;
+    if a == b && !selection_active {
+        return None;
+    }
+    if a <= b { Some((a, b)) } else { Some((b, a)) }
+}
+
+fn compute_auto_scroll_delta(
+    y: f32,
+    top: f32,
+    bottom: f32,
+    pad_y: f32,
+    line_h: f32,
+    drag_start_y: Option<f32>,
+) -> i32 {
+    let line_h = line_h.max(1.0);
+    if y <= top + pad_y {
+        (((top + pad_y - y) / line_h).ceil() as i32).clamp(1, 8)
+    } else if y >= bottom - pad_y {
+        -((((y - (bottom - pad_y)) / line_h).ceil() as i32).clamp(1, 8))
+    } else if y < top + pad_y + INNER_EDGE_BAND_PX
+        && drag_start_y.is_some_and(|sy| y < sy - line_h * 0.5)
+    {
+        1
+    } else if y > bottom - pad_y - INNER_EDGE_BAND_PX
+        && drag_start_y.is_some_and(|sy| y > sy + line_h * 0.5)
+    {
+        -1
+    } else {
+        0
+    }
+}
+
+fn is_link_modifier_active_for_os(is_macos: bool, modifiers: &Modifiers) -> bool {
+    if is_macos {
+        modifiers.platform && !modifiers.control && !modifiers.alt
+    } else {
+        modifiers.control && !modifiers.alt && !modifiers.platform
+    }
+}
+
+fn is_link_modifier_active(modifiers: &Modifiers) -> bool {
+    is_link_modifier_active_for_os(cfg!(target_os = "macos"), modifiers)
+}
+
+fn is_table_sep(ch: char) -> bool {
+    matches!(ch, '│' | '┃' | '|' | '║')
+}
+
+fn is_url_token_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !is_table_sep(ch)
+        && !matches!(
+            ch,
+            '<' | '>'
+                | '"'
+                | '`'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '、'
+                | '。'
+                | '，'
+                | '；'
+                | '：'
+        )
+}
+
+fn is_token_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !is_table_sep(ch)
+        && !matches!(
+            ch,
+            '(' | ')'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | ';'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '、'
+                | '。'
+                | '，'
+                | '；'
+                | '：'
+        )
+}
+
+fn chars_match_ascii(chars: &[char], pat: &[u8]) -> bool {
+    chars.len() >= pat.len()
+        && chars[..pat.len()]
+            .iter()
+            .zip(pat.iter())
+            .all(|(&c, &b)| c == b as char)
+}
+
+fn find_http_scheme_start(chars: &[char]) -> Option<usize> {
+    (0..chars.len()).find(|&i| {
+        chars_match_ascii(&chars[i..], b"https://")
+            || chars_match_ascii(&chars[i..], b"http://")
+    })
+}
+
+fn has_valid_http_host(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.starts_with('[') {
+        host_port.find(']').is_some_and(|idx| idx > 1)
+    } else {
+        let host = host_port.split(':').next().unwrap_or("");
+        !host.is_empty() && host.chars().any(|c| c.is_ascii_alphanumeric())
+    }
+}
+
+fn extract_url_at(chars: &[char], hit_idx: usize) -> Option<(String, usize, usize)> {
+    if hit_idx >= chars.len() || !is_url_token_char(chars[hit_idx]) {
+        return None;
+    }
+    let mut s = hit_idx;
+    while s > 0 && is_url_token_char(chars[s - 1]) {
+        s -= 1;
+    }
+    let mut e = hit_idx + 1;
+    while e < chars.len() && is_url_token_char(chars[e]) {
+        e += 1;
+    }
+
+    while s < e && matches!(chars[s], '(' | '[' | '<' | '"' | '\'' | '`') {
+        s += 1;
+    }
+    if !chars_match_ascii(&chars[s..e], b"https://")
+        && !chars_match_ascii(&chars[s..e], b"http://")
+        && let Some(rel) = find_http_scheme_start(&chars[s..e])
+    {
+        let scheme_start = s + rel;
+        if hit_idx >= scheme_start {
+            s = scheme_start;
+        }
+    }
+
+    while e > s {
+        let last = chars[e - 1];
+        if matches!(
+            last,
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '`' | '>'
+        ) {
+            e -= 1;
+            continue;
+        }
+        if last == ')' {
+            let open = chars[s..e].iter().filter(|&&c| c == '(').count();
+            let close = chars[s..e].iter().filter(|&&c| c == ')').count();
+            if close > open {
+                e -= 1;
+                continue;
+            }
+        }
+        if last == ']' {
+            let open = chars[s..e].iter().filter(|&&c| c == '[').count();
+            let close = chars[s..e].iter().filter(|&&c| c == ']').count();
+            if close > open {
+                e -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if hit_idx < s || hit_idx >= e || s >= e {
+        return None;
+    }
+    let url: String = chars[s..e].iter().collect();
+    if !has_valid_http_host(&url) {
+        return None;
+    }
+    Some((url, s, e))
+}
+
+fn extract_path_token_at(chars: &[char], hit_idx: usize) -> Option<(String, usize, usize)> {
+    if hit_idx >= chars.len() || !is_token_char(chars[hit_idx]) {
+        return None;
+    }
+    let mut s = hit_idx;
+    while s > 0 && is_token_char(chars[s - 1]) {
+        s -= 1;
+    }
+    let mut e = hit_idx + 1;
+    while e < chars.len() && is_token_char(chars[e]) {
+        e += 1;
+    }
+    while e > s && matches!(chars[e - 1], '.' | ':' | '?' | '!') {
+        e -= 1;
+    }
+    if hit_idx < s || hit_idx >= e || s >= e {
+        return None;
+    }
+    let token: String = chars[s..e].iter().collect();
+    if token.starts_with("http://") || token.starts_with("https://") {
+        return None;
+    }
+    Some((token, s, e))
+}
+
+fn build_link_segments(slice: &[(usize, usize)]) -> Vec<(usize, Range<usize>)> {
+    let mut segments: Vec<(usize, Range<usize>)> = Vec::new();
+    for &(r, c) in slice {
+        if let Some(last) = segments.last_mut()
+            && last.0 == r
+            && c >= last.1.end
+            && c <= last.1.end + 1
+        {
+            last.1.end = c + 1;
+        } else {
+            segments.push((r, c..(c + 1)));
+        }
+    }
+    segments
 }
 
 fn utf16_slice(s: &str, range_utf16: Range<usize>) -> (String, Range<usize>) {
@@ -1731,6 +2790,233 @@ fn utf16_slice(s: &str, range_utf16: Range<usize>) -> (String, Range<usize>) {
             actual_start..actual_end,
         )
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DetectedLinkCandidate {
+    Url {
+        url: String,
+        segments: Vec<(usize, Range<usize>)>,
+    },
+    Path {
+        raw_path: String,
+        line: Option<u32>,
+        col: Option<u32>,
+        segments: Vec<(usize, Range<usize>)>,
+    },
+}
+
+fn can_join_adjacent_link_rows(
+    prev_e: usize,
+    prev_r_end: usize,
+    prev_txt: &str,
+    next_s: usize,
+    next_txt: &str,
+    col_min: usize,
+    is_non_table: bool,
+) -> bool {
+    if next_txt.starts_with("http://") || next_txt.starts_with("https://") {
+        return false;
+    }
+    let wrap_ok = if is_non_table {
+        prev_e + 2 >= prev_r_end && next_s == 0
+    } else {
+        prev_e + 3 >= prev_r_end && next_s <= col_min + 2
+    };
+    if !wrap_ok {
+        return false;
+    }
+    match (prev_txt.chars().last(), next_txt.chars().next()) {
+        (Some(a), Some(b)) => is_url_token_char(a) && is_url_token_char(b),
+        _ => false,
+    }
+}
+
+fn detect_link_candidate_in_snapshot(
+    row: usize,
+    col: usize,
+    snap: &TerminalSnapshot,
+) -> Option<DetectedLinkCandidate> {
+    if row >= snap.lines.len() {
+        return None;
+    }
+    let target_cells = &snap.lines[row].cells;
+    if target_cells.is_empty() || col >= target_cells.len() {
+        return None;
+    }
+
+    let is_table_sep = |ch: char| matches!(ch, '│' | '┃' | '|' | '║');
+    let (clicked_ch, clicked_w) = target_cells[col];
+    if (clicked_ch == ' ' && clicked_w > 0) || is_table_sep(clicked_ch) {
+        return None;
+    }
+
+    // 若该行存在表格竖线分隔符，限定列边界 [col_min, col_max)，防止把邻列文本拼进来
+    let initial_col_max = snap.cols.max(target_cells.len());
+    let mut col_min = 0usize;
+    let mut col_max = initial_col_max;
+    for c in (0..col).rev() {
+        if c < target_cells.len() && is_table_sep(target_cells[c].0) {
+            col_min = c + 1;
+            break;
+        }
+    }
+    for c in (col + 1)..target_cells.len() {
+        if is_table_sep(target_cells[c].0) {
+            col_max = c;
+            break;
+        }
+    }
+    let is_non_table = col_min == 0 && col_max == initial_col_max;
+
+    let slice_row = |r: usize| -> Option<(usize, usize, usize, String, Vec<(usize, usize)>)> {
+        let line = snap.lines.get(r)?;
+        if line.cells.is_empty() || col_min >= line.cells.len() {
+            return None;
+        }
+        let r_end = col_max.min(line.cells.len());
+        // 找到该区间内去掉首尾空格的有效列范围
+        let mut first_non_space = None;
+        let mut last_non_space = None;
+        for c in col_min..r_end {
+            let (ch, w) = line.cells[c];
+            if w > 0 && ch != ' ' && !is_table_sep(ch) {
+                if first_non_space.is_none() {
+                    first_non_space = Some(c);
+                }
+                last_non_space = Some(c);
+            }
+        }
+        let (s, e) = (first_non_space?, last_non_space?);
+        let mut text = String::new();
+        let mut coords = Vec::new();
+        for c in s..=e {
+            let (ch, w) = line.cells[c];
+            if w > 0 {
+                text.push(ch);
+                coords.push((r, c));
+            }
+        }
+        Some((s, e, r_end, text, coords))
+    };
+
+    let (cur_s, cur_e, cur_r_end, cur_txt, cur_coords) = slice_row(row)?;
+    let mut collected_rows: Vec<(usize, usize, usize, usize, String, Vec<(usize, usize)>)> =
+        Vec::new();
+    collected_rows.push((row, cur_s, cur_e, cur_r_end, cur_txt, cur_coords));
+
+    let mut prev_r = row;
+    for _ in 0..6 {
+        if prev_r == 0 {
+            break;
+        }
+        let up_r = prev_r - 1;
+        let Some((up_s, up_e, up_r_end, up_txt, up_coords)) = slice_row(up_r) else {
+            break;
+        };
+        if col_min > 0
+            && !snap.lines[up_r]
+                .cells
+                .get(col_min - 1)
+                .is_some_and(|(ch, _)| is_table_sep(*ch))
+        {
+            break;
+        }
+        let joined = {
+            let (_, cur_s, _, _, cur_txt, _) = collected_rows.first()?;
+            can_join_adjacent_link_rows(
+                up_e,
+                up_r_end,
+                &up_txt,
+                *cur_s,
+                cur_txt,
+                col_min,
+                is_non_table,
+            )
+        };
+        if !joined {
+            break;
+        }
+        collected_rows.insert(0, (up_r, up_s, up_e, up_r_end, up_txt, up_coords));
+        prev_r = up_r;
+    }
+
+    let mut next_r = row;
+    for _ in 0..6 {
+        let dn_r = next_r + 1;
+        if dn_r >= snap.lines.len() {
+            break;
+        }
+        let Some((dn_s, dn_e, dn_r_end, dn_txt, dn_coords)) = slice_row(dn_r) else {
+            break;
+        };
+        if col_min > 0
+            && !snap.lines[dn_r]
+                .cells
+                .get(col_min - 1)
+                .is_some_and(|(ch, _)| is_table_sep(*ch))
+        {
+            break;
+        }
+        let joined = {
+            let (_, _, cur_e, cur_r_end, cur_txt, _) = collected_rows.last()?;
+            can_join_adjacent_link_rows(
+                *cur_e,
+                *cur_r_end,
+                cur_txt,
+                dn_s,
+                &dn_txt,
+                col_min,
+                is_non_table,
+            )
+        };
+        if !joined {
+            break;
+        }
+        collected_rows.push((dn_r, dn_s, dn_e, dn_r_end, dn_txt, dn_coords));
+        next_r = dn_r;
+    }
+
+    // 展平逻辑字符流，同时建立 char -> (row, col) 坐标数组
+    let mut chars: Vec<char> = Vec::new();
+    let mut coords: Vec<(usize, usize)> = Vec::new();
+    let mut hit_idx: Option<usize> = None;
+    for (_, _, _, _, txt, row_coords) in collected_rows {
+        for (ch, (r, c)) in txt.chars().zip(row_coords.into_iter()) {
+            if r == row && c == col {
+                hit_idx = Some(chars.len());
+            }
+            chars.push(ch);
+            coords.push((r, c));
+        }
+    }
+    let hit_idx = hit_idx?;
+
+    // 阶段 1：优先提取 HTTP/HTTPS URL
+    if let Some((url, s, e)) = extract_url_at(&chars, hit_idx) {
+        let segments = build_link_segments(&coords[s..e]);
+        if segments.is_empty() {
+            return None;
+        }
+        return Some(DetectedLinkCandidate::Url { url, segments });
+    }
+
+    // 阶段 2：回退严格路径 token 提取
+    let (trimmed, s, e) = extract_path_token_at(&chars, hit_idx)?;
+    let (raw_path, line, col_num) = split_path_and_location(&trimmed);
+    if !raw_path.contains('/') && !raw_path.contains('\\') {
+        return None;
+    }
+    let segments = build_link_segments(&coords[s..e]);
+    if segments.is_empty() {
+        return None;
+    }
+    Some(DetectedLinkCandidate::Path {
+        raw_path: raw_path.to_string(),
+        line,
+        col: col_num,
+        segments,
+    })
 }
 
 fn split_path_and_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -1892,5 +3178,341 @@ fn cleanup_old_clipboard_files(dir: &Path) {
         {
             let _ = fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn auto_scroll_prevents_accidental_scroll_on_horizontal_first_last_line_drag() {
+        let top = 100.0;
+        let bottom = 500.0;
+        let pad_y = 10.0;
+        let line_h = 19.0;
+
+        // 首行水平拖拽（进入内侧 8px 带，但 y 与 drag_start_y 相同）
+        assert_eq!(
+            compute_auto_scroll_delta(112.0, top, bottom, pad_y, line_h, Some(112.0)),
+            0
+        );
+        // 末行水平拖拽（进入底部内侧 8px 带，但 y 与 drag_start_y 相同）
+        assert_eq!(
+            compute_auto_scroll_delta(488.0, top, bottom, pad_y, line_h, Some(488.0)),
+            0
+        );
+        // 拖出上外侧 padding 带 / 越界
+        assert_eq!(
+            compute_auto_scroll_delta(110.0, top, bottom, pad_y, line_h, Some(112.0)),
+            1
+        );
+        assert_eq!(
+            compute_auto_scroll_delta(110.0 - 2.5 * line_h, top, bottom, pad_y, line_h, Some(150.0)),
+            3
+        );
+        assert_eq!(
+            compute_auto_scroll_delta(-100.0, top, bottom, pad_y, line_h, Some(150.0)),
+            8
+        );
+        // 拖出下外侧 padding 带 / 越界
+        assert_eq!(
+            compute_auto_scroll_delta(490.0, top, bottom, pad_y, line_h, Some(488.0)),
+            -1
+        );
+        assert_eq!(
+            compute_auto_scroll_delta(490.0 + 2.5 * line_h, top, bottom, pad_y, line_h, Some(400.0)),
+            -3
+        );
+        assert_eq!(
+            compute_auto_scroll_delta(800.0, top, bottom, pad_y, line_h, Some(400.0)),
+            -8
+        );
+        // 垂直推进进入顶部/底部内侧 8px 带
+        assert_eq!(
+            compute_auto_scroll_delta(114.0, top, bottom, pad_y, line_h, Some(130.0)),
+            1
+        );
+        assert_eq!(
+            compute_auto_scroll_delta(486.0, top, bottom, pad_y, line_h, Some(470.0)),
+            -1
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_active_distinguishes_single_cell_selection_from_click() {
+        assert_eq!(
+            normalize_selection_coords(Some((5, 3)), Some((5, 3)), false),
+            None
+        );
+        assert_eq!(
+            normalize_selection_coords(Some((5, 3)), Some((5, 3)), true),
+            Some(((5, 3), (5, 3)))
+        );
+        assert_eq!(
+            normalize_selection_coords(Some((8, 4)), Some((6, 2)), true),
+            Some(((6, 2), (8, 4)))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn two_stage_url_and_path_extraction_has_zero_offset() {
+        let wiki = "See https://en.wikipedia.org/wiki/Rust_(programming_language) today";
+        let chars: Vec<char> = wiki.chars().collect();
+        let hit = wiki.chars().position(|c| c == 'W').unwrap_or(10);
+        let (url, s, e) = extract_url_at(&chars, hit).expect("wiki url should match");
+        assert_eq!(
+            url,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(chars[s..e].iter().collect::<String>(), url);
+
+        let wrapped = "see (https://en.wikipedia.org/wiki/Rust_(programming_language)).";
+        let wchars: Vec<char> = wrapped.chars().collect();
+        let whit = wrapped.find("wiki").unwrap();
+        let (wurl, ws, we) = extract_url_at(&wchars, whit).expect("wrapped wiki url");
+        assert_eq!(
+            wurl,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(wchars[ws..we].iter().collect::<String>(), wurl);
+
+        let md = "link [docs](http://[::1]:8080/a,b;c). end";
+        let mchars: Vec<char> = md.chars().collect();
+        let mhit_url = md.find("8080").unwrap();
+        let (murl, ms, me) = extract_url_at(&mchars, mhit_url).expect("markdown ipv6 url");
+        assert_eq!(murl, "http://[::1]:8080/a,b;c");
+        assert_eq!(mchars[ms..me].iter().collect::<String>(), murl);
+        let mhit_label = md.find("docs").unwrap();
+        assert_eq!(extract_url_at(&mchars, mhit_label), None);
+
+        let p = "error at (src/main.rs:12) here";
+        let pchars: Vec<char> = p.chars().collect();
+        let phit = p.find("main").unwrap();
+        assert_eq!(extract_url_at(&pchars, phit), None);
+        let (ptok, ps, pe) = extract_path_token_at(&pchars, phit).expect("path token");
+        assert_eq!(ptok, "src/main.rs:12");
+        assert_eq!(pchars[ps..pe].iter().collect::<String>(), "src/main.rs:12");
+
+        let coords: Vec<(usize, usize)> = (0..pchars.len()).map(|c| (3, c)).collect();
+        assert_eq!(build_link_segments(&coords[ps..pe]), vec![(3, ps..pe)]);
+
+        let js = "javascript:alert(1)";
+        let jchars: Vec<char> = js.chars().collect();
+        assert_eq!(extract_url_at(&jchars, 5), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn link_modifier_active_respects_os_rules() {
+        let mut mods = Modifiers::default();
+        mods.platform = true;
+        assert!(is_link_modifier_active_for_os(true, &mods));
+        assert!(!is_link_modifier_active_for_os(false, &mods));
+
+        mods.control = true;
+        assert!(!is_link_modifier_active_for_os(true, &mods));
+        assert!(!is_link_modifier_active_for_os(false, &mods));
+
+        let mut linux_mods = Modifiers::default();
+        linux_mods.control = true;
+        assert!(is_link_modifier_active_for_os(false, &linux_mods));
+        assert!(!is_link_modifier_active_for_os(true, &linux_mods));
+
+        linux_mods.alt = true;
+        assert!(!is_link_modifier_active_for_os(false, &linux_mods));
+    }
+
+    #[::core::prelude::v1::test]
+    fn non_macos_ctrl_shortcut_passthrough_rules() {
+        let make_ks = |key: &str, ctrl: bool, shift: bool, alt: bool, platform: bool| Keystroke {
+            modifiers: Modifiers {
+                control: ctrl,
+                shift,
+                alt,
+                platform,
+                function: false,
+            },
+            key: key.to_string(),
+            key_char: None,
+        };
+
+        assert!(should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "f", true, true, false, false
+        )));
+        assert!(should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "=", true, false, false, false
+        )));
+        assert!(should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "+", true, true, false, false
+        )));
+        assert!(should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "-", true, false, false, false
+        )));
+        assert!(should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "0", true, false, false, false
+        )));
+
+        assert!(!should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "/", true, false, false, false
+        )));
+        assert!(!should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "c", true, false, false, false
+        )));
+        assert!(!should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "f", true, false, false, false
+        )));
+        assert!(!should_passthrough_non_macos_ctrl_shortcut(&make_ks(
+            "=", true, false, true, false
+        )));
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_font_size_clamp_and_line_height() {
+        assert_eq!(clamp_terminal_font_size(f32::NAN), 13.0);
+        assert_eq!(clamp_terminal_font_size(f32::INFINITY), 13.0);
+        assert_eq!(clamp_terminal_font_size(4.0), 9.0);
+        assert_eq!(clamp_terminal_font_size(40.0), 28.0);
+        assert_eq!(clamp_terminal_font_size(16.0), 16.0);
+
+        assert_eq!(compute_terminal_line_height(13.0), 19.0);
+        assert_eq!(compute_terminal_line_height(9.0), 13.0);
+        assert_eq!(compute_terminal_line_height(28.0), 41.0);
+        assert_eq!(compute_terminal_line_height(f32::NAN), 19.0);
+    }
+
+    fn make_link_test_snapshot(cols: usize, row_texts: &[&str]) -> TerminalSnapshot {
+        use arbiter_swarm::{AgentState, TerminalCursorShape, TerminalRow};
+
+        let lines = row_texts
+            .iter()
+            .map(|text| {
+                let mut cells: Vec<(char, u8)> = Vec::with_capacity(cols);
+                for ch in text.chars() {
+                    if cells.len() >= cols {
+                        break;
+                    }
+                    cells.push((ch, 1));
+                }
+                while cells.len() < cols {
+                    cells.push((' ', 1));
+                }
+                TerminalRow {
+                    spans: Vec::new(),
+                    cells,
+                }
+            })
+            .collect();
+
+        TerminalSnapshot {
+            revision: 1,
+            cols,
+            rows: row_texts.len(),
+            lines,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_shape: TerminalCursorShape::Block,
+            display_offset: 0,
+            history_size: 0,
+            evicted_lines: 0,
+            layout_epoch: 1,
+            app_cursor: false,
+            bracketed_paste: false,
+            alt_screen: false,
+            mouse_mode: false,
+            sgr_mouse: false,
+            alternate_scroll: false,
+            state: AgentState::Idle,
+            is_focused: true,
+            waiting_user_cooldown: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn multiline_link_detection_respects_soft_wrap_boundaries() {
+        // 1. 普通换行输出：行尾 URL 不得吞并下一行首个单词
+        let snap1 = make_link_test_snapshot(80, &["Listening on http://localhost:3000", "Press Ctrl+C"]);
+        let hit_col1 = "Listening on http://loc".len();
+        assert_eq!(
+            detect_link_candidate_in_snapshot(0, hit_col1, &snap1),
+            Some(DetectedLinkCandidate::Url {
+                url: "http://localhost:3000".to_string(),
+                segments: vec![(0, 13..34)],
+            })
+        );
+
+        // 2. 连续两行 URL（即使首行刚好到达右边缘）：下一行以 https:// 开头禁止向上拼接
+        let snap2 = make_link_test_snapshot(13, &["https://a.com", "https://b.com"]);
+        assert_eq!(
+            detect_link_candidate_in_snapshot(0, 4, &snap2),
+            Some(DetectedLinkCandidate::Url {
+                url: "https://a.com".to_string(),
+                segments: vec![(0, 0..13)],
+            })
+        );
+        assert_eq!(
+            detect_link_candidate_in_snapshot(1, 4, &snap2),
+            Some(DetectedLinkCandidate::Url {
+                url: "https://b.com".to_string(),
+                segments: vec![(1, 0..13)],
+            })
+        );
+
+        // 3. 普通换行连续文件路径：互相独立，不粘连成 src/main.rssrc/state.rs
+        let snap3 = make_link_test_snapshot(80, &["src/main.rs:12", "src/state.rs:34"]);
+        assert_eq!(
+            detect_link_candidate_in_snapshot(0, 4, &snap3),
+            Some(DetectedLinkCandidate::Path {
+                raw_path: "src/main.rs".to_string(),
+                line: Some(12),
+                col: None,
+                segments: vec![(0, 0..14)],
+            })
+        );
+        assert_eq!(
+            detect_link_candidate_in_snapshot(1, 4, &snap3),
+            Some(DetectedLinkCandidate::Path {
+                raw_path: "src/state.rs".to_string(),
+                line: Some(34),
+                col: None,
+                segments: vec![(1, 0..15)],
+            })
+        );
+
+        // 4. 真软换行（上一行到达右边缘，下一行从第 0 列继续）：正常跨行拼接完整 URL 与两行下划线
+        let snap4 = make_link_test_snapshot(
+            32,
+            &["See https://example.com/very/lon", "g/path?a=1&b=2 done"],
+        );
+        let url4 = "https://example.com/very/long/path?a=1&b=2".to_string();
+        assert_eq!(
+            detect_link_candidate_in_snapshot(0, 10, &snap4),
+            Some(DetectedLinkCandidate::Url {
+                url: url4.clone(),
+                segments: vec![(0, 4..32), (1, 0..14)],
+            })
+        );
+        assert_eq!(
+            detect_link_candidate_in_snapshot(1, 5, &snap4),
+            Some(DetectedLinkCandidate::Url {
+                url: url4,
+                segments: vec![(0, 4..32), (1, 0..14)],
+            })
+        );
+
+        // 5. 表格列模式真软换行折行（带 1 格左右内边距）正常跨列内行拼接
+        let snap5 = make_link_test_snapshot(
+            32,
+            &[
+                "│ https://example.com/alpha/be │",
+                "│ ta/gamma                     │",
+            ],
+        );
+        assert_eq!(
+            detect_link_candidate_in_snapshot(0, 10, &snap5),
+            Some(DetectedLinkCandidate::Url {
+                url: "https://example.com/alpha/beta/gamma".to_string(),
+                segments: vec![(0, 2..30), (1, 2..10)],
+            })
+        );
     }
 }

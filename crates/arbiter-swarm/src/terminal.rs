@@ -2,17 +2,37 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config as TermConfig, TermMode, point_to_viewport};
-use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor};
+use alacritty_terminal::term::{ClipboardType, Config as TermConfig, Osc52, TermMode, point_to_viewport};
+use alacritty_terminal::vte::ansi::{
+    self, Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
+    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, NamedPrivateMode,
+    PrivateMode, Rgb, StandardCharset, TabulationClearMode,
+};
+
+pub const DEFAULT_SCROLLBACK_LINES: usize = 30_000;
+const OSC52_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalSearchOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub abs_line: isize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use regex::Regex;
@@ -62,6 +82,8 @@ pub struct TerminalSnapshot {
     pub cursor_shape: TerminalCursorShape,
     pub display_offset: usize,
     pub history_size: usize,
+    pub evicted_lines: u64,
+    pub layout_epoch: u64,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
     pub alt_screen: bool,
@@ -105,18 +127,71 @@ pub struct TerminalTitleState {
 struct PtyEventListener {
     title_state: Arc<Mutex<TerminalTitleState>>,
     revision: Arc<AtomicU64>,
+    pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    pending_clipboard: Arc<Mutex<Option<String>>>,
+    on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl PtyEventListener {
+    fn try_send_pty(&self, bytes: Vec<u8>) {
+        if let Ok(guard) = self.pty_write_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(bytes);
+        }
+    }
 }
 
 impl EventListener for PtyEventListener {
     fn send_event(&self, event: TermEvent) {
-        if let TermEvent::Title(raw) = event {
-            let clean = normalize_osc_title(&raw);
-            if let Ok(mut g) = self.title_state.lock()
-                && g.osc_title != clean
-            {
-                g.osc_title = clean;
-                self.revision.fetch_add(1, Ordering::Relaxed);
+        match event {
+            TermEvent::Title(raw) => {
+                let clean = normalize_osc_title(&raw);
+                if let Ok(mut g) = self.title_state.lock()
+                    && g.osc_title != clean
+                {
+                    g.osc_title = clean;
+                    self.revision.fetch_add(1, Ordering::Relaxed);
+                }
             }
+            TermEvent::ResetTitle => {
+                if let Ok(mut g) = self.title_state.lock()
+                    && g.osc_title.is_some()
+                {
+                    g.osc_title = None;
+                    self.revision.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            TermEvent::PtyWrite(text) => {
+                self.try_send_pty(text.into_bytes());
+            }
+            TermEvent::ColorRequest(idx, fmt) => {
+                let rgb_u32 = match idx {
+                    256 => 0xe6edf3,
+                    257 => 0x14171f,
+                    258 => 0x60a5fa,
+                    0..=255 => ansi_256_fallback(idx as u8),
+                    _ => 0xe6edf3,
+                };
+                let rgb = Rgb {
+                    r: ((rgb_u32 >> 16) & 0xff) as u8,
+                    g: ((rgb_u32 >> 8) & 0xff) as u8,
+                    b: (rgb_u32 & 0xff) as u8,
+                };
+                self.try_send_pty(fmt(rgb).into_bytes());
+            }
+            TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                if !text.is_empty() && text.len() <= OSC52_MAX_CLIPBOARD_BYTES {
+                    if let Ok(mut g) = self.pending_clipboard.lock() {
+                        *g = Some(text);
+                    }
+                    if let Some(cb) = &self.on_wakeup {
+                        cb();
+                    }
+                }
+            }
+            TermEvent::ClipboardStore(ClipboardType::Selection, _) => {}
+            _ => {}
         }
     }
 }
@@ -185,12 +260,617 @@ struct TermState {
     term: Term<PtyEventListener>,
     cols: usize,
     rows: usize,
+    max_scrollback: usize,
+    evicted_lines: u64,
+    scroll_region: std::ops::Range<usize>,
+    primary_history_before_alt: usize,
+    layout_epoch: u64,
     state: AgentState,
     last_output_at: Instant,
     is_focused: bool,
     last_unsubmitted_keystroke_at: Option<Instant>,
     waiting_user_cooldown: bool,
     first_message_sent: bool,
+}
+
+fn default_term_config() -> TermConfig {
+    TermConfig {
+        scrolling_history: DEFAULT_SCROLLBACK_LINES,
+        osc52: Osc52::OnlyCopy,
+        ..Default::default()
+    }
+}
+
+struct EvictionTrackingHandler<'a> {
+    term: &'a mut Term<PtyEventListener>,
+    max_scrollback: usize,
+    evicted_lines: &'a mut u64,
+    scroll_region: &'a mut std::ops::Range<usize>,
+    primary_history_before_alt: &'a mut usize,
+}
+
+impl EvictionTrackingHandler<'_> {
+    #[inline]
+    fn record_push(&mut self, before_hist: usize, pushed: usize) {
+        *self.evicted_lines +=
+            (before_hist + pushed).saturating_sub(self.max_scrollback) as u64;
+    }
+}
+
+impl Handler for EvictionTrackingHandler<'_> {
+    #[inline]
+    fn input(&mut self, c: char) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let line_wrap = self.term.mode().contains(TermMode::LINE_WRAP);
+        let before_hist = self.term.grid().history_size();
+        let cols = self.term.columns();
+        let before_cursor = &self.term.grid().cursor;
+        let before_line = before_cursor.point.line.0.max(0) as usize;
+        let before_col = before_cursor.point.column.0;
+        let before_needs_wrap = before_cursor.input_needs_wrap;
+
+        // 记录可能接收零宽字符的目标格，用于满缓冲时区分 width == 0 与宽字符换行
+        let track_bottom_wrap = !alt
+            && self.scroll_region.start == 0
+            && line_wrap
+            && before_line + 1 == self.scroll_region.end;
+        let (zw_line, zw_col, before_zw_len) = if track_bottom_wrap && before_hist == self.max_scrollback
+        {
+            let mut zc = before_col;
+            if !before_needs_wrap {
+                zc = zc.saturating_sub(1);
+            }
+            let zl = Line(before_line as i32);
+            if self.term.grid()[zl][Column(zc)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+            {
+                zc = zc.saturating_sub(1);
+            }
+            let len = self.term.grid()[zl][Column(zc)]
+                .zerowidth()
+                .map_or(0, |z| z.len());
+            (zl, Column(zc), len)
+        } else {
+            (Line(0), Column(0), 0)
+        };
+
+        self.term.input(c);
+
+        if track_bottom_wrap {
+            let pushed = if before_hist < self.max_scrollback {
+                self.term.grid().history_size().saturating_sub(before_hist)
+            } else {
+                let after_cursor = &self.term.grid().cursor;
+                let after_col = after_cursor.point.column.0;
+                let after_needs_wrap = after_cursor.input_needs_wrap;
+                let after_zw_len = self.term.grid()[zw_line][zw_col]
+                    .zerowidth()
+                    .map_or(0, |z| z.len());
+                if before_needs_wrap {
+                    if after_col != before_col || after_needs_wrap != before_needs_wrap {
+                        1
+                    } else if c.is_control() || after_zw_len > before_zw_len {
+                        0
+                    } else if cols <= 2 {
+                        1
+                    } else {
+                        0
+                    }
+                } else if before_col + 1 >= cols {
+                    if c.is_control() || after_zw_len > before_zw_len {
+                        0
+                    } else if cols >= 3 {
+                        usize::from(
+                            !after_needs_wrap
+                                && after_col == 2
+                                && self.term.grid()[Line(before_line as i32)][Column(0)]
+                                    .flags
+                                    .contains(Flags::WIDE_CHAR),
+                        )
+                    } else if cols == 2 {
+                        let wrapped_spacer =
+                            if before_line > 0 || self.term.grid().history_size() > 0 {
+                                self.term.grid()[Line(before_line as i32 - 1)][Column(cols - 1)]
+                                    .flags
+                                    .contains(Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE)
+                            } else {
+                                self.term.grid()[Line(0)][Column(1)]
+                                    .flags
+                                    .contains(Flags::WIDE_CHAR_SPACER)
+                                    && self.term.grid()[Line(0)][Column(0)].c == c
+                            };
+                        usize::from(wrapped_spacer)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            };
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn decaln(&mut self) {
+        self.term.decaln();
+    }
+
+    #[inline]
+    fn goto(&mut self, line: i32, col: usize) {
+        self.term.goto(line, col);
+    }
+
+    #[inline]
+    fn goto_line(&mut self, line: i32) {
+        self.term.goto_line(line);
+    }
+
+    #[inline]
+    fn goto_col(&mut self, col: usize) {
+        self.term.goto_col(col);
+    }
+
+    #[inline]
+    fn insert_blank(&mut self, count: usize) {
+        self.term.insert_blank(count);
+    }
+
+    #[inline]
+    fn move_up(&mut self, lines: usize) {
+        self.term.move_up(lines);
+    }
+
+    #[inline]
+    fn move_down(&mut self, lines: usize) {
+        self.term.move_down(lines);
+    }
+
+    #[inline]
+    fn move_forward(&mut self, cols: usize) {
+        self.term.move_forward(cols);
+    }
+
+    #[inline]
+    fn move_backward(&mut self, cols: usize) {
+        self.term.move_backward(cols);
+    }
+
+    #[inline]
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        self.term.identify_terminal(intermediate);
+    }
+
+    #[inline]
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode();
+    }
+
+    #[inline]
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.term.push_keyboard_mode(mode);
+    }
+
+    #[inline]
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.term.pop_keyboard_modes(to_pop);
+    }
+
+    #[inline]
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, apply: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(mode, apply);
+    }
+
+    #[inline]
+    fn device_status(&mut self, arg: usize) {
+        self.term.device_status(arg);
+    }
+
+    #[inline]
+    fn move_down_and_cr(&mut self, lines: usize) {
+        self.term.move_down_and_cr(lines);
+    }
+
+    #[inline]
+    fn move_up_and_cr(&mut self, lines: usize) {
+        self.term.move_up_and_cr(lines);
+    }
+
+    #[inline]
+    fn put_tab(&mut self, count: u16) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let line_wrap = self.term.mode().contains(TermMode::LINE_WRAP);
+        let before_hist = self.term.grid().history_size();
+        let cursor = &self.term.grid().cursor;
+        let pushed = usize::from(
+            !alt && self.scroll_region.start == 0
+                && line_wrap
+                && cursor.input_needs_wrap
+                && usize::try_from(cursor.point.line.0)
+                    .is_ok_and(|l| l + 1 == self.scroll_region.end),
+        );
+        self.term.put_tab(count);
+        if pushed > 0 {
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn backspace(&mut self) {
+        self.term.backspace();
+    }
+
+    #[inline]
+    fn carriage_return(&mut self) {
+        self.term.carriage_return();
+    }
+
+    #[inline]
+    fn linefeed(&mut self) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        let cursor_line = self.term.grid().cursor.point.line.0;
+        let pushed = usize::from(
+            !alt && self.scroll_region.start == 0
+                && usize::try_from(cursor_line).is_ok_and(|l| l + 1 == self.scroll_region.end),
+        );
+        self.term.linefeed();
+        if pushed > 0 {
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn bell(&mut self) {
+        self.term.bell();
+    }
+
+    #[inline]
+    fn substitute(&mut self) {
+        self.term.substitute();
+    }
+
+    #[inline]
+    fn newline(&mut self) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        let cursor_line = self.term.grid().cursor.point.line.0;
+        let pushed = usize::from(
+            !alt && self.scroll_region.start == 0
+                && usize::try_from(cursor_line).is_ok_and(|l| l + 1 == self.scroll_region.end),
+        );
+        self.term.newline();
+        if pushed > 0 {
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop();
+    }
+
+    #[inline]
+    fn scroll_up(&mut self, lines: usize) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        let pushed = if !alt && self.scroll_region.start == 0 {
+            lines.min(self.scroll_region.end.saturating_sub(self.scroll_region.start))
+        } else {
+            0
+        };
+        self.term.scroll_up(lines);
+        if pushed > 0 {
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn scroll_down(&mut self, lines: usize) {
+        self.term.scroll_down(lines);
+    }
+
+    #[inline]
+    fn insert_blank_lines(&mut self, lines: usize) {
+        self.term.insert_blank_lines(lines);
+    }
+
+    #[inline]
+    fn delete_lines(&mut self, lines: usize) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        let cursor_line = self.term.grid().cursor.point.line.0;
+        let pushed = if !alt
+            && self.scroll_region.start == 0
+            && cursor_line == 0
+            && self.scroll_region.contains(&0)
+        {
+            lines
+                .min(self.term.screen_lines())
+                .min(self.scroll_region.end.saturating_sub(self.scroll_region.start))
+        } else {
+            0
+        };
+        self.term.delete_lines(lines);
+        if pushed > 0 {
+            self.record_push(before_hist, pushed);
+        }
+    }
+
+    #[inline]
+    fn erase_chars(&mut self, count: usize) {
+        self.term.erase_chars(count);
+    }
+
+    #[inline]
+    fn delete_chars(&mut self, count: usize) {
+        self.term.delete_chars(count);
+    }
+
+    #[inline]
+    fn move_backward_tabs(&mut self, count: u16) {
+        self.term.move_backward_tabs(count);
+    }
+
+    #[inline]
+    fn move_forward_tabs(&mut self, count: u16) {
+        self.term.move_forward_tabs(count);
+    }
+
+    #[inline]
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position();
+    }
+
+    #[inline]
+    fn restore_cursor_position(&mut self) {
+        self.term.restore_cursor_position();
+    }
+
+    #[inline]
+    fn clear_line(&mut self, mode: LineClearMode) {
+        self.term.clear_line(mode);
+    }
+
+    #[inline]
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        self.term.set_color(index, color);
+    }
+
+    #[inline]
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+    }
+
+    #[inline]
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+    }
+
+    #[inline]
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        self.term.clipboard_store(clipboard, base64);
+    }
+
+    #[inline]
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        self.term.clipboard_load(clipboard, terminator);
+    }
+
+    #[inline]
+    fn clear_screen(&mut self, mode: ClearMode) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        if !alt {
+            match mode {
+                ClearMode::All => {
+                    let screen_lines = self.term.screen_lines();
+                    let cols = self.term.columns();
+                    let grid = self.term.grid();
+                    let mut pushed = 0usize;
+                    'outer: for r in (0..screen_lines).rev() {
+                        let row = &grid[Line(r as i32)];
+                        for c in (0..cols).rev() {
+                            if !row[Column(c)].is_empty() {
+                                pushed = r + 1;
+                                break 'outer;
+                            }
+                        }
+                    }
+                    self.term.clear_screen(mode);
+                    // alacritty_terminal 0.26.0 的 Grid::clear_viewport 在 history_size == 0 且全屏全空时，
+                    // GridIterator::prev 会在 Line(0) 提前停止，导致 positions = 1 误向历史推入 1 个空行
+                    if before_hist == 0 && pushed == 0 {
+                        self.term.grid_mut().clear_history();
+                    }
+                    self.record_push(before_hist, pushed);
+                }
+                ClearMode::Saved => {
+                    self.term.clear_screen(mode);
+                    *self.evicted_lines += before_hist as u64;
+                }
+                _ => self.term.clear_screen(mode),
+            }
+        } else {
+            self.term.clear_screen(mode);
+        }
+    }
+
+    #[inline]
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+
+    #[inline]
+    fn reset_state(&mut self) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before_hist = self.term.grid().history_size();
+        let cleared = if alt {
+            *self.primary_history_before_alt
+        } else {
+            before_hist
+        };
+        self.term.reset_state();
+        *self.evicted_lines += cleared as u64;
+        *self.primary_history_before_alt = 0;
+        *self.scroll_region = 0..self.term.screen_lines();
+    }
+
+    #[inline]
+    fn reverse_index(&mut self) {
+        self.term.reverse_index();
+    }
+
+    #[inline]
+    fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        self.term.set_hyperlink(hyperlink);
+    }
+
+    #[inline]
+    fn terminal_attribute(&mut self, attr: Attr) {
+        self.term.terminal_attribute(attr);
+    }
+
+    #[inline]
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if !alt {
+            *self.primary_history_before_alt = self.term.grid().history_size();
+        }
+        self.term.set_private_mode(mode);
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            *self.scroll_region = 0..self.term.screen_lines();
+        }
+    }
+
+    #[inline]
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if !alt {
+            *self.primary_history_before_alt = self.term.grid().history_size();
+        }
+        self.term.unset_private_mode(mode);
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            *self.scroll_region = 0..self.term.screen_lines();
+        }
+    }
+
+    #[inline]
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        self.term.report_private_mode(mode);
+    }
+
+    #[inline]
+    fn set_mode(&mut self, mode: Mode) {
+        self.term.set_mode(mode);
+    }
+
+    #[inline]
+    fn unset_mode(&mut self, mode: Mode) {
+        self.term.unset_mode(mode);
+    }
+
+    #[inline]
+    fn report_mode(&mut self, mode: Mode) {
+        self.term.report_mode(mode);
+    }
+
+    #[inline]
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        self.term.set_scrolling_region(top, bottom);
+        let screen_lines = self.term.screen_lines();
+        let b = bottom.unwrap_or(screen_lines);
+        if top < b {
+            *self.scroll_region = top.saturating_sub(1).min(screen_lines)..b.min(screen_lines);
+        }
+    }
+
+    #[inline]
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode();
+    }
+
+    #[inline]
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode();
+    }
+
+    #[inline]
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.term.configure_charset(index, charset);
+    }
+
+    #[inline]
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.term.set_active_charset(index);
+    }
+
+    #[inline]
+    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
+        self.term.set_cursor_style(style);
+    }
+
+    #[inline]
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        self.term.set_cursor_shape(shape);
+    }
+
+    #[inline]
+    fn set_title(&mut self, title: Option<String>) {
+        self.term.set_title(title);
+    }
+
+    #[inline]
+    fn push_title(&mut self) {
+        self.term.push_title();
+    }
+
+    #[inline]
+    fn pop_title(&mut self) {
+        self.term.pop_title();
+    }
+
+    #[inline]
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels();
+    }
+
+    #[inline]
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars();
+    }
+}
+
+fn feed_bytes(
+    state: &mut TermState,
+    processor: &mut ansi::Processor<ansi::StdSyncHandler>,
+    chunk: &[u8],
+) {
+    let mut handler = EvictionTrackingHandler {
+        term: &mut state.term,
+        max_scrollback: state.max_scrollback,
+        evicted_lines: &mut state.evicted_lines,
+        scroll_region: &mut state.scroll_region,
+        primary_history_before_alt: &mut state.primary_history_before_alt,
+    };
+    processor.advance(&mut handler, chunk);
+}
+
+fn spawn_pty_writeback_thread(
+    writer_arc: Arc<Mutex<Box<dyn Write + Send>>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while let Ok(bytes) = rx.recv() {
+            if let Ok(mut w) = writer_arc.lock() {
+                if w.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = w.flush();
+            }
+        }
+    })
 }
 
 pub struct TerminalSpawnConfig {
@@ -241,6 +921,8 @@ pub struct ManagedTerminal {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     child_pid: Option<u32>,
     state: Arc<Mutex<TermState>>,
+    pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    pending_clipboard: Arc<Mutex<Option<String>>>,
     cached_snapshot: Mutex<Option<Arc<TerminalSnapshot>>>,
     alive: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
@@ -333,16 +1015,27 @@ impl ManagedTerminal {
             custom_title: cfg.custom_title.filter(|s| !s.trim().is_empty()),
             auto_titled: cfg.auto_titled,
         }));
+        let (pty_write_tx_raw, pty_write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let pty_write_tx = Arc::new(Mutex::new(Some(pty_write_tx_raw)));
+        let pending_clipboard = Arc::new(Mutex::new(None));
         let listener = PtyEventListener {
             title_state: title_state.clone(),
             revision: revision.clone(),
+            pty_write_tx: pty_write_tx.clone(),
+            pending_clipboard: pending_clipboard.clone(),
+            on_wakeup: on_wakeup.clone(),
         };
-        let term = Term::new(TermConfig::default(), &dims, listener);
+        let term = Term::new(default_term_config(), &dims, listener);
 
         let state = Arc::new(Mutex::new(TermState {
             term,
             cols: cols as usize,
             rows: rows as usize,
+            max_scrollback: DEFAULT_SCROLLBACK_LINES,
+            evicted_lines: 0,
+            scroll_region: 0..rows as usize,
+            primary_history_before_alt: 0,
+            layout_epoch: 0,
             state: AgentState::Starting,
             last_output_at: Instant::now(),
             is_focused: false,
@@ -352,6 +1045,7 @@ impl ManagedTerminal {
         }));
 
         let writer_arc = Arc::new(Mutex::new(writer));
+        let _writeback_thread = spawn_pty_writeback_thread(writer_arc.clone(), pty_write_rx);
         let spawned_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -364,6 +1058,7 @@ impl ManagedTerminal {
             let state_ref = state.clone();
             let alive_ref = alive.clone();
             let rev_ref = revision.clone();
+            let pty_write_tx_ref = pty_write_tx.clone();
             thread::spawn(move || {
                 let mut reader = reader;
                 let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
@@ -375,7 +1070,7 @@ impl ManagedTerminal {
                         Ok(n) => {
                             let chunk = &buf[..n];
                             if let Ok(mut guard) = state_ref.lock() {
-                                processor.advance(&mut guard.term, chunk);
+                                feed_bytes(&mut guard, &mut processor, chunk);
                                 let visible_change = has_visible_text_change(chunk);
                                 if visible_change {
                                     guard.last_output_at = Instant::now();
@@ -410,6 +1105,9 @@ impl ManagedTerminal {
                     }
                 }
                 alive_ref.store(false, Ordering::SeqCst);
+                if let Ok(mut tx) = pty_write_tx_ref.lock() {
+                    let _ = tx.take();
+                }
                 if let Ok(mut guard) = state_ref.lock() {
                     guard.state = AgentState::Exited;
                 }
@@ -461,6 +1159,8 @@ impl ManagedTerminal {
             child: Mutex::new(child),
             child_pid,
             state,
+            pty_write_tx,
+            pending_clipboard,
             cached_snapshot: Mutex::new(None),
             alive,
             revision,
@@ -806,6 +1506,79 @@ impl ManagedTerminal {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 滚动至指定 `display_offset`（0 表示最底部，`history_size` 表示历史最顶部）
+    pub fn scroll_to_display_offset(&self, offset: usize) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            let hist = guard.term.grid().history_size();
+            let cur = guard.term.grid().display_offset();
+            let target = offset.min(hist);
+            let delta = target as isize - cur as isize;
+            if delta != 0 {
+                guard
+                    .term
+                    .scroll_display(Scroll::Delta(delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32));
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 将目标绝对行号居中定位到视口中部
+    pub fn scroll_to_abs_line_centered(&self, abs_line: isize) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            let hist = guard.term.grid().history_size();
+            let rows = guard.rows;
+            let cur = guard.term.grid().display_offset();
+            let total_local = hist + rows;
+            if total_local > 0 {
+                let local_abs = (abs_line - guard.evicted_lines as isize)
+                    .clamp(0, total_local.saturating_sub(1) as isize);
+                let half_rows = (rows / 2) as isize;
+                let target = (hist as isize - (local_abs - half_rows))
+                    .clamp(0, hist as isize) as usize;
+                let delta = target as isize - cur as isize;
+                if delta != 0 {
+                    guard.term.scroll_display(Scroll::Delta(
+                        delta.clamp(i32::MIN as isize, i32::MAX as isize) as i32,
+                    ));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 清理历史滚动缓冲区与屏幕，并向 PTY 发送 Ctrl+L 触发提示符重绘
+    pub fn clear_scrollback_and_screen(&self) -> Result<()> {
+        let cleared_primary = self
+            .state
+            .lock()
+            .map(|mut guard| clear_primary_scrollback_and_viewport(&mut guard))
+            .unwrap_or(false);
+        if cleared_primary {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut w) = self.writer.lock() {
+            w.write_all(b"\x0c")?;
+            w.flush()?;
+        }
+        Ok(())
+    }
+
+    /// 消费最近一次 OSC 52 单向剪贴板写入请求
+    pub fn take_pending_clipboard_store(&self) -> Option<String> {
+        self.pending_clipboard
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     /// 动态更新尚待发送的首次派单提示词
     pub fn set_first_message_hint(&self, hint: String) {
         if let Ok(mut g) = self.first_message_hint.lock() {
@@ -874,12 +1647,7 @@ impl ManagedTerminal {
             })?;
         }
         if let Ok(mut guard) = self.state.lock() {
-            guard.cols = cols as usize;
-            guard.rows = rows as usize;
-            guard.term.resize(PtyDimensions {
-                cols: cols as usize,
-                rows: rows as usize,
-            });
+            resize_term_state(&mut guard, cols as usize, rows as usize);
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -920,6 +1688,8 @@ impl ManagedTerminal {
                 cursor_shape: TerminalCursorShape::Block,
                 display_offset: 0,
                 history_size: 0,
+                evicted_lines: 0,
+                layout_epoch: 0,
                 app_cursor: false,
                 bracketed_paste: false,
                 alt_screen: false,
@@ -965,6 +1735,8 @@ impl ManagedTerminal {
             cursor_shape,
             display_offset,
             history_size,
+            evicted_lines: guard.evicted_lines,
+            layout_epoch: guard.layout_epoch,
             app_cursor,
             bracketed_paste,
             alt_screen,
@@ -986,11 +1758,50 @@ impl ManagedTerminal {
         end_col: usize,
     ) -> Option<String> {
         let guard = self.state.lock().ok()?;
-        extract_grid_text_from_term(&guard.term, start_abs, start_col, end_abs, end_col)
+        extract_grid_text_from_term(
+            &guard.term,
+            guard.evicted_lines,
+            start_abs,
+            start_col,
+            end_abs,
+            end_col,
+        )
+    }
+
+    /// 跨历史与可见屏检索文本（按 WRAPLINE 合并逻辑行，返回左闭右开物理列区间）
+    pub fn search_scrollback(
+        &self,
+        query: &str,
+        opts: TerminalSearchOptions,
+        max_matches: usize,
+    ) -> std::result::Result<Vec<TerminalSearchMatch>, String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "终端状态锁异常".to_string())?;
+        search_scrollback_in_term(&guard.term, guard.evicted_lines, query, opts, max_matches)
+    }
+
+    /// 在合并 `WRAPLINE` 的逻辑行内按词边界返回闭区间 `((start_abs, start_col), (end_abs, end_col))`
+    pub fn word_range_at(&self, abs_line: isize, col: usize) -> Option<((isize, usize), (isize, usize))> {
+        let guard = self.state.lock().ok()?;
+        word_range_in_term(&guard.term, guard.evicted_lines, abs_line, col)
+    }
+
+    /// 沿 `WRAPLINE` 向上/向下聚合整条逻辑行闭区间 `((start_abs, start_col), (end_abs, end_col))`
+    pub fn logical_line_range_at(
+        &self,
+        abs_line: isize,
+    ) -> Option<((isize, usize), (isize, usize))> {
+        let guard = self.state.lock().ok()?;
+        logical_line_range_in_term(&guard.term, guard.evicted_lines, abs_line)
     }
 
     pub fn kill(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut tx) = self.pty_write_tx.lock() {
+            let _ = tx.take();
+        }
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1431,8 +2242,46 @@ fn matches_screen_approval<T: EventListener>(term: &Term<T>, regexes: &[Regex]) 
     false
 }
 
+fn clear_primary_scrollback_and_viewport(state: &mut TermState) -> bool {
+    if state.term.mode().contains(TermMode::ALT_SCREEN) {
+        return false;
+    }
+    let hist = state.term.grid().history_size() as u64;
+    state.evicted_lines += hist;
+    let empty_cell = alacritty_terminal::term::cell::Cell::default();
+    let screen_lines = state.term.screen_lines();
+    for row in 0..screen_lines {
+        state.term.grid_mut()[Line(row as i32)].reset(&empty_cell);
+    }
+    state.term.grid_mut().clear_history();
+    state.term.scroll_display(Scroll::Bottom);
+    true
+}
+
+fn resize_term_state(guard: &mut TermState, cols: usize, rows: usize) {
+    let old_cols = guard.cols;
+    let old_rows = guard.rows;
+    let before_hist = guard.term.grid().history_size();
+    let before_cursor_line = guard.term.grid().cursor.point.line.0.max(0) as usize;
+    let was_alt = guard.term.mode().contains(TermMode::ALT_SCREEN);
+
+    guard.cols = cols;
+    guard.rows = rows;
+    guard.term.resize(PtyDimensions { cols, rows });
+    guard.scroll_region = 0..guard.rows;
+
+    if old_cols != guard.cols {
+        guard.layout_epoch += 1;
+    } else if guard.rows < old_rows && !was_alt {
+        let required_scrolling = (before_cursor_line + 1).saturating_sub(guard.rows);
+        guard.evicted_lines +=
+            (before_hist + required_scrolling).saturating_sub(guard.max_scrollback) as u64;
+    }
+}
+
 fn extract_grid_text_from_term<T>(
     term: &Term<T>,
+    evicted_lines: u64,
     start_abs: isize,
     start_col: usize,
     end_abs: isize,
@@ -1449,12 +2298,13 @@ fn extract_grid_text_from_term<T>(
     let max_abs = (history_size + rows).saturating_sub(1) as isize;
     let max_col = cols - 1;
     let clamp_coord = |abs_line: isize, col: usize| -> (isize, usize) {
-        if abs_line < 0 {
+        let local_abs = abs_line - evicted_lines as isize;
+        if local_abs < 0 {
             (0, 0)
-        } else if abs_line > max_abs {
+        } else if local_abs > max_abs {
             (max_abs, max_col)
         } else {
-            (abs_line, col.min(max_col))
+            (local_abs, col.min(max_col))
         }
     };
 
@@ -1759,6 +2609,358 @@ fn ansi_256_fallback(idx: u8) -> u32 {
     }
 }
 
+fn search_scrollback_in_term(
+    term: &Term<PtyEventListener>,
+    evicted_lines: u64,
+    query: &str,
+    opts: TerminalSearchOptions,
+    max_matches: usize,
+) -> std::result::Result<Vec<TerminalSearchMatch>, String> {
+    let compiled_regex = if opts.use_regex {
+        Some(
+            regex::RegexBuilder::new(query)
+                .case_insensitive(!opts.case_sensitive)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    } else if !opts.case_sensitive && !query.is_empty() {
+        Some(
+            regex::RegexBuilder::new(&regex::escape(query))
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    if query.is_empty() || max_matches == 0 {
+        return Ok(Vec::new());
+    }
+
+    let grid = term.grid();
+    let history_size = grid.history_size();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    if rows == 0 || cols == 0 {
+        return Ok(Vec::new());
+    }
+
+    let total_lines = history_size + rows;
+    let max_col = cols - 1;
+    let mut matches = Vec::new();
+    let mut logical_text = String::new();
+    let mut byte_map: Vec<(isize, usize, usize)> = Vec::new();
+
+    let mut local_abs = 0usize;
+    while local_abs < total_lines {
+        logical_text.clear();
+        byte_map.clear();
+
+        loop {
+            let grid_line = &grid[Line(local_abs as i32 - history_size as i32)];
+            let abs_line = evicted_lines as isize + local_abs as isize;
+            for col in 0..cols {
+                let cell = &grid_line[Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let char_cols = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let before = logical_text.len();
+                logical_text.push(cell.c);
+                for z in cell.zerowidth().into_iter().flatten() {
+                    logical_text.push(*z);
+                }
+                let added = logical_text.len() - before;
+                byte_map.resize(byte_map.len() + added, (abs_line, col, char_cols));
+            }
+            let is_wrapped = grid_line[Column(max_col)].flags.contains(Flags::WRAPLINE);
+            local_abs += 1;
+            if !is_wrapped || local_abs >= total_lines {
+                break;
+            }
+        }
+
+        let trimmed_len = logical_text.trim_end().len();
+        logical_text.truncate(trimmed_len);
+        byte_map.truncate(trimmed_len);
+        if logical_text.is_empty() {
+            continue;
+        }
+
+        let mut push_range = |m_start: usize, m_end: usize| -> bool {
+            if m_start >= m_end {
+                return true;
+            }
+            let mut cur: Option<(isize, usize, usize)> = None;
+            for &(abs_line, col, char_cols) in &byte_map[m_start..m_end] {
+                match cur {
+                    Some((line, start_c, end_c)) if line == abs_line => {
+                        cur = Some((line, start_c.min(col), end_c.max(col + char_cols)));
+                    }
+                    Some((line, start_c, end_c)) => {
+                        if matches.len() >= max_matches {
+                            return false;
+                        }
+                        matches.push(TerminalSearchMatch {
+                            abs_line: line,
+                            start_col: start_c,
+                            end_col: end_c,
+                        });
+                        cur = Some((abs_line, col, col + char_cols));
+                    }
+                    None => {
+                        cur = Some((abs_line, col, col + char_cols));
+                    }
+                }
+            }
+            if let Some((line, start_c, end_c)) = cur {
+                if matches.len() >= max_matches {
+                    return false;
+                }
+                matches.push(TerminalSearchMatch {
+                    abs_line: line,
+                    start_col: start_c,
+                    end_col: end_c,
+                });
+            }
+            matches.len() < max_matches
+        };
+
+        if let Some(re) = &compiled_regex {
+            for m in re.find_iter(&logical_text) {
+                if !push_range(m.start(), m.end()) {
+                    return Ok(matches);
+                }
+            }
+        } else {
+            for (start, hit) in logical_text.match_indices(query) {
+                if !push_range(start, start + hit.len()) {
+                    return Ok(matches);
+                }
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
+fn logical_line_bounds(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    local_abs: usize,
+) -> (usize, usize) {
+    let history_size = grid.history_size();
+    let total_lines = history_size + grid.screen_lines();
+    let max_col = Column(grid.columns().saturating_sub(1));
+
+    let mut start_local = local_abs;
+    while start_local > 0 {
+        let prev_line = Line((start_local - 1) as i32 - history_size as i32);
+        if grid[prev_line][max_col].flags.contains(Flags::WRAPLINE) {
+            start_local -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut end_local = local_abs;
+    while end_local + 1 < total_lines {
+        let cur_line = Line(end_local as i32 - history_size as i32);
+        if grid[cur_line][max_col].flags.contains(Flags::WRAPLINE) {
+            end_local += 1;
+        } else {
+            break;
+        }
+    }
+
+    (start_local, end_local)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x3134F
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordCharClass {
+    Word,
+    Cjk,
+    Whitespace,
+    Punct,
+}
+
+fn classify_word_char(ch: char) -> WordCharClass {
+    if ch.is_whitespace() {
+        WordCharClass::Whitespace
+    } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':') {
+        WordCharClass::Word
+    } else if is_cjk_char(ch) {
+        WordCharClass::Cjk
+    } else if ch.is_alphanumeric() {
+        WordCharClass::Word
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+fn word_range_in_term<T>(
+    term: &Term<T>,
+    evicted_lines: u64,
+    abs_line: isize,
+    col: usize,
+) -> Option<((isize, usize), (isize, usize))> {
+    let grid = term.grid();
+    let history_size = grid.history_size();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+
+    let local_abs = abs_line - evicted_lines as isize;
+    let total_lines = history_size + rows;
+    if local_abs < 0 || local_abs >= total_lines as isize {
+        return None;
+    }
+    let local_abs = local_abs as usize;
+    let mut target_col = col.min(cols - 1);
+
+    let click_row = &grid[Line(local_abs as i32 - history_size as i32)];
+    if click_row[Column(target_col)]
+        .flags
+        .contains(Flags::WIDE_CHAR_SPACER)
+        && target_col > 0
+    {
+        target_col -= 1;
+    }
+
+    let (start_local, end_local) = logical_line_bounds(grid, local_abs);
+    let mut cells: Vec<(isize, usize, usize, WordCharClass)> = Vec::new();
+    let mut hit_idx: Option<usize> = None;
+
+    for la in start_local..=end_local {
+        let gl = &grid[Line(la as i32 - history_size as i32)];
+        let al = evicted_lines as isize + la as isize;
+        for c in 0..cols {
+            let cell = &gl[Column(c)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let end_c = if cell.flags.contains(Flags::WIDE_CHAR) {
+                (c + 1).min(cols - 1)
+            } else {
+                c
+            };
+            let idx = cells.len();
+            cells.push((al, c, end_c, classify_word_char(cell.c)));
+            if al == abs_line && target_col >= c && target_col <= end_c {
+                hit_idx = Some(idx);
+            }
+        }
+    }
+
+    if cells.is_empty() {
+        return None;
+    }
+
+    let hit = match hit_idx {
+        Some(idx) => idx,
+        None => {
+            // 若点击落在行尾 LEADING_WIDE_CHAR_SPACER 上，回落到下一行首格或本行末格
+            cells
+                .iter()
+                .position(|&(al, _, _, _)| al > abs_line)
+                .unwrap_or(cells.len() - 1)
+        }
+    };
+
+    let target_class = cells[hit].3;
+    let mut left = hit;
+    while left > 0 && cells[left - 1].3 == target_class {
+        left -= 1;
+    }
+    let mut right = hit;
+    while right + 1 < cells.len() && cells[right + 1].3 == target_class {
+        right += 1;
+    }
+
+    Some((
+        (cells[left].0, cells[left].1),
+        (cells[right].0, cells[right].2),
+    ))
+}
+
+fn logical_line_range_in_term<T>(
+    term: &Term<T>,
+    evicted_lines: u64,
+    abs_line: isize,
+) -> Option<((isize, usize), (isize, usize))> {
+    let grid = term.grid();
+    let history_size = grid.history_size();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+
+    let local_abs = abs_line - evicted_lines as isize;
+    let total_lines = history_size + rows;
+    if local_abs < 0 || local_abs >= total_lines as isize {
+        return None;
+    }
+
+    let (start_local, end_local) = logical_line_bounds(grid, local_abs as usize);
+    let end_row = &grid[Line(end_local as i32 - history_size as i32)];
+    let mut end_col = 0usize;
+    for c in (0..cols).rev() {
+        let cell = &end_row[Column(c)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        if !cell.c.is_whitespace() || cell.zerowidth().is_some_and(|z| !z.is_empty()) {
+            end_col = if cell.flags.contains(Flags::WIDE_CHAR) {
+                (c + 1).min(cols - 1)
+            } else {
+                c
+            };
+            break;
+        }
+    }
+
+    Some((
+        (evicted_lines as isize + start_local as isize, 0),
+        (evicted_lines as isize + end_local as isize, end_col),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1822,12 +3024,41 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         assert_eq!(cleaned, vec!["--append-system-prompt", "line1 line2 line3"]);
     }
 
-    fn make_test_term(cols: usize, rows: usize) -> Term<PtyEventListener> {
+    fn make_test_term_state(cols: usize, rows: usize, max_scrollback: usize) -> TermState {
+        let (tx, _rx) = mpsc::sync_channel(64);
         let listener = PtyEventListener {
             title_state: Arc::new(Mutex::new(TerminalTitleState::default())),
             revision: Arc::new(AtomicU64::new(0)),
+            pty_write_tx: Arc::new(Mutex::new(Some(tx))),
+            pending_clipboard: Arc::new(Mutex::new(None)),
+            on_wakeup: None,
         };
-        Term::new(TermConfig::default(), &PtyDimensions { cols, rows }, listener)
+        let cfg = TermConfig {
+            scrolling_history: max_scrollback,
+            osc52: Osc52::OnlyCopy,
+            ..Default::default()
+        };
+        let term = Term::new(cfg, &PtyDimensions { cols, rows }, listener);
+        TermState {
+            term,
+            cols,
+            rows,
+            max_scrollback,
+            evicted_lines: 0,
+            scroll_region: 0..rows,
+            primary_history_before_alt: 0,
+            layout_epoch: 0,
+            state: AgentState::Starting,
+            last_output_at: Instant::now(),
+            is_focused: false,
+            last_unsubmitted_keystroke_at: None,
+            waiting_user_cooldown: false,
+            first_message_sent: false,
+        }
+    }
+
+    fn make_test_term(cols: usize, rows: usize) -> Term<PtyEventListener> {
+        make_test_term_state(cols, rows, DEFAULT_SCROLLBACK_LINES).term
     }
 
     #[test]
@@ -1837,15 +3068,15 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         proc.advance(&mut term, b"hist0\r\nhist1\r\nact0\r\nact1\r\nact2");
 
         assert_eq!(term.grid().history_size(), 2);
-        let extracted = extract_grid_text_from_term(&term, 0, 0, 4, 11).unwrap();
+        let extracted = extract_grid_text_from_term(&term, 0, 0, 0, 4, 11).unwrap();
         assert_eq!(extracted, "hist0\nhist1\nact0\nact1\nact2");
 
         // 起止倒序与越界夹紧
-        let reversed = extract_grid_text_from_term(&term, 99, 99, -5, 4).unwrap();
+        let reversed = extract_grid_text_from_term(&term, 0, 99, 99, -5, 4).unwrap();
         assert_eq!(reversed, "hist0\nhist1\nact0\nact1\nact2");
 
         // 局部列范围截取
-        let partial = extract_grid_text_from_term(&term, 1, 2, 3, 2).unwrap();
+        let partial = extract_grid_text_from_term(&term, 0, 1, 2, 3, 2).unwrap();
         assert_eq!(partial, "st1\nact0\nact");
     }
 
@@ -1859,7 +3090,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
 
         let total = term.grid().history_size() + term.grid().screen_lines();
         let extracted =
-            extract_grid_text_from_term(&term, 0, 0, (total - 1) as isize, 7).unwrap();
+            extract_grid_text_from_term(&term, 0, 0, 0, (total - 1) as isize, 7).unwrap();
         assert_eq!(extracted, "1234567 abcdefg\nXYZ中文AB测试end\ntail");
     }
 
@@ -1879,5 +3110,491 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             .find(|s| s.text.contains("OK"))
             .expect("expected normal OK span");
         assert!(!ok_span.dim);
+    }
+
+    #[test]
+    fn default_config_uses_30k_scrollback_and_osc52_only_copy() {
+        assert_eq!(DEFAULT_SCROLLBACK_LINES, 30_000);
+        let cfg = default_term_config();
+        assert_eq!(cfg.scrolling_history, 30_000);
+        assert_eq!(cfg.osc52, Osc52::OnlyCopy);
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let pending_clipboard = Arc::new(Mutex::new(None));
+        let listener = PtyEventListener {
+            title_state: Arc::new(Mutex::new(TerminalTitleState::default())),
+            revision: Arc::new(AtomicU64::new(0)),
+            pty_write_tx: Arc::new(Mutex::new(Some(tx))),
+            pending_clipboard: pending_clipboard.clone(),
+            on_wakeup: None,
+        };
+        let mut term = Term::new(cfg, &PtyDimensions { cols: 20, rows: 4 }, listener);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+
+        // 验证 OSC 52 读取被禁止，写入允许
+        proc.advance(&mut term, b"\x1b]52;c;?\x07");
+        assert!(rx.try_recv().is_err(), "Osc52::OnlyCopy must deny ClipboardLoad");
+        proc.advance(&mut term, b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(
+            pending_clipboard.lock().unwrap().as_deref(),
+            Some("hello")
+        );
+
+        // 验证可容纳超过默认 10,000 行的历史（达到 30,000 行）
+        let mut big_chunk = String::with_capacity(120_000);
+        for i in 0..10_500 {
+            big_chunk.push_str(&format!("line-{i}\r\n"));
+        }
+        proc.advance(&mut term, big_chunk.as_bytes());
+        assert_eq!(term.grid().history_size(), 10_497);
+    }
+
+    #[test]
+    fn eviction_tracking_handles_newline_wrap_wide_char_tab_scroll_and_delete() {
+        let mut state = make_test_term_state(4, 2, 3);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+
+        // 1. 换行挤出：rows=2，3 行历史装满（4 个 \r\n）后再换行 1 次 -> evicted_lines == 1
+        feed_bytes(&mut state, &mut proc, b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
+        assert_eq!(state.term.grid().history_size(), 3);
+        assert_eq!(state.evicted_lines, 1);
+
+        // 2. 自动折行挤出（含满行后控制符/零宽字符不挤出，常规字符挤出）
+        feed_bytes(&mut state, &mut proc, b"\r\nabcd");
+        assert_eq!(state.evicted_lines, 2);
+        // 处于行尾 input_needs_wrap 状态，输入零宽字符或控制符不得误增挤出
+        feed_bytes(&mut state, &mut proc, "\u{0301}\x07".as_bytes());
+        assert_eq!(state.evicted_lines, 2);
+        // 继续输入普通字符触发 wrapline 挤出
+        feed_bytes(&mut state, &mut proc, b"e");
+        assert_eq!(state.evicted_lines, 3);
+
+        // 3. 宽字符在行尾（col 3, cols=4）因放不下而插入 LEADING_WIDE_CHAR_SPACER 并折行挤出
+        feed_bytes(&mut state, &mut proc, "fg中".as_bytes());
+        assert_eq!(state.evicted_lines, 4);
+
+        // 4. put_tab 在行尾 input_needs_wrap == true 时折行挤出
+        feed_bytes(&mut state, &mut proc, b"xy\t");
+        assert_eq!(state.evicted_lines, 5);
+
+        // 5. CSI S (scroll_up) 与 CSI M (delete_lines)
+        feed_bytes(&mut state, &mut proc, b"\x1b[2S");
+        assert_eq!(state.evicted_lines, 7);
+        // 在第 0 行执行 CSI 1 M (delete_lines) 会推入历史并挤出
+        feed_bytes(&mut state, &mut proc, b"\x1b[1;1H\x1b[1M");
+        assert_eq!(state.evicted_lines, 8);
+        // 在非第 0 行执行 CSI 1 M 不推入历史
+        feed_bytes(&mut state, &mut proc, b"\x1b[2;1H\x1b[1M");
+        assert_eq!(state.evicted_lines, 8);
+
+        // 6. 受限滚动区域（scroll_region.start > 0）内的换行与 scroll_up 不推入历史
+        let mut decstbm = make_test_term_state(4, 3, 1);
+        feed_bytes(&mut decstbm, &mut proc, b"A\r\nB\r\nC\r\nD\x1b[2;3r\x1b[3;1H\r\n\x1b[1S");
+        assert_eq!(decstbm.scroll_region, 1..3);
+        assert_eq!(decstbm.evicted_lines, 0);
+        // 恢复全屏滚动区域后立即追踪挤出
+        feed_bytes(&mut decstbm, &mut proc, b"\x1b[1;3r\x1b[3;1H\r\n");
+        assert_eq!(decstbm.evicted_lines, 1);
+
+        // 7. 验证 cols=3 行尾宽字符精确挤出检测
+        let mut narrow = make_test_term_state(3, 2, 1);
+        feed_bytes(&mut narrow, &mut proc, "L0\r\nL1\r\nL2\r\nxy中".as_bytes());
+        // L0(hist0->evict 1), L1(hist0), L2(row0), xy at col0..2 -> '中' wraps! -> L1 evicted(2)
+        assert_eq!(narrow.evicted_lines, 2);
+    }
+
+    #[test]
+    fn eviction_tracking_handles_alt_screen_clears_scroll_down_and_ris() {
+        let mut state = make_test_term_state(10, 3, 5);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+
+        // 写入 5 行（2 行进入 history，3 行在主屏可见）
+        feed_bytes(&mut state, &mut proc, b"h0\r\nh1\r\na0\r\na1\r\na2");
+        assert_eq!(state.term.grid().history_size(), 2);
+        assert_eq!(state.evicted_lines, 0);
+
+        // CSI K (clear_line) 与 CSI T (scroll_down) 不影响历史挤出
+        feed_bytes(&mut state, &mut proc, b"\x1b[K\x1b[1T");
+        assert_eq!(state.evicted_lines, 0);
+
+        // 进入 ALT_SCREEN 后输出/滚动/清屏均不改变主屏 evicted_lines
+        feed_bytes(&mut state, &mut proc, b"\x1b[?1049h");
+        feed_bytes(&mut state, &mut proc, b"alt0\r\nalt1\r\nalt2\r\nalt3\x1b[2J\x1b[3S");
+        assert_eq!(state.evicted_lines, 0);
+        // 退出 ALT_SCREEN 后主屏历史完好
+        feed_bytes(&mut state, &mut proc, b"\x1b[?1049l");
+        assert_eq!(state.term.grid().history_size(), 2);
+        assert_eq!(state.evicted_lines, 0);
+
+        // CSI 2 J 清屏将主屏 3 行非空可见行推入历史（2 + 3 = 5 == max_scrollback -> 0 挤出）
+        feed_bytes(&mut state, &mut proc, b"\x1b[2J");
+        assert_eq!(state.term.grid().history_size(), 5);
+        assert_eq!(state.evicted_lines, 0);
+
+        // 再在主屏写 1 行并 CSI 2 J，pushed = 1 -> 5 + 1 - 5 = 1 挤出
+        feed_bytes(&mut state, &mut proc, b"\x1b[1;1Hx\x1b[2J");
+        assert_eq!(state.evicted_lines, 1);
+
+        // CSI 3 J 清空 5 行已保存历史 -> evicted_lines += 5 -> 6
+        feed_bytes(&mut state, &mut proc, b"\x1b[3J");
+        assert_eq!(state.term.grid().history_size(), 0);
+        assert_eq!(state.evicted_lines, 6);
+
+        // 写入 3 行进入主屏历史，进入备用屏后执行 RIS (\x1bc)，应将主屏历史计入 evicted_lines
+        feed_bytes(&mut state, &mut proc, b"p0\r\np1\r\np2\r\np3\r\np4\r\np5");
+        assert_eq!(state.term.grid().history_size(), 3);
+        feed_bytes(&mut state, &mut proc, b"\x1b[?1049h\x1bc");
+        assert_eq!(state.term.grid().history_size(), 0);
+        assert_eq!(state.evicted_lines, 9);
+        assert_eq!(state.scroll_region, 0..3);
+
+        // 主屏内执行 RIS
+        feed_bytes(&mut state, &mut proc, b"q0\r\nq1\r\nq2\r\nq3\x1bc");
+        assert_eq!(state.evicted_lines, 10);
+    }
+
+    #[test]
+    fn resize_tracks_layout_epoch_height_shrink_eviction_and_extract_clamping() {
+        let mut state = make_test_term_state(10, 4, 3);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+        feed_bytes(&mut state, &mut proc, b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5");
+        assert_eq!(state.term.grid().history_size(), 2);
+        assert_eq!(state.evicted_lines, 0);
+        assert_eq!(state.layout_epoch, 0);
+
+        // 仅收缩高度 4 -> 2（光标在第 3 行 -> required_scrolling = 2，2 + 2 - 3 = 1 行被挤出）
+        resize_term_state(&mut state, 10, 2);
+        assert_eq!(state.layout_epoch, 0);
+        assert_eq!(state.evicted_lines, 1);
+        assert_eq!(state.term.grid().history_size(), 3);
+
+        // 验证越顶选区安全夹紧到当前最早保留行 (0, 0)（当前最早保留行是 r1）
+        let clamped = extract_grid_text_from_term(&state.term, state.evicted_lines, 0, 0, 2, 9).unwrap();
+        assert_eq!(clamped, "r1\nr2");
+
+        // 列宽变更触发 reflow，递增 layout_epoch
+        resize_term_state(&mut state, 8, 2);
+        assert_eq!(state.layout_epoch, 1);
+    }
+
+    #[test]
+    fn search_word_and_logical_line_range_support_wrap_cjk_regex_and_eviction() {
+        let mut state = make_test_term_state(8, 4, 2);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+        // 先挤出 1 行使 evicted_lines == 1
+        feed_bytes(
+            &mut state,
+            &mut proc,
+            "drop\r\nkeep1\r\nfoo_bar/baz:1\r\nXYZ中文AB测试end\r\nA".as_bytes(),
+        );
+        assert_eq!(state.evicted_lines, 1);
+
+        // 1. 搜索：大小写不敏感、正则、非法正则报错、0 宽忽略、跨行拆分、max_matches
+        let bad = search_scrollback_in_term(
+            &state.term,
+            state.evicted_lines,
+            "[unclosed",
+            TerminalSearchOptions {
+                case_sensitive: false,
+                use_regex: true,
+            },
+            100,
+        );
+        assert!(bad.is_err());
+
+        let zero_width = search_scrollback_in_term(
+            &state.term,
+            state.evicted_lines,
+            "^",
+            TerminalSearchOptions {
+                case_sensitive: false,
+                use_regex: true,
+            },
+            100,
+        )
+        .unwrap();
+        assert!(zero_width.is_empty());
+
+        // 跨物理行匹配 "文AB测"（第 3 条物理行 abs=4 列 5..8 与 abs=5 列 0..3）
+        let cross_hits = search_scrollback_in_term(
+            &state.term,
+            state.evicted_lines,
+            "文ab测",
+            TerminalSearchOptions {
+                case_sensitive: false,
+                use_regex: false,
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            cross_hits,
+            vec![
+                TerminalSearchMatch {
+                    abs_line: 4,
+                    start_col: 5,
+                    end_col: 8,
+                },
+                TerminalSearchMatch {
+                    abs_line: 5,
+                    start_col: 0,
+                    end_col: 3,
+                },
+            ]
+        );
+
+        let limited = search_scrollback_in_term(
+            &state.term,
+            state.evicted_lines,
+            "文ab测",
+            TerminalSearchOptions {
+                case_sensitive: false,
+                use_regex: false,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(limited.len(), 1);
+
+        // 2. word_range_at：跨折行路径词、CJK 词、点击宽字符占位格
+        // "foo_bar/baz:1" 位于 abs_line 2..=3（cols=8: "foo_bar/" 在 abs=2, "baz:1" 在 abs=3）
+        let path_word = word_range_in_term(&state.term, state.evicted_lines, 2, 1).unwrap();
+        assert_eq!(path_word, ((2, 0), (3, 4)));
+        assert_eq!(
+            extract_grid_text_from_term(&state.term, state.evicted_lines, 2, 0, 3, 4).as_deref(),
+            Some("foo_bar/baz:1")
+        );
+
+        // 点击 "中文" 的第 2 列（WIDE_CHAR_SPACER，abs=4 col=4），应命中整段 "中文" -> (4, 3)..=(4, 6)
+        let cjk_word = word_range_in_term(&state.term, state.evicted_lines, 4, 4).unwrap();
+        assert_eq!(cjk_word, ((4, 3), (4, 6)));
+        assert_eq!(
+            extract_grid_text_from_term(&state.term, state.evicted_lines, 4, 3, 4, 6).as_deref(),
+            Some("中文")
+        );
+
+        // 3. logical_line_range_at：跨折行聚合与单字符行
+        let logical_wrapped =
+            logical_line_range_in_term(&state.term, state.evicted_lines, 5).unwrap();
+        assert_eq!(logical_wrapped, ((4, 0), (5, 7)));
+
+        let single_char_line =
+            logical_line_range_in_term(&state.term, state.evicted_lines, 6).unwrap();
+        assert_eq!(single_char_line, ((6, 0), (6, 0)));
+    }
+
+    #[test]
+    fn event_listener_handles_pty_write_color_request_reset_title_osc52_and_channel_exit() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let pty_write_tx = Arc::new(Mutex::new(Some(tx)));
+        let title_state = Arc::new(Mutex::new(TerminalTitleState {
+            osc_title: Some("old-title".to_string()),
+            ..Default::default()
+        }));
+        let revision = Arc::new(AtomicU64::new(0));
+        let pending_clipboard = Arc::new(Mutex::new(None));
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
+            let wakeups = wakeups.clone();
+            Arc::new(move || {
+                wakeups.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+
+        let listener = PtyEventListener {
+            title_state: title_state.clone(),
+            revision: revision.clone(),
+            pty_write_tx: pty_write_tx.clone(),
+            pending_clipboard: pending_clipboard.clone(),
+            on_wakeup: Some(wake_cb),
+        };
+
+        // ResetTitle 清空 osc_title 并递增 revision
+        listener.send_event(TermEvent::ResetTitle);
+        assert_eq!(title_state.lock().unwrap().osc_title, None);
+        assert_eq!(revision.load(Ordering::Relaxed), 1);
+
+        // PtyWrite 异步投递
+        listener.send_event(TermEvent::PtyWrite("\x1b[?6c".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[?6c");
+
+        // ColorRequest 响应 256 / 257 / 258 与 ANSI 索引
+        listener.send_event(TermEvent::ColorRequest(
+            256,
+            Arc::new(|rgb| format!("fg:{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
+        ));
+        listener.send_event(TermEvent::ColorRequest(
+            257,
+            Arc::new(|rgb| format!("bg:{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
+        ));
+        listener.send_event(TermEvent::ColorRequest(
+            258,
+            Arc::new(|rgb| format!("cur:{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
+        ));
+        listener.send_event(TermEvent::ColorRequest(
+            1,
+            Arc::new(|rgb| format!("c1:{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)),
+        ));
+        assert_eq!(rx.try_recv().unwrap(), b"fg:e6edf3");
+        assert_eq!(rx.try_recv().unwrap(), b"bg:14171f");
+        assert_eq!(rx.try_recv().unwrap(), b"cur:60a5fa");
+        assert_eq!(rx.try_recv().unwrap(), b"c1:e07070");
+
+        // OSC 52 ClipboardStore 1MB 上限与忽略 Selection
+        listener.send_event(TermEvent::ClipboardStore(
+            ClipboardType::Selection,
+            "ignored".to_string(),
+        ));
+        assert!(pending_clipboard.lock().unwrap().is_none());
+
+        listener.send_event(TermEvent::ClipboardStore(
+            ClipboardType::Clipboard,
+            "x".repeat(OSC52_MAX_CLIPBOARD_BYTES + 1),
+        ));
+        assert!(pending_clipboard.lock().unwrap().is_none());
+
+        listener.send_event(TermEvent::ClipboardStore(
+            ClipboardType::Clipboard,
+            "copied-text".to_string(),
+        ));
+        assert_eq!(
+            pending_clipboard.lock().unwrap().take().as_deref(),
+            Some("copied-text")
+        );
+        assert_eq!(wakeups.load(Ordering::Relaxed), 1);
+
+        // 通道写回线程在发送端释放后立刻退出，不泄漏 OS 线程
+        let sink: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
+        let writer_arc = Arc::new(Mutex::new(sink));
+        let handle = spawn_pty_writeback_thread(writer_arc, rx);
+        if let Ok(mut tx) = pty_write_tx.lock() {
+            let _ = tx.take();
+        }
+        handle
+            .join()
+            .expect("writeback thread should exit cleanly once sender is dropped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_terminal_scroll_search_clear_osc52_and_kill_lifecycle() {
+        let term = ManagedTerminal::spawn(
+            TerminalSpawnConfig {
+                workspace_id: Uuid::new_v4(),
+                agent_name: "test".to_string(),
+                role: "test".to_string(),
+                provider_id: "shell".to_string(),
+                provider_name: "Shell".to_string(),
+                model: None,
+                phase_tag: None,
+                session_id: None,
+                session_title: None,
+                custom_title: None,
+                auto_titled: false,
+                bin: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "i=0; while [ $i -lt 30 ]; do echo \"item-$i\"; i=$((i+1)); done; printf '\\033]52;c;b3NjNTI=\\007'; sleep 1".to_string(),
+                ],
+                cwd: std::env::temp_dir(),
+                env: HashMap::new(),
+                approval_patterns: Vec::new(),
+                use_first_message_hint: false,
+                first_message_hint: String::new(),
+                initial_first_message_sent: true,
+                cols: 40,
+                rows: 12,
+                created_at_unix: 0,
+            },
+            None,
+        )
+        .expect("spawn sh for ManagedTerminal test");
+
+        // 等待输出到达
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let snap = term.snapshot();
+            if snap.history_size >= 15 && term.pending_clipboard.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(term.take_pending_clipboard_store().as_deref(), Some("osc52"));
+        assert!(term.take_pending_clipboard_store().is_none());
+
+        let hits = term
+            .search_scrollback(
+                "item-0",
+                TerminalSearchOptions::default(),
+                100,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].abs_line, 0);
+
+        term.scroll_to_display_offset(10);
+        assert_eq!(term.snapshot().display_offset, 10);
+
+        term.scroll_to_abs_line_centered(0);
+        let centered_snap = term.snapshot();
+        assert_eq!(centered_snap.display_offset, centered_snap.history_size);
+
+        assert!(term.word_range_at(0, 1).is_some());
+        assert!(term.logical_line_range_at(0).is_some());
+
+        let before_clear_hist = term.snapshot().history_size as u64;
+        term.clear_scrollback_and_screen().unwrap();
+        let after_clear = term.snapshot();
+        assert_eq!(after_clear.history_size, 0);
+        assert_eq!(after_clear.display_offset, 0);
+        assert_eq!(after_clear.evicted_lines, before_clear_hist);
+
+        term.resize(50, 12).unwrap();
+        assert_eq!(term.snapshot().layout_epoch, 1);
+
+        term.kill();
+        assert!(!term.is_alive());
+        assert!(term.pty_write_tx.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_primary_scrollback_and_viewport_prevents_csi_2j_history_rebound() {
+        let mut state = make_test_term_state(16, 4, 20);
+        let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+
+        // 构造含 scrollback 历史与满可见屏内容的主屏状态
+        feed_bytes(
+            &mut state,
+            &mut proc,
+            b"h0\r\nh1\r\nh2\r\nv0\r\nv1\r\nv2\r\nv3",
+        );
+        assert_eq!(state.term.grid().history_size(), 3);
+        assert_eq!(state.evicted_lines, 0);
+
+        assert!(clear_primary_scrollback_and_viewport(&mut state));
+        assert_eq!(state.term.grid().history_size(), 0);
+        assert_eq!(state.evicted_lines, 3);
+        for row in 0..state.term.screen_lines() {
+            let line = &state.term.grid()[Line(row as i32)];
+            for col in 0..state.term.columns() {
+                assert!(
+                    line[Column(col)].is_empty(),
+                    "expected empty cell at ({row}, {col})"
+                );
+            }
+        }
+
+        // 模拟 zsh/bash 收到 \x0c 后输出 CSI H + CSI 2 J 并重绘提示符
+        feed_bytes(&mut state, &mut proc, b"\x1b[H\x1b[2J$ ");
+        assert_eq!(state.term.grid().history_size(), 0);
+        assert_eq!(state.evicted_lines, 3);
+
+        let (rows, _, hist) = extract_snapshot_rows(&state.term, state.cols, state.rows);
+        assert_eq!(hist, 0);
+        let row0_text: String = rows[0].spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(row0_text.trim_end(), "$");
+        assert_eq!(rows[0].cells[0].0, '$');
+        assert_eq!(rows[0].cells[1].0, ' ');
     }
 }

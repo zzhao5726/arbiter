@@ -12,7 +12,7 @@ cargo check --workspace
 cargo test -p arbiter-index
 cargo test -p arbiter-workspace
 
-# 3. arbiter-plugin、arbiter-swarm、arbiter-ctl 与 arbiter-app 校验（模型参数注入/纯模型探测、工作区隔离Prompt路径、phase_tag 路由/时间线快照、阶段策略/派发防滞留/标题精简、挑刺结论上报/校验快照持久化/Bug 流转与回归沉淀、流程条完成判定、会话创建时间排序、并行看板工作区隔离/seq守卫/报错去重）
+# 3. arbiter-plugin、arbiter-swarm、arbiter-ctl 与 arbiter-app 校验（模型参数注入/纯模型探测、工作区隔离Prompt路径、phase_tag 路由/时间线快照、30000行缓冲/evicted_lines防漂移/跨折行检索/选词行/清历史/PtyWrite与OSC52、阶段策略/派发防滞留/标题精简、挑刺结论上报/校验快照持久化/Bug 流转与回归沉淀、流程条完成判定、会话创建时间排序、并行看板工作区隔离/seq守卫/报错去重、终端边缘热区滚屏/URL提取与主修饰键链接判定）
 cargo test -p arbiter-plugin
 cargo test -p arbiter-swarm
 cargo check -p arbiter-ctl
@@ -202,6 +202,20 @@ openspec validate async-multi-lsp-and-ide-navigation --strict --no-interactive
 | TC-V9-06 | 快照加载空窗期防误触与 `seq`/归属守卫 | 切入已有 `proposal.md` 的工作区并立即点击进入「看板」（模拟慢速快照返回）；快速在工作区 A/B 间连续切换使旧 `openspec_refresh_seq` / `external_drift_probe_seq` 乱序返回 | `openspec_loading` 期间 `render_stage_stepper` 回退 `cfg` 正确判定 `proposal.md` 存在性、抑制误显「拍板生成 proposal.md」，`render_requirement_subview` 显示加载态而非「尚未加载 OpenSpec 规范目录」；旧工作区或旧 `seq` 回包被丢弃不覆盖当前工作区 |
 | TC-V9-07 | 切换清理未提交草稿与拍板弹窗目标强绑定 | 在工作区 A 的变更拍板弹窗或新建需求弹窗输入草稿文字后不提交，直接切换工作区到 B（或切换活跃变更）再打开对应弹窗；随后打开弹窗查看头部并提交 | 切换时原弹窗关闭且 `amend_modal_input` / `board_discovery_input` / `board_quick_slug_input` / `promoting_discovery_id` 等草稿清空不串入 B；弹窗头部明确展示目标工作区与变更徽标，提交严格校验并作用于锁定 `target_ws_id` |
 | TC-V9-08 | 异步回调焦点防劫持与工作区私有 Prompt 落盘 | 在工作区 A 发起探索或拍板提交后，在异步回调返回前切到工作区 B；同时并行在 A/B 对同名变更发起探索与拍板 | 回调返回时不越权把用户当前所在的 B 切换到 `Swarm` Tab 或抢夺终端焦点；两段式阶段一与阶段二探索/拍板文件分别落盘至各自 `~/.arbiter/workspaces/{ws_id}/prompts/`，互不覆盖 |
+
+### 2.17 原生终端复制滚屏修复与现代终端能力增强（v11 新增）
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期可观察结果 |
+|---|---|---|---|
+| TC-V11-01 | 防首末行误触边缘热区自动滚屏与 `alt_screen` 防空转 | （a）窗口最大化或贴底，终端存在历史时在第 0 行与最底行水平框选文本；（b）按住左键垂直向顶部/底部外侧 padding 带（或偏离起拖行推进边界带/越界）拖动；（c）在 `vim`/`less`（`alt_screen`）拖选 | （a）第 0 行与最底行水平框选绝不误触发 50ms 自动滚屏；（b）进入外侧 padding 带/垂直推进边界带立即渐进加速滚屏并同步扩展 `sel_head`；（c）`alt_screen`（`history_size == 0`）下自动滚屏立即短路不空转 |
+| TC-V11-02 | TUI `mouse_mode` 框选 `Capture` 阶段滚轮接管与 `Shift+滚轮` 兜底 | 在开启 `mouse_mode` 的 AI CLI TUI 中存在可回看历史时：（a）左键拖选并在画布内、拖到侧栏文件树或代码编辑器等可滚动兄弟组件上方时滑动滚轮/触控板；（b）非框选态按住 `Shift` 滑动滚轮 | （a）滚轮由 `TerminalView` `DispatchPhase::Capture` 优先接管，不被兄弟滚动区截胡也不转成 PTY 鼠标序列，驱动本地 scrollback 滚屏并更新 `sel_head`；（b）非框选态 `Shift+滚轮` 强制本地滚屏，不发送 PTY 鼠标码 |
+| TC-V11-03 | `Shift+左键点击` 跨屏扩选与复制成功反馈 | 在主屏历史某行左键单击设置起点，松手滚屏到另一屏幕位置后按住 `Shift` 左键点击终点，随后按下 `⌘C`（非 macOS 为 `Ctrl+Shift+C`） | 单击不渲染单格高亮但保留锚点，滚屏后 `Shift+点击` 精准选中跨屏起止全部文本；复制成功后剪贴板写入正确内容并弹出轻量 Toast 提示 |
+| TC-V11-04 | 右侧可拖拽滚动条、防抢焦与可点击「回到底部」控件 | （a）主屏输出大量历史后点击滚动条轨道空白处并拖动滑块（含拖出画布左右边界）；（b）查看终端最末列字符与右上角「↑ 历史 +N 行 · 回到底部 ↓」按钮并点击；（c）切入 `alt_screen` | （a）点击轨道精准跳至对应历史比例，滑块跨边界拖拽流畅跟手且不冒泡误触发选区；（b）最末列字符与滚动条间留有 `10px` 安全边距不被遮挡，点击右上角悬浮按钮立即滚回底部（`display_offset == 0`）；（c）`alt_screen` 下滚动条隐藏 |
+| TC-V11-05 | 30,000 行满缓冲、`ALT_SCREEN`/清屏序列与 `resize` Reflow 防漂移 | （a）主屏输出超过 30,000 行挤出顶部历史期间切入并退出 `vim`（`ALT_SCREEN`）、触发 `CSI 2 J`/`CSI 3 J`/`CSI K`、混合上下滚与 `RIS`；（b）框选与开启搜索后拖拽窗口改变终端列宽 `cols` | （a）切入/退出 `vim`、清线及混合上下滚绝不错误暴涨或漏算 `evicted_lines`，选区高亮与复制文本始终精准匹配或安全夹紧；（b）列宽变化触发 `layout_epoch` 递增，自动清理过期选区并重算搜索命中位置 |
+| TC-V11-06 | 搜索栏防抢焦、非 macOS `Ctrl+Shift+F`、双色高亮与分层 `Esc` | （a）非 macOS 下聚焦终端按 `Ctrl+Shift+F`（macOS 按 `⌘F`），用鼠标点击搜索框输入跨折行关键字、切换 `Aa`/`.*`、测非法正则 `[abc` 与 `Enter`/`Shift+Enter` 跳转；（b）在搜索栏开启时再打开一个模态弹窗，连续两次按 `Esc` | （a）非 macOS `Ctrl+Shift+F` 不被当 `0x06` 吞掉，鼠标点击搜索框不被 `swarm_view`/`code_view` 外层容器抢回终端焦点；实时展示 `i / N` 与双色高亮，回底按钮垂直避让；（b）第 1 次 `Esc` 优先关模态弹窗，第 2 次 `Esc` 关搜索栏并回焦 `TerminalView`，绝不向 PTY 发 `0x1b` |
+| TC-V11-07 | 双击单字符词/三击单字符行与右键菜单 `Esc` 闭环 | （a）在含单字符词、中文宽字符与软折行长命令行中分别双击词（含单字符词 `x`）及三击逻辑行（含独立单字符行）；（b）保持终端聚焦右键弹出菜单（含窗口右下角边缘点击），随后直接按 `Esc` | （a）`selection_active` 保障单字符词/行均正常高亮并可复制，三击按 `WRAPLINE` 选中完整逻辑行；（b）右键保留选区、防裁切且菜单内部点击不冒泡触发外层聚焦；菜单打开时按 `Esc` 直接关闭菜单，绝不向 PTY 发送 `0x1b` |
+| TC-V11-08 | 双阶段 `⌘+点击`/`Ctrl+点击` URL 与本地路径链接（下划线零偏移） | 终端输出 `"https://en.wikipedia.org/wiki/Rust_(programming_language)"`、`[doc](http://[::1]:8080/a,b;c).`、`(src/main.rs:12)` 与 `javascript:alert(1)`，先普通单击再按住主修饰键悬停并点击 | 普通单击绝不误开目标；按住主修饰键悬停 `"https://..."`/`[doc](http://...)` 时剥离前导包裹符后下划线精确紧贴真实 URL 无偏移，括号 URL 与 IPv6 完整打开，`(src/main.rs:12)` 剥括号跳转第 12 行，`javascript:` 不识别 |
+| TC-V11-09 | 非 macOS 字号缩放、真清屏、写回线程退出与工作区 OSC 52 隔离 | （a）非 macOS 聚焦终端按 `Ctrl+`/`Ctrl-`/`Ctrl0`（macOS 按 `⌘+` 等）重启验证恢复；（b）主屏执行 `⌘K`；（c）分别在后台未激活工作区 B 与当前可见工作区 A 触发 `OSC 10/11` 与 `OSC 52`，最后退出/`kill()` 终端 | （a）非 macOS `Ctrl-` 等不被吞为 `0x1f`，缩放触发 PTY resize 并在 `~/.arbiter/terminal.json` 跨重启恢复；（b）`⌘K` 清空历史并重绘提示符；（c）`PtyWrite` 无死锁应答且终端退出/`kill()` 后 `PtyWrite` 写回 OS 线程退出零泄漏；后台 B 的 OSC 52 不覆写剪贴板（切入时排空旧缓存），仅活跃可见 A 同步写入 |
 
 ## 3. Bug 回归用例（测试反馈）
 

@@ -1,4 +1,4 @@
-# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v9 增量更新）
+# 技术方案：多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级（v11 增量更新）
 
 ## 1. 背景与现状卡死根因复盘
 
@@ -1586,3 +1586,251 @@ stateDiagram-v2
 - **网络与 GitHub API 限流降级**：`probe_and_check_lsp_updates` 中任意单语言 HTTP 请求超时/403 限流时仅置该语言 `latest_version = None`、`update_available = false`，不误报最新也不阻塞其余语言探测；
 - **API 兼容性**：`prepare_openspec_amend_explore_dispatch` 等原有公开函数签名完全保留，新增带 `_with_prompt_dir` 后缀扩展函数确保既有单测与外部调用零破坏；
 - **明确不做**：不自动修改用户本地 `~/.zshrc` / `~/.bashrc` 等 Shell 配置文件；不对外部系统路径（`/usr/bin/clangd` 等）执行原地覆写或自动卸载；不跨工作区共享未提交编辑草稿。
+
+---
+
+## 17. 原生终端复制滚屏修复与现代终端能力全面增强设计（v11 新增）
+
+### 17.0 架构一致性说明
+
+本节设计与仓内 `docs/architecture.md` 保持完全一致：
+- 继续沿用单进程 `gpui-kit` GPU 原生渲染架构与 `portable-pty` + `alacritty_terminal 0.26` 终端引擎，不引入 WebView、重型调试器或外部守护进程；
+- 保留各家原生 CLI TUI 体验与按键语义，仅补齐防误触边缘自动滚屏、Capture 阶段框选滚轮接管、滚动条与搜索/右键/链接/缩放/协议回写能力；
+- 终端偏好配置文件落盘 `~/.arbiter/terminal.json`（与 `editor.json` 解耦），严格遵循 `docs/architecture.md §7 & §9.2` 的单目录向前兼容与 `#[serde(default)]` 扩充原则。
+
+### 17.1 总体交互架构、核心时序与状态机
+
+```mermaid
+flowchart TD
+    Input["用户输入与窗口事件 (键盘/鼠标/滚轮/缩放/粘贴)"]
+    Shell["main.rs 窗口壳与全局路由 (滚动条跨边界拖拽 / ⌘F / ⌘+/-/0 / 全局 Esc 分层)"]
+    View["terminal_view.rs (canvas Capture 滚轮接管 / 防误触热区 / 右键菜单 / 延迟 SearchBar / 双阶段 ⌘+点击链接)"]
+    Term["arbiter-swarm::ManagedTerminal (30,000行 / EvictionTrackingHandler / layout_epoch / Osc52::OnlyCopy)"]
+    P2["异步 PtyWrite 写回线程 (EOF/kill 释放通道) 与 OSC 52 队列"]
+    Prefs["state.rs & ui_tokens.rs (~/.arbiter/terminal.json 字号持久化 / Toast / 仅活跃可见终端消费 OSC 52)"]
+
+    Input --> Shell --> View
+    View -->|"选区 / 滚动 / 搜索 / 清历史"| Term
+    Term -->|"TerminalSnapshot (evicted_lines, layout_epoch)"| View
+    Term --> P2
+    P2 -->|"on_wakeup 唤醒"| Prefs
+    View -->|"字号联动 / 复制 Toast / 打开 URL"| Prefs
+```
+
+```mermaid
+sequenceDiagram
+    participant U as "用户"
+    participant Win as "main.rs 窗口壳"
+    participant TV as "TerminalView"
+    participant MT as "ManagedTerminal (PTY)"
+    participant W2 as "PtyWrite 独立写回线程"
+    participant App as "ArbiterApp (主线程)"
+
+    U->>TV: "左键按下并拖入外侧 padding 带/垂直推进边界带，或跨兄弟组件滚动滚轮"
+    TV->>TV: "canvas paint 注册 window.on_mouse_event::<ScrollEvent>(Capture) 拦截 is_selecting 滚轮"
+    TV->>MT: "非 alt_screen (或 Shift+滚轮) 下无视 mouse_mode 优先 scroll_display(lines)"
+    MT-->>TV: "返回 TerminalSnapshot (evicted_lines, layout_epoch)"
+    TV->>TV: "校验 layout_epoch 同步选区/搜索命中并刷新 sel_head"
+
+    Note over MT: "满 30,000 行缓冲输出期间"
+    MT->>MT: "feed_bytes 内用 EvictionTrackingHandler 包装 &mut Term 逐事件累计主屏 evicted_lines"
+
+    MT-->>W2: "TermEvent::PtyWrite / ColorRequest -> sync_channel(64).try_send"
+    W2->>MT: "异步写入 PTY writer 并 flush (EOF 与 kill() 时 .take() 释放发送端防线程泄漏)"
+    MT-->>App: "TermEvent::ClipboardStore (<=1MB) 入队并触发 on_wakeup"
+    App->>App: "仅当前活跃工作区可见终端消费 take_pending_clipboard_store() 写入剪贴板"
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 空闲
+    空闲 --> 左键框选: "Left MouseDown (无 Shift, 记录 drag_start_y)"
+    空闲 --> Shift扩选: "Left MouseDown (Shift 且已有 sel_anchor)"
+    Shift扩选 --> 左键框选: "进入 is_selecting 并拖动"
+    左键框选 --> 边缘热区自动滚屏: "进入外侧 padding 带/越界，或垂直偏离起拖行后进入内侧边界带 (非 alt_screen 且 history_size > 0)"
+    边缘热区自动滚屏 --> 左键框选: "移出热区"
+    左键框选 --> 空闲: "Left MouseUp"
+    空闲 --> 滚动条拖拽: "鼠标按下滚动条滑块"
+    滚动条拖拽 --> 空闲: "Left MouseUp"
+    空闲 --> 右键菜单打开: "Right MouseDown (保留当前选区)"
+    右键菜单打开 --> 空闲: "点击菜单项 / 外部区域 / Esc 优先由 TerminalView 拦截关闭 (绝不发 0x1b)"
+    空闲 --> 主修饰键链接悬停: "按住 Cmd(macOS) 或 Ctrl(非macOS) 悬停于文件/URL"
+    主修饰键链接悬停 --> 空闲: "松开修饰键或移出链接"
+    空闲 --> 搜索栏激活: "按下 Cmd+F / Ctrl+Shift+F 或右键查找 (延迟创建 InputState)"
+    搜索栏激活 --> 空闲: "Esc 由搜索栏或 handle_key_down 拦截关闭并归还 TerminalView 焦点 (绝不发 0x1b)"
+```
+
+### 17.2 底层终端引擎增强（`crates/arbiter-swarm/src/terminal.rs` & `lib.rs`）
+
+1. **增大默认历史缓冲、安全模式与绝对行号基准**：
+   - 新增常量 `pub const DEFAULT_SCROLLBACK_LINES: usize = 30_000;`，在 `ManagedTerminal::spawn` 初始化 `Term` 时显式构造 `TermConfig { scrolling_history: DEFAULT_SCROLLBACK_LINES, osc52: alacritty_terminal::term::Osc52::OnlyCopy, ..Default::default() }`（显式锁定仅单向复制到剪贴板，禁止 `ClipboardLoad`）；
+   - `TermState` 新增 `evicted_lines: u64`、`scroll_region: Range<usize>`（初值 `0..rows`）、`primary_history_before_alt: usize`、`layout_epoch: u64`；
+   - `TerminalSnapshot` 新增公开字段 `pub evicted_lines: u64` 与 `pub layout_epoch: u64`（`build_snapshot_uncached` 异常回退分支均默认 `0`）；
+   - **新增/变更接口字段定义表**：
+
+   | 字段 / 类型 | 类型 | 必填 | 默认值 | 说明 |
+   | --- | --- | --- | --- | --- |
+   | `DEFAULT_SCROLLBACK_LINES` | `usize` | 是 | `30_000` | 默认 scrollback 最大历史行数 |
+   | `TermConfig.osc52` | `Osc52` | 是 | `Osc52::OnlyCopy` | 显式限制 OSC 52 仅允许剪贴板写入，禁止读取 |
+   | `TerminalSnapshot.evicted_lines` | `u64` | 是 | `0` | 累计从主屏历史顶部挤出或清理的逻辑行基准 |
+   | `TerminalSnapshot.layout_epoch` | `u64` | 是 | `0` | 列宽 `cols` 变更触发折行 reflow 时递增的布局代次 |
+   | `TerminalSearchOptions.case_sensitive` | `bool` | 否 | `false` | 终端搜索是否区分大小写 |
+   | `TerminalSearchOptions.use_regex` | `bool` | 否 | `false` | 终端搜索是否启用正则表达式 |
+   | `TerminalSearchMatch.abs_line` | `isize` | 是 | — | 命中段所在物理行绝对行号（含 `evicted_lines`） |
+   | `TerminalSearchMatch.start_col` | `usize` | 是 | — | 命中段起始列（0-based，含） |
+   | `TerminalSearchMatch.end_col` | `usize` | 是 | — | 命中段结束列（0-based，左闭右开） |
+
+2. **`evicted_lines` 精确逐事件追踪与 `resize()` 坐标同步（废弃 `Selection` 哨兵）**：
+   - 严禁使用 chunk 级 `Line(0)` `Selection` 哨兵（`alacritty_terminal 0.26.0` 中 `swap_alt` 会切至 `inactive_grid` 并清空 `selection`、`CSI K`/`CSI 2 J`/`ClearMode::Above/Below`/`RIS` 会置 `None`、`scroll_down_relative` 反向旋转但 `grid.scroll_down` 不拉回历史），统一改为在封装函数 `feed_bytes(state: &mut TermState, processor: &mut ansi::Processor<ansi::StdSyncHandler>, chunk: &[u8])`（后台读线程与单测共用）内构造轻量 `EvictionTrackingHandler<'a>` 包裹 `&mut Term<PtyEventListener>` 实现 `alacritty_terminal::vte::ansi::Handler`；
+   - **关键实现红线**：`vte::ansi::Handler` 对所有方法均有默认空实现，包装器 **MUST 通过声明宏或逐一委派显式单行透传 `Term<T>` 实现的全部 `Handler` 方法**（覆盖光标、SGR 颜色、标题、键盘模式、字符集、OSC 52、DSR/DA 等），严禁依赖 trait 默认空实现导致仿真能力静默丢失；
+   - 定义内部辅助 `record_push(before_hist: usize, pushed: usize)`：向 `*evicted_lines` 累加 `(before_hist + pushed).saturating_sub(DEFAULT_SCROLLBACK_LINES) as u64`；仅在 `!term.mode().contains(TermMode::ALT_SCREEN)` 下精确追踪以下历史变更事件：
+     1. `input(c)`: 透传前检查若 `scroll_region.start == 0 && mode.contains(TermMode::LINE_WRAP)` 且 `c.width().unwrap_or(0) > 0`、`cursor.input_needs_wrap || (c.width() > Some(1) && cursor.point.column.0 + 1 >= cols)` 且 `cursor.point.line.0 as usize + 1 == scroll_region.end`，则 `pushed = 1`（否则 `0`），透传后执行 `record_push(before_hist, pushed)`；
+     2. `put_tab(count)`: 当 `scroll_region.start == 0 && mode.contains(TermMode::LINE_WRAP) && cursor.input_needs_wrap && cursor.point.line.0 as usize + 1 == scroll_region.end` 时 `pushed = 1`，透传后执行 `record_push`；
+     3. `linefeed()` / `newline()`: 当 `scroll_region.start == 0 && cursor.point.line.0 as usize + 1 == scroll_region.end` 时 `pushed = 1`，透传后执行 `record_push`；
+     4. `scroll_up(lines)`: 当 `scroll_region.start == 0` 时 `pushed = lines.min(scroll_region.end - scroll_region.start)`，透传后执行 `record_push`；
+     5. `delete_lines(lines)`: 当 `scroll_region.start == 0 && cursor.point.line.0 == 0 && scroll_region.contains(&Line(0))` 时 `pushed = lines.min(screen_lines).min(scroll_region.end - scroll_region.start)`，透传后执行 `record_push`；
+     6. `clear_screen(mode)`:
+        - `ClearMode::All`（`CSI 2 J`）：透传前镜像 `Grid::clear_viewport` 逻辑逆序扫描 `(0..screen_lines).rev()` 找到最后含 `!cell.is_empty()` 的可见行，得 `pushed = last_non_empty_row + 1`（全空则为 `0`），透传后执行 `record_push(before_hist, pushed)`；
+        - `ClearMode::Saved`（`CSI 3 J`）：透传后累加 `*evicted_lines += before_hist as u64`；
+        - `ClearMode::Above` / `ClearMode::Below` 或处于 `ALT_SCREEN`：仅透传（`pushed = 0`）；
+     7. `reset_state()`（`RIS`）：读取 `cleared = if alt_screen { *primary_history_before_alt } else { before_hist }`，透传后累加 `*evicted_lines += cleared as u64`，重置 `*primary_history_before_alt = 0` 与 `*scroll_region = 0..term.screen_lines()`；
+     8. `set_scrolling_region(top, bottom)`: 透传后同步更新 `*scroll_region`（对应 `Term::set_scrolling_region` 逻辑，`top < bottom` 时设为 `(top - 1)..bottom.min(screen_lines)`）；
+     9. `set_private_mode` / `unset_private_mode`: 透传前若 `!alt_screen` 更新 `*primary_history_before_alt = before_hist`（确保切入 `ALT_SCREEN` 时不误增 `evicted_lines`，且在 `ALT_SCREEN` 内遇 `RIS` 可还原主屏历史数量）；若命中 `PrivateMode::Named(NamedPrivateMode::ColumnMode)`（DECCOLM）则在透传后重置 `*scroll_region = 0..term.screen_lines()`；
+   - **`ManagedTerminal::resize(cols, rows)` 坐标同步**：
+     - 加锁记录 `old_cols = guard.cols`、`old_rows = guard.rows`、`before_hist = guard.term.grid().history_size()`、`before_cursor_line = guard.term.grid().cursor.point.line.0.max(0) as usize`、`was_alt = guard.term.mode().contains(TermMode::ALT_SCREEN)`；
+     - 调用 `guard.term.resize(...)` 并重置 `guard.scroll_region = 0..guard.rows`；
+     - 若 `old_cols != guard.cols`（列宽变化触发折行 reflow）：递增 `guard.layout_epoch += 1`（通知上层视图清空过期选区并重算搜索命中）；
+     - 若仅高度收缩（`old_cols == guard.cols && guard.rows < old_rows && !was_alt`）：按 `Grid::shrink_lines` 规则计算 `required_scrolling = (before_cursor_line + 1).saturating_sub(guard.rows)`，累加 `(before_hist + required_scrolling).saturating_sub(DEFAULT_SCROLLBACK_LINES) as u64` 至 `guard.evicted_lines`；
+   - 显式调用 `clear_scrollback_and_screen` 时：若非 `alt_screen`，将当前 `guard.term.grid().history_size() as u64` 累加至 `guard.evicted_lines`；
+   - **统一绝对行号公式**：
+     - 视口顶部绝对行号：`vp_top_abs = snap.evicted_lines as isize + snap.history_size as isize - snap.display_offset as isize`；
+     - 任一物理网格行 `abs_line` 反查当前 `grid` 偏移：`local_abs = abs_line - guard.evicted_lines as isize`，当 `local_abs < 0` 时说明该端已被挤出历史顶端，在 `extract_grid_text_from_term` 中安全夹紧到当前最早保留行 `(0, 0)`，绝不偏移到错误行内容。
+
+3. **检索、选词、选逻辑行与清屏清历史接口**（由 `crates/arbiter-swarm/src/lib.rs` 导出 `TerminalSearchMatch`、`TerminalSearchOptions`）：
+   - `pub fn search_scrollback(&self, query: &str, opts: TerminalSearchOptions, max_matches: usize) -> Result<Vec<TerminalSearchMatch>, String>`：
+     - 遍历全部可见与历史网格，按 `Flags::WRAPLINE` 合并为逻辑行并记录每个字符对应的 `(abs_line, col, char_cols)` 坐标表（跳过 `WIDE_CHAR_SPACER` / `LEADING_WIDE_CHAR_SPACER`）；
+     - 依据 `opts.case_sensitive` / `opts.use_regex` 匹配逻辑行文本（非法正则直接返回 `Err(msg)` 供 UI 红字反馈），并将命中字节区间按跨行切分映射回一个或多个 `TerminalSearchMatch { abs_line, start_col, end_col }`；达 `max_matches`（默认 `5000`）即停止以保障高缓冲查询响应。
+   - `pub fn word_range_at(&self, abs_line: isize, col: usize) -> Option<((isize, usize), (isize, usize))>`：
+     - 在合并 `WRAPLINE` 的逻辑行内对点击位置执行词边界分类（ASCII 字母数字/`_`/`-`/`.`/`/`/`:`、CJK 非标点汉字、连续空白、标点符号），并返回含宽字符完整列宽（`WIDE_CHAR` +1 占位格）的起止 `(abs_line, col)`。
+   - `pub fn logical_line_range_at(&self, abs_line: isize) -> Option<((isize, usize), (isize, usize))>`：
+     - 沿 `Flags::WRAPLINE` 向上/向下聚合整条逻辑行的首行首列与末行末有效列。
+   - `pub fn scroll_to_display_offset(&self, offset: usize)` & `pub fn scroll_to_abs_line_centered(&self, abs_line: isize)`：
+     - 直接滚动至指定 `display_offset`（用于滚动条点击与拖拽）或居中定位到目标 `abs_line`（用于搜索结果上下跳转）。
+   - `pub fn clear_scrollback_and_screen(&self) -> Result<()>`：
+     - 若处于 `alt_screen`，不破坏备用屏状态仅向 PTY 发送 `\x0c`；
+     - 若处于主屏，累加 `evicted_lines += history_size`，调用 `guard.term.grid_mut().clear_history()`、`guard.term.scroll_display(Scroll::Bottom)`，递增 `revision`，并向 PTY 写入 `\x0c` 触发 shell 重绘提示符。
+
+4. **P2 异步协议回写防泄漏与 OSC 52 单向剪贴板同步**：
+   - 在 `ManagedTerminal::spawn` 创建容量 `64` 的 `std::sync::mpsc::sync_channel::<Vec<u8>>(64)`，将发送端包装为 `pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>` 供 `PtyEventListener`、`ManagedTerminal` 与后台读线程共享，并启动独立后台写回线程（循环 `rx.recv()` 写入 `writer_arc` 并 `flush`）；
+   - **线程生命周期防泄漏闭环**：在 PTY 读线程 EOF / 读取错误退出分支及 `ManagedTerminal::kill()` 中，均调用 `if let Ok(mut tx) = self.pty_write_tx.lock() { let _ = tx.take(); }` 显式释放 `SyncSender`，确保即使 `ManagedTerminal` 仍被前端视图或 `SwarmHub` 持有缓存，后台写回 OS 线程也能随通道关闭立刻退出，绝不泄漏 OS 线程；
+   - `PtyEventListener` 事件处理：
+     - `TermEvent::PtyWrite(text)`：持锁读取 `Option<SyncSender>` 并调用 `try_send(text.into_bytes())` 投递，绝不在 `feed_bytes` 或读线程内直接阻塞写 PTY；
+     - `TermEvent::ColorRequest(idx, fmt)`：查询暗色终端默认颜色映射（`256 -> 0xe6edf3` 前景、`257 -> 0x14171f` 背景、`258 -> 0x60a5fa` 光标，其余索引按 `ansi_256_fallback`/`named_color_rgb` 解析）并调用 `fmt(Rgb { r, g, b })` 后经同通道 `try_send` 异步回写，完整响应 OSC 10/11/12 查询；
+     - `TermEvent::ResetTitle`：清空 `title_state.osc_title` 并递增 `revision`；
+     - `TermEvent::ClipboardStore(ClipboardType::Clipboard, text)`：配合 `TermConfig.osc52 = Osc52::OnlyCopy`，校验 `!text.is_empty() && text.len() <= 1024 * 1024`（1MB 上限防恶意大负载）后写入 `pending_clipboard` 并由外部触发 `on_wakeup`（忽略 `ClipboardType::Selection`）；新增 `pub fn take_pending_clipboard_store(&self) -> Option<String>` 供 UI 消费。
+
+### 17.3 终端视图交互与渲染增强（`crates/arbiter-app/src/terminal_view.rs`）
+
+1. **P0 防首末行误触热区、Capture 阶段滚轮接管、`Shift+点击` 与单格有效选区**：
+   - **防首末行误触边缘热区**：已知 `TERMINAL_PAD_Y = 10.0`（`terminal_view.rs:47`），若无差别设置 20px 内侧热区会覆盖第 0 行与最底行导致水平框选立刻误滚。改为在 `TerminalView` 记录左键按下 Y 坐标 `drag_start_y: Option<f32>`，并在 `auto_scroll_delta(pos)` 中分两级判断：
+     - **一级（外侧 padding 带与画布越界，不覆盖正文首末行）**：`y <= top + pad_y` 或 `y >= bottom - pad_y` 立即触发 `1..=8` 行/tick 渐进滚屏；
+     - **二级（垂直推进内侧边界带 `INNER_EDGE_BAND_PX = 8.0`）**：仅当指针进入 `y < top + pad_y + 8.0` 且满足向上垂直偏离起拖行（`y < drag_start_y - line_h * 0.5`），或进入 `y > bottom - pad_y - 8.0` 且满足向下垂直偏离起拖行（`y > drag_start_y + line_h * 0.5`）时触发 `1` 行/tick 平滑滚屏；水平拖动选中首行或最底行绝不误触发 50ms 自动滚屏；
+     - 在 `sync_auto_scroll` 中，若当前处于 `snap.alt_screen || snap.history_size == 0` 直接取消自动滚屏任务防空转。
+   - **Capture 阶段框选滚轮接管（替代 `main.rs` 冒泡转发）**：实测 `gpui-pre-0.3.14/src/elements/div.rs:390-397` 中 `Div::on_scroll` 仅在 `DispatchPhase::Bubble` 触发，光标拖到侧栏/代码编辑器等可滚动兄弟组件上方时滚轮会被子组件先消费。改为在 `TerminalView` `canvas` paint 阶段（`terminal_view.rs:1416-1421` 紧随 `window.handle_input`）注册 `window.on_mouse_event::<ScrollEvent>(...)`：仅在 `phase == DispatchPhase::Capture` 且终端 `view.read(cx).is_selecting` 为 `true` 时接入处理（`cx.stop_propagation()`）：
+     - 像素滚动步进使用动态 `self.cell_metrics.1.max(1.0)` 替代硬编码 `TERMINAL_LINE_HEIGHT`；
+     - 当 `!snap.alt_screen || ev.modifiers.shift` 时，**无视 `snap.mouse_mode`** 优先执行本地 `self.term.scroll_display(lines)` 并依据 `last_drag_pos` 实时更新 `self.sel_head`；
+     - 非框选态沿用 `TerminalView` 原有 `on_scroll` 分支，保留 `Shift+滚轮` 作为 `mouse_mode`/`alt_screen` 下的本地强滚动兜底。
+   - **`Shift+点击` 扩选、单格有效选区与复制反馈**：
+     - `TerminalView` 新增 `selection_active: bool` 字段并修订 `normalized_selection()` 为 `if a == b && !self.selection_active { return None; }`：
+       - 普通无 `Shift` 单击（`ev.click_count == 1`）设 `sel_anchor = Some(cell); sel_head = Some(cell); selection_active = false; drag_start_y = Some(f32::from(ev.position.y));`（仅留锚点，不渲染高亮，支持后续 `Shift+点击`）；
+       - 拖动跨格（`sel_head != sel_anchor`）、`Shift+左键点击`（`ev.modifiers.shift && self.sel_anchor.is_some()`）、双击、三击或「全选」均置 `selection_active = true`，彻底修复双击单字符词/三击单字符行因 `a == b` 被 `normalized_selection()` 过滤无法高亮与复制的边界漏洞；
+     - `⌘C` / `Ctrl+Shift+C`、`Copy` Action 及右键「复制」成功写入剪贴板后，通过 `app.update(cx, |app, cx| app.set_notice(false, "已复制到剪贴板", cx))` 展示轻量 Toast。
+   - **双击选词、三击选行与 `layout_epoch` 重排同步**：
+     - 在 `gpui-pre-0.3.14` 中 `MouseDownEvent.click_count` 为 **`usize` 公开字段**（非方法），`on_mouse_down(MouseButton::Left)` 通过 **`ev.click_count`** 判断：`ev.click_count >= 3` 调用 `self.term.logical_line_range_at(cell.0)`，`ev.click_count == 2` 调用 `self.term.word_range_at(cell.0, cell.1)`，置 `selection_active = true` 且 `is_selecting = false`（记录保护标记防止紧随 `on_mouse_up` 清空或误触发链接）；
+     - `TerminalView` 记录 `last_layout_epoch: u64`，渲染前比对 `snap.layout_epoch != self.last_layout_epoch` 时，自动清理过期选区（`sel_anchor = None; sel_head = None; selection_active = false; is_selecting = false; last_drag_pos = None; auto_scroll_task = None`）并在 `search_open` 且查询非空时立即触发重算检索命中。
+
+2. **P0 右侧可拖拽滚动条、可点击「回到底部」控件与外层防抢焦**：
+   - 已知 `swarm_view.rs:1999-2006` 与 `code_view.rs:1990-1997` 在终端外层容器绑定了冒泡 `on_mouse_down(MouseButton::Left)` 强制 `fh_click.focus(window, cx)`；因此 **悬浮搜索栏容器、右键上下文菜单容器、右上角「回到底部」按钮与右侧滚动条交互区** MUST 全部显式绑定 `on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())` 与 `on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())`，杜绝外层容器抢回焦点；
+   - 定义 `const SCROLLBAR_GUTTER_W: f32 = 10.0;`、`const SCROLLBAR_MIN_THUMB_H: f32 = 24.0;`。在 `prepaint` 计算 `inner_w` 时预留 `SCROLLBAR_GUTTER_W` 右侧边距，避免终端最末列字符与滚动条重叠；
+   - 仅当 `!snap.alt_screen && snap.history_size > 0` 时绘制右侧滚动条轨道（宽 `10px`，靠画布右侧内嵌 `2px` 边距）与滑块：
+     - 滑块高度 `thumb_h = (track_h * snap.rows as f32 / (snap.history_size + snap.rows) as f32).clamp(SCROLLBAR_MIN_THUMB_H, track_h)`；
+     - 滑块位置按 `display_offset / history_size` 映射（`display_offset == 0` 在最底部，`display_offset == history_size` 在最顶部）；
+     - 鼠标左键点击轨道空白处按点击比例直接 `scroll_to_display_offset`，按下滑块或轨道进入 `is_dragging_scrollbar = true`，支持光标拖出终端区域后通过 `main.rs` 窗口级 `on_mouse_move` / `on_mouse_up` 持续平滑拖拽；
+   - 将原右上角 `canvas` 内静态绘制的 `↑ 历史 +N 行` 升级为可点击 GPUI 悬浮按钮（`↑ 历史 +N 行 · 回到底部 ↓`）：当 `snap.display_offset > 0` 时渲染，点击调用 `self.term.scroll_to_bottom()` 并阻止事件冒泡；当 `self.search_open == true` 时自动向下方偏移避让（如 `top(px(48.0))`），避免与搜索栏重叠。
+
+3. **P1 终端内搜索栏（延迟初始化 `InputState`）、焦点隔离与画布高亮**：
+   - `state.rs:4131` 的 `ensure_terminal_view` 与 `TerminalView::new` 均不接收 `&mut Window`，因此 **保留原签名不变**，`TerminalView` 改为持有 `search_input: Option<Entity<InputState>>` 与 `_search_input_sub: Option<Subscription>`：
+     - 仅在首次调用 `pub fn open_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>)` 时懒创建 `cx.new(|cx| InputState::new(window, cx).placeholder("搜索终端输出..."))`，参照 `state.rs:2586-2591` 用 `cx.subscribe_in(&input, window, ...)` 订阅 `InputEvent::Change`（实时检索）与 `InputEvent::PressEnter { secondary }`（`secondary` 跳上一处，否则跳下一处）；
+     - 同步保存 `self.search_open = true`，聚焦输入框并在搜索栏外层容器绑定 `on_mouse_down(Left/Right)` `cx.stop_propagation()` 防止被 `swarm_view`/`code_view` 外层容器抢走焦点导致键入直打 shell；
+     - 搜索栏容器同步绑定 `on_key_down` 优先拦截无修饰键 `"escape"`，直接调用 `close_search_bar(window, cx)`（置 `search_open = false`、清理高亮、执行 `self.focus_handle.focus(window, cx)`）并 `cx.stop_propagation()`，确保无论焦点在 `search_input` 还是按钮上按 `Esc` 均稳定关闭并回焦终端；
+   - `TerminalView` 其余搜索状态：`search_case_sensitive: bool`、`search_regex: bool`、`search_matches: Vec<TerminalSearchMatch>`、`search_current_idx: usize`、`search_error: Option<String>`、`search_last_revision: u64`、`search_last_layout_epoch: u64`，提供 `is_search_open(&self) -> bool` 与 `close_search_bar(&mut self, window, cx)`；
+   - 搜索栏悬浮于终端画布右上角（宽度约 `340px`，含 `Input::new(input)`、`Aa` 大小写按钮、`.*` 正则按钮、命中计数 `i / N` 或错误文案、`↑` / `↓` 跳转按钮、`×` 关闭按钮）；
+   - 当 `snap.revision != self.search_last_revision` 或 `snap.layout_epoch != self.search_last_layout_epoch` 时触发重新检索；画布绘制层按 `abs_row` 将所有命中段渲染 `term_pal.search_match_bg`、当前焦点命中段渲染 `term_pal.search_current_bg`。
+
+4. **P1 右键上下文菜单与 `TerminalView::handle_key_down` 按键优先级修正**：
+   - 新增 `context_menu_pos: Option<Point<Pixels>>`，提供 `has_open_context_menu(&self) -> bool` 与 `close_context_menu(&mut self, cx)`；在 `on_mouse_down(MouseButton::Right)` 时聚焦终端（**不清除已有选区**），按 `last_bounds` 夹紧定位并打开菜单，菜单容器绑定 `on_mouse_down(Left/Right)` `cx.stop_propagation()`；
+   - 菜单提供 6 项标准操作：1) 复制（无选区禁用）；2) 粘贴；3) 全选（置 `selection_active = true`）；4) 查找；5) 清屏并清历史；6) 回到底部（`display_offset == 0` 禁用）；任一菜单项执行、画布空白点击或按下 `Esc` 时关闭菜单；
+   - **修复 `TerminalView::handle_key_down`（`terminal_view.rs:858-1004`）抢吞 `Esc` 与非 macOS 快捷键问题**：
+     1. **顶部优先消费 `Esc`（紧跟 IME 预编辑守卫之后）**：若 `ks.key == "escape" && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform && !ks.modifiers.shift` 时，若 `self.context_menu_pos.is_some()` 立即调用 `close_context_menu(cx)` 并 `cx.stop_propagation()` 返回；若 `self.search_open` 立即调用 `close_search_bar(window, cx)` 并 `cx.stop_propagation()` 返回——**两种情况均绝不向 PTY 发送 `0x1b`**；
+     2. **非 macOS `Ctrl+*` 分支前显式放行应用快捷键**：在 `terminal_view.rs:858` `if ks.modifiers.control && !ks.modifiers.alt` 控制字节映射之前增加 `#[cfg(not(target_os = "macos"))]` 守卫，遇到 `Ctrl+Shift+F`（搜索）以及 `Ctrl+=`/`Ctrl++`/`Ctrl+-`/`Ctrl+0`（字号缩放，不含 `Ctrl+/`）时直接 `return;`（不发 `0x06`/`0x1f` 给 PTY，也不调用 `stop_propagation()`），使其自然冒泡到 `main.rs` 全局快捷键处理器执行。
+
+5. **P1 双阶段链接提取（`⌘+点击` / `Ctrl+点击` + HTTP/HTTPS URL 与精确下划线区间）**：
+   - 辅助判定函数 `fn is_link_modifier_active(modifiers: &Modifiers) -> bool`：macOS 为 `modifiers.platform && !modifiers.control && !modifiers.alt`；非 macOS 为 `modifiers.control && !modifiers.alt && !modifiers.platform`；
+   - `HoveredTermLink` 扩展为持有 `target: TermLinkTarget`（`TermLinkTarget::File { path: PathBuf, line: Option<u32>, col: Option<u32> }` 或 `TermLinkTarget::Url(String)`）；
+   - 悬停与点击：`on_mouse_move` 与 `on_modifiers_changed` 仅当 `is_link_modifier_active` 为 `true` 时保留/激活 `hovered_link`；`on_mouse_up(MouseButton::Left)` 仅当 `is_click && is_link_modifier_active(&ev.modifiers)` 且未受双击/三击保护时触发打开（`TermLinkTarget::File` 调 `app.open_terminal_file_link`，`TermLinkTarget::Url(url)` 调 `cx.open_url(&url)`）；
+   - **修复 `is_token_char` 漏改与前导剥离下划线偏移（`terminal_view.rs:455-538`）**：
+     - `detect_link_at` 拆分为 **双阶段提取**：
+       - **阶段 1（HTTP/HTTPS URL 专用分词）**：新增 URL 专用 `is_url_token_char`（及对应跨行拼接判断），允许 URL 中合法出现的 `(` `)` `[` `]` `,` `;` `'` `?` `&` `=` `%` `+` `*`（仍排除空白、`│`/`┃`、全角标点 `（）【】《》、。，；：`），从而支持 Wikipedia 括号 URL（如 `https://en.wikipedia.org/wiki/Rust_(programming_language)`）、IPv6 URL（`http://[::1]:8080/a,b;c`）及带 `,`/`;` 的查询串；随后使用字符区间 **`mut s = url_start; mut e = url_end;`** 精确追踪边界：
+         - 前导剥离：`s` 循环前移剥离 `(` `[` `<` `"` `'` `` ` ``；若字符切片内包含 `http://` 或 `https://`（例如 Markdown `[label](https://example.com)`）且 `hit_idx` 位于该 URL 起止内部，则将 `s` 直接推进至 `http://`/`https://` 的起始字符索引；
+         - 尾部剥离：`e` 循环回退剥离句末标点 `.` `,` `;` `:` `!` `?` `"` `'` `` ` `` `>` 以及 **不平衡多余的 `)`/`]`**（统计 `chars[s..e]` 内 `(`/`)` 与 `[`/`]` 计数，仅在右括号/右方括号数量多于左括号时剥离末尾多余字符）；
+         - 校验 `hit_idx >= s && hit_idx < e`、`chars[s..e]` 以 `http://` 或 `https://` 开头且包含有效非空 host（排除 `file://`、`javascript:` 等非预期 scheme）；最终 **使用 `coords[s..e]` 生成下划线 `segments`**（彻底消除前导剥离导致的下划线错位）；
+       - **阶段 2（本地文件路径回退）**：若阶段 1 未命中有效 `http(s)://` URL，回退使用既有严格 `is_token_char`（继续排除 `(` `)` `[` `]` `,` `;` `'` 等，严格保护 `(src/main.rs)` 或 `[label](src/main.rs)` 不误吞括号），解析路径及 `:line:col` 并同样按精确 `coords[s..e]` 生成高亮区间。
+
+6. **P1 字号动态缩放与真·清屏清历史（`⌘K`）**：
+   - `TerminalView` 新增 `font_size: f32`（由 `ArbiterApp` 初始化及统一同步，合法范围 `9.0..=28.0`，默认 `13.0`），并提供 `set_font_size(&mut self, font_size: f32, cx)`；
+   - `prepaint` 动态计算 `line_h = (font_size * (19.0 / 13.0)).round().max(font_size + 4.0)` 与 `cell_w = text_sys.layout_width(font_id, px(font_size), 'M')`，当网格行列数变化时自动触发 `term.resize`；
+   - `handle_key_down` 中 `⌘K`（macOS）与右键「清屏并清历史」统一调用 `clear_and_reset_history`：清空 `sel_anchor`/`sel_head`/`selection_active`、`search_matches` 与 `hovered_link`，调用 `self.term.clear_scrollback_and_screen()`。
+
+### 17.4 窗口级路由、UI Token 与配置持久化（`main.rs` / `state.rs` / `ui_tokens.rs`）
+
+1. **`crates/arbiter-app/src/ui_tokens.rs` 新增 `TerminalPalette` Token**：
+
+   | Token 字段名 | 类型 | 深色模式参考值 | 浅色模式参考值 | 说明 |
+   | --- | --- | --- | --- | --- |
+   | `scrollbar_track_bg` | `Hsla` | `rgba(0xffffff0a)` | `rgba(0x0f172a0a)` | 终端右侧滚动条轨道底色 |
+   | `scrollbar_thumb_bg` | `Hsla` | `rgba(0x9da7b34d)` | `rgba(0x64748b59)` | 滚动条滑块常态颜色 |
+   | `scrollbar_thumb_hover_bg` | `Hsla` | `rgba(0xe6edf380)` | `rgba(0x33415580)` | 滚动条滑块悬停/拖拽态颜色 |
+   | `search_match_bg` | `Hsla` | `rgba(0xfbbf2444)` | `rgba(0xf59e0b44)` | 搜索普通命中项画布高亮背景 |
+   | `search_current_bg` | `Hsla` | `rgba(0xf9731699)` | `rgba(0xea580c88)` | 搜索当前聚焦命中项高亮背景 |
+   | `context_menu_bg` | `Hsla` | `theme.popover` | `theme.popover` | 终端右键菜单背景 |
+   | `context_menu_border` | `Hsla` | `theme.border` | `theme.border` | 终端右键菜单边框 |
+
+2. **`crates/arbiter-app/src/state.rs` 持久化与 OSC 52 隔离消费**：
+   - 新增独立配置结构 `TerminalPrefsConfig` 并持久化至 `~/.arbiter/terminal.json`（不与 `editor.json` 复用，防止 `save_editor_auto_save` 相互覆盖）：
+
+   | 字段名 | 类型 | 必填 | 默认值 | 说明 |
+   | --- | --- | --- | --- | --- |
+   | `font_size` | `f32` | 否 | `13.0` | 全局终端字号偏好，加载与写入时夹紧至 `9.0..=28.0` |
+
+   - `ArbiterApp` 新增 `pub terminal_font_size: f32`：启动读取 `~/.arbiter/terminal.json`，创建 `TerminalView` 时传入（`ensure_terminal_view` 与 `TerminalView::new` 签名保持无需 `window` 参数）；新增 `adjust_terminal_font_size(&mut self, delta: f32, cx)` 与 `reset_terminal_font_size(&mut self, cx)` 写盘、全量更新 `terminal_views` 并弹 Toast 提示；
+   - **OSC 52 主线程作用域隔离红线**：
+     - 仅在 **当前活跃工作区可见终端**（`ws_id == self.active_workspace_id` 且处于当前渲染展示的终端面板/主会话中）消费 `term.take_pending_clipboard_store()` 并调用 `cx.write_to_clipboard(ClipboardItem::new_string(text))`；
+     - **严禁**后台非活跃工作区静默覆写系统剪贴板；在 `select_workspace` 切入工作区时主动调用 `.take_pending_clipboard_store()` 排空丢弃目标工作区在后台累积的陈旧 OSC 52 载荷，防止切入瞬间误覆盖剪贴板。
+
+3. **`crates/arbiter-app/src/main.rs` 窗口级路由与全局 `Esc` 精确分层**：
+   - **窗口壳 `shell` 拖拽转发**：保留 `shell` 的 `on_mouse_move` 与 `on_mouse_up(MouseButton::Left)` 补充对 `tv.read(cx).is_dragging_scrollbar()` 的跨边界转发；**无需**在 `shell` 挂冒泡 `on_scroll`（已升级为 `TerminalView` `canvas` paint 阶段 `window.on_mouse_event::<ScrollEvent>` `Capture` 拦截，彻底解决跨可滚动兄弟组件被截胡问题）；
+   - **快捷键重构**：
+     - **终端内搜索（`⌘F` / `Ctrl+Shift+F`）**：移除 `main.rs:736-745` 终端聚焦跳过 `⌘F` 限制；当 `any_terminal_focused || (self.active_tab == MainTab::Swarm && 存在活跃终端)` 时打开目标 `TerminalView::open_search_bar(window, cx)`（懒创建并聚焦 `InputState`）；非 `macOS` 下协同 `TerminalView::handle_key_down` 放行的 `Ctrl+Shift+F` 命中同一入口；
+     - **字号缩放**：在全局 `on_key_down` 处理 `⌘+`/`⌘=`（`+1.0`）、`⌘-`（`-1.0`）、`⌘0`（`13.0`），非 macOS 对应 `Ctrl+=`/`Ctrl++`/`Ctrl-`/`Ctrl0`（存在模态弹窗时让渡弹窗）；
+   - **全局 `Esc` 优先链（`main.rs:969-1041` 精确层级）**：
+     1. **顶层浮层位**（紧随 `mermaid_lightbox`/`symbol_search`，与 `lsp_toolbar_menu_open` / `breadcrumbs.open_dropdown_idx` 同级）：若当前工作区存在 `has_open_context_menu()` 的终端视图，优先关闭终端右键菜单并 `cx.stop_propagation()`；
+     2. **全部顶层模态弹窗（`L977–L1031`）**：`merge_resolver` / `cli_edit` / `deliver` / `archive` / `show_global_search` / `amend` / `lsp_settings` 等保持高于查找条；
+     3. **与 `file_find_open`（`L1032`）同级，高于 `inline_peek`（`L1034`）**：若当前活跃终端存在 `is_search_open()`，调用 `tv.update(cx, |v, cx| v.close_search_bar(window, cx))` 归还终端焦点并 `cx.stop_propagation()`。
+
+### 17.5 存量兼容、边界条件与风险降级
+
+- **备用屏（`alt_screen`）边界**：`vim`/`less`/`htop`/TUI 运行于 `alt_screen` 时 `history_size == 0`，隐藏右侧滚动条与回底按钮、`sync_auto_scroll` 短路、切入切出 `ALT_SCREEN` 与备用屏操作绝不污染主屏 `evicted_lines`、`⌘K` 仅透传 `\x0c`；
+- **列宽 `resize()` Reflow 边界**：仅在 `cols` 变更引发 `layout_epoch` 递增时清理过期选区并重算搜索命中；高度变化保持主屏行号精确对齐；
+- **高吞吐、防死锁与 OS 线程生命周期**：`PtyWrite` / `ColorRequest` 有界同步通道容量 `64`，队列满时丢弃新字节不阻塞 PTY 读线程；读线程 EOF 与 `kill()` 时显式 `.take()` 释放 `SyncSender`，保证后台写回 OS 线程零泄漏；
+- **OSC 52 安全红线**：`TermConfig.osc52 = Osc52::OnlyCopy` 禁止读取剪贴板，单次 `> 1MB` 载荷丢弃，非活跃工作区静默隔离并在切换时排空陈旧缓冲；
+- **URL 与配置安全**：仅放行 `http://` 与 `https://` 协议；`~/.arbiter/terminal.json` 缺失、损坏或字号 `NaN`/越界时安全回退 `13.0`。

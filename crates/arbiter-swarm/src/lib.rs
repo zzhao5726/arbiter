@@ -28,6 +28,7 @@ pub use protocol::{
     SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 pub use terminal::{
-    ManagedTerminal, TerminalCursorShape, TerminalRow, TerminalSnapshot, TerminalSpan,
+    DEFAULT_SCROLLBACK_LINES, ManagedTerminal, TerminalCursorShape, TerminalRow,
+    TerminalSearchMatch, TerminalSearchOptions, TerminalSnapshot, TerminalSpan,
     TerminalSpawnConfig,
 };
