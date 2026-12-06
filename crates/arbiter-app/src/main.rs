@@ -822,8 +822,7 @@ impl Render for ArbiterApp {
                     && this.active_tab == MainTab::Board
                     && !window.has_focused_input(cx)
                 {
-                    this.deliver_drawer_open = !this.deliver_drawer_open;
-                    cx.notify();
+                    this.toggle_deliver_drawer(cx);
                     cx.stop_propagation();
                 } else if primary_mod
                     && !ks.modifiers.shift

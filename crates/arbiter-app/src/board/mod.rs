@@ -682,7 +682,17 @@ pub fn render_board_view(
             }
         }
         BoardSubView::Design => {
-            if !critic_ok {
+            if !has_existing_plan {
+                Button::new("board-primary-design-gen-plan")
+                    .primary()
+                    .with_size(Size::XSmall)
+                    .label("生成方案")
+                    .disabled(!has_active_change || loading_snapshot || plan_generating)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_openspec_plan_bundle(window, cx);
+                    }))
+                    .into_any_element()
+            } else if !critic_ok {
                 Button::new("board-primary-design-critic")
                     .primary()
                     .with_size(Size::XSmall)
@@ -757,8 +767,7 @@ pub fn render_board_view(
         .label(format!("交付 ({deliver_count})"))
         .tooltip("展开/收起交付抽屉 (⌘D)")
         .on_click(cx.listener(|this, _, _, cx| {
-            this.deliver_drawer_open = !this.deliver_drawer_open;
-            cx.notify();
+            this.toggle_deliver_drawer(cx);
         }));
     let deliver_btn = if app.deliver_drawer_open {
         deliver_btn.outline()

@@ -122,6 +122,12 @@ fn repo_is_pending_for_deliver(
     repo.dirty_cnt > 0 || repo.ahead > 0 || repo.unpushed_fallback > 0
 }
 
+pub(crate) fn clear_drawer_user_cleared_flag(ws_id: WorkspaceId) {
+    USER_CLEARED_FILES_WS.with(|set| {
+        set.borrow_mut().remove(&ws_id);
+    });
+}
+
 fn ensure_drawer_initial_state(app: &mut ArbiterApp, ws_id: WorkspaceId) {
     let ws_changed = LAST_DRAWER_WS_ID.with(|cell| {
         if cell.get() != Some(ws_id) {

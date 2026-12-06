@@ -20258,6 +20258,22 @@ impl ArbiterApp {
         build_incremental_commit_msg(scope, &overlay, effective_slug)
     }
 
+    /// 展开/收起右侧交付抽屉：打开时（false -> true）同步当前阶段默认作用域、重置推荐勾选文件并刷新 Diff
+    pub fn toggle_deliver_drawer(&mut self, cx: &mut Context<Self>) {
+        let opening = !self.deliver_drawer_open;
+        self.deliver_drawer_open = opening;
+        if opening {
+            if let Some(ws_id) = self.active_workspace_id {
+                crate::board::deliver_drawer::clear_drawer_user_cleared_flag(ws_id);
+            }
+            let default_scope = DeliverScope::from_board_sub_view(self.active_board_sub_view());
+            self.deliver_modal_scope = default_scope;
+            self.reset_deliver_selected_files_for_scope(default_scope);
+            self.refresh_diffs(cx);
+        }
+        cx.notify();
+    }
+
     /// 按指定作用域初始化或重选 `deliver_selected_files`（排除 `LocalDir` 下的本地 `spec_root`）
     #[allow(dead_code)]
     pub fn reset_deliver_selected_files_for_scope(&mut self, scope: DeliverScope) {
