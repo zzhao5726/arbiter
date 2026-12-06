@@ -16,10 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::state::{
-    ArbiterApp, BoardSessionChoice, BoardSubView, DispatchTarget, MainTab, RenameTarget,
-    TerminalLayout,
-};
+use crate::state::{ArbiterApp, BoardSubView, DeliverScope, MainTab, RenameTarget, TerminalLayout};
 use crate::ui_tokens;
 
 /// 渲染 Multi-CLI 协同终端工作台（单屏/协同开发分屏 + 精简任务看板 + 一行派单栏）
@@ -664,7 +661,16 @@ pub fn render_swarm_view(
         }
     };
 
-    let drawer = render_spec_quick_drawer(app, ws_id, &flow_cfg, &flow_tasks, &events, &theme, cx);
+    let drawer = render_spec_quick_drawer(
+        app,
+        ws_id,
+        &terminals,
+        &flow_cfg,
+        &flow_tasks,
+        &events,
+        &theme,
+        cx,
+    );
 
     let center = h_resizable("swarm-center-timeline-split")
         .child(
@@ -690,107 +696,6 @@ pub fn render_swarm_view(
 
     root = root.child(div().flex_1().overflow_hidden().child(center));
 
-    // 底部极简快捷指令栏（多终端或有任务时显示，单终端纯聊天全屏无遮挡）
-    let show_collab_bar = !terminals.is_empty()
-        && (app.terminal_layout == TerminalLayout::Dual
-            || terminals.len() >= 2
-            || !flow_tasks.is_empty());
-    if show_collab_bar {
-        let route_label = match &app.dispatch_target {
-            DispatchTarget::Auto => "自动 (当前终端)".to_string(),
-            DispatchTarget::BroadcastAll => "全员 (@all)".to_string(),
-            DispatchTarget::Direct(name) => format!("@{name}"),
-        };
-        let online_agents: Vec<String> = terminals.iter().map(|t| t.agent_name.clone()).collect();
-        let dispatch_weak = cx.weak_entity();
-        let cur_target = app.dispatch_target.clone();
-
-        root = root.child(
-            h_flex()
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("dispatch-target-btn")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Users)
-                        .label(route_label)
-                        .dropdown_menu(move |menu, _, _| {
-                            let w_auto = dispatch_weak.clone();
-                            let w_all = dispatch_weak.clone();
-                            let mut menu = menu
-                                .item(
-                                    PopupMenuItem::new("自动 (当前终端)")
-                                        .checked(cur_target == DispatchTarget::Auto)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_auto.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target = DispatchTarget::Auto;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("全员广播 (@all)")
-                                        .checked(cur_target == DispatchTarget::BroadcastAll)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_all.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target =
-                                                        DispatchTarget::BroadcastAll;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                );
-                            if !online_agents.is_empty() {
-                                menu = menu.separator();
-                            }
-                            for agent in &online_agents {
-                                let name = agent.clone();
-                                let w_agent = dispatch_weak.clone();
-                                let checked = cur_target == DispatchTarget::Direct(name.clone());
-                                menu = menu.item(
-                                    PopupMenuItem::new(format!("@{name}"))
-                                        .checked(checked)
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(ent) = w_agent.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.dispatch_target =
-                                                        DispatchTarget::Direct(name.clone());
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&app.dispatch_input).small()),
-                )
-                .child(
-                    Button::new("dispatch-send-btn")
-                        .primary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::SendHorizontal)
-                        .label("发送")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dispatch_message_from_bar(window, cx);
-                        })),
-                ),
-        );
-    }
-
     root.into_any_element()
 }
 
@@ -798,6 +703,7 @@ pub fn render_swarm_view(
 fn render_spec_quick_drawer(
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    terminals: &[Arc<ManagedTerminal>],
     flow_cfg: &WorkspaceFlowConfig,
     tasks: &[FlowTask],
     events: &[arbiter_swarm::TimelineEvent],
@@ -805,10 +711,12 @@ fn render_spec_quick_drawer(
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
     let tokens = ui_tokens::UiTokens::from_theme(theme);
+    let scoped_snap = app
+        .openspec_snapshot
+        .as_ref()
+        .filter(|_| app.openspec_snapshot_ws_id == Some(ws_id));
     let spec_root = flow_cfg.spec_root.as_deref().or_else(|| {
-        app.openspec_snapshot
-            .as_ref()
-            .and_then(|s| s.spec_root.as_deref())
+        scoped_snap.and_then(|s| s.spec_root.as_deref())
     });
     let (title, title_tooltip) = match (&flow_cfg.mode, &flow_cfg.active_change) {
         (FlowMode::Scratch, _) => ("临时任务 (Scratch)".to_string(), None),
@@ -824,36 +732,6 @@ fn render_spec_quick_drawer(
         _ => ("Spec 速览".to_string(), None),
     };
 
-    let planner_lbl = flow_cfg
-        .role_bindings
-        .planner
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "自动".to_string());
-    let impl_lbl = if flow_cfg.role_bindings.implementers.is_empty() {
-        "自动".to_string()
-    } else {
-        flow_cfg
-            .role_bindings
-            .implementers
-            .iter()
-            .map(|a| format!("@{a}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let rev_lbl = flow_cfg
-        .role_bindings
-        .reviewer
-        .as_deref()
-        .map(|a| format!("@{a}"))
-        .unwrap_or_else(|| "自审".to_string());
-
-    let dispatch_session_lbl = match app.board_dispatch_session_for(ws_id) {
-        BoardSessionChoice::FollowRole => "跟随角色".to_string(),
-        BoardSessionChoice::Existing(name) => format!("@{name}"),
-        BoardSessionChoice::NewSession(_) => "新建会话".to_string(),
-    };
-
     let mut body = v_flex()
         .id("spec-quick-drawer-scroll")
         .flex_1()
@@ -861,15 +739,13 @@ fn render_spec_quick_drawer(
         .p_2p5()
         .gap_2();
 
-    // 0. 同步 4 步状态导航指示（① 需求 / ② 方案 / ③ 任务 / ④ 交付，任意步骤自由切换）
+    // 0. 同步看板 3 主阶段导航指示（① 需求 / ② 方案 / ③ 任务）与横切交付 / 归档收尾快捷入口
     let overlay = app.hub.flow_get_overlay(ws_id);
     let proposal_design_drifted = arbiter_swarm::is_proposal_design_drifted(&overlay);
     let design_sync_in_progress = overlay.design_sync_in_progress;
     let has_existing_plan = flow_cfg.mode != FlowMode::Scratch
         && flow_cfg.active_change.is_some()
-        && app
-            .openspec_snapshot
-            .as_ref()
+        && scoped_snap
             .is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists));
     let external_drifted = app.external_proposal_drift.as_ref().is_some_and(|d| {
         d.local_drifted
@@ -888,7 +764,7 @@ fn render_spec_quick_drawer(
     let has_active_change =
         flow_cfg.mode != FlowMode::Scratch && flow_cfg.active_change.is_some();
     let requirement_done = has_active_change
-        && app.openspec_snapshot.as_ref().is_some_and(|s| {
+        && scoped_snap.is_some_and(|s| {
             s.artifacts
                 .iter()
                 .any(|a| a.id == "proposal" && a.status == OpenSpecArtifactStatus::Done)
@@ -896,10 +772,7 @@ fn render_spec_quick_drawer(
     let design_done = has_active_change
         && !proposal_design_drifted
         && !external_drifted
-        && app
-            .openspec_snapshot
-            .as_ref()
-            .is_some_and(|s| s.is_planning_complete)
+        && scoped_snap.is_some_and(|s| s.is_planning_complete)
         && validate_rep.is_some_and(|r| r.ok && !r.stale);
     let tasks_done = !tasks.is_empty() && done_cnt == tasks.len();
     let steps = [
@@ -924,17 +797,11 @@ fn render_spec_quick_drawer(
             tasks_done,
             "切换至看板「③ 任务」",
         ),
-        (
-            "qd-step-ship",
-            BoardSubView::Ship,
-            "④ 交付",
-            false,
-            "切换至看板「④ 交付」",
-        ),
     ];
+    let cur_sub_view = app.active_board_sub_view();
     let mut nav_row = h_flex().gap_1().items_center();
     for (id, sub, label, completed, tip) in steps {
-        let active = app.board_sub_view == sub;
+        let active = cur_sub_view == sub;
         let btn = Button::new(id)
             .with_size(Size::XSmall)
             .label(label)
@@ -947,13 +814,46 @@ fn render_spec_quick_drawer(
         };
         nav_row = nav_row.child(div().flex_1().min_w(px(0.)).child(btn.w_full().on_click(
             cx.listener(move |this, _, _, cx| {
-                this.board_sub_view = sub;
+                this.set_active_board_sub_view(sub);
                 this.switch_main_tab(MainTab::Board, false, cx);
                 cx.notify();
             }),
         )));
     }
-    body = body.child(nav_row);
+    let pending_deliver_count = app.deliver_pending_repo_count();
+    let deliver_btn = Button::new("qd-action-deliver")
+        .secondary()
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::GitBranch)
+        .label(format!("交付 ({pending_deliver_count})"))
+        .tooltip("打开横切「阶段交付」弹窗（按当前阶段预选变动仓库、提交/推送与自检）");
+    let archive_btn = Button::new("qd-action-archive")
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::Archive)
+        .label("归档收尾")
+        .tooltip("打开独立「归档收尾」弹窗（完结总览、OpenSpec 归档、MR 与 Worktree 清理）");
+    let archive_btn = if tasks_done {
+        archive_btn.primary()
+    } else {
+        archive_btn.secondary()
+    };
+    let quick_actions_row = h_flex()
+        .gap_1()
+        .items_center()
+        .child(div().flex_1().min_w(px(0.)).child(deliver_btn.w_full().on_click(
+            cx.listener(|this, _, _, cx| {
+                this.open_deliver_modal(
+                    DeliverScope::from_board_sub_view(this.active_board_sub_view()),
+                    cx,
+                );
+            }),
+        )))
+        .child(div().flex_1().min_w(px(0.)).child(archive_btn.w_full().on_click(
+            cx.listener(|this, _, _, cx| {
+                this.open_archive_modal(cx);
+            }),
+        )));
+    body = body.child(v_flex().gap_1().child(nav_row).child(quick_actions_row));
 
     // 0.5 需求-方案版本漂移、外部规范仓漂移或增量同步中警示卡片
     if has_active_change && (proposal_design_drifted || external_drifted || design_sync_in_progress) {
@@ -1033,7 +933,7 @@ fn render_spec_quick_drawer(
                                 .with_size(Size::XSmall)
                                 .label("前往 ② 方案增量同步")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.board_sub_view = BoardSubView::Design;
+                                    this.set_active_board_sub_view(BoardSubView::Design);
                                     this.switch_main_tab(MainTab::Board, false, cx);
                                     cx.notify();
                                 })),
@@ -1057,15 +957,7 @@ fn render_spec_quick_drawer(
                                     this.confirm_mark_design_synced(cx);
                                 })),
                         ),
-                )
-                .when(app.has_active_parallel_dev(ws_id), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.warning.fg)
-                            .child("并行开发正在进行：增量更新将仅追加新任务以保护已勾选进度，请注意协同。"),
-                    )
-                }),
+                ),
         );
     } else if has_existing_plan {
         body = body.child(
@@ -1101,64 +993,9 @@ fn render_spec_quick_drawer(
                                     this.trigger_incremental_design_recompute(window, cx);
                                 })),
                         ),
-                )
-                .when(app.has_active_parallel_dev(ws_id), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.warning.fg)
-                            .child("并行开发正在进行：增量更新将仅追加新任务以保护已勾选进度，请注意协同。"),
-                    )
-                }),
+                ),
         );
     }
-
-    // 1. 紧凑分工与 FollowRole 派发语义条
-    body = body.child(
-        h_flex()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .bg(ui_tokens::card_surface_bg(theme))
-            .border_1()
-            .border_color(theme.border)
-            .justify_between()
-            .items_center()
-            .gap_1()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "规划:{planner_lbl} · 实现:{impl_lbl} · 审查:{rev_lbl}"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("派发会话: {dispatch_session_lbl}")),
-                    ),
-            )
-            .child(
-                Button::new("quick-drawer-cfg-roles")
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .label("调整")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.board_sub_view = BoardSubView::Tasks;
-                        this.switch_main_tab(MainTab::Board, false, cx);
-                        cx.notify();
-                    })),
-            ),
-    );
 
     // 2. 规范校验状态徽章与轻量阶段派发指示（仅在绑定 Change 时）
     if flow_cfg.mode != FlowMode::Scratch && flow_cfg.active_change.is_some() {
@@ -1211,7 +1048,7 @@ fn render_spec_quick_drawer(
                         .items_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.board_sub_view = BoardSubView::Design;
+                            this.set_active_board_sub_view(BoardSubView::Design);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         }))
@@ -1243,6 +1080,7 @@ fn render_spec_quick_drawer(
         let phase_label = |phase: &str| -> &'static str {
             match phase {
                 "proposal" => "需求提案",
+                "proposal_finalize" => "定稿提案",
                 "design" => "技术方案",
                 "specs" => "协议规范",
                 "tasks" => "任务清单",
@@ -1257,80 +1095,133 @@ fn render_spec_quick_drawer(
             }
         };
 
-        if let Some(disp) = app.active_board_dispatch_state()
-            && let Some(phase) = disp.active_phase.as_deref()
-        {
+        let dispatch_entries = [
+            (
+                "qd-disp-board",
+                false,
+                LucideIcon::Sparkles,
+                tokens.info,
+                app.active_board_dispatch_state(),
+            ),
+            (
+                "qd-disp-apply",
+                true,
+                LucideIcon::Zap,
+                tokens.purple,
+                app.active_board_apply_dispatch_state(),
+            ),
+        ];
+        for (row_id, is_apply, icon, tone, opt_disp) in dispatch_entries {
+            let Some(disp) = opt_disp else {
+                continue;
+            };
+            let Some(phase) = disp.active_phase.as_deref() else {
+                continue;
+            };
             let phase_lbl = phase_label(phase);
-            let agent_suffix = disp
+            let target_agent = disp
                 .target_agent
                 .as_deref()
-                .map(|a| format!(" → @{a}"))
-                .unwrap_or_default();
-            body = body.child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.info.border)
-                    .bg(tokens.info.bg)
-                    .items_center()
-                    .child(
-                        Icon::new(LucideIcon::Sparkles)
-                            .size(px(12.))
-                            .text_color(tokens.info.fg),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(tokens.info.fg)
-                            .child(format!("正在派发「{phase_lbl}」{agent_suffix}")),
-                    ),
-            );
-        }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let matched_term = target_agent
+                .as_deref()
+                .and_then(|ag| terminals.iter().find(|t| t.agent_name == ag));
+            let online_agent = matched_term
+                .filter(|t| t.is_alive())
+                .map(|t| t.agent_name.clone());
+            let agent_display = match (target_agent.as_deref(), matched_term) {
+                (Some(ag), Some(t)) => {
+                    let title = t.display_title();
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() && trimmed != ag {
+                        format!("{trimmed} (@{ag})")
+                    } else {
+                        format!("@{ag}")
+                    }
+                }
+                (Some(ag), None) => format!("@{ag}"),
+                (None, _) => String::new(),
+            };
+            let label_text = if agent_display.is_empty() {
+                format!("正在派发「{phase_lbl}」")
+            } else {
+                format!("正在派发「{phase_lbl}」→ {agent_display}")
+            };
+            let clear_hover_bg = tone.border.opacity(0.45);
+            let clear_fg = tone.fg;
 
-        if let Some(apply_disp) = app.active_board_apply_dispatch_state()
-            && let Some(phase) = apply_disp.active_phase.as_deref()
-        {
-            let phase_lbl = phase_label(phase);
-            let agent_suffix = apply_disp
-                .target_agent
-                .as_deref()
-                .map(|a| format!(" → @{a}"))
-                .unwrap_or_default();
-            body = body.child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.purple.border)
-                    .bg(tokens.purple.bg)
-                    .items_center()
-                    .child(
-                        Icon::new(LucideIcon::Zap)
-                            .size(px(12.))
-                            .text_color(tokens.purple.fg),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(tokens.purple.fg)
-                            .child(format!("正在派发「{phase_lbl}」{agent_suffix}")),
-                    ),
-            );
+            let mut bar = h_flex()
+                .id(row_id)
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(tone.border)
+                .bg(tone.bg)
+                .items_center();
+
+            if let Some(ag_jump) = online_agent {
+                let tip = format!("点击聚焦跳转到 {agent_display}");
+                bar = bar
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(tone.border.opacity(0.22)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_workspace_terminal(ws_id, Some(ag_jump.clone()));
+                        let fh = this.ensure_terminal_focus_handle(ws_id, &ag_jump, cx);
+                        fh.focus(window, cx);
+                        cx.notify();
+                    }));
+            } else if !agent_display.is_empty() {
+                let tip = format!("目标终端 {agent_display} 当前未在线");
+                bar = bar.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+            }
+
+            bar = bar
+                .child(Icon::new(icon).size(px(12.)).text_color(tone.fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(tone.fg)
+                        .child(label_text),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{row_id}-clear")))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .p(px(2.))
+                        .rounded_sm()
+                        .text_color(clear_fg.opacity(0.8))
+                        .hover(move |s| s.bg(clear_hover_bg).text_color(clear_fg))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("手动结束当前派发态").build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if is_apply {
+                                this.clear_board_apply_dispatch_state(cx);
+                            } else {
+                                this.clear_board_dispatch_state(cx);
+                            }
+                        }))
+                        .child(Icon::new(LucideIcon::X).size(px(11.))),
+                );
+
+            body = body.child(bar);
         }
 
         // 3. 阶段门禁速览卡
-        if let Some(snap) = &app.openspec_snapshot {
+        if let Some(snap) = scoped_snap {
             if let Some(next_art) = snap
                 .artifacts
                 .iter()
@@ -1437,7 +1328,7 @@ fn render_spec_quick_drawer(
                         .with_size(Size::XSmall)
                         .label("全部 / 新建 →")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.board_sub_view = BoardSubView::Tasks;
+                            this.set_active_board_sub_view(BoardSubView::Tasks);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         })),
@@ -1596,7 +1487,7 @@ fn render_spec_quick_drawer(
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.board_selected_task_key = Some(key_open.clone());
-                            this.board_sub_view = BoardSubView::Tasks;
+                            this.set_active_board_sub_view(BoardSubView::Tasks);
                             this.switch_main_tab(MainTab::Board, false, cx);
                             cx.notify();
                         }))
@@ -1872,55 +1763,132 @@ fn render_spec_quick_drawer(
                     .child("暂无协同记录"),
             );
         } else {
+            let fallback_actor = |raw: &str| -> String {
+                let clean = raw.trim().trim_start_matches('@');
+                if clean.is_empty() {
+                    raw.to_string()
+                } else {
+                    format!("@{clean}")
+                }
+            };
+            let resolve_online = |raw: &str| -> Option<(String, String)> {
+                let clean = raw.trim().trim_start_matches('@');
+                if clean.is_empty() {
+                    return None;
+                }
+                terminals
+                    .iter()
+                    .find(|t| t.is_alive() && t.agent_name == clean)
+                    .map(|t| (t.agent_name.clone(), t.display_title()))
+            };
             for (orig_idx, ev) in events.iter().enumerate().rev().take(30) {
                 let tl_group = SharedString::from(format!("qd-tl-row-{orig_idx}"));
+                let from_disp = ev
+                    .from_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| fallback_actor(&ev.from));
+                let to_disp = ev
+                    .to_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| fallback_actor(&ev.to));
+                let jump_target = resolve_online(&ev.to).or_else(|| resolve_online(&ev.from));
+                let is_online = jump_target.is_some();
+
+                let mut row = h_flex()
+                    .id(SharedString::from(format!("qd-tl-item-{orig_idx}")))
+                    .group(tl_group.clone())
+                    .p_1p5()
+                    .rounded(px(ui_tokens::RADIUS_MD))
+                    .bg(if is_online {
+                        theme.background
+                    } else {
+                        theme.background.opacity(0.6)
+                    })
+                    .border_1()
+                    .border_color(if is_online {
+                        theme.border.opacity(0.6)
+                    } else {
+                        theme.border.opacity(0.35)
+                    })
+                    .justify_between()
+                    .items_start()
+                    .gap_1p5();
+
+                if let Some((ag, title)) = jump_target {
+                    let tip = if title.trim() != ag && !title.trim().is_empty() {
+                        format!("点击聚焦终端：{title} (@{ag})")
+                    } else {
+                        format!("点击聚焦终端：@{ag}")
+                    };
+                    row = row
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.border_color(theme.primary.opacity(0.55))
+                                .bg(theme.accent.opacity(0.35))
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_workspace_terminal(ws_id, Some(ag.clone()));
+                            let fh = this.ensure_terminal_focus_handle(ws_id, &ag, cx);
+                            fh.focus(window, cx);
+                            cx.notify();
+                        }));
+                } else {
+                    row = row.tooltip(|window, cx| {
+                        Tooltip::new("关联终端当前未在线（只读记录）").build(window, cx)
+                    });
+                }
+
                 ev_list = ev_list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("qd-tl-item-{orig_idx}")))
-                        .group(tl_group.clone())
-                        .p_1p5()
-                        .rounded(px(ui_tokens::RADIUS_MD))
-                        .bg(theme.background)
-                        .border_1()
-                        .border_color(theme.border.opacity(0.55))
-                        .justify_between()
-                        .items_start()
-                        .gap_1p5()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.primary)
-                                        .child(format!("@{} → @{} [{}]", ev.from, ev.to, ev.kind)),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ev.summary.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .opacity(0.0)
-                                .group_hover(tl_group, |s| s.opacity(1.0))
-                                .child(
-                                    Button::new(SharedString::from(format!("qd-tl-del-{orig_idx}")))
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::X)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_timeline_item_action(ws_id, orig_idx, cx);
-                                        })),
-                                ),
-                        ),
+                    row.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_online {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(format!("{from_disp} → {to_disp} [{}]", ev.kind)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(ev.summary.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .opacity(0.0)
+                            .group_hover(tl_group, |s| s.opacity(1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("qd-tl-del-{orig_idx}")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::X)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_timeline_item_action(ws_id, orig_idx, cx);
+                                    })),
+                            ),
+                    ),
                 );
             }
         }

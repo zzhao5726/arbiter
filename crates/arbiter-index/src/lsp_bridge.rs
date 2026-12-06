@@ -1,5 +1,7 @@
+pub use crate::lsp_registry::detect_lsp_language_id;
+pub use crate::lsp_uri::*;
+
 use anyhow::{Context, Result, anyhow};
-use lsp_types::{LocationLink, Range};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -51,15 +53,6 @@ pub struct JavaLspEnvStatus {
     pub detected_jdks: Vec<DetectedJdk>,
     pub has_brew: bool,
     pub jdk_ready_for_jdtls: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct LspLocationHit {
-    pub path: PathBuf,
-    pub line: u32,
-    pub col: u32,
-    pub end_line: u32,
-    pub end_col: u32,
 }
 
 pub struct SingleActiveLsp {
@@ -211,7 +204,8 @@ impl SingleActiveLsp {
             }
             init_timeout = LSP_JDTLS_INIT_TIMEOUT;
         } else if !spawn_bin.is_absolute()
-            && let Some(resolved) = resolve_executable_in_enriched_path(server_cmd)
+            && let Some(resolved) =
+                crate::lsp_registry::resolve_executable_with_prefix(server_cmd, &[])
         {
             spawn_bin = resolved;
         }
@@ -222,7 +216,7 @@ impl SingleActiveLsp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .env("PATH", build_enriched_path(&extra_path_entries));
+            .env("PATH", crate::lsp_registry::build_enriched_path(&extra_path_entries));
         if let Some(jh) = &java_home_env {
             cmd.env("JAVA_HOME", jh);
         }
@@ -653,25 +647,6 @@ fn write_lsp_notification(
     )
 }
 
-pub fn detect_lsp_language_id(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "rs" => "rust",
-        "java" => "java",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "typescriptreact",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "javascriptreact",
-        "vue" => "vue",
-        "py" | "pyi" => "python",
-        _ => "plaintext",
-    }
-}
-
 pub fn default_lsp_command_for_path(path: &Path) -> Option<(&'static str, &'static [&'static str])> {
     let ext = path
         .extension()
@@ -687,150 +662,6 @@ pub fn default_lsp_command_for_path(path: &Path) -> Option<(&'static str, &'stat
         "java" => Some(("jdtls", &[])),
         _ => None,
     }
-}
-
-pub fn char_col_1based_to_utf16_col(line: &str, col_1based: u32) -> u32 {
-    let target_chars = col_1based.saturating_sub(1) as usize;
-    let mut u16_count = 0u32;
-    for (idx, ch) in line.chars().enumerate() {
-        if idx >= target_chars {
-            break;
-        }
-        u16_count += ch.len_utf16() as u32;
-    }
-    u16_count
-}
-
-pub fn utf16_col_0based_to_char_col_1based(line: &str, utf16_col: u32) -> u32 {
-    let mut seen_u16 = 0u32;
-    let mut chars = 0u32;
-    for ch in line.chars() {
-        if seen_u16 >= utf16_col {
-            break;
-        }
-        seen_u16 += ch.len_utf16() as u32;
-        chars += 1;
-    }
-    chars + 1
-}
-
-pub fn path_to_uri_string(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let normalized = if raw.starts_with('/') {
-        raw
-    } else {
-        format!("/{raw}")
-    };
-    let mut encoded = String::from("file://");
-    for &b in normalized.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{:02X}", b));
-        }
-    }
-    encoded
-}
-
-pub fn uri_string_to_path(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(raw.len());
-    let src = raw.as_bytes();
-    let mut i = 0usize;
-    while i < src.len() {
-        if src[i] == b'%' && i + 2 < src.len() {
-            if let Ok(hex) = std::str::from_utf8(&src[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    bytes.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        bytes.push(src[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    #[cfg(target_os = "windows")]
-    let decoded = decoded.strip_prefix('/').unwrap_or(&decoded).to_string();
-    Some(PathBuf::from(decoded))
-}
-
-pub fn parse_location_hits(value: &Value) -> Vec<LspLocationHit> {
-    let mut out = Vec::new();
-    match value {
-        Value::Null => {}
-        Value::Array(items) => {
-            for item in items {
-                if let Some(hit) = parse_single_location_obj(item) {
-                    out.push(hit);
-                }
-            }
-        }
-        Value::Object(_) => {
-            if let Some(hit) = parse_single_location_obj(value) {
-                out.push(hit);
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn parse_single_location_obj(obj: &Value) -> Option<LspLocationHit> {
-    let uri = obj
-        .get("targetUri")
-        .or_else(|| obj.get("uri"))
-        .and_then(|v| v.as_str())?;
-    let path = uri_string_to_path(uri)?;
-    let range = obj
-        .get("targetSelectionRange")
-        .or_else(|| obj.get("targetRange"))
-        .or_else(|| obj.get("range"))?;
-    let sl = range.get("start")?.get("line")?.as_u64()? as u32;
-    let sc = range.get("start")?.get("character")?.as_u64()? as u32;
-    let el = range
-        .get("end")
-        .and_then(|e| e.get("line"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .unwrap_or(sl);
-    let ec = range
-        .get("end")
-        .and_then(|e| e.get("character"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .unwrap_or(sc);
-    Some(LspLocationHit {
-        path,
-        line: sl + 1,
-        col: sc + 1,
-        end_line: el + 1,
-        end_col: ec + 1,
-    })
-}
-
-pub fn hits_to_location_links(hits: &[LspLocationHit]) -> Vec<LocationLink> {
-    hits.iter()
-        .filter_map(|hit| {
-            let uri = path_to_uri_string(&hit.path).parse().ok()?;
-            let pos = lsp_types::Position::new(
-                hit.line.saturating_sub(1),
-                hit.col.saturating_sub(1),
-            );
-            let end_pos = lsp_types::Position::new(
-                hit.end_line.saturating_sub(1),
-                hit.end_col.saturating_sub(1),
-            );
-            let range = Range::new(pos, end_pos);
-            Some(LocationLink {
-                origin_selection_range: None,
-                target_uri: uri,
-                target_range: range,
-                target_selection_range: range,
-            })
-        })
-        .collect()
 }
 
 fn parse_hover_markdown(val: &Value) -> Option<String> {
@@ -886,51 +717,6 @@ fn default_arbiter_home() -> PathBuf {
     user_home_dir().join(".arbiter")
 }
 
-fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
-    let home = user_home_dir();
-    let mut dirs: Vec<PathBuf> = prefix.to_vec();
-    let extra = [
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".cargo/bin"),
-        home.join(".local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
-    for p in extra {
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    if let Some(cur) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&cur) {
-            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        }
-    }
-    dirs
-}
-
-fn build_enriched_path(prefix: &[PathBuf]) -> std::ffi::OsString {
-    let dirs = enriched_search_dirs(prefix);
-    std::env::join_paths(dirs).unwrap_or_default()
-}
-
-fn resolve_executable_in_enriched_path(cmd: &str) -> Option<PathBuf> {
-    let p = Path::new(cmd);
-    if p.is_absolute() {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-    for dir in enriched_search_dirs(&[]) {
-        let cand = dir.join(cmd);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn jdtls_workspace_data_dir(root: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
@@ -955,20 +741,50 @@ pub fn save_java_lsp_config(arbiter_home: &Path, cfg: &JavaLspConfig) -> Result<
     Ok(())
 }
 
+pub fn find_jdk_java_bin(home: &Path) -> Option<PathBuf> {
+    let candidates = if cfg!(target_os = "windows") {
+        ["bin/java.exe", "bin/java"]
+    } else {
+        ["bin/java", "bin/java.exe"]
+    };
+    for rel in candidates {
+        let p = home.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn java_ee_name_for_major(major: u32) -> String {
+    match major {
+        0 => "JavaSE-21".to_string(),
+        1..=8 => format!("JavaSE-1.{major}"),
+        _ => format!("JavaSE-{major}"),
+    }
+}
+
 pub fn normalize_jdk_home(raw: &Path) -> PathBuf {
     let mut cur = raw.to_path_buf();
-    if cur.file_name().and_then(|s| s.to_str()) == Some("java")
-        && cur
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some("bin")
+    let is_java_bin = cur
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("java") || name.eq_ignore_ascii_case("java.exe")
+        });
+    let parent_is_bin = cur
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+    if is_java_bin
+        && parent_is_bin
         && let Some(home) = cur.parent().and_then(|p| p.parent())
     {
         cur = home.to_path_buf();
     }
     let mac_home = cur.join("Contents/Home");
-    if mac_home.join("bin/java").is_file() {
+    if find_jdk_java_bin(&mac_home).is_some() {
         return mac_home;
     }
     cur
@@ -1024,10 +840,7 @@ pub fn parse_jdk_release_file(content: &str) -> Option<(String, Option<String>)>
 
 fn inspect_jdk_home(raw_path: &Path, source: &str) -> Option<DetectedJdk> {
     let home = normalize_jdk_home(raw_path);
-    let java_bin = home.join("bin/java");
-    if !java_bin.is_file() {
-        return None;
-    }
+    let java_bin = find_jdk_java_bin(&home)?;
     let release_info = fs::read_to_string(home.join("release"))
         .ok()
         .and_then(|c| parse_jdk_release_file(&c));
@@ -1064,7 +877,7 @@ fn inspect_jdk_home(raw_path: &Path, source: &str) -> Option<DetectedJdk> {
 pub fn validate_jdk_home(raw_path: &Path) -> Result<DetectedJdk> {
     inspect_jdk_home(raw_path, "自定义").ok_or_else(|| {
         anyhow!(
-            "目录中未找到有效的 `bin/java` 可执行程序: {}",
+            "目录中未找到有效的 `bin/java` 或 `bin/java.exe` 可执行程序: {}",
             raw_path.display()
         )
     })
@@ -1107,7 +920,7 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
                     let mut had_child_jdk = false;
                     for sub_ent in sub.flatten() {
                         let sp = sub_ent.path();
-                        if sp.is_dir() && normalize_jdk_home(&sp).join("bin/java").is_file() {
+                        if sp.is_dir() && find_jdk_java_bin(&normalize_jdk_home(&sp)).is_some() {
                             out.push((sp, label));
                             had_child_jdk = true;
                         }
@@ -1156,6 +969,13 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
     );
     push_children(home_dir.join(".jenv/versions"), "jEnv", false, &mut candidates);
     push_children(home_dir.join(".asdf/installs/java"), "asdf", false, &mut candidates);
+    push_children(
+        home_dir.join(".local/share/mise/installs/java"),
+        "mise",
+        true,
+        &mut candidates,
+    );
+    push_children(PathBuf::from("/usr/lib/jvm"), "系统 JVM", false, &mut candidates);
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<DetectedJdk> = Vec::new();
@@ -1177,7 +997,28 @@ pub fn detect_installed_jdks(arbiter_home: &Path, custom: Option<&Path>) -> Vec<
     out
 }
 
-fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
+fn parse_jdtls_core_jar_name(name: &str) -> Option<(String, Option<String>)> {
+    let rest = name.strip_prefix("org.eclipse.jdt.ls.core_")?;
+    let jar_ver = rest.strip_suffix(".jar")?;
+    let mut segs = jar_ver.split('.');
+    let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next()) else {
+        return Some((jar_ver.to_string(), None));
+    };
+    let display_ver = format!("{a}.{b}.{c}");
+    let build_ts = segs
+        .next()
+        .map(|s| {
+            s.chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+        })
+        .filter(|digits| digits.len() >= 8);
+    Some((display_ver, build_ts))
+}
+
+pub(crate) fn detect_jdtls_version_and_build_from_bin(
+    bin_path: &Path,
+) -> (Option<String>, Option<String>) {
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
     let canon = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
     for base in [bin_path, &canon] {
@@ -1192,18 +1033,16 @@ fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
         };
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("org.eclipse.jdt.ls.core_")
-                && let Some(jar_ver) = rest.strip_suffix(".jar")
-            {
-                let mut segs = jar_ver.split('.');
-                if let (Some(a), Some(b), Some(c)) = (segs.next(), segs.next(), segs.next()) {
-                    return Some(format!("{a}.{b}.{c}"));
-                }
-                return Some(jar_ver.to_string());
+            if let Some((ver, build_ts)) = parse_jdtls_core_jar_name(&name) {
+                return (Some(ver), build_ts);
             }
         }
     }
-    None
+    (None, None)
+}
+
+fn detect_jdtls_version_from_bin(bin_path: &Path) -> Option<String> {
+    detect_jdtls_version_and_build_from_bin(bin_path).0
 }
 
 pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec<DetectedJdtls> {
@@ -1217,7 +1056,7 @@ pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec
     candidates.push((PathBuf::from("/opt/homebrew/bin/jdtls"), "Homebrew"));
     candidates.push((PathBuf::from("/usr/local/bin/jdtls"), "本地路径"));
     candidates.push((home_dir.join(".local/bin/jdtls"), "本地路径"));
-    if let Some(p) = resolve_executable_in_enriched_path("jdtls") {
+    if let Some(p) = crate::lsp_registry::resolve_executable_with_prefix("jdtls", &[]) {
         let src = if p.to_string_lossy().contains("homebrew") {
             "Homebrew"
         } else {
@@ -1230,7 +1069,7 @@ pub fn detect_installed_jdtls(arbiter_home: &Path, custom: Option<&Path>) -> Vec
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut out: Vec<DetectedJdtls> = Vec::new();
     for (bin_path, default_src) in candidates {
-        if !bin_path.is_file() {
+        if !crate::lsp_registry::is_executable_file(&bin_path) {
             continue;
         }
         let canon = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
@@ -1298,7 +1137,7 @@ pub fn probe_java_lsp_env(arbiter_home: &Path, cfg: &JavaLspConfig) -> JavaLspEn
 
     let jdtls_installed = effective_jdtls.is_some() || !detected_jdtls.is_empty();
     let jdk_ready_for_jdtls = effective_jdk.as_ref().is_some_and(|j| j.jdtls_compatible);
-    let has_brew = resolve_executable_in_enriched_path("brew").is_some();
+    let has_brew = crate::lsp_registry::resolve_executable_with_prefix("brew", &[]).is_some();
 
     JavaLspEnvStatus {
         jdtls_installed,
@@ -1429,5 +1268,138 @@ OS_ARCH="aarch64"
         assert_eq!(parse_java_major_version("1.8.0_422"), 8);
         assert_eq!(parse_java_major_version("17.0.12"), 17);
         assert_eq!(parse_java_major_version("25"), 25);
+    }
+
+    #[test]
+    fn supports_windows_java_exe_and_java_ee_names() {
+        assert_eq!(java_ee_name_for_major(0), "JavaSE-21");
+        assert_eq!(java_ee_name_for_major(1), "JavaSE-1.1");
+        assert_eq!(java_ee_name_for_major(8), "JavaSE-1.8");
+        assert_eq!(java_ee_name_for_major(11), "JavaSE-11");
+        assert_eq!(java_ee_name_for_major(17), "JavaSE-17");
+        assert_eq!(java_ee_name_for_major(21), "JavaSE-21");
+        assert_eq!(java_ee_name_for_major(25), "JavaSE-25");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdk-win-{}-{nanos}",
+            std::process::id()
+        ));
+        let jdk_home = root.join("jdk-17");
+        fs::create_dir_all(jdk_home.join("bin")).unwrap();
+        fs::write(jdk_home.join("bin/java.exe"), b"stub").unwrap();
+        fs::write(
+            jdk_home.join("release"),
+            "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"17.0.10\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(normalize_jdk_home(&jdk_home.join("bin/java.exe")), jdk_home);
+        assert_eq!(normalize_jdk_home(&jdk_home.join("bin/JAVA.EXE")), jdk_home);
+        assert_eq!(
+            find_jdk_java_bin(&jdk_home),
+            Some(jdk_home.join("bin/java.exe"))
+        );
+
+        let inspected = inspect_jdk_home(&jdk_home.join("bin/java.exe"), "测试")
+            .expect("windows bin/java.exe JDK should be inspected");
+        assert_eq!(inspected.home, jdk_home);
+        assert_eq!(inspected.major, 17);
+        assert_eq!(inspected.version_str, "17.0.10");
+        assert_eq!(inspected.vendor.as_deref(), Some("Microsoft"));
+        assert!(!inspected.jdtls_compatible);
+
+        let mac_bundle = root.join("temurin-21.jdk");
+        let mac_home = mac_bundle.join("Contents/Home");
+        fs::create_dir_all(mac_home.join("bin")).unwrap();
+        fs::write(mac_home.join("bin/java.exe"), b"stub").unwrap();
+        assert_eq!(normalize_jdk_home(&mac_bundle), mac_home);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_jdtls_display_version_and_build_timestamp_from_plugins() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdtls-ver-{}-{nanos}",
+            std::process::id()
+        ));
+        let bin = root.join("bin/jdtls");
+        let plugins = root.join("plugins");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(&bin, "#!/bin/sh\n").unwrap();
+        fs::write(
+            plugins.join("org.eclipse.jdt.ls.core_1.46.0.v20250327-1314.jar"),
+            b"jar",
+        )
+        .unwrap();
+
+        let (ver, build_ts) = detect_jdtls_version_and_build_from_bin(&bin);
+        assert_eq!(ver.as_deref(), Some("1.46.0"));
+        assert_eq!(build_ts.as_deref(), Some("202503271314"));
+        assert_eq!(detect_jdtls_version_from_bin(&bin).as_deref(), Some("1.46.0"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_installed_jdtls_ignores_non_executable_files_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "arbiter-jdtls-exec-{}-{nanos}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let managed_bin = home.join("tools/jdtls/bin/jdtls");
+        let custom_bin = root.join("custom/bin/jdtls");
+        fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+        fs::write(&managed_bin, "#!/bin/sh\n").unwrap();
+        fs::write(&custom_bin, "#!/bin/sh\n").unwrap();
+
+        let mut p1 = fs::metadata(&managed_bin).unwrap().permissions();
+        p1.set_mode(0o644);
+        fs::set_permissions(&managed_bin, p1).unwrap();
+        let mut p2 = fs::metadata(&custom_bin).unwrap().permissions();
+        p2.set_mode(0o644);
+        fs::set_permissions(&custom_bin, p2).unwrap();
+
+        let detected_before = detect_installed_jdtls(&home, Some(&custom_bin));
+        assert!(
+            !detected_before
+                .iter()
+                .any(|d| d.bin_path == managed_bin || d.bin_path == custom_bin),
+            "non-executable placeholder jdtls must be ignored on unix"
+        );
+
+        let mut p_exec = fs::metadata(&managed_bin).unwrap().permissions();
+        p_exec.set_mode(0o755);
+        fs::set_permissions(&managed_bin, p_exec).unwrap();
+
+        let detected_after = detect_installed_jdtls(&home, Some(&custom_bin));
+        assert!(
+            detected_after.iter().any(|d| d.bin_path == managed_bin),
+            "executable managed jdtls should be detected"
+        );
+        assert!(
+            !detected_after.iter().any(|d| d.bin_path == custom_bin),
+            "non-executable custom jdtls must still be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

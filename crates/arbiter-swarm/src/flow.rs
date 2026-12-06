@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{OpenSpecTaskItem, normalize_task_text};
@@ -54,6 +54,125 @@ pub struct RoleBindings {
     pub implementers: Vec<String>,
     #[serde(default)]
     pub reviewer: Option<String>,
+}
+
+/// 3 能力阶段槽位（白盒阶段协同路由）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSlot {
+    Planning,
+    Critic,
+    Implement,
+}
+
+impl StageSlot {
+    pub const ALL: [StageSlot; 3] = [Self::Planning, Self::Critic, Self::Implement];
+
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            StageSlot::Planning => "planning",
+            StageSlot::Critic => "critic",
+            StageSlot::Implement => "implement",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "planning" => Some(Self::Planning),
+            "critic" => Some(Self::Critic),
+            "implement" => Some(Self::Implement),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StageSlot::Planning => "规划",
+            StageSlot::Critic => "挑刺审查",
+            StageSlot::Implement => "实施",
+        }
+    }
+}
+
+/// 阶段会话复用策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSessionPolicy {
+    #[default]
+    NewSession,
+    ReusePhase,
+}
+
+/// 单个能力槽位的 Agent 路由配置
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageRouteSlot {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub session_policy: StageSessionPolicy,
+}
+
+/// 3 能力槽位完整路由表
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageAgentRoutes {
+    #[serde(default)]
+    pub planning: StageRouteSlot,
+    #[serde(default)]
+    pub critic: StageRouteSlot,
+    #[serde(default)]
+    pub implement: StageRouteSlot,
+}
+
+impl StageAgentRoutes {
+    pub fn slot(&self, slot: StageSlot) -> &StageRouteSlot {
+        match slot {
+            StageSlot::Planning => &self.planning,
+            StageSlot::Critic => &self.critic,
+            StageSlot::Implement => &self.implement,
+        }
+    }
+
+    pub fn slot_mut(&mut self, slot: StageSlot) -> &mut StageRouteSlot {
+        match slot {
+            StageSlot::Planning => &mut self.planning,
+            StageSlot::Critic => &mut self.critic,
+            StageSlot::Implement => &mut self.implement,
+        }
+    }
+
+    pub fn is_all_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 返回全局阶段路由配置文件路径（`~/.arbiter/stage_agent_routes.json`）
+pub fn stage_agent_routes_path(arbiter_home: &Path) -> PathBuf {
+    arbiter_home.join("stage_agent_routes.json")
+}
+
+/// 读取全局默认阶段路由配置（文件缺失、损坏或字段缺省时返回全默认 `StageAgentRoutes`）
+pub fn load_global_stage_agent_routes(arbiter_home: &Path) -> StageAgentRoutes {
+    let path = stage_agent_routes_path(arbiter_home);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 写入全局默认阶段路由配置（自动创建父目录）
+pub fn save_global_stage_agent_routes(
+    arbiter_home: &Path,
+    routes: &StageAgentRoutes,
+) -> anyhow::Result<()> {
+    let path = stage_agent_routes_path(arbiter_home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(routes)?;
+    std::fs::write(path, json)?;
+    Ok(())
 }
 
 fn default_revision() -> u32 {
@@ -198,6 +317,91 @@ fn default_true_bool() -> bool {
     true
 }
 
+/// 仓库范围调整建议类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoScopeSuggestionKind {
+    Missing,
+    #[serde(alias = "auto-mounted")]
+    AutoMounted,
+    Reference,
+    Redundant,
+}
+
+impl RepoScopeSuggestionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionKind::Missing => "missing",
+            RepoScopeSuggestionKind::AutoMounted => "auto-mounted",
+            RepoScopeSuggestionKind::Reference => "reference",
+            RepoScopeSuggestionKind::Redundant => "redundant",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionKind::Missing => "漏选仓",
+            RepoScopeSuggestionKind::AutoMounted => "自动挂载",
+            RepoScopeSuggestionKind::Reference => "参考仓",
+            RepoScopeSuggestionKind::Redundant => "冗余仓",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "missing" => Some(Self::Missing),
+            "auto-mounted" | "auto_mounted" => Some(Self::AutoMounted),
+            "reference" => Some(Self::Reference),
+            "redundant" => Some(Self::Redundant),
+            _ => None,
+        }
+    }
+}
+
+/// 仓库范围调整建议处理状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoScopeSuggestionStatus {
+    #[default]
+    Pending,
+    Applied,
+    ConvertedToRef,
+    Reverted,
+    Dismissed,
+}
+
+impl RepoScopeSuggestionStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RepoScopeSuggestionStatus::Pending => "待处理",
+            RepoScopeSuggestionStatus::Applied => "已应用",
+            RepoScopeSuggestionStatus::ConvertedToRef => "已转参考仓",
+            RepoScopeSuggestionStatus::Reverted => "已撤销",
+            RepoScopeSuggestionStatus::Dismissed => "已忽略",
+        }
+    }
+}
+
+/// 仓库范围调整建议条目（持久化于 FlowRuntimeOverlay）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoScopeSuggestion {
+    pub id: String,
+    pub repo_name: String,
+    pub kind: RepoScopeSuggestionKind,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub status: RepoScopeSuggestionStatus,
+    #[serde(default)]
+    pub paused_planning: bool,
+    #[serde(default)]
+    pub source_agent: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// 工作区级 SpecFlow 配置（持久化于 ~/.arbiter/workspaces/<ws>/spec_flow.json）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceFlowConfig {
@@ -227,6 +431,10 @@ pub struct WorkspaceFlowConfig {
     pub max_auto_review_rounds: u32,
     #[serde(default)]
     pub decisions: Vec<DecisionEntry>,
+    #[serde(default = "default_true_bool")]
+    pub auto_mount_missing_repos: bool,
+    #[serde(default)]
+    pub stage_agent_routes: Option<StageAgentRoutes>,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -245,6 +453,8 @@ impl Default for WorkspaceFlowConfig {
             design_critic_enabled: false,
             max_auto_review_rounds: 2,
             decisions: Vec::new(),
+            auto_mount_missing_repos: true,
+            stage_agent_routes: None,
         }
     }
 }
@@ -305,6 +515,30 @@ pub struct ProposalBaseline {
     pub snapshot_rel_path: String,
 }
 
+/// 阶段流转事件类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageFlowKind {
+    Advance,
+    Rollback,
+    Skip,
+    StageDeliver,
+}
+
+/// 阶段流转历史事件记录
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageFlowEvent {
+    pub timestamp: i64,
+    pub stage: String,
+    pub from_step: u8,
+    pub to_step: u8,
+    pub kind: StageFlowKind,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowRuntimeOverlay {
@@ -328,6 +562,189 @@ pub struct FlowRuntimeOverlay {
     pub design_sync_in_progress: bool,
     #[serde(default)]
     pub last_drift_alert_sha256: Option<String>,
+    #[serde(default)]
+    pub stage_history: Vec<StageFlowEvent>,
+    #[serde(default)]
+    pub design_critic_reviewed_version: Option<u32>,
+    #[serde(default)]
+    pub repo_scope_suggestions: Vec<RepoScopeSuggestion>,
+    #[serde(default)]
+    pub design_critic_verdict: Option<CriticVerdict>,
+    #[serde(default)]
+    pub design_critic_dispatched_version: Option<u32>,
+    #[serde(default)]
+    pub validate_snapshot: Option<ValidateSnapshot>,
+    #[serde(default)]
+    pub bugs: Vec<BugRecord>,
+    #[serde(default = "default_next_id")]
+    pub next_bug_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticOutcome {
+    Pass,
+    Block,
+}
+
+/// 最近一次方案挑刺结论
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticVerdict {
+    pub version: u32,
+    pub outcome: CriticOutcome,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reporter: String,
+    pub at: i64,
+}
+
+/// 规范校验结果快照（source 为 `ui` 或 `ctl`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidateSnapshot {
+    pub ok: bool,
+    #[serde(default)]
+    pub report: String,
+    pub fingerprint: u64,
+    pub at: i64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BugSeverity {
+    P0,
+    P1,
+    #[default]
+    P2,
+    P3,
+}
+
+impl BugSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BugSeverity::P0 => "P0",
+            BugSeverity::P1 => "P1",
+            BugSeverity::P2 => "P2",
+            BugSeverity::P3 => "P3",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "P0" => Some(Self::P0),
+            "P1" => Some(Self::P1),
+            "P2" => Some(Self::P2),
+            "P3" => Some(Self::P3),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugKind {
+    Impl,
+    Design,
+    Requirement,
+    Invalid,
+}
+
+impl BugKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BugKind::Impl => "impl",
+            BugKind::Design => "design",
+            BugKind::Requirement => "requirement",
+            BugKind::Invalid => "invalid",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "impl" => Some(Self::Impl),
+            "design" => Some(Self::Design),
+            "requirement" => Some(Self::Requirement),
+            "invalid" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugTriage {
+    pub kind: BugKind,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub suggested_by: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default)]
+    pub confirmed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugEvent {
+    pub at: i64,
+    pub action: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 测试缺陷记录（阶段由 `bug_stage` 推导，不持久化独立状态）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BugRecord {
+    pub id: u32,
+    pub title: String,
+    #[serde(default)]
+    pub severity: BugSeverity,
+    #[serde(default)]
+    pub related_task: Option<String>,
+    #[serde(default)]
+    pub reporter: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    pub doc_path: String,
+    #[serde(default)]
+    pub triage: Option<BugTriage>,
+    #[serde(default)]
+    pub revision_pending: bool,
+    #[serde(default)]
+    pub revision_dispatched_at: Option<i64>,
+    #[serde(default)]
+    pub fix_task_key: Option<String>,
+    #[serde(default)]
+    pub closed_at: Option<i64>,
+    #[serde(default)]
+    pub close_reason: Option<String>,
+    #[serde(default)]
+    pub history: Vec<BugEvent>,
+}
+
+/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 修订中 / 待验证 / 修复中
+pub fn bug_stage(bug: &BugRecord, tasks: &[FlowTask]) -> &'static str {
+    if bug.closed_at.is_some() {
+        return "已关闭";
+    }
+    if !bug.triage.as_ref().is_some_and(|t| t.confirmed) {
+        return "待归因";
+    }
+    if bug.revision_pending {
+        return "修订中";
+    }
+    let fix_status = bug
+        .fix_task_key
+        .as_deref()
+        .and_then(|k| tasks.iter().find(|t| t.key == k))
+        .map(|t| t.status);
+    if fix_status == Some(SwarmTaskStatus::Review) {
+        "待验证"
+    } else {
+        "修复中"
+    }
 }
 
 fn default_next_id() -> u32 {
@@ -347,6 +764,14 @@ impl Default for FlowRuntimeOverlay {
             proposal_content_drifted: false,
             design_sync_in_progress: false,
             last_drift_alert_sha256: None,
+            stage_history: Vec::new(),
+            design_critic_reviewed_version: None,
+            repo_scope_suggestions: Vec::new(),
+            design_critic_verdict: None,
+            design_critic_dispatched_version: None,
+            validate_snapshot: None,
+            bugs: Vec::new(),
+            next_bug_id: 1,
         }
     }
 }
@@ -505,6 +930,15 @@ pub fn is_task_blocked(task: &FlowTask, tasks: &[FlowTask]) -> bool {
 }
 
 /// 判断需求版本/内容与已同步技术方案是否发生漂移
+/// 挑刺/方案当前版本（UI 与 hub 统一口径）
+pub fn critic_version(overlay: &FlowRuntimeOverlay) -> u32 {
+    overlay
+        .design_synced_version
+        .max(overlay.proposal_version)
+        .max(overlay.proposal_baseline.as_ref().map_or(0, |b| b.version))
+        .max(1)
+}
+
 pub fn is_proposal_design_drifted(overlay: &FlowRuntimeOverlay) -> bool {
     overlay.proposal_content_drifted
         || (overlay.proposal_version > 0
@@ -773,8 +1207,29 @@ mod tests {
         assert!(!overlay.proposal_content_drifted);
         assert!(!overlay.design_sync_in_progress);
         assert!(overlay.last_drift_alert_sha256.is_none());
+        assert!(overlay.stage_history.is_empty());
+        assert!(overlay.design_critic_reviewed_version.is_none());
         assert!(!is_proposal_design_drifted(&overlay));
         assert!(!has_stale_or_drifted_state(&overlay));
+
+        // 含 stage_history 与 design_critic_reviewed_version 的往返序列化校验
+        let mut full_overlay = overlay.clone();
+        full_overlay.design_critic_reviewed_version = Some(3);
+        full_overlay.stage_history.push(StageFlowEvent {
+            timestamp: 1700000100,
+            stage: "design".to_string(),
+            from_step: 3,
+            to_step: 4,
+            kind: StageFlowKind::StageDeliver,
+            actor: "user".to_string(),
+            note: "交付方案".to_string(),
+        });
+        let raw = serde_json::to_string(&full_overlay).unwrap();
+        assert!(raw.contains("\"stage_deliver\""));
+        let decoded: FlowRuntimeOverlay = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.design_critic_reviewed_version, Some(3));
+        assert_eq!(decoded.stage_history.len(), 1);
+        assert_eq!(decoded.stage_history[0].kind, StageFlowKind::StageDeliver);
 
         let legacy_amend = r#"{
             "revision": 2,
@@ -840,5 +1295,124 @@ mod tests {
         overlay.proposal_content_drifted = true;
         assert!(is_proposal_design_drifted(&overlay));
         assert!(has_stale_or_drifted_state(&overlay));
+    }
+
+    #[test]
+    fn legacy_flow_config_and_overlay_repo_suggestions_compat() {
+        let legacy_cfg = r#"{
+            "mode": "spec_driven",
+            "active_change": "demo-chg"
+        }"#;
+        let cfg: WorkspaceFlowConfig = serde_json::from_str(legacy_cfg).unwrap();
+        assert!(cfg.auto_mount_missing_repos);
+        assert!(WorkspaceFlowConfig::default().auto_mount_missing_repos);
+
+        let legacy_overlay = r#"{
+            "next_scratch_id": 1,
+            "tasks": []
+        }"#;
+        let overlay: FlowRuntimeOverlay = serde_json::from_str(legacy_overlay).unwrap();
+        assert!(overlay.repo_scope_suggestions.is_empty());
+
+        let kebab_kind: RepoScopeSuggestionKind = serde_json::from_str("\"auto-mounted\"").unwrap();
+        assert_eq!(kebab_kind, RepoScopeSuggestionKind::AutoMounted);
+        let snake_kind: RepoScopeSuggestionKind = serde_json::from_str("\"auto_mounted\"").unwrap();
+        assert_eq!(snake_kind, RepoScopeSuggestionKind::AutoMounted);
+
+        let mut ov = overlay.clone();
+        ov.repo_scope_suggestions.push(RepoScopeSuggestion {
+            id: "s-1".to_string(),
+            repo_name: "sub-b".to_string(),
+            kind: RepoScopeSuggestionKind::AutoMounted,
+            reason: "需要修改公共 DTO".to_string(),
+            status: RepoScopeSuggestionStatus::Pending,
+            paused_planning: false,
+            source_agent: Some("agy-1".to_string()),
+            created_at: 100,
+            updated_at: 100,
+        });
+        let raw = serde_json::to_string(&ov).unwrap();
+        let decoded: FlowRuntimeOverlay = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.repo_scope_suggestions.len(), 1);
+        assert_eq!(
+            decoded.repo_scope_suggestions[0].kind,
+            RepoScopeSuggestionKind::AutoMounted
+        );
+        assert_eq!(
+            decoded.repo_scope_suggestions[0].status,
+            RepoScopeSuggestionStatus::Pending
+        );
+    }
+
+    #[test]
+    fn stage_agent_routes_compat_and_global_persistence() {
+        // 1. 旧 WorkspaceFlowConfig JSON（无 stage_agent_routes 字段）向后兼容反序列化
+        let legacy_cfg = r#"{
+            "mode": "spec_driven",
+            "active_change": "demo-chg"
+        }"#;
+        let cfg: WorkspaceFlowConfig = serde_json::from_str(legacy_cfg).unwrap();
+        assert!(cfg.stage_agent_routes.is_none());
+        assert!(WorkspaceFlowConfig::default().stage_agent_routes.is_none());
+
+        // 2. StageSlot / StageSessionPolicy / StageAgentRoutes 基本方法与部分字段反序列化
+        assert_eq!(StageSlot::ALL.len(), 3);
+        for slot in StageSlot::ALL {
+            assert_eq!(StageSlot::from_tag(slot.as_tag()), Some(slot));
+            assert!(!slot.label().is_empty());
+        }
+        assert_eq!(StageSlot::from_tag("CRITIC"), Some(StageSlot::Critic));
+        assert_eq!(StageSlot::from_tag("unknown"), None);
+
+        let default_routes = StageAgentRoutes::default();
+        assert!(default_routes.is_all_default());
+        assert_eq!(
+            default_routes.slot(StageSlot::Planning).session_policy,
+            StageSessionPolicy::NewSession
+        );
+
+        let partial_routes: StageAgentRoutes = serde_json::from_str(
+            r#"{
+                "critic": { "provider_id": "codex", "session_policy": "reuse_phase" }
+            }"#,
+        )
+        .unwrap();
+        assert!(!partial_routes.is_all_default());
+        assert_eq!(
+            partial_routes.slot(StageSlot::Critic).provider_id.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(partial_routes.slot(StageSlot::Critic).model, None);
+        assert_eq!(
+            partial_routes.slot(StageSlot::Critic).session_policy,
+            StageSessionPolicy::ReusePhase
+        );
+        assert_eq!(
+            partial_routes.slot(StageSlot::Planning),
+            &StageRouteSlot::default()
+        );
+
+        // 3. load_global_stage_agent_routes / save_global_stage_agent_routes 读写测试
+        let temp_home = std::env::temp_dir().join(format!(
+            "arbiter-flow-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        assert_eq!(
+            stage_agent_routes_path(&temp_home),
+            temp_home.join("stage_agent_routes.json")
+        );
+        // 缺失时返回全默认
+        assert!(load_global_stage_agent_routes(&temp_home).is_all_default());
+
+        let mut routes = StageAgentRoutes::default();
+        routes.slot_mut(StageSlot::Planning).provider_id = Some("agy".to_string());
+        routes.slot_mut(StageSlot::Planning).model = Some("claude-opus-4-6".to_string());
+        routes.slot_mut(StageSlot::Implement).session_policy = StageSessionPolicy::ReusePhase;
+
+        save_global_stage_agent_routes(&temp_home, &routes).unwrap();
+        let loaded = load_global_stage_agent_routes(&temp_home);
+        assert_eq!(loaded, routes);
+
+        let _ = std::fs::remove_dir_all(&temp_home);
     }
 }

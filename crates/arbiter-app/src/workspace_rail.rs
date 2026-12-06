@@ -1,4 +1,4 @@
-use arbiter_swarm::WorkspaceAggregatedState;
+use arbiter_swarm::{AgentState, StageSlot, WorkspaceAggregatedState};
 use arbiter_workspace::{RootProject, Workspace, WorkspaceKind};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -1334,19 +1334,44 @@ fn render_rail_session_row(
     let live_dot_color: Option<Hsla> = entry
         .live_state
         .map(|st| ui_tokens::agent_state_color(st, theme));
-    let tip = match (&entry.session_id, &entry.live_state) {
-        (Some(sid), Some(st)) => format!(
-            "{} ({:?}) · 会话 {}\n单击定位或重连 · 双击改名 · 可拖拽移动到其他虚拟空间",
-            entry.title, st, sid
-        ),
-        (Some(sid), None) => format!(
-            "{} · {} · 会话 {}\n单击一键恢复打开终端 · 双击改名 · 可拖拽移动到其他虚拟空间",
-            entry.provider_name, entry.title, sid
-        ),
-        (None, _) => format!(
-            "{} · {}\n单击聚焦终端 · 双击改名 · 可拖拽移动到其他虚拟空间",
-            entry.provider_name, entry.title
-        ),
+    let tip = if let Some(agent_name) = entry.live_agent_name.as_deref() {
+        let model_seg = entry
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
+        let header = format!(
+            "{} (@{agent_name} · {}{model_seg})",
+            entry.title, entry.provider_name
+        );
+        let phase_seg = entry
+            .phase_tag
+            .as_deref()
+            .and_then(StageSlot::from_tag)
+            .map(|s| format!(" · 阶段: {}", s.label()))
+            .unwrap_or_default();
+        match (&entry.session_id, &entry.live_state) {
+            (Some(sid), Some(st)) => format!(
+                "{header}\n状态: {st:?}{phase_seg} · 会话 {sid}\n单击定位或重连 · 双击改名 · 可拖拽移动到其他虚拟空间"
+            ),
+            (None, Some(st)) => format!(
+                "{header}\n状态: {st:?}{phase_seg}\n单击聚焦终端 · 双击改名 · 可拖拽移动到其他虚拟空间"
+            ),
+            _ => format!("{header}\n单击聚焦终端 · 双击改名 · 可拖拽移动到其他虚拟空间"),
+        }
+    } else {
+        match &entry.session_id {
+            Some(sid) => format!(
+                "{} · {} · 会话 {}\n单击一键恢复打开终端 · 双击改名 · 可拖拽移动到其他虚拟空间",
+                entry.provider_name, entry.title, sid
+            ),
+            None => format!(
+                "{} · {}\n单击聚焦终端 · 双击改名 · 可拖拽移动到其他虚拟空间",
+                entry.provider_name, entry.title
+            ),
+        }
     };
 
     let entry_key = entry.selection_key();
@@ -1363,7 +1388,12 @@ fn render_rail_session_row(
     let sess_hover_key = sess_menu_key.clone();
     let is_sess_menu_open = app.rail_open_menu_key.as_deref() == Some(sess_menu_key.as_str());
     let is_sess_hovered = app.rail_hovered_row_key.as_deref() == Some(sess_menu_key.as_str());
-    let show_sess_actions = is_active_term || is_sess_menu_open || is_sess_hovered;
+    let show_sess_actions = is_sess_menu_open || is_sess_hovered;
+    let live_online_agent = entry
+        .live_agent_name
+        .as_deref()
+        .filter(|_| entry.live_state.is_some_and(|st| st != AgentState::Exited))
+        .map(str::to_string);
     let weak_sess_open = weak_menu.clone();
     h_flex()
         .id(SharedString::from(format!(
@@ -1488,6 +1518,19 @@ fn render_rail_session_row(
                 .truncate()
                 .child(entry.title.clone()),
         )
+        .when(!show_sess_actions, |el| {
+            el.when_some(live_online_agent, |el, agent_name| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(theme.muted_foreground.opacity(0.8))
+                        .child(format!("@{agent_name}")),
+                )
+            })
+        })
         .when(show_sess_actions, |el| {
             el.child(
                 div()

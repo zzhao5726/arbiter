@@ -174,6 +174,12 @@ pub struct PeerInfo {
     #[serde(default)]
     pub role: String,
     pub provider_id: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub phase_tag: Option<String>,
     pub state: AgentState,
     pub queued_messages: usize,
     pub waiting_user_cooldown: bool,
@@ -202,6 +208,8 @@ pub enum IpcRequest {
         assignee: Option<String>,
         #[serde(default)]
         reviewer: Option<String>,
+        #[serde(default)]
+        bug_id: Option<u32>,
     },
     TaskUpdate {
         id: u32,
@@ -229,6 +237,14 @@ pub enum IpcRequest {
         #[serde(default)]
         force: bool,
     },
+    RepoSuggest {
+        repo: String,
+        kind: crate::flow::RepoScopeSuggestionKind,
+        reason: String,
+        #[serde(default)]
+        paused_planning: bool,
+    },
+    RepoSuggestList,
     SpecStatus,
     SpecAdd {
         #[serde(default)]
@@ -240,6 +256,8 @@ pub enum IpcRequest {
         reviewer: Option<String>,
         #[serde(default)]
         depends_on: Vec<String>,
+        #[serde(default)]
+        bug_id: Option<u32>,
     },
     SpecClaim {
         key: String,
@@ -295,6 +313,34 @@ pub enum IpcRequest {
     },
     SpecValidate,
     SpecSyncDesign,
+    /// 方案挑刺结论上报：`verdict` 为 `pass` 或 `block`
+    SpecCritic {
+        verdict: String,
+        #[serde(default)]
+        summary: String,
+    },
+    SpecBugAdd {
+        title: String,
+        #[serde(default)]
+        severity: Option<String>,
+        #[serde(default)]
+        related_task: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        attachments: Vec<String>,
+    },
+    /// 归因建议（`confirmed=false`）
+    SpecBugTriage {
+        id: u32,
+        kind: String,
+        reason: String,
+    },
+    SpecBugEscalate {
+        id: u32,
+        reason: String,
+    },
+    SpecBugList,
     DiscoverySync {
         #[serde(default)]
         discovery_id: Option<String>,
@@ -366,6 +412,10 @@ pub struct TimelineEvent {
     pub workspace_id: Uuid,
     pub from: String,
     pub to: String,
+    #[serde(default)]
+    pub from_label: Option<String>,
+    #[serde(default)]
+    pub to_label: Option<String>,
     pub kind: String,
     pub summary: String,
 }

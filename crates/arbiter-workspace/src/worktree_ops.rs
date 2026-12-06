@@ -19,6 +19,24 @@ pub struct RepoMountPlan {
     pub origin_override: Option<PathBuf>,
 }
 
+/// 子仓库卸载安全守卫控制选项
+#[derive(Debug, Clone, Default)]
+pub struct RemoveSubRepoOptions {
+    pub force: bool,
+    pub allow_spec_hub: bool,
+    pub allow_last_business_repo: bool,
+    pub clean_untracked_change_dir: Option<String>,
+}
+
+/// 子仓库移除前的就绪分级状态
+#[derive(Debug, Clone)]
+pub enum RepoRemoveReadiness {
+    Clean,
+    AutoSyncedProposalOnly,
+    HasGeneratedPlanDocsOnly(Vec<String>),
+    HasBusinessChanges(RemoveGuardError),
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoveGuardError {
     pub repo_name: String,
@@ -316,6 +334,26 @@ pub fn add_sub_repos_ex(
         }
     }
     if let Some(spec) = workspace.worktree_spec_mut() {
+        if spec
+            .primary_repo
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(prev_first) = prev_mounted
+                .iter()
+                .find(|r| !r.is_spec_hub)
+                .map(|r| r.repo_name.clone())
+        {
+            spec.primary_repo = Some(prev_first);
+        }
+        let mounted_names: std::collections::HashSet<&str> =
+            refreshed.iter().map(|r| r.repo_name.as_str()).collect();
+        let mut seen_refs = std::collections::HashSet::new();
+        spec.ref_repos.retain(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty()
+                && !mounted_names.contains(trimmed)
+                && seen_refs.insert(trimmed.to_string())
+        });
         spec.mounted_repos = refreshed;
     }
 
@@ -489,15 +527,131 @@ fn cleanup_repo_local_branches_batch(
         .collect()
 }
 
-/// 从 Worktree 工作区移除指定子仓库（默认执行脏工作区安全拦截）
-pub fn remove_sub_repo(workspace: &mut Workspace, repo_name: &str, force: bool) -> Result<PathBuf> {
-    remove_sub_repo_ex(workspace, repo_name, force).map(|(path, _)| path)
+fn normalize_change_rel_dir(raw: &str) -> Option<String> {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
-fn remove_sub_repo_ex(
+fn guard_error_from_check(repo_name: String, check: DirtyCheckResult) -> RemoveGuardError {
+    RemoveGuardError {
+        repo_name,
+        reasons: check.reasons,
+        dirty_files: check.dirty_files,
+        untracked_files: check.untracked_files,
+        unpushed_commits: check.unpushed_commits,
+        leftover_files: Vec::new(),
+    }
+}
+
+fn clean_untracked_change_dir_on_disk(wt_dir: &Path, norm_change_dir: &str) -> Result<()> {
+    let target_dir = wt_dir.join(norm_change_dir);
+    if target_dir.exists() {
+        fs::remove_dir_all(&target_dir)
+            .with_context(|| format!("清理未跟踪变更目录失败: {}", target_dir.display()))?;
+    }
+    let mut cur = target_dir.parent();
+    while let Some(dir) = cur {
+        if dir == wt_dir {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// 探测子仓库当前移除就绪度（区分纯净、仅自动同步 proposal、仅生成规划文档与业务变更）
+pub fn inspect_repo_remove_readiness(
+    wt_dir: &Path,
+    active_change_rel_dir: Option<&str>,
+) -> RepoRemoveReadiness {
+    let check = check_dirty_or_unpushed(wt_dir);
+    let repo_name = wt_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    if !check.dirty_files.is_empty() || check.unpushed_commits > 0 {
+        return RepoRemoveReadiness::HasBusinessChanges(guard_error_from_check(repo_name, check));
+    }
+    if check.untracked_files.is_empty() {
+        return RepoRemoveReadiness::Clean;
+    }
+
+    let Some(norm_dir) = active_change_rel_dir.and_then(normalize_change_rel_dir) else {
+        return RepoRemoveReadiness::HasBusinessChanges(guard_error_from_check(repo_name, check));
+    };
+    let prefix = format!("{norm_dir}/");
+    let mut all_in_change_dir = true;
+    let mut only_proposal_or_meta = true;
+    for file in &check.untracked_files {
+        let unified = file.replace('\\', "/");
+        let Some(rel) = unified.strip_prefix(&prefix) else {
+            all_in_change_dir = false;
+            break;
+        };
+        if rel != "proposal.md" && rel != ".openspec.yaml" {
+            only_proposal_or_meta = false;
+        }
+    }
+
+    if !all_in_change_dir {
+        RepoRemoveReadiness::HasBusinessChanges(guard_error_from_check(repo_name, check))
+    } else if only_proposal_or_meta {
+        RepoRemoveReadiness::AutoSyncedProposalOnly
+    } else {
+        RepoRemoveReadiness::HasGeneratedPlanDocsOnly(check.untracked_files)
+    }
+}
+
+/// 按可配置安全守卫选项从 Worktree 工作区移除指定子仓库
+pub fn remove_sub_repo_with_options(
     workspace: &mut Workspace,
     repo_name: &str,
-    force: bool,
+    opts: RemoveSubRepoOptions,
+) -> Result<PathBuf> {
+    remove_sub_repo_ex_with_options(workspace, repo_name, &opts).map(|(path, _)| path)
+}
+
+/// 从 Worktree 工作区移除指定子仓库（默认执行脏工作区安全拦截）
+pub fn remove_sub_repo(workspace: &mut Workspace, repo_name: &str, force: bool) -> Result<PathBuf> {
+    remove_sub_repo_with_options(
+        workspace,
+        repo_name,
+        RemoveSubRepoOptions {
+            force,
+            allow_spec_hub: false,
+            allow_last_business_repo: force,
+            clean_untracked_change_dir: None,
+        },
+    )
+}
+
+fn remove_sub_repo_ex_with_options(
+    workspace: &mut Workspace,
+    repo_name: &str,
+    opts: &RemoveSubRepoOptions,
 ) -> Result<(PathBuf, Vec<(String, Result<(), String>)>)> {
     let container_dir = match &workspace.kind {
         WorkspaceKind::Physical {
@@ -507,36 +661,79 @@ fn remove_sub_repo_ex(
         _ => bail!("工作区 {} 不是 Worktree 容器", workspace.name),
     };
 
-    let target = workspace
+    let (target, business_repo_count) = workspace
         .worktree_spec()
         .and_then(|s| {
+            let count = s.mounted_repos.iter().filter(|r| !r.is_spec_hub).count();
             s.mounted_repos
                 .iter()
                 .find(|r| r.repo_name == repo_name)
                 .cloned()
+                .map(|t| (t, count))
         })
         .with_context(|| format!("Worktree {} 中未挂载子仓库: {}", workspace.name, repo_name))?;
 
+    // 1. 需求总仓绝对红线（即使 force=true 也不可绕过）
+    if target.is_spec_hub && !opts.allow_spec_hub {
+        bail!("需求总仓 {} 禁止从 Worktree 中卸载", target.repo_name);
+    }
+
+    // 2. 脏工作区 / 未推送检查与受控变更目录预清理（先于末仓拦截执行）
+    let mut pending_clean_dir: Option<String> = None;
+    if !opts.force && target.worktree_path.exists() {
+        let check = check_dirty_or_unpushed(&target.worktree_path);
+        if !check.reasons.is_empty() {
+            let can_clean = check.dirty_files.is_empty()
+                && check.unpushed_commits == 0
+                && !check.untracked_files.is_empty()
+                && opts
+                    .clean_untracked_change_dir
+                    .as_deref()
+                    .and_then(normalize_change_rel_dir)
+                    .is_some_and(|norm_dir| {
+                        let prefix = format!("{norm_dir}/");
+                        let all_in_dir = check
+                            .untracked_files
+                            .iter()
+                            .all(|f| f.replace('\\', "/").starts_with(&prefix));
+                        if all_in_dir {
+                            pending_clean_dir = Some(norm_dir);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+            if !can_clean {
+                return Err(anyhow::Error::new(guard_error_from_check(
+                    target.repo_name,
+                    check,
+                )));
+            }
+        }
+    }
+
+    // 3. 最后一个业务子仓拦截
+    if !target.is_spec_hub && !opts.allow_last_business_repo && business_repo_count <= 1 {
+        bail!(
+            "工作区 {} 至少需要保留一个业务子仓库，不能移除最后一个业务仓 {}",
+            workspace.name,
+            target.repo_name
+        );
+    }
+
+    if let Some(norm_dir) = pending_clean_dir
+        && target.worktree_path.exists()
+    {
+        clean_untracked_change_dir_on_disk(&target.worktree_path, &norm_dir)?;
+    }
+
+    let force = opts.force;
     let actual_branch = if target.worktree_path.exists() {
         run_git_capture(&target.worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .unwrap_or_else(|| target.branch.clone())
     } else {
         target.branch.clone()
     };
-
-    if !force && target.worktree_path.exists() {
-        let check = check_dirty_or_unpushed(&target.worktree_path);
-        if !check.reasons.is_empty() {
-            return Err(anyhow::Error::new(RemoveGuardError {
-                repo_name: target.repo_name,
-                reasons: check.reasons,
-                dirty_files: check.dirty_files,
-                untracked_files: check.untracked_files,
-                unpushed_commits: check.unpushed_commits,
-                leftover_files: Vec::new(),
-            }));
-        }
-    }
 
     let is_standalone_repo =
         target.worktree_path.join(".git").is_dir() || target.origin_repo_path == target.worktree_path;
@@ -632,6 +829,12 @@ fn remove_sub_repo_ex(
         }
     }
     if let Some(spec) = workspace.worktree_spec_mut() {
+        if spec.primary_repo.as_deref() == Some(repo_name) {
+            spec.primary_repo = refreshed
+                .iter()
+                .find(|r| !r.is_spec_hub)
+                .map(|r| r.repo_name.clone());
+        }
         spec.mounted_repos = refreshed;
     }
 
@@ -701,8 +904,15 @@ pub fn delete_worktree_workspace_with_report(
         .unwrap_or_default();
 
     let mut report = WorktreeCleanupReport::default();
+    let remove_opts = RemoveSubRepoOptions {
+        force,
+        allow_spec_hub: true,
+        allow_last_business_repo: true,
+        clean_untracked_change_dir: None,
+    };
     for repo_name in repo_names {
-        let (_, branch_results) = remove_sub_repo_ex(workspace, &repo_name, force)?;
+        let (_, branch_results) =
+            remove_sub_repo_ex_with_options(workspace, &repo_name, &remove_opts)?;
         for (branch, res) in branch_results {
             match res {
                 Ok(()) => report.deleted_branches.push((repo_name.clone(), branch)),
@@ -773,7 +983,7 @@ fn check_dirty_or_unpushed(wt_dir: &Path) -> DirtyCheckResult {
     if let Ok(output) = Command::new("git")
         .arg("-C")
         .arg(wt_dir)
-        .args(["status", "--porcelain"])
+        .args(["-c", "core.quotePath=false", "status", "--porcelain", "-uall"])
         .output()
         && output.status.success()
     {
@@ -1015,5 +1225,280 @@ mod tests {
 
         delete_worktree_workspace(&mut ws, true).expect("force delete should clean leftover");
         assert!(!container_dir.exists());
+    }
+
+    #[test]
+    fn check_dirty_or_unpushed_expands_untracked_dirs_and_non_ascii_paths() {
+        let tmp = TempDirGuard::new("arbiter-wt-uall");
+        let repo_dir = tmp.0.join("repo");
+        init_sub_repo(&repo_dir);
+
+        let cn_dir = repo_dir.join("中文目录");
+        let spec_dir = repo_dir.join("openspec/changes/c1/specs");
+        fs::create_dir_all(&cn_dir).expect("mkdir cn");
+        fs::create_dir_all(&spec_dir).expect("mkdir spec");
+        fs::write(cn_dir.join("文档.md"), "内容\n").expect("write cn doc");
+        fs::write(spec_dir.join("a.md"), "spec\n").expect("write spec");
+
+        let check = check_dirty_or_unpushed(&repo_dir);
+        assert!(check.dirty_files.is_empty());
+        assert_eq!(check.unpushed_commits, 0);
+        assert!(
+            check
+                .untracked_files
+                .contains(&"中文目录/文档.md".to_string()),
+            "expected unescaped Chinese path, got {:?}",
+            check.untracked_files
+        );
+        assert!(
+            check
+                .untracked_files
+                .contains(&"openspec/changes/c1/specs/a.md".to_string()),
+            "expected expanded untracked file, got {:?}",
+            check.untracked_files
+        );
+    }
+
+    #[test]
+    fn inspect_repo_remove_readiness_classifies_all_levels() {
+        let tmp = TempDirGuard::new("arbiter-wt-readiness");
+        let repo_dir = tmp.0.join("sub-a");
+        init_sub_repo(&repo_dir);
+
+        assert!(matches!(
+            inspect_repo_remove_readiness(&repo_dir, Some("openspec/changes/c1")),
+            RepoRemoveReadiness::Clean
+        ));
+
+        let change_dir = repo_dir.join("openspec/changes/c1");
+        fs::create_dir_all(&change_dir).expect("mkdir change");
+        fs::write(change_dir.join("proposal.md"), "# P\n").expect("write proposal");
+        fs::write(change_dir.join(".openspec.yaml"), "schema: spec-driven\n").expect("write yaml");
+
+        assert!(matches!(
+            inspect_repo_remove_readiness(&repo_dir, Some("/openspec\\changes/c1/")),
+            RepoRemoveReadiness::AutoSyncedProposalOnly
+        ));
+        assert!(matches!(
+            inspect_repo_remove_readiness(&repo_dir, Some("../c1")),
+            RepoRemoveReadiness::HasBusinessChanges(_)
+        ));
+        assert!(matches!(
+            inspect_repo_remove_readiness(&repo_dir, None),
+            RepoRemoveReadiness::HasBusinessChanges(_)
+        ));
+
+        fs::write(change_dir.join("design.md"), "# D\n").expect("write design");
+        match inspect_repo_remove_readiness(&repo_dir, Some("openspec/changes/c1")) {
+            RepoRemoveReadiness::HasGeneratedPlanDocsOnly(files) => {
+                assert_eq!(files.len(), 3);
+            }
+            other => panic!("expected HasGeneratedPlanDocsOnly, got {other:?}"),
+        }
+
+        fs::write(repo_dir.join("notes.txt"), "biz\n").expect("write biz untracked");
+        match inspect_repo_remove_readiness(&repo_dir, Some("openspec/changes/c1")) {
+            RepoRemoveReadiness::HasBusinessChanges(err) => {
+                assert_eq!(err.repo_name, "sub-a");
+                assert!(err.untracked_files.contains(&"notes.txt".to_string()));
+            }
+            other => panic!("expected HasBusinessChanges, got {other:?}"),
+        }
+
+        fs::remove_file(repo_dir.join("notes.txt")).expect("remove notes");
+        fs::write(repo_dir.join("README.md"), "dirty\n").expect("dirty README");
+        assert!(matches!(
+            inspect_repo_remove_readiness(&repo_dir, Some("openspec/changes/c1")),
+            RepoRemoveReadiness::HasBusinessChanges(_)
+        ));
+    }
+
+    #[test]
+    fn remove_sub_repo_with_options_enforces_guards_and_preclean_and_primary_repo() {
+        let tmp = TempDirGuard::new("arbiter-wt-opts");
+        let root_dir = tmp.0.join("root");
+        init_sub_repo(&root_dir.join("spec-hub"));
+        init_sub_repo(&root_dir.join("z-service"));
+        init_sub_repo(&root_dir.join("a-common"));
+        init_sub_repo(&root_dir.join("b-helper"));
+
+        let (mut project, _) = discover_project(&root_dir).expect("discover project");
+        project.spec_hub = Some(crate::model::SpecHubConfig {
+            path: root_dir.join("spec-hub"),
+            repo_name: Some("spec-hub".to_string()),
+            mode: crate::model::SpecHubMode::BranchPr,
+        });
+
+        let plans = vec![
+            RepoMountPlan {
+                repo_query: "spec-hub".to_string(),
+                base_override: None,
+                branch_override: None,
+                is_spec_hub: true,
+                origin_override: None,
+            },
+            RepoMountPlan {
+                repo_query: "z-service".to_string(),
+                base_override: None,
+                branch_override: None,
+                is_spec_hub: false,
+                origin_override: None,
+            },
+        ];
+        let mut ws = create_spec_worktree_workspace(
+            &project,
+            "wt-opts",
+            Some("my-change"),
+            None,
+            None,
+            &plans,
+        )
+        .expect("create spec worktree");
+
+        // 1. SpecHub 绝对红线（即使 force=true 也不可绕过）
+        let hub_err = remove_sub_repo_with_options(
+            &mut ws,
+            "spec-hub",
+            RemoveSubRepoOptions {
+                force: true,
+                allow_spec_hub: false,
+                allow_last_business_repo: true,
+                clean_untracked_change_dir: None,
+            },
+        )
+        .expect_err("SpecHub must be blocked even with force=true");
+        assert!(hub_err.to_string().contains("需求总仓"));
+
+        // 2. 脏工作区优先于末仓拦截（z-service 为当前唯一业务仓）
+        let wt_z = root_dir.join(".worktrees/wt-opts/z-service");
+        fs::write(wt_z.join("README.md"), "dirty\n").expect("dirty z-service");
+        let dirty_err = remove_sub_repo_with_options(
+            &mut ws,
+            "z-service",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: None,
+            },
+        )
+        .expect_err("dirty must fail before last-repo guard");
+        assert!(
+            dirty_err.downcast_ref::<RemoveGuardError>().is_some(),
+            "expected RemoveGuardError before last-repo guard, got: {dirty_err}"
+        );
+        run_git(&wt_z, &["checkout", "--", "README.md"]);
+
+        // 2b + 3. 仅有可清理变更目录但为最后一个业务仓时，应在第 3 步被拦截且保留文件不误删
+        let z_change = wt_z.join("openspec/changes/my-change");
+        fs::create_dir_all(&z_change).expect("mkdir z_change");
+        fs::write(z_change.join("proposal.md"), "# P\n").expect("write proposal");
+        let last_err = remove_sub_repo_with_options(
+            &mut ws,
+            "z-service",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: Some("openspec/changes/my-change".to_string()),
+            },
+        )
+        .expect_err("last business repo must be blocked");
+        assert!(last_err.to_string().contains("最后一个业务仓"));
+        assert!(z_change.join("proposal.md").exists());
+
+        // 清理 z_change 后测试 add_sub_repos_ex 主仓锁定与 ref_repos 去重
+        fs::remove_dir_all(wt_z.join("openspec")).expect("clean z openspec");
+        if let Some(spec) = ws.worktree_spec_mut() {
+            spec.ref_repos = vec![
+                "a-common".to_string(),
+                "b-helper".to_string(),
+                "a-common".to_string(),
+            ];
+            assert!(spec.primary_repo.is_none());
+        }
+        add_sub_repos(&project, &mut ws, &["a-common".to_string()], None)
+            .expect("mount a-common");
+        {
+            let spec = ws.worktree_spec().unwrap();
+            assert_eq!(
+                spec.primary_repo.as_deref(),
+                Some("z-service"),
+                "adding alphabetically earlier repo must lock previous primary repo"
+            );
+            assert_eq!(spec.resolved_primary_repo().as_deref(), Some("z-service"));
+            assert_eq!(spec.ref_repos, vec!["b-helper".to_string()]);
+        }
+
+        // a-common 存在路径穿越预清理时应被 RemoveGuardError 拦截
+        let wt_a = root_dir.join(".worktrees/wt-opts/a-common");
+        let a_change = wt_a.join("openspec/changes/my-change");
+        fs::create_dir_all(&a_change).expect("mkdir a_change");
+        fs::write(a_change.join("proposal.md"), "# P\n").expect("write a proposal");
+        fs::write(a_change.join(".openspec.yaml"), "schema: s\n").expect("write a yaml");
+
+        let trav_err = remove_sub_repo_with_options(
+            &mut ws,
+            "a-common",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: Some("../my-change".to_string()),
+            },
+        )
+        .expect_err("path traversal clean_untracked_change_dir must be rejected");
+        assert!(trav_err.downcast_ref::<RemoveGuardError>().is_some());
+
+        // 合法 clean_untracked_change_dir 预清理并移除 a-common（同时清理空父目录）
+        remove_sub_repo_with_options(
+            &mut ws,
+            "a-common",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: Some("/openspec/changes/my-change/".to_string()),
+            },
+        )
+        .expect("preclean should allow removing a-common");
+        assert!(!wt_a.exists());
+
+        // 重新挂载 a-common 并移除原主仓 z-service，验证 primary_repo 自动切换到 a-common
+        add_sub_repos(&project, &mut ws, &["a-common".to_string()], None)
+            .expect("remount a-common");
+        remove_sub_repo_with_options(
+            &mut ws,
+            "z-service",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: false,
+                clean_untracked_change_dir: None,
+            },
+        )
+        .expect("remove primary z-service");
+        assert_eq!(
+            ws.worktree_spec().unwrap().primary_repo.as_deref(),
+            Some("a-common")
+        );
+
+        // 允许卸载最后一个业务仓时，primary_repo 应清空为 None
+        remove_sub_repo_with_options(
+            &mut ws,
+            "a-common",
+            RemoveSubRepoOptions {
+                force: false,
+                allow_spec_hub: false,
+                allow_last_business_repo: true,
+                clean_untracked_change_dir: None,
+            },
+        )
+        .expect("remove last business repo when allowed");
+        assert_eq!(ws.worktree_spec().unwrap().primary_repo, None);
+
+        // 整工作区删除（allow_spec_hub=true）应能安全卸载 spec-hub 并清理容器
+        delete_worktree_workspace(&mut ws, false).expect("delete workspace with spec-hub");
+        assert!(!root_dir.join(".worktrees/wt-opts").exists());
     }
 }

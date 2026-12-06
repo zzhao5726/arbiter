@@ -92,9 +92,10 @@ pub use model::{
 pub use scanner::{discover_project, refresh_project};
 pub use store::ProjectStore;
 pub use worktree_ops::{
-    RemoveGuardError, RepoMountPlan, WorktreeCleanupReport, add_sub_repos, add_sub_repos_ex,
-    create_spec_worktree_workspace, create_worktree_workspace, delete_worktree_workspace,
-    delete_worktree_workspace_with_report, remove_sub_repo,
+    RemoveGuardError, RemoveSubRepoOptions, RepoMountPlan, RepoRemoveReadiness,
+    WorktreeCleanupReport, add_sub_repos, add_sub_repos_ex, create_spec_worktree_workspace,
+    create_worktree_workspace, delete_worktree_workspace, delete_worktree_workspace_with_report,
+    inspect_repo_remove_readiness, remove_sub_repo, remove_sub_repo_with_options,
 };
 
 /// 剥离 Windows `std::fs::canonicalize` 返回的 `\\?\` / `\\?\UNC\` verbatim 前缀，防止子进程（如 cmd.exe / Node / git）无法识别工作目录

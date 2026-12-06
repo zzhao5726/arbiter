@@ -2,8 +2,8 @@ use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 use arbiter_swarm::{
-    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, ReviewFinding, SwarmTaskStatus,
-    send_ipc_request,
+    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, RepoScopeSuggestionKind, ReviewFinding,
+    SwarmTaskStatus, send_ipc_request,
 };
 use uuid::Uuid;
 
@@ -63,6 +63,11 @@ fn run() -> Result<()> {
         other => bail!("未知子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
     };
 
+    let is_repo_add = matches!(request, IpcRequest::RepoAdd { .. });
+    let is_peers = matches!(request, IpcRequest::Peers);
+    let is_spec_status = matches!(request, IpcRequest::SpecStatus);
+    let is_bug_list = matches!(request, IpcRequest::SpecBugList);
+
     let resp = send_ipc_request(
         &endpoint,
         &IpcRequestEnvelope {
@@ -79,6 +84,34 @@ fn run() -> Result<()> {
 
     println!("{}", resp.message);
     if let Some(data) = resp.data {
+        if is_repo_add && let Some(obj) = data.as_object() {
+            print_repo_add_summary(obj);
+        } else if is_peers && let Some(arr) = data.as_array() {
+            print_peers_summary(arr);
+        } else if is_spec_status && let Some(obj) = data.as_object() {
+            print_spec_status_summary(obj);
+        } else if is_bug_list
+            && let Some(bugs) = data.get("bugs").and_then(|v| v.as_array())
+        {
+            println!("  缺陷 ({} 个):", bugs.len());
+            for b in bugs {
+                let f = |k: &str| b.get(k).map(|v| v.to_string()).unwrap_or_default();
+                let fs = |k: &str| {
+                    b.get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                        .to_string()
+                };
+                println!(
+                    "    - #{} [{}] {} (stage={}, task={})",
+                    f("id"),
+                    fs("severity"),
+                    fs("title"),
+                    fs("stage"),
+                    fs("related_task")
+                );
+            }
+        }
         println!("{}", serde_json::to_string_pretty(&data)?);
     }
     Ok(())
@@ -92,9 +125,19 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
             let mut title_parts = Vec::new();
             let mut assignee = None;
             let mut reviewer = None;
+            let mut bug_id = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--bug" => {
+                        let raw = args.get(i + 1).context("--bug 缺少 <id>")?;
+                        bug_id = Some(
+                            raw.trim_start_matches('#')
+                                .parse::<u32>()
+                                .with_context(|| format!("--bug id 无效: {raw}"))?,
+                        );
+                        i += 2;
+                    }
                     "--to" => {
                         assignee = args.get(i + 1).cloned();
                         i += 2;
@@ -111,12 +154,13 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
             }
             let title = title_parts.join(" ").trim().to_string();
             if title.is_empty() {
-                bail!("用法: arbiter-ctl task add \"子任务标题\" [--to @队友] [--reviewer @审查]");
+                bail!("用法: arbiter-ctl task add \"子任务标题\" [--to @队友] [--reviewer @审查] [--bug <id>]");
             }
             Ok(IpcRequest::TaskAdd {
                 title,
                 assignee,
                 reviewer,
+                bug_id,
             })
         }
         "update" => {
@@ -182,9 +226,19 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
             let mut assignee = None;
             let mut reviewer = None;
             let mut depends_on = Vec::new();
+            let mut bug_id = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--bug" => {
+                        let raw = args.get(i + 1).context("--bug 缺少 <id>")?;
+                        bug_id = Some(
+                            raw.trim_start_matches('#')
+                                .parse::<u32>()
+                                .with_context(|| format!("--bug id 无效: {raw}"))?,
+                        );
+                        i += 2;
+                    }
                     "--group" | "-g" => {
                         group = args.get(i + 1).cloned();
                         i += 2;
@@ -225,8 +279,20 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                 assignee,
                 reviewer,
                 depends_on,
+                bug_id,
             })
         }
+        "critic" => {
+            let verdict = args.get(1).map(String::as_str).unwrap_or("");
+            if !matches!(verdict, "pass" | "block") {
+                bail!("用法: arbiter-ctl spec critic pass|block \"<结论>\"");
+            }
+            Ok(IpcRequest::SpecCritic {
+                verdict: verdict.to_string(),
+                summary: args[2..].join(" ").trim().to_string(),
+            })
+        }
+        "bug" => parse_spec_bug(&args[1..]),
         "claim" => {
             let key = args
                 .get(1)
@@ -334,6 +400,106 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
         }
         "check" => parse_spec_check(&args[1..]),
         other => bail!("未知 spec 子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
+    }
+}
+
+fn parse_spec_bug(args: &[String]) -> Result<IpcRequest> {
+    let parse_id = |usage: &str| -> Result<u32> {
+        args.get(1)
+            .and_then(|s| s.trim_start_matches('#').parse::<u32>().ok())
+            .with_context(|| usage.to_string())
+    };
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" => Ok(IpcRequest::SpecBugList),
+        "add" => {
+            let usage = "用法: arbiter-ctl spec bug add <标题...> [--severity P0..P3] [--task <key>] [--body <md> | --stdin] [--attach <path>...]";
+            let mut title_parts = Vec::new();
+            let (mut severity, mut related_task, mut body) = (None, None, None);
+            let mut attachments = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--severity" => {
+                        severity = Some(args.get(i + 1).context(usage)?.to_uppercase());
+                        i += 2;
+                    }
+                    "--task" => {
+                        related_task = Some(
+                            args.get(i + 1)
+                                .context(usage)?
+                                .trim_start_matches('#')
+                                .to_string(),
+                        );
+                        i += 2;
+                    }
+                    "--body" => {
+                        body = Some(args.get(i + 1).context(usage)?.clone());
+                        i += 2;
+                    }
+                    "--stdin" => {
+                        let mut buf = String::new();
+                        std::io::stdin().read_to_string(&mut buf)?;
+                        body = Some(buf);
+                        i += 1;
+                    }
+                    "--attach" => {
+                        attachments.push(args.get(i + 1).context(usage)?.clone());
+                        i += 2;
+                    }
+                    _ => {
+                        title_parts.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+            }
+            let title = title_parts.join(" ").trim().to_string();
+            if title.is_empty() {
+                bail!("{usage}");
+            }
+            if let Some(sev) = &severity
+                && !matches!(sev.as_str(), "P0" | "P1" | "P2" | "P3")
+            {
+                bail!("--severity 取值 P0|P1|P2|P3，收到: {sev}");
+            }
+            Ok(IpcRequest::SpecBugAdd {
+                title,
+                severity,
+                related_task,
+                body,
+                attachments,
+            })
+        }
+        "triage" => {
+            let usage = "用法: arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason \"<理由>\"";
+            let id = parse_id(usage)?;
+            let (mut kind, mut reason) = (None, None);
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--kind" => kind = args.get(i + 1).cloned(),
+                    "--reason" => reason = args.get(i + 1).cloned(),
+                    _ => bail!("{usage}"),
+                }
+                i += 2;
+            }
+            let kind = kind.context(usage)?;
+            if !matches!(kind.as_str(), "impl" | "design" | "requirement" | "invalid") {
+                bail!("--kind 取值 impl|design|requirement|invalid，收到: {kind}");
+            }
+            let reason = reason.filter(|r| !r.trim().is_empty()).context(usage)?;
+            Ok(IpcRequest::SpecBugTriage { id, kind, reason })
+        }
+        "escalate" => {
+            let usage = "用法: arbiter-ctl spec bug escalate <id> --reason \"<理由>\"";
+            let id = parse_id(usage)?;
+            let reason = (args.get(2).map(String::as_str) == Some("--reason"))
+                .then(|| args.get(3).cloned())
+                .flatten()
+                .filter(|r| !r.trim().is_empty())
+                .context(usage)?;
+            Ok(IpcRequest::SpecBugEscalate { id, reason })
+        }
+        other => bail!("未知 spec bug 子命令: {other}（add|triage|escalate|list）"),
     }
 }
 
@@ -601,10 +767,155 @@ fn parse_broadcast(args: &[String]) -> Result<IpcRequest> {
     Ok(IpcRequest::Broadcast { message })
 }
 
+fn print_repo_add_summary(obj: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(added_arr) = obj.get("added").and_then(|v| v.as_array()) {
+        for item in added_arr {
+            let name = item.get("repo_name").and_then(|v| v.as_str()).unwrap_or("-");
+            let branch = item.get("branch").and_then(|v| v.as_str()).unwrap_or("-");
+            let wt = item
+                .get("worktree_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            println!("  + {name} (branch: {branch}) -> {wt}");
+        }
+    }
+    if let Some(biz) = obj.get("business_repos").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = biz.iter().filter_map(|v| v.as_str()).collect();
+        let is_multi = obj
+            .get("is_multi_repo")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(names.len() >= 2);
+        let primary = obj
+            .get("primary_repo")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        println!(
+            "  业务子仓 ({} 个, {}): {} | 主仓: {}",
+            names.len(),
+            if is_multi { "多仓模式" } else { "单仓模式" },
+            if names.is_empty() {
+                "-".to_string()
+            } else {
+                names.join(", ")
+            },
+            primary
+        );
+    }
+    if let Some(od) = obj.get("overall_design_path").and_then(|v| v.as_str()) {
+        println!("  全局方案路径 (overall-design.md): {od}");
+    }
+    if let Some(synced) = obj.get("proposal_synced_paths").and_then(|v| v.as_array())
+        && !synced.is_empty()
+    {
+        println!("  已同步 proposal.md ({} 个):", synced.len());
+        for p in synced {
+            if let Some(s) = p.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+}
+
+fn print_peers_summary(arr: &[serde_json::Value]) {
+    if arr.is_empty() {
+        println!("  (当前工作区暂无在线终端)");
+        return;
+    }
+    for item in arr {
+        let agent = item
+            .get("agent_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-");
+        let title = item
+            .get("display_title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent);
+        let provider_name = item
+            .get("provider_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("provider_id").and_then(|v| v.as_str()))
+            .unwrap_or("-");
+        let model = item
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let phase_tag = item
+            .get("phase_tag")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        let state = item.get("state").and_then(|v| v.as_str()).unwrap_or("-");
+        let queued = item
+            .get("queued_messages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let provider_model = match model {
+            Some(m) => format!("{provider_name}/{m}"),
+            None => provider_name.to_string(),
+        };
+        if queued > 0 {
+            println!(
+                "  - {title} (@{agent}) | {provider_model} | phase_tag: {phase_tag} | {state} | queued: {queued}"
+            );
+        } else {
+            println!(
+                "  - {title} (@{agent}) | {provider_model} | phase_tag: {phase_tag} | {state}"
+            );
+        }
+    }
+}
+
+fn print_spec_status_summary(obj: &serde_json::Map<String, serde_json::Value>) {
+    if let Some(routes) = obj.get("stage_agent_routes").and_then(|v| v.as_object()) {
+        println!("  阶段路由 (stage_agent_routes):");
+        for (slot, label) in [
+            ("planning", "方案规划 (planning)"),
+            ("critic", "方案评审 (critic)"),
+            ("implement", "编码实施 (implement)"),
+        ] {
+            if let Some(cfg) = routes.get(slot).and_then(|v| v.as_object()) {
+                let provider_id = cfg
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                let model = cfg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let policy = cfg
+                    .get("session_policy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                println!("    - {label}: provider={provider_id}, model={model}, session_policy={policy}");
+            }
+        }
+    }
+    if let Some(peers) = obj.get("peers").and_then(|v| v.as_array()) {
+        println!("  工作区终端 ({} 个):", peers.len());
+        print_peers_summary(peers);
+    }
+}
+
+fn parse_cli_suggestion_kind(raw: &str) -> Result<RepoScopeSuggestionKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "missing" => Ok(RepoScopeSuggestionKind::Missing),
+        "auto-mounted" => Ok(RepoScopeSuggestionKind::AutoMounted),
+        "reference" => Ok(RepoScopeSuggestionKind::Reference),
+        "redundant" => Ok(RepoScopeSuggestionKind::Redundant),
+        _ => bail!(
+            "无效的 --kind 参数: {raw}（仅允许 missing | auto-mounted | reference | redundant）"
+        ),
+    }
+}
+
 fn parse_repo(args: &[String]) -> Result<IpcRequest> {
     let sub = args
         .first()
-        .context("用法: arbiter-ctl repo <list|add|remove> ...")?;
+        .context("用法: arbiter-ctl repo <list|add|remove|suggest> ...")?;
     match sub.as_str() {
         "list" => Ok(IpcRequest::RepoList),
         "add" => {
@@ -634,7 +945,69 @@ fn parse_repo(args: &[String]) -> Result<IpcRequest> {
                 .context("用法: arbiter-ctl repo remove <repo> [--force]")?;
             Ok(IpcRequest::RepoRemove { repo, force })
         }
-        other => bail!("未知 repo 子命令: {other}"),
+        "suggest" => {
+            if args.get(1).map(String::as_str) == Some("list") {
+                if args.len() > 2 {
+                    bail!("用法: arbiter-ctl repo suggest list");
+                }
+                return Ok(IpcRequest::RepoSuggestList);
+            }
+            let mut repo: Option<String> = None;
+            let mut kind_raw: Option<String> = None;
+            let mut reason: Option<String> = None;
+            let mut paused_planning = false;
+            let mut i = 1;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "--pause" {
+                    paused_planning = true;
+                    i += 1;
+                } else if arg == "--kind" {
+                    let val = args.get(i + 1).context("缺少 --kind 参数值")?;
+                    kind_raw = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--kind=") {
+                    kind_raw = Some(val.to_string());
+                    i += 1;
+                } else if arg == "--reason" {
+                    let val = args.get(i + 1).context("缺少 --reason 参数值")?;
+                    reason = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--reason=") {
+                    reason = Some(val.to_string());
+                    i += 1;
+                } else if arg.starts_with('-') {
+                    bail!(
+                        "未知参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                    );
+                } else if repo.is_none() {
+                    repo = Some(arg.to_string());
+                    i += 1;
+                } else {
+                    bail!(
+                        "多余的位置参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                    );
+                }
+            }
+            let repo = repo
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]")?;
+            let kind_str =
+                kind_raw.context("缺少 --kind <missing|auto-mounted|reference|redundant> 参数")?;
+            let kind = parse_cli_suggestion_kind(&kind_str)?;
+            let reason = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .context("缺少 --reason \"<原因>\" 参数或原因不能为空")?;
+            Ok(IpcRequest::RepoSuggest {
+                repo,
+                kind,
+                reason,
+                paused_planning,
+            })
+        }
+        other => bail!("未知 repo 子命令: {other}（支持: list | add | remove | suggest）"),
     }
 }
 
@@ -756,11 +1129,18 @@ fn print_help() {
 
 推荐 Spec 协同命令:
   arbiter-ctl spec status                                查看当前变更、阶段与任务归属
-  arbiter-ctl spec add "任务" [--group "组"] [--to @终端] [--reviewer @审查] [--depends 1.1]
+  arbiter-ctl spec add "任务" [--group "组"] [--to @终端] [--reviewer @审查] [--depends 1.1] [--bug <id>]
   arbiter-ctl spec claim <task-key>                      认领任务（防多实现终端撞单）
   arbiter-ctl spec submit <task-key> ["改动说明"]        提交审查（自动唤醒审查终端）
   arbiter-ctl spec approve <task-key> ["通过结论"]       审查通过（自动勾选 tasks.md）
   arbiter-ctl spec reject <task-key> "意见" [--finding file:line:msg]  审查打回并记录结构化意见
+  arbiter-ctl spec critic pass|block "<结论>"           上报方案挑刺结论
+  arbiter-ctl spec bug add <标题...> [--severity P0..P3] [--task <key>] [--body <md>|--stdin] [--attach <path>...]
+                                                        登记测试缺陷
+  arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason "<理由>"
+                                                        缺陷归因建议
+  arbiter-ctl spec bug escalate <id> --reason "<理由>"   [Bug] 修复任务升级回流
+  arbiter-ctl spec bug list                             列出缺陷（含 stage）
   arbiter-ctl spec amend "需求变更说明"                  发起需求中途变更并唤醒规划增量调整
   arbiter-ctl spec reopen <task-key> ["重开原因"]        重开已完成任务回待办（同步取消勾选）
   arbiter-ctl spec decision "契约/决策说明"              记录共享决策并同步在线队友
@@ -780,8 +1160,94 @@ fn print_help() {
   arbiter-ctl repo list                                  列出当前 Worktree 已挂载及可挂载子仓库
   arbiter-ctl repo add <repo...> [--base <branch>]       动态挂载子仓库
   arbiter-ctl repo remove <repo> [--force]               移除指定子仓库
+  arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason "<原因>" [--pause]  上报仓库范围调整建议
+  arbiter-ctl repo suggest list                          查看当前仓库范围调整建议清单
 
 兼容命令:
-  arbiter-ctl board | goal | task add | task update      兼容旧协同看板（已并入 SpecFlow）"#
+  arbiter-ctl board | goal | task add [--bug <id>] | task update      兼容旧协同看板（已并入 SpecFlow）"#
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_repo_suggest_variants_and_validation() {
+        let req1 = parse_repo(&vec_args(&[
+            "suggest",
+            "./services/sub-b",
+            "--kind",
+            "missing",
+            "--reason",
+            "需要修改 DTO",
+            "--pause",
+        ]))
+        .unwrap();
+        match req1 {
+            IpcRequest::RepoSuggest {
+                repo,
+                kind,
+                reason,
+                paused_planning,
+            } => {
+                assert_eq!(repo, "./services/sub-b");
+                assert_eq!(kind, RepoScopeSuggestionKind::Missing);
+                assert_eq!(reason, "需要修改 DTO");
+                assert!(paused_planning);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        let req2 = parse_repo(&vec_args(&[
+            "suggest",
+            "sub-b",
+            "--kind=auto-mounted",
+            "--reason=自动补充挂载",
+        ]))
+        .unwrap();
+        match req2 {
+            IpcRequest::RepoSuggest {
+                kind,
+                paused_planning,
+                ..
+            } => {
+                assert_eq!(kind, RepoScopeSuggestionKind::AutoMounted);
+                assert!(!paused_planning);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_repo(&vec_args(&["suggest", "list"])).unwrap(),
+            IpcRequest::RepoSuggestList
+        ));
+
+        assert!(
+            parse_repo(&vec_args(&[
+                "suggest",
+                "sub-b",
+                "--kind",
+                "invalid",
+                "--reason",
+                "x",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_repo(&vec_args(&[
+                "suggest",
+                "sub-b",
+                "--kind",
+                "reference",
+                "--reason",
+                "   ",
+            ]))
+            .is_err()
+        );
+    }
 }

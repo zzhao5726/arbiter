@@ -103,6 +103,8 @@ pub struct CliProvider {
     pub approval_patterns: Vec<String>,
     #[serde(default)]
     pub pre_launch_cmd: Option<String>,
+    #[serde(default)]
+    pub model_flag: Option<String>,
 }
 
 impl CliProvider {
@@ -303,6 +305,10 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 provider.session_config = def.session_config.clone();
                 dirty = true;
             }
+            if provider.model_flag.is_none() && def.model_flag.is_some() {
+                provider.model_flag = def.model_flag.clone();
+                dirty = true;
+            }
         }
         if dirty {
             let _ = save_provider_toml(providers_dir, &provider);
@@ -389,7 +395,7 @@ pub fn build_collab_prompt(agent_name: &str, ws_ctx: &WorkspacePromptContext) ->
          - `arbiter-ctl spec validate` 校验当前 OpenSpec 变更规范\n\
          - `arbiter-ctl spec sync-design` 增量更新方案并校验通过后闭合方案与需求基线同步状态\n\
          - `arbiter-ctl peers` / `arbiter-ctl send @<队友> \"消息\"` / `arbiter-ctl broadcast \"消息\"`\n\
-         - `arbiter-ctl repo list|add|remove` 管理 Worktree 挂载子仓",
+         - `arbiter-ctl repo list|add|remove|suggest` 管理 Worktree 挂载子仓",
     );
 
     if let Some(change) = ws_ctx.spec_change.as_deref().filter(|s| !s.is_empty()) {
@@ -585,6 +591,50 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
     Ok(())
 }
 
+/// 根据内置 CLI 可执行文件名推断其支持的模型参数名（未明确支持的 CLI 返回 None，避免猜参数）
+pub fn default_model_flag_for_bin(bin: &str) -> Option<&'static str> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = Path::new(basename)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "agy" | "claude" | "codex" | "cursor-agent" | "gemini" | "opencode" | "aider" | "grok" => {
+            Some("--model")
+        }
+        _ => None,
+    }
+}
+
+fn strip_model_args(default_args: &[String], flag: &str) -> Vec<String> {
+    let is_model_alias = flag == "--model" || flag == "-m";
+    let flag_eq = format!("{flag}=");
+    let mut out = Vec::with_capacity(default_args.len());
+    let mut i = 0;
+    while i < default_args.len() {
+        let arg = default_args[i].trim();
+        let is_two_token_match =
+            arg == flag || (is_model_alias && (arg == "--model" || arg == "-m"));
+        if is_two_token_match {
+            i += if i + 1 < default_args.len() { 2 } else { 1 };
+            continue;
+        }
+        let is_eq_match = arg.starts_with(&flag_eq)
+            || (is_model_alias && (arg.starts_with("--model=") || arg.starts_with("-m=")));
+        if is_eq_match {
+            i += 1;
+            continue;
+        }
+        out.push(default_args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// 根据 Provider 插件构建最终 PTY 启动参数与临时配置文件
 pub fn build_launch_command(
     provider: &CliProvider,
@@ -596,7 +646,51 @@ pub fn build_launch_command(
     new_session_id: Option<&str>,
     ws_ctx: &WorkspacePromptContext,
 ) -> Result<LaunchCommand> {
-    let mut args = provider.default_args.clone();
+    build_launch_command_with_model(
+        provider,
+        agent_name,
+        extra_dirs,
+        session_tmp_dir,
+        resume_continue,
+        resume_session_id,
+        new_session_id,
+        ws_ctx,
+        None,
+    )
+}
+
+/// 根据 Provider 插件与可选模型覆写构建最终 PTY 启动参数与临时配置文件
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_command_with_model(
+    provider: &CliProvider,
+    agent_name: &str,
+    extra_dirs: &[PathBuf],
+    session_tmp_dir: &Path,
+    resume_continue: bool,
+    resume_session_id: Option<&str>,
+    new_session_id: Option<&str>,
+    ws_ctx: &WorkspacePromptContext,
+    model_override: Option<&str>,
+) -> Result<LaunchCommand> {
+    let clean_model = model_override.map(str::trim).filter(|s| !s.is_empty());
+    let effective_model_flag = if provider.id == "shell" {
+        None
+    } else {
+        provider
+            .model_flag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_model_flag_for_bin(&provider.bin))
+    };
+    let mut args = if let (Some(model), Some(flag)) = (clean_model, effective_model_flag) {
+        let mut deduped = strip_model_args(&provider.default_args, flag);
+        deduped.push(flag.to_string());
+        deduped.push(model.to_string());
+        deduped
+    } else {
+        provider.default_args.clone()
+    };
     let mut env = provider.env.clone();
 
     if !ws_ctx.project_name.is_empty() {
@@ -921,6 +1015,7 @@ extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravity.google/install.sh | bash)"
 upgrade_cmd = "agy update"
 uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "agy_plugin"
@@ -942,6 +1037,7 @@ extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "curl -fsSL https://claude.ai/install.sh | bash"
 upgrade_cmd = "claude update"
 uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "args"
@@ -977,6 +1073,7 @@ extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "brew install --cask codex"
 upgrade_cmd = "codex update"
 uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
+model_flag = "--model"
 
 [prompt_injection]
 mode = "args"
@@ -999,6 +1096,7 @@ description = "Google 开源终端 AI Agent"
 install_cmd = "brew install gemini-cli"
 upgrade_cmd = "brew list --formula gemini-cli >/dev/null 2>&1 && brew upgrade gemini-cli || npm install -g @google/gemini-cli@latest"
 uninstall_cmd = "brew uninstall gemini-cli 2>/dev/null || npm uninstall -g @google/gemini-cli"
+model_flag = "--model"
 
 [prompt_injection]
 mode = "session_config"
@@ -1043,6 +1141,7 @@ extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "curl -fsSL https://x.ai/cli/install.sh | bash"
 upgrade_cmd = "grok update"
 uninstall_cmd = "npm uninstall -g @xai-official/grok 2>/dev/null; rm -f \"$HOME/.grok/bin/grok\" \"$HOME/.local/bin/grok\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "args"
@@ -1065,6 +1164,7 @@ description = "开源多模型终端编码 Agent"
 install_cmd = "curl -fsSL https://opencode.ai/install | bash"
 upgrade_cmd = "opencode upgrade"
 uninstall_cmd = "npm uninstall -g opencode-ai 2>/dev/null; rm -f \"$HOME/.opencode/bin/opencode\" \"$HOME/.local/bin/opencode\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "env"
@@ -1088,6 +1188,7 @@ extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "curl https://cursor.com/install -fsS | bash"
 upgrade_cmd = "cursor-agent update || (curl https://cursor.com/install -fsS | bash)"
 uninstall_cmd = "rm -f \"$HOME/.local/bin/cursor-agent\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "cursor_plugin"
@@ -1124,6 +1225,7 @@ description = "经典的 Git 结对编程终端 Agent"
 install_cmd = "curl -LsSf https://aider.chat/install.sh | sh"
 upgrade_cmd = "aider --upgrade"
 uninstall_cmd = "uv tool uninstall aider-chat 2>/dev/null || pipx uninstall aider-chat 2>/dev/null || rm -f \"$HOME/.local/bin/aider\""
+model_flag = "--model"
 
 [prompt_injection]
 mode = "args"
@@ -1383,6 +1485,7 @@ pub fn builtin_shell_provider() -> CliProvider {
         resume: None,
         approval_patterns: Vec::new(),
         pre_launch_cmd: None,
+        model_flag: None,
     }
 }
 
@@ -2513,4 +2616,380 @@ pub fn run_provider_shell_task(
     let res = run_provider_shell_cmd_only(cmd_str);
     refresh_env_probe_disk(arbiter_home, all_bins);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arbiter-provider-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_provider(id: &str, bin: &str, model_flag: Option<&str>) -> CliProvider {
+        CliProvider {
+            id: id.to_string(),
+            name: id.to_string(),
+            bin: bin.to_string(),
+            enabled: true,
+            description: String::new(),
+            default_args: Vec::new(),
+            extra_dir_args: Vec::new(),
+            version_args: Vec::new(),
+            install_cmd: None,
+            upgrade_cmd: None,
+            uninstall_cmd: None,
+            homepage: None,
+            env: HashMap::new(),
+            required_env: Vec::new(),
+            prompt_injection: PromptInjectionConfig::default(),
+            session_config: None,
+            resume: None,
+            approval_patterns: Vec::new(),
+            pre_launch_cmd: None,
+            model_flag: model_flag.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn builtin_providers_and_bin_fallback_model_flags() {
+        let parsed: HashMap<String, CliProvider> = builtin_provider_files()
+            .into_iter()
+            .map(|(name, content)| {
+                let p: CliProvider = toml::from_str(content)
+                    .unwrap_or_else(|e| panic!("解析内置 {name} 失败: {e}"));
+                (p.id.clone(), p)
+            })
+            .collect();
+
+        for id in [
+            "agy",
+            "claude",
+            "codex",
+            "cursor-agent",
+            "gemini",
+            "opencode",
+            "aider",
+            "grok",
+        ] {
+            let p = parsed.get(id).expect("内置 provider 应存在");
+            assert_eq!(p.model_flag.as_deref(), Some("--model"), "{id} 应声明 --model");
+        }
+        assert_eq!(parsed["kiro"].model_flag, None);
+        assert_eq!(builtin_shell_provider().model_flag, None);
+
+        assert_eq!(default_model_flag_for_bin("agy"), Some("--model"));
+        assert_eq!(
+            default_model_flag_for_bin("/Users/dev/.local/bin/claude"),
+            Some("--model")
+        );
+        assert_eq!(
+            default_model_flag_for_bin(r"C:\Tools\codex.exe"),
+            Some("--model")
+        );
+        assert_eq!(default_model_flag_for_bin("cursor-agent"), Some("--model"));
+        assert_eq!(default_model_flag_for_bin("gemini"), Some("--model"));
+        assert_eq!(default_model_flag_for_bin("opencode"), Some("--model"));
+        assert_eq!(default_model_flag_for_bin("aider"), Some("--model"));
+        assert_eq!(default_model_flag_for_bin("grok"), Some("--model"));
+        assert_eq!(default_model_flag_for_bin("custom-cli"), None);
+        assert_eq!(default_model_flag_for_bin("/bin/zsh"), None);
+        assert_eq!(default_model_flag_for_bin("   "), None);
+    }
+
+    #[test]
+    fn build_launch_command_with_model_places_flag_before_codex_resume() {
+        let tmp = make_temp_dir("codex-order");
+        let mut codex = make_provider("codex", "codex", Some("--model"));
+        codex.default_args = vec!["--full-auto".to_string()];
+        codex.resume = Some(ResumeSpec {
+            continue_args: vec!["resume".to_string(), "--last".to_string()],
+            resume_id_args: vec!["resume".to_string(), "{{session_id}}".to_string()],
+            new_session_id_args: Vec::new(),
+        });
+        codex.prompt_injection = PromptInjectionConfig {
+            mode: PromptInjectionMode::Args,
+            flag: Some("-c".to_string()),
+            env_key: None,
+            value_template: Some("developer_instructions={{prompt_json}}".to_string()),
+        };
+
+        let ws_ctx = WorkspacePromptContext::default();
+        let launch_id = build_launch_command_with_model(
+            &codex,
+            "agy-1",
+            &[],
+            &tmp,
+            false,
+            Some("sess-123"),
+            None,
+            &ws_ctx,
+            Some("gpt-5"),
+        )
+        .unwrap();
+        assert_eq!(
+            &launch_id.args[..5],
+            &["--full-auto", "--model", "gpt-5", "resume", "sess-123"]
+        );
+
+        let launch_cont = build_launch_command_with_model(
+            &codex,
+            "agy-1",
+            &[],
+            &tmp,
+            true,
+            None,
+            None,
+            &ws_ctx,
+            Some("gpt-5"),
+        )
+        .unwrap();
+        assert_eq!(
+            &launch_cont.args[..5],
+            &["--full-auto", "--model", "gpt-5", "resume", "--last"]
+        );
+
+        let launch_compat = build_launch_command(
+            &codex,
+            "agy-1",
+            &[],
+            &tmp,
+            false,
+            Some("sess-123"),
+            None,
+            &ws_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            &launch_compat.args[..3],
+            &["--full-auto", "resume", "sess-123"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_launch_command_with_model_dedups_default_args() {
+        let tmp = make_temp_dir("dedup");
+        let ws_ctx = WorkspacePromptContext::default();
+
+        for initial_args in [
+            vec!["--model", "old-1", "--full-auto"],
+            vec!["--model=old-2", "--full-auto"],
+            vec!["-m", "old-3", "--full-auto"],
+            vec!["-m=old-4", "--full-auto"],
+            vec![
+                "--model",
+                "old-a",
+                "--model-tier",
+                "high",
+                "-m=old-b",
+                "--full-auto",
+                "-m",
+                "old-c",
+            ],
+        ] {
+            let mut p = make_provider("codex", "codex", Some("--model"));
+            p.default_args = initial_args.iter().map(|s| s.to_string()).collect();
+            p.resume = Some(ResumeSpec {
+                continue_args: Vec::new(),
+                resume_id_args: vec!["resume".to_string(), "{{session_id}}".to_string()],
+                new_session_id_args: Vec::new(),
+            });
+
+            let launch = build_launch_command_with_model(
+                &p,
+                "agy-2",
+                &[],
+                &tmp,
+                false,
+                Some("sid-9"),
+                None,
+                &ws_ctx,
+                Some("gpt-5.1"),
+            )
+            .unwrap();
+
+            let model_flag_count = launch
+                .args
+                .iter()
+                .filter(|a| *a == "--model" || *a == "-m" || a.starts_with("--model=") || a.starts_with("-m="))
+                .count();
+            assert_eq!(model_flag_count, 1, "args={:?}", launch.args);
+            assert!(
+                launch.args.ends_with(&[
+                    "--full-auto".to_string(),
+                    "--model".to_string(),
+                    "gpt-5.1".to_string(),
+                    "resume".to_string(),
+                    "sid-9".to_string(),
+                ]),
+                "args={:?}",
+                launch.args
+            );
+            if initial_args.contains(&"--model-tier") {
+                assert_eq!(
+                    launch.args,
+                    vec![
+                        "--model-tier",
+                        "high",
+                        "--full-auto",
+                        "--model",
+                        "gpt-5.1",
+                        "resume",
+                        "sid-9",
+                    ]
+                );
+            }
+        }
+
+        // 自定义非 --model/--m 的 flag 不应误删无关 -m 参数
+        let mut custom = make_provider("custom", "custom-cli", Some("--llm-model"));
+        custom.default_args = vec![
+            "--llm-model".to_string(),
+            "old".to_string(),
+            "--llm-model=older".to_string(),
+            "-m".to_string(),
+            "keep-msg".to_string(),
+        ];
+        let custom_launch = build_launch_command_with_model(
+            &custom,
+            "agy-3",
+            &[],
+            &tmp,
+            false,
+            None,
+            None,
+            &ws_ctx,
+            Some("new-m"),
+        )
+        .unwrap();
+        assert_eq!(
+            custom_launch.args,
+            vec!["-m", "keep-msg", "--llm-model", "new-m"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_and_load_providers_backfills_legacy_toml_model_flag() {
+        let dir = make_temp_dir("backfill");
+
+        // 存量未包含 model_flag 的内置 TOML
+        fs::write(
+            dir.join("codex.toml"),
+            r#"id = "codex"
+name = "OpenAI Codex CLI"
+bin = "codex"
+"#,
+        )
+        .unwrap();
+
+        // 用户已手工设置 model_flag 的内置 TOML 不应被覆盖
+        fs::write(
+            dir.join("agy.toml"),
+            r#"id = "agy"
+name = "Antigravity CLI"
+bin = "agy"
+model_flag = "-m"
+"#,
+        )
+        .unwrap();
+
+        // 自定义第三方 TOML 未声明 model_flag 应保持 None
+        fs::write(
+            dir.join("mytool.toml"),
+            r#"id = "mytool"
+name = "My Tool"
+bin = "mytool"
+"#,
+        )
+        .unwrap();
+
+        let providers = ensure_and_load_providers(&dir).unwrap();
+        let codex = providers.iter().find(|p| p.id == "codex").unwrap();
+        let agy = providers.iter().find(|p| p.id == "agy").unwrap();
+        let mytool = providers.iter().find(|p| p.id == "mytool").unwrap();
+
+        assert_eq!(codex.model_flag.as_deref(), Some("--model"));
+        assert_eq!(agy.model_flag.as_deref(), Some("-m"));
+        assert_eq!(mytool.model_flag, None);
+
+        // 验证已回写磁盘 TOML
+        let persisted_codex: CliProvider =
+            toml::from_str(&fs::read_to_string(dir.join("codex.toml")).unwrap()).unwrap();
+        assert_eq!(persisted_codex.model_flag.as_deref(), Some("--model"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_launch_command_with_model_respects_undeclared_blank_and_fallback() {
+        let tmp = make_temp_dir("undeclared");
+        let ws_ctx = WorkspacePromptContext::default();
+
+        // 未声明 model_flag 且不在内置名单的 CLI 绝不注入未知参数
+        let mut custom = make_provider("custom", "unknown-agent", None);
+        custom.default_args = vec!["--safe".to_string()];
+        let launch_custom = build_launch_command_with_model(
+            &custom,
+            "agy-1",
+            &[],
+            &tmp,
+            false,
+            None,
+            None,
+            &ws_ctx,
+            Some("gpt-5"),
+        )
+        .unwrap();
+        assert_eq!(launch_custom.args, vec!["--safe"]);
+
+        // model_override 为空白串或 None 时不注入也不剥离 default_args
+        let mut codex_with_default = make_provider("codex", "codex", Some("--model"));
+        codex_with_default.default_args = vec!["--model".to_string(), "keep-me".to_string()];
+        let launch_blank = build_launch_command_with_model(
+            &codex_with_default,
+            "agy-1",
+            &[],
+            &tmp,
+            false,
+            None,
+            None,
+            &ws_ctx,
+            Some("   "),
+        )
+        .unwrap();
+        assert_eq!(launch_blank.args, vec!["--model", "keep-me"]);
+
+        // 运行时兜底：Provider 未显式写 model_flag（或为空串），但 bin 为内置支持 CLI
+        let mut codex_fallback = make_provider("custom-codex", "/opt/homebrew/bin/codex", Some(""));
+        codex_fallback.default_args = vec!["--full-auto".to_string()];
+        let launch_fb = build_launch_command_with_model(
+            &codex_fallback,
+            "agy-1",
+            &[],
+            &tmp,
+            false,
+            None,
+            None,
+            &ws_ctx,
+            Some("o3"),
+        )
+        .unwrap();
+        assert_eq!(launch_fb.args, vec!["--full-auto", "--model", "o3"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

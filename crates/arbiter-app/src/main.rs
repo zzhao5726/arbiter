@@ -6,14 +6,19 @@
 mod board_view;
 mod code_view;
 mod diff_view;
+mod inline_peek;
+mod light_index;
+mod lsp_ui;
 mod merge_resolver_modal;
 mod mermaid_plugin;
 mod modals;
+mod nav_providers;
 mod plugin_view;
 mod search_replace;
 mod self_check;
 mod state;
 mod swarm_view;
+mod symbol_nav;
 mod terminal_view;
 mod ui_tokens;
 mod updater;
@@ -50,6 +55,7 @@ actions!(
         AboutArbiter,
         CheckForUpdates,
         OpenCliSettings,
+        OpenLspSettings,
         OpenUsageModal,
         AddRootProject,
         NewWorkspace,
@@ -62,6 +68,8 @@ actions!(
         ReplaceInFile,
         GlobalSearch,
         GlobalSearchReplace,
+        GoToClass,
+        GoToSymbol,
         ToggleSidebar,
         SwitchTabSwarm,
         SwitchTabBoard,
@@ -86,6 +94,12 @@ impl Render for ArbiterApp {
             self.reload_discovery_records_for_active_ws();
             self.refresh_rail_spec_overview(cx);
             self.refresh_openspec_snapshot(cx);
+        }
+        let cur_repo_seq = self.hub.repo_change_seq();
+        if cur_repo_seq != self.last_seen_repo_seq {
+            self.last_seen_repo_seq = cur_repo_seq;
+            let events = self.hub.take_repo_topology_events();
+            self.handle_repo_topology_events(events, cx);
         }
         if let Some(restore_opt) = self.pending_ws_file_restore.take() {
             let weak_restore = cx.weak_entity();
@@ -119,6 +133,23 @@ impl Render for ArbiterApp {
                                     cx,
                                 );
                                 fh.focus(window, cx);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        if let Some(peek) = self.inline_peek.as_mut()
+            && peek.needs_focus
+        {
+            peek.needs_focus = false;
+            if !peek.collapsed {
+                let weak_peek_focus = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    if let Some(ent) = weak_peek_focus.upgrade() {
+                        ent.update(cx, |this, cx| {
+                            if this.inline_peek.as_ref().is_some_and(|p| !p.collapsed) {
+                                this.inline_peek_focus.focus(window, cx);
                             }
                         });
                     }
@@ -421,6 +452,28 @@ impl Render for ArbiterApp {
                                     this.open_cli_settings(window, cx);
                                 }))
                             })
+                            .child({
+                                let (lsp_active, lsp_has_err) = self.lsp_header_badge_summary();
+                                let btn = Button::new("header-open-lsp")
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Cpu);
+                                let btn = if lsp_has_err {
+                                    let lbl = if lsp_active > 0 {
+                                        format!("LSP ({lsp_active})")
+                                    } else {
+                                        "LSP (!)".to_string()
+                                    };
+                                    btn.danger().label(lbl)
+                                } else if lsp_active > 0 {
+                                    btn.secondary().label(format!("LSP ({lsp_active})"))
+                                } else {
+                                    btn.ghost().label("LSP")
+                                };
+                                btn.tooltip("LSP 语言服务管理与一键安装 / 升级 / 卸载")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_lsp_settings(window, cx);
+                                    }))
+                            })
                             .child(
                                 h_flex()
                                     .id("header-global-search")
@@ -515,7 +568,9 @@ impl Render for ArbiterApp {
                 let selecting_views: Vec<_> = this
                     .terminal_views
                     .values()
-                    .filter(|tv| tv.read(cx).is_selecting())
+                    .filter(|tv| {
+                        tv.read(cx).is_selecting() || tv.read(cx).is_dragging_scrollbar()
+                    })
                     .cloned()
                     .collect();
                 for tv in selecting_views {
@@ -533,7 +588,9 @@ impl Render for ArbiterApp {
                     let selecting_views: Vec<_> = this
                         .terminal_views
                         .values()
-                        .filter(|tv| tv.read(cx).is_selecting())
+                        .filter(|tv| {
+                            tv.read(cx).is_selecting() || tv.read(cx).is_dragging_scrollbar()
+                        })
                         .cloned()
                         .collect();
                     for tv in selecting_views {
@@ -555,6 +612,39 @@ impl Render for ArbiterApp {
                     ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
                 #[cfg(not(target_os = "macos"))]
                 let primary_mod = ks.modifiers.control && !ks.modifiers.alt;
+
+                if this.symbol_search.is_some() {
+                    if ks.key == "down" {
+                        this.symbol_search_move_selection(1, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "up" {
+                        this.symbol_search_move_selection(-1, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "tab" {
+                        let next_mode = if this
+                            .symbol_search
+                            .as_ref()
+                            .is_some_and(|s| s.mode == crate::symbol_nav::SymbolSearchMode::ClassesAndTypes)
+                        {
+                            crate::symbol_nav::SymbolSearchMode::AllSymbols
+                        } else {
+                            crate::symbol_nav::SymbolSearchMode::ClassesAndTypes
+                        };
+                        this.switch_symbol_search_mode(next_mode, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "enter" {
+                        this.confirm_symbol_search_selection(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    } else if ks.key == "escape" {
+                        this.close_symbol_search(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
 
                 if this.jump_chooser.is_some() {
                     if ks.key == "down" {
@@ -640,6 +730,19 @@ impl Render for ArbiterApp {
                     }
                 }
 
+                let any_terminal_focused = this
+                    .terminal_views
+                    .values()
+                    .any(|tv| tv.read(cx).focus_handle.contains_focused(window, cx));
+                let is_term_find = (cfg!(target_os = "macos")
+                    && primary_mod
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("f"))
+                    || (!cfg!(target_os = "macos")
+                        && primary_mod
+                        && ks.modifiers.shift
+                        && ks.key.eq_ignore_ascii_case("f"));
+
                 if primary_mod && ks.key.eq_ignore_ascii_case("s") {
                     if matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                         && this.current_file.is_some()
@@ -647,17 +750,36 @@ impl Render for ArbiterApp {
                         this.save_current_code_file(cx);
                         cx.stop_propagation();
                     }
+                } else if is_term_find
+                    && !this.has_blocking_modal_for_terminal_shortcuts()
+                    && (any_terminal_focused || matches!(this.active_tab, MainTab::Swarm))
+                    && let Some(tv) = this.target_terminal_view_for_shortcut(window, cx)
+                {
+                    tv.update(cx, |v, cx| v.open_search_bar(window, cx));
+                    cx.stop_propagation();
                 } else if primary_mod
                     && ks.key.eq_ignore_ascii_case("f")
                     && !ks.modifiers.alt
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                     && this.current_file.is_some()
-                    && !this
-                        .terminal_views
-                        .values()
-                        .any(|tv| tv.read(cx).focus_handle.is_focused(window))
+                    && !any_terminal_focused
                 {
                     this.trigger_editor_find_or_replace(ks.modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                } else if !this.has_blocking_modal_for_terminal_shortcuts()
+                    && primary_mod
+                    && !ks.modifiers.alt
+                    && (any_terminal_focused
+                        || (matches!(this.active_tab, MainTab::Swarm)
+                            && this.target_terminal_view_for_shortcut(window, cx).is_some()))
+                    && matches!(ks.key.as_str(), "=" | "+" | "-" | "0")
+                {
+                    match ks.key.as_str() {
+                        "=" | "+" => this.adjust_terminal_font_size(1.0, cx),
+                        "-" => this.adjust_terminal_font_size(-1.0, cx),
+                        "0" => this.reset_terminal_font_size(cx),
+                        _ => {}
+                    }
                     cx.stop_propagation();
                 } else if (cfg!(target_os = "macos")
                     && primary_mod
@@ -668,74 +790,75 @@ impl Render for ArbiterApp {
                         && ks.key.eq_ignore_ascii_case("p"))
                 {
                     this.show_global_search = !this.show_global_search;
-                    if this.jump_chooser.is_some() {
-                    if ks.key == "down" {
-                        if let Some(chooser) = this.jump_chooser.as_mut()
-                            && !chooser.candidates.is_empty()
-                        {
-                            chooser.selected_idx =
-                                (chooser.selected_idx + 1) % chooser.candidates.len();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "up" {
-                        if let Some(chooser) = this.jump_chooser.as_mut()
-                            && !chooser.candidates.is_empty()
-                        {
-                            let len = chooser.candidates.len();
-                            chooser.selected_idx = (chooser.selected_idx + len - 1) % len;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "enter" {
-                        this.confirm_jump_chooser_selection(window, cx);
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "escape" {
-                        this.jump_chooser = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-
-                if this.file_outline_open {
-                    let count = this.filtered_file_outline_items(cx).len();
-                    if ks.key == "down" {
-                        if count > 0 {
-                            this.file_outline_selected = (this.file_outline_selected + 1) % count;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "up" {
-                        if count > 0 {
-                            this.file_outline_selected =
-                                (this.file_outline_selected + count - 1) % count;
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "enter" {
-                        this.confirm_file_outline_selection(window, cx);
-                        cx.stop_propagation();
-                        return;
-                    } else if ks.key == "escape" {
-                        this.file_outline_open = false;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
-
-                if this.show_global_search {
+                    if this.show_global_search {
                         this.global_search_tab = GlobalSearchTab::FilesAndSymbols;
                         this.run_global_search(cx);
                         this.search_input.update(cx, |i, cx| i.focus(window, cx));
                     }
                     cx.notify();
+                    cx.stop_propagation();
+                } else if ((cfg!(target_os = "macos")
+                    && ks.modifiers.platform
+                    && !ks.modifiers.control)
+                    || (!cfg!(target_os = "macos") && ks.modifiers.control))
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("o")
+                {
+                    let mode = if ks.modifiers.alt {
+                        crate::symbol_nav::SymbolSearchMode::AllSymbols
+                    } else {
+                        crate::symbol_nav::SymbolSearchMode::ClassesAndTypes
+                    };
+                    this.open_symbol_search(mode, window, cx);
+                    cx.stop_propagation();
+                } else if this.inline_peek.as_ref().is_some_and(|p| !p.collapsed)
+                    && this.mermaid_lightbox.is_none()
+                    && this.jump_chooser.is_none()
+                    && !this.file_outline_open
+                    && !this.show_global_search
+                    && this.symbol_search.is_none()
+                    && !this.lsp_toolbar_menu_open
+                    && this.breadcrumbs.open_dropdown_idx.is_none()
+                    && this.merge_resolver.as_ref().is_none_or(|_| this.merge_resolver_minimized)
+                    && !this.show_cli_edit_modal
+                    && this.force_delete_ws_confirm.is_none()
+                    && !this.show_unsaved_exit_modal
+                    && this.pending_rail_delete_sessions.is_empty()
+                    && !this.show_sessions_modal
+                    && !this.show_usage_modal
+                    && this.rename_target.is_none()
+                    && !this.show_add_project
+                    && !this.show_new_workspace
+                    && this.pending_specs_modal_project_id.is_none()
+                    && !this.show_new_req_modal
+                    && this.pending_delete_fs_target.is_none()
+                    && !this.show_amend_modal
+                    && !this.show_external_drift_diff_modal
+                    && !this.show_full_regenerate_confirm_modal
+                    && !this.board_design_regen_menu_open
+                    && !this.stage_action_menu_open
+                    && !this.show_cli_settings
+                    && !this.show_lsp_settings
+                    && !this.show_git_ops_modal
+                    && !this.show_deliver_modal
+                    && !this.show_archive_modal
+                    && !this.show_baseline_restore_confirm
+                    && this.batch_merge_summary.is_none()
+                    && !this.show_updater_modal
+                    && !this.show_about_modal
+                    && this.inline_create.is_none()
+                    && !this.file_find_open
+                    && (this.inline_peek_focus.is_focused(window)
+                        || !this.code_editor.read(cx).focus_handle(cx).is_focused(window))
+                    && !any_terminal_focused
+                    && matches!(ks.key.as_str(), "down" | "up" | "enter")
+                {
+                    match ks.key.as_str() {
+                        "down" => this.inline_peek_move_selection(1, cx),
+                        "up" => this.inline_peek_move_selection(-1, cx),
+                        "enter" => this.inline_peek_confirm_selection(window, cx),
+                        _ => {}
+                    }
                     cx.stop_propagation();
                 } else if primary_mod && ks.key == "1" {
                     this.switch_main_tab(MainTab::Swarm, false, cx);
@@ -852,25 +975,41 @@ impl Render for ArbiterApp {
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
-                        || this.board_collab_popover_open
                         || this.pending_delete_fs_target.is_some()
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
                         || this.board_design_regen_menu_open
+                        || this.stage_action_menu_open
                         || this.show_cli_settings
+                        || this.show_lsp_settings
                         || this.show_git_ops_modal
+                        || this.show_deliver_modal
+                        || this.show_archive_modal
+                        || this.show_baseline_restore_confirm
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
                         || this.show_about_modal
+                        || this.symbol_search.is_some()
+                        || this.lsp_toolbar_menu_open
+                        || this.breadcrumbs.open_dropdown_idx.is_some()
                         || this.show_global_search
                         || this.inline_create.is_some()
                         || this.file_find_open
-                        || this.peek_references.is_some()
-                        || this.rail_multiselect_ws.is_some())
+                        || this.inline_peek.is_some()
+                        || this.rail_multiselect_ws.is_some()
+                        || this.has_active_ws_terminal_context_menu(cx)
+                        || this.has_active_ws_terminal_search_open(cx))
                 {
                     if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
+                    } else if this.symbol_search.is_some() {
+                        this.close_symbol_search(cx);
+                    } else if this.lsp_toolbar_menu_open {
+                        this.lsp_toolbar_menu_open = false;
+                    } else if this.breadcrumbs.open_dropdown_idx.is_some() {
+                        this.close_breadcrumb_dropdown(cx);
+                    } else if this.close_active_ws_terminal_context_menu(cx) {
                     } else if let Some(resolver) = this
                         .merge_resolver
                         .as_ref()
@@ -886,6 +1025,16 @@ impl Render for ArbiterApp {
                         }
                     } else if this.show_cli_edit_modal {
                         this.show_cli_edit_modal = false;
+                    } else if this.show_lsp_settings && this.pending_uninstall_lsp.is_some() {
+                        this.pending_uninstall_lsp = None;
+                    } else if this.show_baseline_restore_confirm {
+                        this.close_baseline_restore_confirm(cx);
+                    } else if this.show_deliver_modal {
+                        this.close_deliver_modal(cx);
+                    } else if this.show_archive_modal {
+                        this.close_archive_modal(cx);
+                    } else if this.stage_action_menu_open {
+                        this.stage_action_menu_open = false;
                     } else if this.show_global_search
                         || this.force_delete_ws_confirm.is_some()
                         || this.show_unsaved_exit_modal
@@ -897,13 +1046,13 @@ impl Render for ArbiterApp {
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
-                        || this.board_collab_popover_open
                         || this.pending_delete_fs_target.is_some()
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
                         || this.board_design_regen_menu_open
                         || this.show_cli_settings
+                        || this.show_lsp_settings
                         || this.show_git_ops_modal
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
@@ -918,8 +1067,12 @@ impl Render for ArbiterApp {
                         this.cancel_inline_create(cx);
                     } else if this.file_find_open {
                         this.close_file_find_bar(window, cx);
-                    } else if this.peek_references.is_some() {
-                        this.peek_references = None;
+                    } else if this.close_active_ws_terminal_search_bar(window, cx) {
+                    } else if this.inline_peek.is_some() {
+                        this.close_inline_peek(cx);
+                        if this.current_file.is_some() {
+                            this.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
+                        }
                     } else {
                         this.exit_rail_multiselect(cx);
                     }
@@ -1381,6 +1534,23 @@ impl Render for ArbiterApp {
             shell = shell.child(overlay);
         }
 
+        if let Some(lsp_popover) = crate::lsp_ui::render_lsp_toolbar_popover(self, &theme, cx) {
+            shell = shell.child(lsp_popover);
+        }
+        if let Some(crumb_menu) =
+            crate::symbol_nav::render_breadcrumb_dropdown_overlay(self, &theme, cx)
+        {
+            shell = shell.child(crumb_menu);
+        }
+        if let Some(sym_search) = &self.symbol_search {
+            shell = shell.child(crate::symbol_nav::render_symbol_search_modal(
+                self,
+                sym_search,
+                &theme,
+                cx,
+            ));
+        }
+
         // 右下角轻量自动消失 Toast（不挤压界面布局）
         if let Some((is_err, msg)) = &self.status_banner {
             let tone = if *is_err { &tokens.danger } else { &tokens.success };
@@ -1772,6 +1942,8 @@ fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new("alt-cmd-s", SaveAllFiles, None),
         KeyBinding::new("cmd-p", GlobalSearch, None),
         KeyBinding::new("alt-cmd-f", GlobalSearchReplace, None),
+        KeyBinding::new("cmd-o", GoToClass, None),
+        KeyBinding::new("alt-cmd-o", GoToSymbol, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("alt-cmd-h", HideOtherApps, None),
@@ -1785,6 +1957,8 @@ fn bind_app_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-alt-s", SaveAllFiles, None),
         KeyBinding::new("ctrl-shift-p", GlobalSearch, None),
         KeyBinding::new("ctrl-shift-h", GlobalSearchReplace, None),
+        KeyBinding::new("ctrl-o", GoToClass, None),
+        KeyBinding::new("ctrl-alt-o", GoToSymbol, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
     ]);
@@ -1797,6 +1971,7 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::action("检查更新...", CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action("CLI 设置...", OpenCliSettings),
+        MenuItem::action("LSP 语言服务管理...", OpenLspSettings),
         MenuItem::action("会话管理...", OpenSessionsModal),
     ];
     #[cfg(target_os = "macos")]
@@ -1888,6 +2063,15 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &OpenCliSettings, cx| {
             let _ = wh.update(cx, |_, window, cx| {
                 a.update(cx, |state, cx| state.open_cli_settings(window, cx));
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &OpenLspSettings, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| state.open_lsp_settings(window, cx));
             });
         });
     }
@@ -2007,6 +2191,36 @@ fn register_app_menu_handlers(
                         state.search_input.update(cx, |i, cx| i.focus(window, cx));
                     }
                     cx.notify();
+                });
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &GoToClass, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_symbol_search(
+                        crate::symbol_nav::SymbolSearchMode::ClassesAndTypes,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        let wh = window_handle;
+        cx.on_action(move |_: &GoToSymbol, cx| {
+            let _ = wh.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_symbol_search(
+                        crate::symbol_nav::SymbolSearchMode::AllSymbols,
+                        window,
+                        cx,
+                    );
                 });
             });
         });
