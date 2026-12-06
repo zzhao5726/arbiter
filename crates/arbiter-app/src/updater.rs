@@ -109,7 +109,6 @@ pub struct ReleaseCheckResult {
     pub is_prerelease: bool,
     pub has_update: bool,
     pub blocked_reason: Option<String>,
-    pub html_url: String,
     pub published_at: String,
     pub body: String,
     pub matched_asset: Option<ReleaseAssetInfo>,
@@ -132,8 +131,6 @@ struct GithubReleaseRaw {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
-    #[serde(default)]
-    html_url: String,
     #[serde(default)]
     published_at: String,
     #[serde(default)]
@@ -452,7 +449,6 @@ pub fn check_latest_release(channel: ReleaseChannel) -> Result<ReleaseCheckResul
             is_prerelease: channel == ReleaseChannel::Beta,
             has_update: false,
             blocked_reason: None,
-            html_url: format!("https://github.com/{repo}/releases"),
             published_at: String::new(),
             body: String::new(),
             matched_asset: None,
@@ -489,7 +485,6 @@ pub fn check_latest_release(channel: ReleaseChannel) -> Result<ReleaseCheckResul
         is_prerelease: rel.prerelease,
         has_update,
         blocked_reason,
-        html_url: rel.html_url,
         published_at: rel.published_at,
         body: rel.body,
         matched_asset,

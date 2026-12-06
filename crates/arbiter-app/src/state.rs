@@ -847,8 +847,6 @@ impl BoardDispatchRole {
     pub fn into_stage_slot(self) -> StageSlot {
         match self {
             Self::Planner => StageSlot::Planning,
-            Self::Reviewer => StageSlot::Critic,
-            Self::Implementer => StageSlot::Implement,
         }
     }
 }
@@ -857,8 +855,6 @@ impl BoardDispatchRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardDispatchRole {
     Planner,
-    Implementer,
-    Reviewer,
 }
 
 /// 强制删除未清理 Worktree 的二次确认弹窗数据
@@ -2183,8 +2179,6 @@ pub struct ArbiterApp {
     pub stage_dispatch_overrides: HashMap<(WorkspaceId, &'static str), StageDispatchOverride>,
     pub global_stage_model_inputs: [Entity<InputState>; 3],
     pub ws_stage_model_inputs: [Entity<InputState>; 3],
-    pub temp_stage_model_input: Entity<InputState>,
-    pub active_temp_override_popover: Option<(WorkspaceId, StageSlot)>,
     pub board_stage_routes_popover_open: bool,
     pub confirming_manual_complete_task: Option<(String, Vec<String>)>,
     pub mermaid_lightbox: Option<crate::mermaid_plugin::MermaidLightboxState>,
@@ -2331,7 +2325,6 @@ pub struct ArbiterApp {
     pub plugin_notice: Option<String>,
 
     // 会话管理弹窗、侧栏三级会话、关于弹窗与安装包升级
-    pub dismissed_restore_workspaces: HashSet<WorkspaceId>,
     pub rail_sessions_expanded: HashMap<WorkspaceId, bool>,
     pub rail_open_menu_key: Option<String>,
     pub rail_hovered_row_key: Option<String>,
@@ -2712,9 +2705,6 @@ impl ArbiterApp {
             cx.new(|cx| make_stage_model_input(ws_effective_init.critic.model.as_deref(), window, cx)),
             cx.new(|cx| make_stage_model_input(ws_effective_init.implement.model.as_deref(), window, cx)),
         ];
-        let temp_stage_model_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("临时覆写模型（留空用默认）")
-        });
         let session_manual_provider_id = selected_provider_id.clone();
         let cached_cli_statuses = load_cached_cli_version_statuses(&home);
         let initial_cli_versions: HashMap<String, String> = cached_cli_statuses
@@ -3279,20 +3269,6 @@ impl ArbiterApp {
                 },
             ));
         }
-        subscriptions.push(cx.subscribe_in(
-            &temp_stage_model_input,
-            window,
-            |this, input, ev: &InputEvent, _window, cx| {
-                if matches!(ev, InputEvent::Change)
-                    && let Some((ws_id, slot)) = this.active_temp_override_popover
-                {
-                    let raw = input.read(cx).value().trim().to_string();
-                    let next_model = (!raw.is_empty()).then_some(raw);
-                    this.update_temp_override_model(ws_id, slot, next_model, cx);
-                }
-            },
-        ));
-
         let mut app = Self {
             store,
             hub: hub.clone(),
@@ -3562,8 +3538,6 @@ impl ArbiterApp {
             stage_dispatch_overrides: HashMap::new(),
             global_stage_model_inputs,
             ws_stage_model_inputs,
-            temp_stage_model_input,
-            active_temp_override_popover: None,
             board_stage_routes_popover_open: false,
             confirming_manual_complete_task: None,
             mermaid_lightbox: None,
@@ -3700,7 +3674,6 @@ impl ArbiterApp {
             plugin_form_state: HashMap::new(),
             plugin_inputs: HashMap::new(),
             plugin_notice: None,
-            dismissed_restore_workspaces: HashSet::new(),
             rail_sessions_expanded,
             rail_open_menu_key: None,
             rail_hovered_row_key: None,
@@ -11799,12 +11772,6 @@ impl ArbiterApp {
         }
     }
 
-    pub fn restore_saved_terminals(&mut self, cx: &mut Context<Self>) {
-        if let Some(ws_id) = self.active_workspace_id {
-            self.restore_saved_terminals_for(ws_id, false, cx);
-        }
-    }
-
     pub fn restore_saved_terminals_for(
         &mut self,
         ws_id: WorkspaceId,
@@ -13962,41 +13929,6 @@ impl ArbiterApp {
         .detach();
     }
 
-    pub fn select_openspec_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        self.openspec_selected_root = Some(root.clone());
-        self.openspec_selected_change = None;
-        self.external_proposal_drift = None;
-        self.external_drift_probing = false;
-        self.external_drift_probe_seq = self.external_drift_probe_seq.wrapping_add(1);
-        self.show_external_drift_diff_modal = false;
-        self.show_full_regenerate_confirm_modal = false;
-        self.board_tasks_group_dropdown_open = false;
-        self.stage_history_expanded = false;
-        self.stage_action_menu_open = false;
-        self.archive_modal_confirm_step = ArchiveConfirmStep::default();
-        self.archive_irreversible_executed = false;
-        self.last_archive_report = None;
-        self.show_baseline_restore_confirm = false;
-        self.baseline_restore_preview = None;
-        self.clear_transient_board_context();
-        if let Some(ws_id) = self.active_workspace_id {
-            self.board_validate_reports.remove(&ws_id);
-            self.board_dispatch_state.remove(&ws_id);
-            self.board_apply_dispatch_state.remove(&ws_id);
-            self.last_tasks_poll_hash.remove(&ws_id);
-        self.last_design_docs_sha256.remove(&ws_id);
-            self.board_selected_artifact_id = None;
-            self.board_selected_artifact_file = None;
-            let mut cfg = self.hub.workspace_flow_config(ws_id);
-            cfg.spec_root = Some(root);
-            if cfg.mode != FlowMode::Scratch {
-                cfg.active_change = None;
-            }
-            self.hub.set_workspace_flow_config(ws_id, cfg);
-        }
-        self.refresh_openspec_snapshot(cx);
-    }
-
     /// 列出「+ 新建需求」与「拍板生成需求文档」可选 OpenSpec 规范根目录（按优先级去重）
     pub fn list_available_spec_roots_for_new_req(&self) -> Vec<(String, PathBuf)> {
         let mut out: Vec<(String, PathBuf)> = Vec::new();
@@ -14886,59 +14818,6 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    pub fn promote_scratch_to_change_from_ui(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        let root = if let Some(r) = self.openspec_selected_root.clone().or_else(|| {
-            (self.openspec_snapshot_ws_id == Some(ws_id))
-                .then_some(self.openspec_snapshot.as_ref())
-                .flatten()
-                .and_then(|s| s.spec_root.clone())
-        }) {
-            r
-        } else if let Some((ws_cwd, _, _)) = self.active_workspace_ctx_paths() {
-            if let Err(e) = init_openspec_repo(&ws_cwd) {
-                self.set_notice(true, format!("初始化 OpenSpec 失败: {e:#}"), cx);
-                return;
-            }
-            ws_cwd
-        } else {
-            return;
-        };
-        let ws_name = self
-            .active_workspace()
-            .map(|w| w.name)
-            .unwrap_or_else(|| "scratch-upgrade".to_string());
-        let slug = suggest_change_slug(&ws_name);
-        match self
-            .hub
-            .flow_promote_scratch_to_change(ws_id, &root, &slug, true)
-        {
-            Ok(created) => {
-                self.clear_transient_board_context();
-                self.openspec_selected_root = Some(root);
-                self.openspec_selected_change = Some(created.clone());
-                self.board_apply_dispatch_state.remove(&ws_id);
-                self.last_tasks_poll_hash.remove(&ws_id);
-        self.last_design_docs_sha256.remove(&ws_id);
-                self.board_selected_artifact_id = None;
-                self.board_selected_artifact_file = None;
-                self.refresh_openspec_snapshot(cx);
-                self.set_notice(
-                    false,
-                    format!("已将临时任务升级为轻量 OpenSpec 变更: {created}"),
-                    cx,
-                );
-            }
-            Err(e) => self.set_notice(true, format!("升级失败: {e:#}"), cx),
-        }
-    }
-
     pub fn board_add_task_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
@@ -15481,21 +15360,6 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    pub fn board_dispatch_group(&mut self, group: String, target: String, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        match self.hub.flow_dispatch_group(ws_id, &group, &target, "user") {
-            Ok(cnt) => self.set_notice(
-                false,
-                format!("已将分组「{group}」共 {cnt} 项就绪任务派发给 @{target}"),
-                cx,
-            ),
-            Err(e) => self.set_notice(true, format!("整组派发失败: {e:#}"), cx),
-        }
-        cx.notify();
-    }
-
     pub fn board_submit_task(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
@@ -15674,23 +15538,6 @@ impl ArbiterApp {
         self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
             t.is_alive() && t.provider_id != "shell" && t.agent_name == explore_agent
         })
-    }
-
-    /// 手动结束/关闭两段式需求变更的只读探索状态横幅
-    pub fn dismiss_amend_explore_banner(&mut self, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            return;
-        };
-        if self
-            .board_dispatch_state
-            .get(&ws_id)
-            .and_then(|ds| ds.active_phase.as_deref())
-            == Some("amend_explore")
-        {
-            self.board_dispatch_state.remove(&ws_id);
-            self.amend_explore_session_choices.remove(&ws_id);
-            cx.notify();
-        }
     }
 
     fn maybe_clear_amend_explore_on_proposal_update(
@@ -16943,55 +16790,6 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    /// 非破坏性软回退（② 方案）：中止卡住的方案同步/生成状态标记
-    pub fn abort_design_sync_in_progress(&mut self, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            self.set_notice(true, "请先选择工作区", cx);
-            return;
-        };
-        match self.hub.flow_set_design_sync_in_progress(ws_id, false) {
-            Ok(()) => {
-                self.stage_action_menu_open = false;
-                if let Some(ds) = self.board_dispatch_state.get_mut(&ws_id)
-                    && matches!(
-                        ds.active_phase.as_deref(),
-                        Some(
-                            "incremental_recompute"
-                                | "plan_bundle"
-                                | "design"
-                                | "specs"
-                                | "tasks"
-                                | "test-plan"
-                                | "overall-design"
-                                | "critic"
-                        )
-                    )
-                {
-                    ds.active_phase = None;
-                }
-                let _ = self.hub.flow_record_stage_event(
-                    ws_id,
-                    StageFlowEvent {
-                        timestamp: 0,
-                        stage: "design".to_string(),
-                        from_step: 2,
-                        to_step: 1,
-                        kind: StageFlowKind::Rollback,
-                        actor: "user".to_string(),
-                        note: "中止卡住的方案同步/生成状态".to_string(),
-                    },
-                );
-                self.refresh_openspec_snapshot(cx);
-                self.refresh_rail_spec_overview(cx);
-                self.set_notice(false, "已中止方案同步进行中状态", cx);
-            }
-            Err(e) => {
-                self.set_notice(true, format!("中止方案同步状态失败: {e:#}"), cx);
-            }
-        }
-        cx.notify();
-    }
-
     /// 打开「Proposal 基线快照恢复」二次确认框，计算与当前磁盘 `proposal.md` 的行级差异
     pub fn open_baseline_restore_confirm(&mut self, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
@@ -17078,48 +16876,6 @@ impl ArbiterApp {
             }
         }
         cx.notify();
-    }
-
-    /// 非破坏性软回退（① 需求）：取消进行中的需求探索/提案派发态并记录流转历史
-    pub fn cancel_requirement_explore(&mut self, cx: &mut Context<Self>) {
-        let Some(ws_id) = self.active_workspace_id else {
-            self.set_notice(true, "请先选择工作区", cx);
-            return;
-        };
-        let active_phase = self
-            .board_dispatch_state
-            .get(&ws_id)
-            .and_then(|ds| ds.active_phase.clone());
-        if matches!(
-            active_phase.as_deref(),
-            Some("amend_explore" | "proposal_finalize")
-        ) {
-            self.board_dispatch_state.remove(&ws_id);
-            self.amend_explore_session_choices.remove(&ws_id);
-            self.stage_action_menu_open = false;
-            let _ = self.hub.flow_record_stage_event(
-                ws_id,
-                StageFlowEvent {
-                    timestamp: 0,
-                    stage: "requirement".to_string(),
-                    from_step: 1,
-                    to_step: 2,
-                    kind: StageFlowKind::Rollback,
-                    actor: "user".to_string(),
-                    note: "取消进行中的需求探索/定稿派发".to_string(),
-                },
-            );
-            self.set_notice(false, "已取消进行中的需求探索状态", cx);
-        } else {
-            self.stage_action_menu_open = false;
-        }
-        cx.notify();
-    }
-
-    /// 非破坏性软回退（① 需求）：从已定稿退回修改或发起需求变更修订
-    pub fn reopen_requirement_for_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stage_action_menu_open = false;
-        self.open_amend_requirement_modal(window, cx);
     }
 
     /// 从远端默认分支安全同步最新 `proposal.md` 单文件至本地规范仓，并可选紧接增量重算方案与任务
@@ -19002,18 +18758,6 @@ impl ArbiterApp {
         self.stage_dispatch_overrides.get(&(ws_id, slot.as_tag()))
     }
 
-    pub fn set_stage_dispatch_override(
-        &mut self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-        ov: StageDispatchOverride,
-        cx: &mut Context<Self>,
-    ) {
-        self.stage_dispatch_overrides
-            .insert((ws_id, slot.as_tag()), ov);
-        cx.notify();
-    }
-
     pub fn clear_stage_dispatch_override(
         &mut self,
         ws_id: WorkspaceId,
@@ -19027,52 +18771,6 @@ impl ArbiterApp {
         {
             cx.notify();
         }
-    }
-
-    pub fn update_temp_override_model(
-        &mut self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-        model: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let clean_model = model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let cur_pid = match self.stage_dispatch_override(ws_id, slot) {
-            Some(StageDispatchOverride::TempProvider { provider_id, .. }) => provider_id.clone(),
-            _ => self
-                .resolve_stage_effective_provider_for_ui(Some(ws_id), slot)
-                .map(|p| p.id)
-                .unwrap_or_else(|| self.selected_provider_id.clone()),
-        };
-        if let Some(StageDispatchOverride::TempProvider {
-            provider_id: old_pid,
-            model: old_m,
-        }) = self.stage_dispatch_override(ws_id, slot)
-            && old_pid == &cur_pid
-            && old_m == &clean_model
-        {
-            return;
-        }
-        if clean_model.is_none()
-            && !matches!(
-                self.stage_dispatch_override(ws_id, slot),
-                Some(StageDispatchOverride::TempProvider { .. })
-            )
-        {
-            return;
-        }
-        self.stage_dispatch_overrides.insert(
-            (ws_id, slot.as_tag()),
-            StageDispatchOverride::TempProvider {
-                provider_id: cur_pid,
-                model: clean_model,
-            },
-        );
-        cx.notify();
     }
 
     pub fn sync_global_stage_model_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19151,54 +18849,6 @@ impl ArbiterApp {
         let _ = self
             .hub
             .save_global_stage_agent_routes(&self.global_stage_routes);
-        cx.notify();
-    }
-
-    pub fn update_ws_stage_slot_provider(
-        &mut self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-        provider_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let clean = provider_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        let mut routes = cfg
-            .stage_agent_routes
-            .unwrap_or_else(|| self.global_stage_routes.clone());
-        if routes.slot(slot).provider_id != clean {
-            let slot_cfg = routes.slot_mut(slot);
-            slot_cfg.provider_id = clean;
-            slot_cfg.model = None;
-        }
-        cfg.stage_agent_routes = Some(routes);
-        self.hub.set_workspace_flow_config(ws_id, cfg);
-        self.sync_ws_stage_model_inputs(ws_id, window, cx);
-        cx.notify();
-    }
-
-    pub fn toggle_ws_stage_slot_policy(
-        &mut self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-        cx: &mut Context<Self>,
-    ) {
-        let mut cfg = self.hub.workspace_flow_config(ws_id);
-        let mut routes = cfg
-            .stage_agent_routes
-            .unwrap_or_else(|| self.global_stage_routes.clone());
-        let slot_cfg = routes.slot_mut(slot);
-        slot_cfg.session_policy = match slot_cfg.session_policy {
-            StageSessionPolicy::NewSession => StageSessionPolicy::ReusePhase,
-            StageSessionPolicy::ReusePhase => StageSessionPolicy::NewSession,
-        };
-        cfg.stage_agent_routes = Some(routes);
-        self.hub.set_workspace_flow_config(ws_id, cfg);
         cx.notify();
     }
 
@@ -19286,50 +18936,6 @@ impl ArbiterApp {
                 }
             })
             .collect()
-    }
-
-    /// 获取看板主推进按钮旁白盒落点预览：(短摘要 <=20 字符, 完整 Tooltip, 是否单次微调)
-    pub fn resolve_stage_dispatch_preview(
-        &self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-    ) -> (String, String, bool) {
-        let ai_providers: Vec<CliProvider> = self
-            .plugin_host
-            .available_providers()
-            .into_iter()
-            .filter(|p| p.id != "shell")
-            .collect();
-        let ws_routes = self.hub.workspace_flow_config(ws_id).stage_agent_routes;
-        let single_ov = self.stage_dispatch_override(ws_id, slot);
-        let live = self.collect_live_stage_snapshots(ws_id);
-        match resolve_stage_dispatch_pure(
-            slot,
-            single_ov,
-            ws_routes.as_ref(),
-            &self.global_stage_routes,
-            &self.selected_provider_id,
-            &ai_providers,
-            &live,
-            |pid| detect_native_default_model(pid),
-        ) {
-            Ok(resolved) => (
-                resolved.compact_summary,
-                resolved.full_tooltip,
-                resolved.is_temp_override,
-            ),
-            Err(err_msg) => {
-                if let Some(StageDispatchOverride::ExistingSession(agent_name)) = single_ov {
-                    (
-                        truncate_preview_chars(&format!("@{agent_name} (离线)"), 20),
-                        err_msg,
-                        true,
-                    )
-                } else {
-                    ("未配置 AI CLI".to_string(), err_msg, single_ov.is_some())
-                }
-            }
-        }
     }
 
     /// 统一按 4 层阶段策略解析并定位/启动工作区终端；成功时返回 `(agent_name, newly_spawned)`
@@ -25531,204 +25137,6 @@ impl ArbiterApp {
         .detach();
     }
 
-    /// 先执行 git stash push 保护当前改动，随后自动重试「拉入当前分支」合并
-    pub fn stash_and_retry_pull_merge(&mut self, cx: &mut Context<Self>) {
-        if self.busy_merge_ops {
-            return;
-        }
-        let Some(repo_name) = self.git_ops_repo_name.clone() else {
-            self.git_ops_error = Some("请先选择目标仓库".to_string());
-            cx.notify();
-            return;
-        };
-        let Some(target) = self.resolve_active_git_repo_target(&repo_name) else {
-            self.git_ops_error = Some(format!("未找到仓库 {repo_name}"));
-            cx.notify();
-            return;
-        };
-        let Some(branch) = self
-            .git_ops_selected_branch
-            .clone()
-            .filter(|b| !b.trim().is_empty())
-        else {
-            self.git_ops_error = Some("请先选择要拉入的源分支".to_string());
-            cx.notify();
-            return;
-        };
-        let remote_opt = self.git_ops_selected_remote.clone();
-        let source_ref = match remote_opt.as_deref() {
-            Some(r) if !r.trim().is_empty() => format!("{r}/{branch}"),
-            _ => branch,
-        };
-        let stash_msg_raw = self.git_stash_msg_input.read(cx).value().trim().to_string();
-        let stash_msg = if stash_msg_raw.is_empty() {
-            format!("arbiter auto stash before pull {source_ref}")
-        } else {
-            stash_msg_raw
-        };
-
-        self.busy_merge_ops = true;
-        self.git_ops_dirty_prompt = false;
-        self.git_ops_error = None;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let stash_summary = stash_working_tree(&target.repo_path, &stash_msg)?;
-                    let outcome = start_pull_into_current(
-                        &target.repo_name,
-                        &target.repo_path,
-                        &target.origin_repo_path,
-                        &source_ref,
-                        remote_opt.as_deref(),
-                    )?;
-                    anyhow::Ok((stash_summary, outcome))
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.busy_merge_ops = false;
-                match res {
-                    Ok((stash_summary, MergeOutcome::Merged { summary })) => {
-                        app.show_git_ops_modal = false;
-                        app.git_ops_dirty_warning = None;
-                        app.refresh_diffs(cx);
-                        app.set_notice(false, format!("{stash_summary}；{summary}"), cx);
-                    }
-                    Ok((stash_summary, MergeOutcome::Conflicts(session))) => {
-                        app.show_git_ops_modal = false;
-                        app.git_ops_dirty_warning = None;
-                        app.set_notice(false, format!("{stash_summary}；合并产生冲突，已进入冲突解决器"), cx);
-                        app.open_merge_resolver(session, cx);
-                    }
-                    Err(e) => {
-                        app.git_ops_error = Some(format!("Stash 或合并失败: {e:#}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 后台执行双向分支合并（正向拉入当前分支 / 反向受管临时 Worktree 合入目标分支）
-    pub fn start_branch_merge_action(&mut self, cx: &mut Context<Self>) {
-        if self.busy_merge_ops {
-            return;
-        }
-        let Some(repo_name) = self.git_ops_repo_name.clone() else {
-            self.git_ops_error = Some("请先选择目标仓库".to_string());
-            cx.notify();
-            return;
-        };
-        let Some(target) = self.resolve_active_git_repo_target(&repo_name) else {
-            self.git_ops_error = Some(format!("未找到仓库 {repo_name}"));
-            cx.notify();
-            return;
-        };
-        let Some(branch) = self
-            .git_ops_selected_branch
-            .clone()
-            .filter(|b| !b.trim().is_empty())
-        else {
-            self.git_ops_error = Some("请先选择目标分支".to_string());
-            cx.notify();
-            return;
-        };
-        let direction = self.git_ops_direction;
-        let remote_opt = self.git_ops_selected_remote.clone();
-        let default_remote = self
-            .git_ops_branch_catalog
-            .as_ref()
-            .and_then(|c| {
-                c.remotes
-                    .iter()
-                    .find(|r| r.as_str() == "origin")
-                    .or_else(|| c.remotes.first())
-                    .cloned()
-            })
-            .unwrap_or_else(|| "origin".to_string());
-
-        self.busy_merge_ops = true;
-        self.git_ops_dirty_prompt = false;
-        self.git_ops_error = None;
-        cx.notify();
-
-        enum MergeStepResult {
-            DirtyBlocked,
-            Outcome(MergeOutcome),
-        }
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    match direction {
-                        MergeDirection::PullIntoCurrent => {
-                            if is_working_tree_dirty(&target.repo_path)? {
-                                return anyhow::Ok(MergeStepResult::DirtyBlocked);
-                            }
-                            let source_ref = match remote_opt.as_deref() {
-                                Some(r) if !r.trim().is_empty() => format!("{r}/{branch}"),
-                                _ => branch,
-                            };
-                            let out = start_pull_into_current(
-                                &target.repo_name,
-                                &target.repo_path,
-                                &target.origin_repo_path,
-                                &source_ref,
-                                remote_opt.as_deref(),
-                            )?;
-                            anyhow::Ok(MergeStepResult::Outcome(out))
-                        }
-                        MergeDirection::PushToTarget => {
-                            let remote_name = remote_opt
-                                .filter(|r| !r.trim().is_empty())
-                                .unwrap_or(default_remote);
-                            let out = start_push_to_target(
-                                &target.repo_name,
-                                &target.repo_path,
-                                &target.origin_repo_path,
-                                &remote_name,
-                                &branch,
-                            )?;
-                            anyhow::Ok(MergeStepResult::Outcome(out))
-                        }
-                    }
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.busy_merge_ops = false;
-                match res {
-                    Ok(MergeStepResult::DirtyBlocked) => {
-                        app.git_ops_dirty_prompt = true;
-                        app.git_ops_dirty_warning = Some(
-                            "当前工作区存在未提交改动，无法直接拉入合并。请点击「先 Stash 并合并」或先提交改动。"
-                                .to_string(),
-                        );
-                    }
-                    Ok(MergeStepResult::Outcome(MergeOutcome::Merged { summary })) => {
-                        app.show_git_ops_modal = false;
-                        app.refresh_diffs(cx);
-                        app.set_notice(false, summary, cx);
-                    }
-                    Ok(MergeStepResult::Outcome(MergeOutcome::Conflicts(session))) => {
-                        app.show_git_ops_modal = false;
-                        app.open_merge_resolver(session, cx);
-                    }
-                    Err(e) => {
-                        app.git_ops_error = Some(format!("{e:#}"));
-                        app.set_notice(true, format!("分支合并失败: {e:#}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     // =========================================================================
     // IDEA 两层分支冲突解决器 & 原生 AI 终端合并状态机
     // =========================================================================
@@ -26618,17 +26026,6 @@ impl ArbiterApp {
             .set_offset(point(px(0.), px(-(left_y - 40.0).max(0.0))));
         self.merge_right_scroll
             .set_offset(point(px(0.), px(-(right_y - 40.0).max(0.0))));
-    }
-
-    pub fn dismiss_saved_terminals_prompt(&mut self, ws_id: WorkspaceId, cx: &mut Context<Self>) {
-        self.dismissed_restore_workspaces.insert(ws_id);
-        cx.notify();
-    }
-
-    pub fn clear_saved_terminals_action(&mut self, ws_id: WorkspaceId, cx: &mut Context<Self>) {
-        self.hub.clear_saved_terminals(ws_id);
-        self.dismissed_restore_workspaces.insert(ws_id);
-        self.set_notice(false, "已清除上次保存的 CLI 会话记录", cx);
     }
 
     pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
