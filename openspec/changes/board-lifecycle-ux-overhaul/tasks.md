@@ -35,5 +35,5 @@
 ## 6. 编译单测核验、静态文案巡检与人工验收（依赖组 4、5）
 
 - [x] 6.1 执行全工作区编译、单测与无窗口端到端自检：在 `arbiter` 根目录依次运行 `cargo check --workspace`、`cargo test -p arbiter-swarm`、`cargo test -p arbiter-git`、`cargo test -p arbiter-ctl`、`cargo test -p arbiter-app` 与 `cargo run -p arbiter-app -- --self-check`（关联 `test-plan.md` §1）；验证方式：上述命令全部以退出码 `0` 通过且零跳过或放宽断言。
-- [ ] 6.2 执行单入口去重与禁用内部术语静态巡检：使用 `rg` 扫描 `crates/arbiter-app/src/board/`、`modals.rs`、`swarm_view.rs` 确认无 `波次`、`Wave`、`BranchPr`、`MainDirect`、`DeveloperAmend`、`v2`、`r2` 顶栏字样暴露至 UI 文本，且 10 组高频按钮仅各自出现 1 处（关联 `test-plan.md` §1）；验证方式：静态扫描无违规命中。
+- [x] 6.2 执行单入口去重与禁用内部术语静态巡检：使用 `rg` 扫描 `crates/arbiter-app/src/board/`、`modals.rs`、`swarm_view.rs` 确认无 `波次`、`Wave`、`BranchPr`、`MainDirect`、`DeveloperAmend`、`v2`、`r2` 顶栏字样暴露至 UI 文本，且 10 组高频按钮仅各自出现 1 处（关联 `test-plan.md` §1）；验证方式：静态扫描无违规命中。
 - [ ] 6.3 [人工验收] 执行全生命周期端到端交互、协同模式交付与双主题视觉回归验收：在 `1440×900` 窗口分别验证四阶段同构双栏、4 种 OpenSpec 协同模式提交与 `MainDirect` 隔离、BUG 独立工作台缩略图 Lightbox 及双路径转需求、4 层轻量变更传播、终端 `Cmd+K` 清屏全宽视图与深浅双主题切换（关联 `test-plan.md` §2–§5）；验证方式：全部关键路径用例实际操作通过并记录验收结果。

@@ -756,36 +756,21 @@ pub(crate) fn render_bugs_view(
                         "当前筛选下无匹配缺陷"
                     }),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .when(!all_bugs.is_empty() && has_any_filter, |el| {
-                        el.child(
-                            Button::new("bugs-empty-reset-filter")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .label("重置筛选")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.board_bug_filter.insert(ws_id, BugFilterTab::All);
-                                    this.board_bug_severity_filter = None;
-                                    this.board_bug_search.clear();
-                                    search_clear.update(cx, |i, cx| i.set_value("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("bugs-empty-report-btn")
-                            .primary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::TriangleAlert)
-                            .label("提 Bug")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_bug_modal(window, cx);
-                            })),
-                    ),
-            )
+            .when(!all_bugs.is_empty() && has_any_filter, |el| {
+                el.child(
+                    Button::new("bugs-empty-reset-filter")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .label("重置筛选")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.board_bug_filter.insert(ws_id, BugFilterTab::All);
+                            this.board_bug_severity_filter = None;
+                            this.board_bug_search.clear();
+                            search_clear.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+            })
             .into_any_element()
     } else if !app.board_bug_group_by_kind {
         let mut col = v_flex().w_full();
@@ -870,36 +855,21 @@ pub(crate) fn render_bugs_view(
                 },
                 &theme,
             ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .when(!all_bugs.is_empty() && has_any_filter, |el| {
-                        el.child(
-                            Button::new("bugs-detail-reset-filter")
-                                .secondary()
-                                .with_size(Size::Small)
-                                .label("重置筛选")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.board_bug_filter.insert(ws_id, BugFilterTab::All);
-                                    this.board_bug_severity_filter = None;
-                                    this.board_bug_search.clear();
-                                    search_clear.update(cx, |i, cx| i.set_value("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("bugs-detail-empty-report")
-                            .primary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::TriangleAlert)
-                            .label("提 Bug")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_bug_modal(window, cx);
-                            })),
-                    ),
-            )
+            .when(!all_bugs.is_empty() && has_any_filter, |el| {
+                el.child(
+                    Button::new("bugs-detail-reset-filter")
+                        .secondary()
+                        .with_size(Size::Small)
+                        .label("重置筛选")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.board_bug_filter.insert(ws_id, BugFilterTab::All);
+                            this.board_bug_severity_filter = None;
+                            this.board_bug_search.clear();
+                            search_clear.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+            })
             .into_any_element()
     };
 
