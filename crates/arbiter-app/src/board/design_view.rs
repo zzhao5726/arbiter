@@ -9,7 +9,7 @@ use arbiter_plugin::{
 };
 use arbiter_swarm::{
     CriticOutcome, FlowMode, RepoScopeSuggestionKind, RepoScopeSuggestionStatus, StageFlowKind,
-    is_proposal_design_drifted,
+    WorkspaceFlowConfig, is_proposal_design_drifted, overlay_storage_key,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -356,9 +356,26 @@ pub(crate) fn render_design_view(
 
     let subbar_el = subbar::render_board_subbar(subbar_items, Some(right_slot), &theme, cx);
 
+    let dispatch_bar = subbar::render_active_dispatch_bar(
+        app,
+        ws_id,
+        &[
+            "critic",
+            "plan_bundle",
+            "incremental_recompute",
+            "design",
+            "specs",
+            "tasks",
+            "test-plan",
+            "overall-design",
+        ],
+        &theme,
+        cx,
+    );
+
     let is_drifted = has_active_change
         && (is_proposal_design_drifted(&overlay) || has_external_proposal_drift(app));
-    let drift_banner = if is_drifted {
+    let drift_banner = if is_drifted && dispatch_bar.is_none() {
         Some(subbar::render_drift_banner(
             "design-proposal-drift-banner",
             &tokens.warning,
@@ -441,23 +458,6 @@ pub(crate) fn render_design_view(
         .into_any_element()
     });
 
-    let dispatch_bar = subbar::render_active_dispatch_bar(
-        app,
-        ws_id,
-        &[
-            "critic",
-            "plan_bundle",
-            "incremental_recompute",
-            "design",
-            "specs",
-            "tasks",
-            "test-plan",
-            "overall-design",
-        ],
-        &theme,
-        cx,
-    );
-
     let body: AnyElement = match cur_subtab {
         DesignSubTab::Docs => render_docs_subtab(
             app,
@@ -474,6 +474,7 @@ pub(crate) fn render_design_view(
             app,
             ws_id,
             has_active_change,
+            &cfg,
             &overlay,
             &critic_in,
             current_design_ver,
@@ -946,6 +947,7 @@ fn render_critic_subtab(
     app: &ArbiterApp,
     ws_id: Uuid,
     has_active_change: bool,
+    cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
     current_design_ver: u32,
@@ -955,6 +957,8 @@ fn render_critic_subtab(
     let tokens = UiTokens::from_theme(theme);
     let selected_item = selected_critic_item(ws_id);
     let is_validating = app.busy_validate_ws.contains(&ws_id);
+    let skey = overlay_storage_key(cfg.active_change.as_deref());
+    let auto_suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
 
     let val_state = resolve_validate_display_state(app, overlay);
     let validate_badge = validate_sub_badge(val_state.as_ref().map(|r| (r.ok, r.stale)));
@@ -1030,10 +1034,13 @@ fn render_critic_subtab(
 
     let detail_pane = match selected_item {
         CriticListItem::Critic => render_critic_detail_pane(
+            ws_id,
             has_active_change,
+            cfg,
             overlay,
             critic_in,
             current_design_ver,
+            auto_suppressed,
             is_validating,
             theme,
             cx,
@@ -1052,11 +1059,15 @@ fn render_critic_subtab(
     subbar::render_dual_pane_workspace("审查与校验", None, list_body, detail_pane, theme)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_critic_detail_pane(
+    ws_id: Uuid,
     has_active_change: bool,
+    cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
     current_design_ver: u32,
+    auto_suppressed: bool,
     is_validating: bool,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
@@ -1204,6 +1215,40 @@ fn render_critic_detail_pane(
             .child(meta_kv("已确认方案修订", reviewed_rev_text, &tokens)),
     );
 
+    let max_rounds = cfg.max_auto_review_rounds.max(1);
+    content = content.child(
+        h_flex()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .rounded(px(ui_tokens::RADIUS_MD))
+            .border_1()
+            .border_color(tokens.border_default)
+            .bg(tokens.surface_elevated)
+            .child(
+                Switch::new("design-auto-critic-replan-switch")
+                    .with_size(Size::XSmall)
+                    .checked(cfg.auto_critic_replan)
+                    .label("挑刺阻塞自动回流修订")
+                    .on_change(cx.listener(|this, _, _, cx| {
+                        this.toggle_auto_critic_replan(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(tokens.text_muted)
+                    .child(format!(
+                        "自动回流轮次: {}/{max_rounds}",
+                        overlay.auto_critic_replan_rounds
+                    )),
+            ),
+    );
+
     if let Some(verdict) = overlay.design_critic_verdict.as_ref() {
         let outcome_label = match verdict.outcome {
             CriticOutcome::Pass => "Pass（通过）",
@@ -1298,6 +1343,56 @@ fn render_critic_detail_pane(
                         .line_height(px(20.0))
                         .text_color(tokens.text_primary)
                         .child(summary_text),
+                )
+                .when(
+                    verdict.outcome == CriticOutcome::Block
+                        && version_aligned
+                        && (!cfg.auto_critic_replan
+                            || overlay.auto_critic_replan_rounds >= max_rounds
+                            || auto_suppressed),
+                    |el| {
+                        let hint = if overlay.auto_critic_replan_rounds >= max_rounds {
+                            format!(
+                                "已达自动回流上限（{}/{max_rounds}），请人工裁决或点击「修订方案」继续增量修订",
+                                overlay.auto_critic_replan_rounds
+                            )
+                        } else if auto_suppressed {
+                            "当前版本已手动取消自动闭环，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
+                        } else {
+                            "自动回流修订已关闭，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
+                        };
+                        el.child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(tokens.warning.fg)
+                                            .child(hint),
+                                    )
+                                    .child(
+                                        Button::new("design-critic-revise-plan")
+                                            .primary()
+                                            .with_size(Size::XSmall)
+                                            .label("修订方案")
+                                            .disabled(!has_active_change)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.dispatch_critic_block_revision(
+                                                    ws_id,
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                    },
                 ),
         );
     } else {

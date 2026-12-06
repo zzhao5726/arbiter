@@ -9,6 +9,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -111,6 +112,7 @@ fn task_event_kind_label(kind: &str) -> &str {
         "dispatched" => "派发",
         "claimed" => "认领",
         "submitted" => "提审",
+        "review_pending_undelivered" => "待审未投递",
         "approved" => "通过",
         "rejected" => "打回",
         "reopened" => "重开",
@@ -162,6 +164,7 @@ fn render_tasks_subbar(
     active_filter: TaskFilterTab,
     tasks: &[FlowTask],
     checks: &[FlowCheckItem],
+    external_code_review: bool,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
@@ -206,13 +209,29 @@ fn render_tasks_subbar(
         Some(format!("人工验收 {done}/{total}"))
     };
 
-    let right_slot = progress_summary.map(|summary| {
-        div()
-            .text_xs()
-            .text_color(tokens.text_secondary)
-            .child(summary)
-            .into_any_element()
-    });
+    let right_slot = Some(
+        h_flex()
+            .items_center()
+            .gap_3()
+            .child(
+                Switch::new("tasks-subbar-external-code-review-switch")
+                    .with_size(Size::XSmall)
+                    .checked(external_code_review)
+                    .label("外部代码交叉互审")
+                    .on_change(cx.listener(|this, _, _, cx| {
+                        this.toggle_external_code_review(cx);
+                    })),
+            )
+            .when_some(progress_summary, |el, summary| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_secondary)
+                        .child(summary),
+                )
+            })
+            .into_any_element(),
+    );
 
     subbar::render_board_subbar(items, right_slot, theme, cx)
 }
@@ -651,6 +670,18 @@ fn render_task_detail_header(
                         .label("重开待办")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.board_reopen_task(key_reopen.clone(), cx);
+                        })),
+                );
+            } else {
+                let key_review = key.clone();
+                right = right.child(
+                    Button::new("task-detail-dispatch-code-review")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::SearchCheck)
+                        .label("派发独立审查")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.board_dispatch_code_review(key_review.clone(), cx);
                         })),
                 );
             }
@@ -1373,6 +1404,32 @@ fn render_task_detail_pane(
         );
     }
 
+    if task.status == SwarmTaskStatus::Review && !is_manual && !task.review_delivered {
+        body = body.child(
+            h_flex()
+                .w_full()
+                .p_2p5()
+                .gap_2()
+                .items_center()
+                .rounded(px(ui_tokens::RADIUS_MD))
+                .border_1()
+                .border_color(tokens.warning.border)
+                .bg(tokens.warning.bg)
+                .child(
+                    Icon::new(LucideIcon::Clock)
+                        .size(px(14.0))
+                        .text_color(tokens.warning.fg),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.warning.fg)
+                        .child("等待审查（未自动投递）· 请在右上角点击「通过勾选」或「派发独立审查」"),
+                ),
+        );
+    }
+
     if let Some((confirm_key, reasons, confirm_note)) = &app.confirming_manual_complete_task
         && confirm_key == &key
         && task.status != SwarmTaskStatus::Done
@@ -1643,7 +1700,16 @@ pub(crate) fn render_tasks_view(
         .copied()
         .unwrap_or(TaskFilterTab::All);
 
-    let subbar_el = render_tasks_subbar(ws_id, active_filter, &tasks, &checks, &theme, cx);
+    let external_code_review = app.hub.workspace_flow_config(ws_id).external_code_review;
+    let subbar_el = render_tasks_subbar(
+        ws_id,
+        active_filter,
+        &tasks,
+        &checks,
+        external_code_review,
+        &theme,
+        cx,
+    );
 
     let tokens = UiTokens::from_theme(&theme);
     let drift_banner_el = if overlay.design_revision > overlay.tasks_synced_design_rev

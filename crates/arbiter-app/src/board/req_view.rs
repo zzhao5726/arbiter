@@ -300,7 +300,7 @@ pub(crate) fn render_req_view(
         .as_ref()
         .is_some_and(|d| d.local_drifted || !d.diff_unified.trim().is_empty());
 
-    let drift_banner = if can_safe_pull {
+    let drift_banner = if can_safe_pull && dispatch_bar.is_none() {
         Some(render_drift_banner(
             "req-external-drift-banner",
             &tokens.warning,
@@ -311,7 +311,7 @@ pub(crate) fn render_req_view(
             },
             cx,
         ))
-    } else if has_remote_update && subtab != ReqSubTab::History {
+    } else if has_remote_update && subtab != ReqSubTab::History && dispatch_bar.is_none() {
         Some(render_drift_banner(
             "req-external-drift-banner",
             &tokens.warning,
@@ -323,7 +323,7 @@ pub(crate) fn render_req_view(
             },
             cx,
         ))
-    } else if has_local_drift && subtab != ReqSubTab::History {
+    } else if has_local_drift && subtab != ReqSubTab::History && dispatch_bar.is_none() {
         Some(render_drift_banner(
             "req-external-drift-banner",
             &tokens.warning,
@@ -567,17 +567,6 @@ fn render_proposal_subtab(
                 .flex_shrink_0()
                 .gap_1p5()
                 .items_center()
-                .child(
-                    Button::new("req-detail-amend-btn")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::GitBranch)
-                        .label("发起变更")
-                        .disabled(!has_active_change)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_amend_requirement_modal(window, cx);
-                        })),
-                )
                 .when_some(open_path.filter(|_| prop_exists), |el, p| {
                     el.child(
                         Button::new("req-detail-open-external-btn")
@@ -904,15 +893,6 @@ fn render_discovery_subtab(
     let selected_id = selected_rec.as_ref().map(|r| r.id.clone());
 
     let list_title = format!("孵化记录 ({})", unpromoted.len());
-    let header_extra = Button::new("req-disc-new-btn")
-        .ghost()
-        .with_size(Size::XSmall)
-        .icon(LucideIcon::Plus)
-        .label("新建孵化")
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-        }))
-        .into_any_element();
 
     let list_body = if unpromoted.is_empty() {
         div()
@@ -1267,7 +1247,7 @@ fn render_discovery_subtab(
 
     render_dual_pane_workspace(
         list_title,
-        Some(header_extra),
+        None,
         list_body,
         detail_pane,
         theme,

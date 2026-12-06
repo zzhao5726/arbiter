@@ -13,7 +13,8 @@ pub use flow::{
     ProposalBaseline, RepoScopeSuggestion, RepoScopeSuggestionKind, RepoScopeSuggestionStatus,
     ReviewFinding, RoleBindings, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
     StageRouteSlot, StageSessionPolicy, StageSlot, TeamPreset, ValidateSnapshot,
-    WorkspaceFlowConfig, bug_stage, critic_version, has_stale_or_drifted_state, is_human_actor,
+    WorkspaceFlowConfig, CODE_REVIEW_PHASE_PREFIX, bug_stage, code_review_phase_tag, critic_version,
+    has_stale_or_drifted_state, is_code_review_phase_tag, is_human_actor,
     is_manual_acceptance_task, is_proposal_design_drifted, is_task_blocked,
     load_global_stage_agent_routes,
     merge_openspec_tasks, merge_openspec_tasks_with_revision, overlay_storage_key,
@@ -21,8 +22,8 @@ pub use flow::{
     unblocked_next_todo,
 };
 pub use hub::{
-    RepoTopologyEvent, SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState,
-    WorkspaceSessionRecord,
+    PendingCodeReviewRequest, RepoTopologyEvent, SavedTerminalEntry, SwarmHub,
+    WorkspaceAggregatedState, WorkspaceSessionRecord,
 };
 pub use ipc_server::{IpcServer, send_ipc_request};
 pub use protocol::{

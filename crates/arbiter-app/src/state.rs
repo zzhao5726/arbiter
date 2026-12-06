@@ -79,11 +79,13 @@ use arbiter_plugin::{
 };
 use arbiter_swarm::{
     AgentRole, AgentState, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
-    DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay,
-    FlowTask, IpcRequest, IpcRequestEnvelope, IpcServer, ManagedTerminal, ProposalBaseline,
-    RepoScopeSuggestionStatus, RepoTopologyEvent, ReviewFinding, SavedTerminalEntry, SpecAmendment,
-    StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSessionPolicy, StageSlot, SwarmHub,
-    SwarmTaskStatus, WorkspaceSessionRecord, bug_stage, is_task_blocked,
+    CriticOutcome, DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
+    FlowRuntimeOverlay, FlowTask, IpcRequest, IpcRequestEnvelope, IpcServer, ManagedTerminal,
+    ProposalBaseline, RepoScopeSuggestionStatus, RepoTopologyEvent, ReviewFinding,
+    SavedTerminalEntry, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
+    StageSessionPolicy, StageSlot, SwarmHub, SwarmTaskStatus, WorkspaceFlowConfig,
+    WorkspaceSessionRecord, bug_stage, code_review_phase_tag, critic_version,
+    is_proposal_design_drifted, is_task_blocked, overlay_storage_key,
 };
 pub(crate) use arbiter_swarm::{is_human_actor, is_manual_acceptance_task};
 use arbiter_workspace::{
@@ -2068,6 +2070,7 @@ pub struct ArbiterApp {
     pub board_validate_reports: HashMap<WorkspaceId, ValidateReportState>,
     pub board_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     pub board_apply_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
+    pub auto_chain_suppressed: HashSet<(WorkspaceId, String)>,
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
     last_design_docs_sha256: HashMap<WorkspaceId, Option<String>>,
     pub board_sub_views: HashMap<WorkspaceId, BoardSubView>,
@@ -3443,6 +3446,7 @@ impl ArbiterApp {
             board_validate_reports: HashMap::new(),
             board_dispatch_state: HashMap::new(),
             board_apply_dispatch_state: HashMap::new(),
+            auto_chain_suppressed: HashSet::new(),
             last_tasks_poll_hash: HashMap::new(),
             last_design_docs_sha256: HashMap::new(),
             board_sub_views: HashMap::new(),
@@ -3834,6 +3838,7 @@ impl ArbiterApp {
                             last_lsp_digest = cur_lsp_digest;
                             cx.notify();
                         }
+                        app.process_pending_code_reviews(cx);
                         let Some(ws_id) = app.active_workspace_id else {
                             return;
                         };
@@ -4138,20 +4143,28 @@ impl ArbiterApp {
             .unwrap_or_default()
     }
 
-    pub fn active_project(&self) -> Option<RootProject> {
-        let pid = self.active_project_id?;
+    pub fn project_by_id(&self, pid: ProjectId) -> Option<RootProject> {
         self.store
             .lock()
             .ok()
             .and_then(|s| s.get_project(pid).cloned())
     }
 
-    pub fn active_workspace(&self) -> Option<Workspace> {
-        let ws_id = self.active_workspace_id?;
+    pub fn active_project(&self) -> Option<RootProject> {
+        let pid = self.active_project_id?;
+        self.project_by_id(pid)
+    }
+
+    pub fn workspace_by_id(&self, ws_id: WorkspaceId) -> Option<Workspace> {
         self.store
             .lock()
             .ok()
             .and_then(|s| s.get_workspace(ws_id).cloned())
+    }
+
+    pub fn active_workspace(&self) -> Option<Workspace> {
+        let ws_id = self.active_workspace_id?;
+        self.workspace_by_id(ws_id)
     }
 
     pub fn set_notice(&mut self, is_error: bool, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -13376,6 +13389,7 @@ impl ArbiterApp {
                     let mut snap = snap;
                     let has_active_change =
                         cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+                    let mut just_closed_plan_dispatch = false;
                     if has_active_change {
                         app.openspec_selected_root = snap.spec_root.clone();
                         app.openspec_selected_change = snap.selected_change.clone();
@@ -13454,9 +13468,17 @@ impl ArbiterApp {
                         } else {
                             false
                         };
-                        if clear_dispatch {
-                            app.board_dispatch_state.remove(&ws_id);
-                        }
+                        let closed_phase = if clear_dispatch {
+                            app.board_dispatch_state
+                                .remove(&ws_id)
+                                .and_then(|ds| ds.active_phase)
+                        } else {
+                            None
+                        };
+                        just_closed_plan_dispatch = matches!(
+                            closed_phase.as_deref(),
+                            Some("plan_bundle" | "incremental_recompute")
+                        );
                         let clear_apply = if let Some(ds) = app.board_apply_dispatch_state.get(&ws_id)
                             && ds.active_phase.as_deref() == Some("apply")
                         {
@@ -13527,6 +13549,44 @@ impl ArbiterApp {
                     app.openspec_snapshot_ws_id = Some(ws_id);
                     if has_active_change {
                         app.check_external_proposal_drift(false, cx);
+                        let overlay_now = app.hub.flow_get_overlay(ws_id);
+                        let cfg_now = app.hub.workspace_flow_config(ws_id);
+                        let skey = overlay_storage_key(cfg_now.active_change.as_deref());
+                        let cur_ver = critic_version(&overlay_now);
+                        let has_plan_docs = snap_ref_has_plan_docs(app.openspec_snapshot.as_ref());
+                        let design_drifted = is_proposal_design_drifted(&overlay_now);
+                        let critic_ok = is_critic_ok(&overlay_now, cur_ver);
+                        let has_active_dispatch = app.board_dispatch_state.contains_key(&ws_id);
+                        let suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
+                        if should_auto_dispatch_critic(
+                            cfg_now.mode,
+                            has_active_change,
+                            has_plan_docs,
+                            design_drifted,
+                            critic_ok,
+                            &overlay_now,
+                            cur_ver,
+                            has_active_dispatch,
+                            just_closed_plan_dispatch,
+                            suppressed,
+                        ) {
+                            app.board_dispatch_design_critic_background(
+                                ws_id,
+                                (cur_ver, overlay_now.design_revision),
+                                cx,
+                            );
+                        } else if should_auto_replan_on_critic_block(
+                            &cfg_now,
+                            has_active_change,
+                            design_drifted,
+                            critic_ok,
+                            &overlay_now,
+                            cur_ver,
+                            has_active_dispatch,
+                            suppressed,
+                        ) {
+                            app.dispatch_critic_block_revision(ws_id, true, None, cx);
+                        }
                     } else {
                         app.external_proposal_drift = None;
                     }
@@ -13563,6 +13623,14 @@ impl ArbiterApp {
         if let Some(prev) = self.board_dispatch_state.remove(&ws_id) {
             if prev.active_phase.as_deref() == Some("amend_explore") {
                 self.amend_explore_session_choices.remove(&ws_id);
+            }
+            if matches!(
+                prev.active_phase.as_deref(),
+                Some("plan_bundle" | "incremental_recompute" | "critic")
+            ) {
+                let cfg = self.hub.workspace_flow_config(ws_id);
+                let skey = overlay_storage_key(cfg.active_change.as_deref());
+                self.auto_chain_suppressed.insert((ws_id, skey));
             }
             cx.notify();
         }
@@ -15125,20 +15193,7 @@ impl ArbiterApp {
             .cloned();
         let (business_repos, primary_repo, change_id, has_external_reviewer) = {
             let flow_cfg = self.hub.workspace_flow_config(ws_id);
-            let terms = self.hub.workspace_terminals(ws_id);
-            let exclude_self = match captured_override.as_ref() {
-                Some(StageDispatchOverride::ExistingSession(name)) => Some(name.as_str()),
-                _ => None,
-            };
-            let has_rev = terms.iter().any(|t| {
-                t.is_alive()
-                    && t.provider_id != "shell"
-                    && exclude_self.is_none_or(|ex| t.agent_name != ex)
-                    && t.phase_tag()
-                        .as_deref()
-                        .and_then(StageSlot::from_tag)
-                        == Some(StageSlot::Critic)
-            });
+            let has_rev = flow_cfg.external_code_review;
             let spec_opt = self
                 .active_workspace()
                 .and_then(|w| w.worktree_spec().cloned());
@@ -15374,19 +15429,216 @@ impl ArbiterApp {
             return;
         };
         match self.hub.flow_submit_task(ws_id, &key, "user", None) {
-            Ok(t) => self.set_notice(
-                false,
-                format!(
-                    "任务 #{} 已提交审查{}",
-                    t.key,
-                    t.reviewer
-                        .as_deref()
-                        .map(|r| format!("（@{r}）"))
-                        .unwrap_or_default()
+            Ok(t) => {
+                let msg = if t.review_delivered
+                    && let Some(rev) = t.reviewer.as_deref()
+                {
+                    format!("任务 #{} 已提交审查并投递（@{rev}）", t.key)
+                } else {
+                    format!("任务 #{} 已转入等待审查（未自动投递）", t.key)
+                };
+                self.set_notice(false, msg, cx);
+            }
+            Err(e) => self.set_notice(true, format!("提交审查失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_auto_critic_replan(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let next = !self.hub.workspace_flow_config(ws_id).auto_critic_replan;
+        match self.hub.flow_set_auto_critic_replan(ws_id, next) {
+            Ok(()) => {
+                self.set_notice(
+                    false,
+                    if next {
+                        "已开启挑刺阻塞自动回流修订"
+                    } else {
+                        "已关闭挑刺阻塞自动回流修订"
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.set_notice(true, format!("切换自动回流设置失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_external_code_review(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let next = !self.hub.workspace_flow_config(ws_id).external_code_review;
+        match self.hub.flow_set_external_code_review(ws_id, next) {
+            Ok(()) => {
+                if !next {
+                    self.hub.refresh_flow_from_tasks_file(ws_id);
+                }
+                self.set_notice(
+                    false,
+                    if next {
+                        "已开启外部代码交叉互审（提交审查时后台独立审查）"
+                    } else {
+                        "已关闭外部代码交叉互审（提交审查仅转入待审状态）"
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.set_notice(true, format!("切换外部代码交叉互审失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// 跨工作区顺序消费待后台拉起/投递的代码审查请求（复用已有 `code_review:<skey>` 会话，失败写兜底）
+    fn process_pending_code_reviews(&mut self, cx: &mut Context<Self>) {
+        let pending = self.hub.take_pending_code_reviews();
+        if pending.is_empty() {
+            return;
+        }
+        let mut failed_spawns: HashSet<(WorkspaceId, String)> = HashSet::new();
+        for req in pending {
+            let existing_rev = self.hub.resolve_code_review_agent(
+                req.workspace_id,
+                &req.change_key,
+                Some(&req.actor),
+            );
+            let target_opt = if let Some(agent) = existing_rev {
+                Some((agent, false))
+            } else if failed_spawns.contains(&(req.workspace_id, req.change_key.clone())) {
+                None
+            } else {
+                let spawned = self.resolve_stage_dispatch_terminal_silent(
+                    req.workspace_id,
+                    StageSlot::Critic,
+                    Some(code_review_phase_tag(&req.change_key)),
+                    cx,
+                );
+                if spawned.is_none() {
+                    failed_spawns.insert((req.workspace_id, req.change_key.clone()));
+                }
+                spawned
+            };
+            match target_opt {
+                Some((agent, newly_spawned)) => {
+                    if newly_spawned {
+                        let cfg = self.hub.workspace_flow_config(req.workspace_id);
+                        let zh_title = self.resolve_change_display_title(
+                            cfg.spec_root.as_deref(),
+                            cfg.active_change.as_deref().unwrap_or(&req.change_key),
+                        );
+                        self.maybe_set_auto_chinese_session_title(
+                            req.workspace_id,
+                            &agent,
+                            format_auto_session_title(
+                                self.is_workspace_worktree(req.workspace_id),
+                                "代码审查",
+                                &zh_title,
+                            ),
+                        );
+                    }
+                    if let Err(e) = self.hub.flow_deliver_code_review(
+                        req.workspace_id,
+                        &req.task_key,
+                        &agent,
+                        &req.actor,
+                        req.review_msg,
+                    ) {
+                        self.hub.flow_mark_review_undelivered(
+                            req.workspace_id,
+                            &req.task_key,
+                            &format!("{e:#}"),
+                        );
+                    }
+                }
+                None => {
+                    self.hub.flow_mark_review_undelivered(
+                        req.workspace_id,
+                        &req.task_key,
+                        "后台拉起专属代码审查会话失败，请检查模型配置或手动派发",
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 手动对当前 `Review` 态非人工任务派发独立代码审查（按需复用或静默拉起 `code_review:<skey>`）
+    pub fn board_dispatch_code_review(&mut self, task_key: String, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        let skey = overlay_storage_key(cfg.active_change.as_deref());
+        let tasks = self.active_flow_tasks(ws_id);
+        let Some(task) = tasks.into_iter().find(|t| t.key == task_key) else {
+            self.set_notice(true, format!("未找到任务 #{task_key}"), cx);
+            return;
+        };
+        if task.status != SwarmTaskStatus::Review || is_manual_acceptance_task(&task) {
+            self.set_notice(true, "仅待审非人工任务支持派发独立审查", cx);
+            return;
+        }
+        let exclude = task.assignee.as_deref();
+        let target_opt = if let Some(existing) =
+            self.hub.resolve_code_review_agent(ws_id, &skey, exclude)
+        {
+            Some((existing, false))
+        } else {
+            self.resolve_stage_dispatch_terminal_silent(
+                ws_id,
+                StageSlot::Critic,
+                Some(code_review_phase_tag(&skey)),
+                cx,
+            )
+        };
+        let Some((agent, newly_spawned)) = target_opt else {
+            self.set_notice(true, "拉起专属代码审查会话失败，请检查 Critic 阶段路由配置", cx);
+            return;
+        };
+        if newly_spawned {
+            let zh_title = self.resolve_change_display_title(
+                cfg.spec_root.as_deref(),
+                cfg.active_change.as_deref().unwrap_or(&skey),
+            );
+            self.maybe_set_auto_chinese_session_title(
+                ws_id,
+                &agent,
+                format_auto_session_title(
+                    self.is_workspace_worktree(ws_id),
+                    "代码审查",
+                    &zh_title,
                 ),
+            );
+        }
+        let spec_hint = match (cfg.spec_root.as_ref(), cfg.active_change.as_deref()) {
+            (Some(r), Some(c)) if cfg.mode != FlowMode::Scratch => format!(
+                "\n参考规范: `{}`",
+                r.join("openspec").join("changes").join(c).display()
+            ),
+            _ => String::new(),
+        };
+        let note_txt = if task.note.trim().is_empty() {
+            "已完成实现"
+        } else {
+            task.note.trim()
+        };
+        let msg = format!(
+            "[Spec 任务待审查 · #{}] {}\n提交说明: {note_txt}{spec_hint}\n请审阅改动：\n- 通过: `arbiter-ctl spec approve {} \"审查通过说明\"`\n- 打回: `arbiter-ctl spec reject {} \"具体修改意见\" [--finding file:line:msg]`",
+            task.key, task.title, task.key, task.key
+        );
+        match self
+            .hub
+            .flow_deliver_code_review(ws_id, &task_key, &agent, "user", msg)
+        {
+            Ok(true) => self.set_notice(
+                false,
+                format!("已派发任务 #{} 至独立代码审查会话 @{agent}", task.key),
                 cx,
             ),
-            Err(e) => self.set_notice(true, format!("提交审查失败: {e:#}"), cx),
+            Ok(false) => self.set_notice(true, "任务状态已变更，无需重复派发审查", cx),
+            Err(e) => self.set_notice(true, format!("派发独立审查失败: {e:#}"), cx),
         }
         cx.notify();
     }
@@ -15632,6 +15884,23 @@ impl ArbiterApp {
                 }
             }
         }
+        if self
+            .amend_modal_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty()
+            && let Some(ws_id) = self.active_workspace_id
+            && let Some((_, change)) = self.resolve_active_spec_root_and_change(ws_id)
+        {
+            let rev = self.hub.workspace_flow_config(ws_id).revision.max(1);
+            let prompts_root = Self::discovery_prompts_root(ws_id);
+            if let Some(trimmed) = load_disk_amend_explore_summary(&prompts_root, &change, rev) {
+                self.amend_modal_two_phase = true;
+                self.amend_modal_input
+                    .update(cx, |i, cx| i.set_value(&trimmed, window, cx));
+            }
+        }
         self.amend_draft_has_text = !self
             .amend_modal_input
             .read(cx)
@@ -15838,6 +16107,8 @@ impl ArbiterApp {
                             .dispatch_human_message(target_ws_id, &target_agent, short_msg)
                         {
                             Ok(()) => {
+                                // 探索指令成功进入提示词后即解除 UI 对临时草稿目录的销毁所有权
+                                app.active_amend_draft_id = None;
                                 app.activate_workspace_terminal(
                                     target_ws_id,
                                     Some(target_agent.clone()),
@@ -16111,7 +16382,9 @@ impl ArbiterApp {
         self.amend_explore_session_choices.remove(&target_ws_id);
         self.show_amend_modal = false;
         self.amend_modal_target = None;
-        if self.amend_modal_attachments.is_empty() {
+        let inline_referenced =
+            amend_draft_is_referenced(&full_reason, self.active_amend_draft_id.as_deref());
+        if self.amend_modal_attachments.is_empty() && !inline_referenced {
             self.discard_uncommitted_amend_draft_dir();
         } else {
             self.active_amend_draft_id = None;
@@ -19033,16 +19306,39 @@ impl ArbiterApp {
             ws_id,
             slot,
             explicit_override,
+            false,
+            None,
             Some(window),
             cx,
         )
     }
 
+    pub fn resolve_stage_dispatch_terminal_silent(
+        &mut self,
+        ws_id: WorkspaceId,
+        slot: StageSlot,
+        custom_phase_tag: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, bool)> {
+        self.resolve_stage_dispatch_terminal_inner(
+            ws_id,
+            slot,
+            None,
+            true,
+            custom_phase_tag,
+            None,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_stage_dispatch_terminal_inner(
         &mut self,
         ws_id: WorkspaceId,
         slot: StageSlot,
         explicit_override: Option<&StageDispatchOverride>,
+        silent_background: bool,
+        custom_phase_tag: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<(String, bool)> {
@@ -19053,9 +19349,16 @@ impl ArbiterApp {
             .filter(|p| p.id != "shell")
             .collect();
         let ws_routes = self.hub.workspace_flow_config(ws_id).stage_agent_routes;
-        let effective_override =
-            explicit_override.or_else(|| self.stage_dispatch_override(ws_id, slot));
-        let live = self.collect_live_stage_snapshots(ws_id);
+        let effective_override = if silent_background || custom_phase_tag.is_some() {
+            None
+        } else {
+            explicit_override.or_else(|| self.stage_dispatch_override(ws_id, slot))
+        };
+        let live = if custom_phase_tag.is_some() {
+            Vec::new()
+        } else {
+            self.collect_live_stage_snapshots(ws_id)
+        };
         let resolved = match resolve_stage_dispatch_pure(
             slot,
             effective_override,
@@ -19068,12 +19371,14 @@ impl ArbiterApp {
         ) {
             Ok(r) => r,
             Err(err_msg) => {
-                if ai_providers.is_empty()
-                    && let Some(w) = window
-                {
-                    self.open_cli_settings(w, cx);
+                if !silent_background {
+                    if ai_providers.is_empty()
+                        && let Some(w) = window
+                    {
+                        self.open_cli_settings(w, cx);
+                    }
+                    self.set_notice(true, err_msg, cx);
                 }
-                self.set_notice(true, err_msg, cx);
                 return None;
             }
         };
@@ -19081,8 +19386,10 @@ impl ArbiterApp {
         match resolved.target {
             StageDispatchTarget::ExistingSession { agent_name, .. } => Some((agent_name, false)),
             StageDispatchTarget::ReusePhaseSession { agent_name, .. } => {
-                self.hub
-                    .set_terminal_phase_tag(&agent_name, Some(slot.as_tag().to_string()));
+                self.hub.set_terminal_phase_tag(
+                    &agent_name,
+                    Some(custom_phase_tag.unwrap_or_else(|| slot.as_tag().to_string())),
+                );
                 Some((agent_name, false))
             }
             StageDispatchTarget::SpawnNew {
@@ -19117,25 +19424,29 @@ impl ArbiterApp {
                     120,
                     36,
                     model_override,
-                    Some(slot.as_tag().to_string()),
+                    Some(custom_phase_tag.unwrap_or_else(|| slot.as_tag().to_string())),
                 ) {
                     Ok(term) => {
-                        self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
-                        if self.active_workspace_id == Some(ws_id) {
-                            if let Some(w) = window {
-                                let fh =
-                                    self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
-                                fh.focus(w, cx);
-                            } else {
-                                self.pending_ws_terminal_focus =
-                                    Some((ws_id, term.agent_name.clone()));
+                        if !silent_background {
+                            self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
+                            if self.active_workspace_id == Some(ws_id) {
+                                if let Some(w) = window {
+                                    let fh =
+                                        self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
+                                    fh.focus(w, cx);
+                                } else {
+                                    self.pending_ws_terminal_focus =
+                                        Some((ws_id, term.agent_name.clone()));
+                                }
                             }
                         }
                         cx.notify();
                         Some((term.agent_name.clone(), true))
                     }
                     Err(e) => {
-                        self.set_notice(true, format!("启动 CLI 终端失败: {e:#}"), cx);
+                        if !silent_background {
+                            self.set_notice(true, format!("启动 CLI 终端失败: {e:#}"), cx);
+                        }
                         None
                     }
                 }
@@ -19379,6 +19690,8 @@ impl ArbiterApp {
             .flow_dispatch_design_critic(ws_id, "user", Some(&target_agent))
         {
             Ok(critic) => {
+                let skey = overlay_storage_key(cfg.active_change.as_deref());
+                self.auto_chain_suppressed.remove(&(ws_id, skey));
                 self.clear_stage_dispatch_override(ws_id, StageSlot::Critic, cx);
                 self.board_dispatch_state.insert(
                     ws_id,
@@ -19416,6 +19729,140 @@ impl ArbiterApp {
             Err(e) => self.set_notice(true, format!("派发方案挑刺失败: {e:#}"), cx),
         }
         cx.notify();
+    }
+
+    /// 方案生成/同步完成后后台静默自动派发方案挑刺（不切换标签页、不抢占焦点）
+    pub fn board_dispatch_design_critic_background(
+        &mut self,
+        ws_id: WorkspaceId,
+        key: (u32, u32),
+        cx: &mut Context<Self>,
+    ) {
+        self.hub.flow_mark_auto_critic_dispatched(ws_id, key);
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        if cfg.mode == FlowMode::Scratch {
+            return;
+        }
+        let Some((root, change)) = self.resolve_active_spec_root_and_change(ws_id) else {
+            return;
+        };
+        let change_dir = root.join("openspec").join("changes").join(&change);
+        let mut candidate_dirs = vec![change_dir];
+        let ws_opt = self.workspace_by_id(ws_id);
+        let chg_id = ws_opt
+            .as_ref()
+            .and_then(|w| w.worktree_spec())
+            .and_then(|s| s.change_id.clone())
+            .or_else(|| cfg.change_id.clone());
+        if let Some(spec) = ws_opt.as_ref().and_then(|w| w.worktree_spec()) {
+            for r in spec.business_repos() {
+                if let Some(sub) =
+                    find_subrepo_change_dir(&r.worktree_path, &change, chg_id.as_deref())
+                {
+                    candidate_dirs.push(sub);
+                }
+            }
+        }
+        if !candidate_dirs.iter().any(|d| d.is_dir()) {
+            return;
+        }
+        let has_plan_doc = candidate_dirs.iter().any(|d| {
+            d.join("proposal.md").is_file()
+                || d.join("design.md").is_file()
+                || d.join("overall-design.md").is_file()
+        });
+        if !has_plan_doc {
+            return;
+        }
+        let Some((target_agent, _newly_spawned)) =
+            self.resolve_stage_dispatch_terminal_silent(ws_id, StageSlot::Critic, None, cx)
+        else {
+            return;
+        };
+        if let Ok(critic) = self
+            .hub
+            .flow_dispatch_design_critic(ws_id, "auto", Some(&target_agent))
+        {
+            self.clear_stage_dispatch_override(ws_id, StageSlot::Critic, cx);
+            self.board_dispatch_state.insert(
+                ws_id,
+                OpenSpecDispatchState {
+                    active_phase: Some("critic".to_string()),
+                    target_agent: Some(critic.clone()),
+                    dispatched_at: now_unix_i64(),
+                    ..Default::default()
+                },
+            );
+            let zh_title = self.resolve_change_display_title(Some(&root), &change);
+            self.maybe_set_auto_chinese_session_title(
+                ws_id,
+                &critic,
+                format_auto_session_title(
+                    self.is_workspace_worktree(ws_id),
+                    "方案挑刺",
+                    &zh_title,
+                ),
+            );
+            self.set_notice(false, format!("已后台自动派发方案挑刺给 @{critic}"), cx);
+            cx.notify();
+        }
+    }
+
+    /// 基于当前版本的 `CriticOutcome::Block` 结论触发增量修订（自动后台闭环或手动点击「修订方案」）
+    pub fn dispatch_critic_block_revision(
+        &mut self,
+        ws_id: WorkspaceId,
+        silent_background: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let cur_ver = critic_version(&overlay);
+        let key = (cur_ver, overlay.design_revision);
+        let Some(verdict) = overlay.design_critic_verdict.as_ref().filter(|v| {
+            v.outcome == CriticOutcome::Block
+                && v.version == cur_ver
+                && (overlay.design_revision == 0 || v.design_revision == overlay.design_revision)
+        }) else {
+            if !silent_background {
+                self.set_notice(true, "当前版本暂无方案挑刺阻塞结论", cx);
+            }
+            return;
+        };
+        if silent_background {
+            self.hub.flow_mark_auto_replan_dispatched(
+                ws_id,
+                key,
+                overlay.auto_critic_replan_rounds.saturating_add(1),
+            );
+        } else {
+            let skey = overlay_storage_key(cfg.active_change.as_deref());
+            self.auto_chain_suppressed.remove(&(ws_id, skey));
+            self.hub.flow_reset_auto_replan_rounds(ws_id);
+        }
+
+        let summary = if verdict.summary.trim().is_empty() {
+            "方案挑刺未通过，请结合当前代码与需求修复阻塞项"
+        } else {
+            verdict.summary.trim()
+        };
+        let extra = format!(
+            "【方案挑刺阻塞结论（v{cur_ver} · rev {}）】\n{summary}\n\n请基于以上阻塞问题原地增量修订 `overall-design.md` / `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`（保留 `[x]` 已完成任务），完成后依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`。",
+            overlay.design_revision
+        );
+        let tasks = self.active_flow_tasks(ws_id);
+        let brief = build_plan_bundle_mode_brief(true, &tasks, Some(&extra));
+        self.dispatch_openspec_plan_bundle_core(
+            Some(ws_id),
+            brief,
+            true,
+            None,
+            true,
+            silent_background,
+            window.map(|w| w.window_handle()),
+            cx,
+        );
     }
 
     pub fn board_hot_swap_task(
@@ -20897,7 +21344,8 @@ impl ArbiterApp {
         ws_id: WorkspaceId,
     ) -> (Vec<(String, PathBuf)>, Option<String>) {
         let flow_cfg = self.hub.workspace_flow_config(ws_id);
-        let ws_opt = self.active_workspace();
+        let ws_opt = self.workspace_by_id(ws_id);
+        let proj_opt = ws_opt.as_ref().and_then(|w| self.project_by_id(w.project_id));
         let spec_opt = ws_opt.as_ref().and_then(|w| w.worktree_spec());
         let cid = spec_opt
             .and_then(|s| s.change_id.clone())
@@ -20912,7 +21360,7 @@ impl ArbiterApp {
             .unwrap_or_default();
         if repos.is_empty()
             && spec_opt.is_none()
-            && let Some(proj) = self.active_project()
+            && let Some(proj) = proj_opt
             && let Some(ws) = ws_opt
             && proj.discovered_repos.len() <= 1
         {
@@ -21038,13 +21486,13 @@ impl ArbiterApp {
         self.resolve_board_dispatch_terminal(ws_id, BoardDispatchRole::Planner, choice, window, cx)
     }
 
-    /// 延迟按需将选定规范路径下最新 `proposal.md` 同步复制到各目标业务仓变更目录（同路径自动跳过）
-    fn sync_active_proposal_to_business_repos(&mut self) -> anyhow::Result<Vec<PathBuf>> {
-        let Some(ws_id) = self.active_workspace_id else {
-            anyhow::bail!("请先选择工作区");
-        };
+    /// 延迟按需将指定工作区下最新 `proposal.md` 同步复制到各目标业务仓变更目录（同路径自动跳过）
+    fn sync_proposal_to_business_repos_for(
+        &mut self,
+        ws_id: WorkspaceId,
+    ) -> anyhow::Result<Vec<PathBuf>> {
         let Some((spec_root, slug)) = self.resolve_active_spec_root_and_change(ws_id) else {
-            anyhow::bail!("当前工作区未绑定活跃 OpenSpec 变更");
+            anyhow::bail!("工作区未绑定活跃 OpenSpec 变更");
         };
         let prop_file = spec_root
             .join("openspec")
@@ -21059,6 +21507,14 @@ impl ArbiterApp {
             return Ok(Vec::new());
         }
         sync_proposal_to_target_repos(&spec_root, &slug, &repos, change_id.as_deref())
+    }
+
+    /// 延迟按需将选定规范路径下最新 `proposal.md` 同步复制到各目标业务仓变更目录（同路径自动跳过）
+    fn sync_active_proposal_to_business_repos(&mut self) -> anyhow::Result<Vec<PathBuf>> {
+        let Some(ws_id) = self.active_workspace_id else {
+            anyhow::bail!("请先选择工作区");
+        };
+        self.sync_proposal_to_business_repos_for(ws_id)
     }
 
     pub fn dispatch_openspec_phase_to_ai(
@@ -21281,9 +21737,11 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.dispatch_openspec_plan_bundle_core(
+            None,
             user_brief,
             bypass_precheck,
             stage_override,
+            false,
             false,
             Some(window.window_handle()),
             cx,
@@ -21315,9 +21773,10 @@ impl ArbiterApp {
             &tasks,
             feedback_note.as_deref(),
         );
-        self.dispatch_openspec_plan_bundle_core(brief, false, None, true, None, cx);
+        self.dispatch_openspec_plan_bundle_core(Some(ws_id), brief, false, None, true, false, None, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_plan_bundle_dispatch(
         &mut self,
         ws_id: WorkspaceId,
@@ -21326,6 +21785,7 @@ impl ArbiterApp {
         root_for_title: &Path,
         change_for_title: &str,
         bump_design_revision: bool,
+        silent_background: bool,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -21333,12 +21793,14 @@ impl ArbiterApp {
             ws_id,
             StageSlot::Planning,
             effective_override,
+            silent_background,
+            None,
             window.as_deref_mut(),
             cx,
         ) else {
             return;
         };
-        if newly_spawned {
+        if newly_spawned && !silent_background {
             self.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
             if self.active_workspace_id == Some(ws_id) {
                 self.active_tab = MainTab::Swarm;
@@ -21352,6 +21814,10 @@ impl ArbiterApp {
         }
         match self.hub.dispatch_human_message(ws_id, &target_agent, short_msg) {
             Ok(()) => {
+                if !silent_background {
+                    let skey = overlay_storage_key(Some(change_for_title));
+                    self.auto_chain_suppressed.remove(&(ws_id, skey));
+                }
                 self.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
                 self.board_dispatch_state.insert(
                     ws_id,
@@ -21380,7 +21846,13 @@ impl ArbiterApp {
                 if let Some(rep) = self.board_validate_reports.get_mut(&ws_id) {
                     rep.stale = true;
                 }
-                if newly_spawned {
+                if silent_background {
+                    self.set_notice(
+                        false,
+                        format!("已后台自动派发增量修订给 @{target_agent}"),
+                        cx,
+                    );
+                } else if newly_spawned {
                     self.set_notice(
                         false,
                         format!(
@@ -21396,22 +21868,31 @@ impl ArbiterApp {
                     );
                 }
             }
-            Err(e) => self.set_notice(true, format!("派发失败: {e:#}"), cx),
+            Err(e) => {
+                if !silent_background {
+                    self.set_notice(true, format!("派发失败: {e:#}"), cx);
+                }
+            }
         }
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_openspec_plan_bundle_core(
         &mut self,
+        target_ws_id: Option<WorkspaceId>,
         user_brief: Option<String>,
         bypass_precheck: bool,
         stage_override: Option<StageDispatchOverride>,
         bump_design_revision: bool,
+        silent_background: bool,
         window_handle: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws_id) = self.active_workspace_id else {
-            self.set_notice(true, "请先选择工作区", cx);
+        let Some(ws_id) = target_ws_id.or(self.active_workspace_id) else {
+            if !silent_background {
+                self.set_notice(true, "请先选择工作区", cx);
+            }
             return;
         };
         let Some((root, change)) = (self.openspec_snapshot_ws_id == Some(ws_id))
@@ -21420,24 +21901,25 @@ impl ArbiterApp {
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
             .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
-            self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
+            if !silent_background {
+                self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
+            }
             return;
         };
         if !root.join("openspec").join("changes").join(&change).is_dir() {
-            self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
+            if !silent_background {
+                self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
+            }
             return;
         }
-        let is_worktree = self
-            .active_workspace()
-            .is_some_and(|w| w.is_worktree());
+        let ws_opt = self.workspace_by_id(ws_id);
+        let is_worktree = ws_opt.as_ref().is_some_and(|w| w.is_worktree());
 
         let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
-        let project_opt = self.active_project();
+        let project_opt = ws_opt.as_ref().and_then(|w| self.project_by_id(w.project_id));
         let (business_repos, ref_repos, primary_repo, change_id) = {
             let flow_cfg = self.hub.workspace_flow_config(ws_id);
-            let spec_opt = self
-                .active_workspace()
-                .and_then(|w| w.worktree_spec().cloned());
+            let spec_opt = ws_opt.as_ref().and_then(|w| w.worktree_spec().cloned());
             let cid = spec_opt
                 .as_ref()
                 .and_then(|s| s.change_id.clone())
@@ -21470,9 +21952,13 @@ impl ArbiterApp {
             (repos, refs, primary, cid)
         };
 
-        let effective_override = stage_override
-            .or_else(|| self.stage_dispatch_override(ws_id, StageSlot::Planning).cloned());
-        if is_worktree && !bypass_precheck {
+        let effective_override = if silent_background {
+            None
+        } else {
+            stage_override
+                .or_else(|| self.stage_dispatch_override(ws_id, StageSlot::Planning).cloned())
+        };
+        if is_worktree && !bypass_precheck && !silent_background {
             let prop_path = root
                 .join("openspec")
                 .join("changes")
@@ -21523,10 +22009,14 @@ impl ArbiterApp {
                 return;
             }
         }
-        self.plan_precheck_prompt = None;
+        if !silent_background {
+            self.plan_precheck_prompt = None;
+        }
 
-        if let Err(e) = self.sync_active_proposal_to_business_repos() {
-            self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
+        if let Err(e) = self.sync_proposal_to_business_repos_for(ws_id) {
+            if !silent_background {
+                self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
+            }
             return;
         }
         let prompt_dir = arbiter_home()
@@ -21553,7 +22043,7 @@ impl ArbiterApp {
                     )
                 })
                 .await;
-            if let Some(wh) = window_handle {
+            if let Some(wh) = window_handle && !silent_background {
                 let _ = wh.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| match res {
                         Ok((_, short_msg)) => {
@@ -21564,6 +22054,7 @@ impl ArbiterApp {
                                 &root_for_title,
                                 &change_for_title,
                                 bump_design_revision,
+                                silent_background,
                                 Some(window),
                                 cx,
                             );
@@ -21584,12 +22075,15 @@ impl ArbiterApp {
                             &root_for_title,
                             &change_for_title,
                             bump_design_revision,
+                            silent_background,
                             None,
                             cx,
                         );
                     }
                     Err(e) => {
-                        app.set_notice(true, format!("构造一体化规划指令失败: {e:#}"), cx);
+                        if !silent_background {
+                            app.set_notice(true, format!("构造一体化规划指令失败: {e:#}"), cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -21732,6 +22226,8 @@ impl ArbiterApp {
                             .dispatch_human_message(ws_id, &target_agent, short_msg)
                         {
                             Ok(()) => {
+                                let skey = overlay_storage_key(Some(&change_for_title));
+                                app.auto_chain_suppressed.remove(&(ws_id, skey));
                                 app.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
                                 app.board_dispatch_state.insert(
                                     ws_id,
@@ -28127,6 +28623,134 @@ pub fn collect_batch_upgrade_langs(
         .collect()
 }
 
+pub(crate) fn is_critic_ok(overlay: &FlowRuntimeOverlay, cur_ver: u32) -> bool {
+    let cur_design_rev = overlay.design_revision;
+    let skip_note = format!("critic_skip:v{cur_ver}");
+    let skip_marked = overlay
+        .stage_history
+        .iter()
+        .any(|e| e.stage == "design" && e.kind == StageFlowKind::Skip && e.note == skip_note);
+    if skip_marked {
+        return true;
+    }
+    let Some(verdict) = overlay.design_critic_verdict.as_ref() else {
+        return false;
+    };
+    if verdict.outcome != CriticOutcome::Pass || verdict.version != cur_ver {
+        return false;
+    }
+    if cur_design_rev == 0 {
+        overlay
+            .design_critic_reviewed_version
+            .is_none_or(|rv| rv == cur_ver)
+    } else {
+        verdict.design_revision == cur_design_rev
+            && overlay.design_critic_reviewed_version == Some(cur_ver)
+            && overlay.design_critic_reviewed_design_rev == Some(cur_design_rev)
+    }
+}
+
+pub(crate) fn snap_ref_has_plan_docs(snap: Option<&OpenSpecWorkspaceSnapshot>) -> bool {
+    snap.is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_auto_dispatch_critic(
+    mode: FlowMode,
+    has_active_change: bool,
+    has_plan_docs: bool,
+    design_drifted: bool,
+    critic_ok: bool,
+    overlay: &FlowRuntimeOverlay,
+    cur_ver: u32,
+    has_active_dispatch: bool,
+    just_closed_plan_dispatch: bool,
+    suppressed: bool,
+) -> bool {
+    if mode == FlowMode::Scratch
+        || !has_active_change
+        || !has_plan_docs
+        || design_drifted
+        || critic_ok
+        || overlay.design_sync_in_progress
+        || has_active_dispatch
+        || suppressed
+    {
+        return false;
+    }
+    let key = (cur_ver, overlay.design_revision);
+    let event_ready = just_closed_plan_dispatch || overlay.pending_auto_critic_key == Some(key);
+    if !event_ready || overlay.auto_critic_last_key == Some(key) {
+        return false;
+    }
+    if overlay.design_critic_dispatched_version == Some(cur_ver)
+        && (overlay.design_revision == 0
+            || overlay.design_critic_dispatched_design_rev == Some(overlay.design_revision))
+    {
+        return false;
+    }
+    let has_current_verdict = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+        v.version == cur_ver
+            && (overlay.design_revision == 0 || v.design_revision == overlay.design_revision)
+    });
+    !has_current_verdict
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_auto_replan_on_critic_block(
+    cfg: &WorkspaceFlowConfig,
+    has_active_change: bool,
+    design_drifted: bool,
+    critic_ok: bool,
+    overlay: &FlowRuntimeOverlay,
+    cur_ver: u32,
+    has_active_dispatch: bool,
+    suppressed: bool,
+) -> bool {
+    if cfg.mode == FlowMode::Scratch
+        || !cfg.auto_critic_replan
+        || !has_active_change
+        || design_drifted
+        || critic_ok
+        || overlay.design_sync_in_progress
+        || has_active_dispatch
+        || suppressed
+    {
+        return false;
+    }
+    let key = (cur_ver, overlay.design_revision);
+    if overlay.auto_replan_last_key == Some(key) {
+        return false;
+    }
+    let max_rounds = cfg.max_auto_review_rounds.max(1);
+    if overlay.auto_critic_replan_rounds >= max_rounds {
+        return false;
+    }
+    overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+        v.outcome == CriticOutcome::Block
+            && v.version == cur_ver
+            && (overlay.design_revision == 0 || v.design_revision == overlay.design_revision)
+    })
+}
+
+pub(crate) fn load_disk_amend_explore_summary(
+    prompts_root: &Path,
+    change: &str,
+    rev: u32,
+) -> Option<String> {
+    let path = amend_explore_summary_file_path(prompts_root, change, rev);
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub(crate) fn amend_draft_is_referenced(reason: &str, draft_id: Option<&str>) -> bool {
+    let Some(id) = draft_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    reason.contains(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -28149,6 +28773,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         }
     }
 
@@ -30287,5 +30912,108 @@ mod tests {
             resolve_bug_modal_autofill_title("  ", &mut last_auto_title, "2.3", "其他验收"),
             Some("[验收不通过] #2.3 其他验收".to_string())
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_auto_critic_and_replan_circuit_breaker_guards() {
+        let mut cfg = WorkspaceFlowConfig {
+            mode: FlowMode::SpecDriven,
+            auto_critic_replan: true,
+            max_auto_review_rounds: 2,
+            ..Default::default()
+        };
+        let mut ov = FlowRuntimeOverlay {
+            proposal_version: 2,
+            design_synced_version: 2,
+            design_revision: 3,
+            pending_auto_critic_key: Some((2, 3)),
+            ..Default::default()
+        };
+
+        // 未有 pending/just_closed 事件时不触发自动挑刺
+        assert!(should_auto_dispatch_critic(
+            cfg.mode, true, true, false, false, &ov, 2, false, false, false
+        ));
+        assert!(!should_auto_dispatch_critic(
+            cfg.mode, true, true, false, false, &ov, 2, false, false, true
+        ));
+        ov.auto_critic_last_key = Some((2, 3));
+        assert!(!should_auto_dispatch_critic(
+            cfg.mode, true, true, false, false, &ov, 2, false, true, false
+        ));
+
+        // 存量未同步 pending_auto_critic_key 且无刚闭合派发时不误触发
+        let legacy_ov = FlowRuntimeOverlay {
+            proposal_version: 2,
+            design_synced_version: 2,
+            design_revision: 3,
+            pending_auto_critic_key: None,
+            ..Default::default()
+        };
+        assert!(!should_auto_dispatch_critic(
+            cfg.mode,
+            true,
+            true,
+            false,
+            false,
+            &legacy_ov,
+            2,
+            false,
+            false,
+            false
+        ));
+
+        // Block verdicts 触发自动回流，直到达到 max_auto_review_rounds 或开关关闭
+        ov.design_critic_verdict = Some(arbiter_swarm::CriticVerdict {
+            version: 2,
+            design_revision: 3,
+            outcome: CriticOutcome::Block,
+            summary: "need fix".to_string(),
+            reporter: "agy-2".to_string(),
+            at: 100,
+        });
+        ov.auto_critic_replan_rounds = 1;
+        assert!(should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, false
+        ));
+        ov.auto_critic_replan_rounds = 2;
+        assert!(!should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, false
+        ));
+        ov.auto_critic_replan_rounds = 0;
+        ov.auto_replan_last_key = Some((2, 3));
+        assert!(!should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, false
+        ));
+        ov.auto_replan_last_key = None;
+        cfg.auto_critic_replan = false;
+        assert!(!should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, false
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_amend_draft_inline_ref_and_disk_explore_summary_fallback() {
+        assert!(amend_draft_is_referenced(
+            "请参考 ![shot](/tmp/prompts/amend-1700/img.png)",
+            Some("amend-1700")
+        ));
+        assert!(!amend_draft_is_referenced(
+            "纯文本变更描述",
+            Some("amend-1700")
+        ));
+        assert!(!amend_draft_is_referenced("amend-1700", None));
+
+        let tmp = std::env::temp_dir().join(format!("arbiter-test-amend-{}", Uuid::new_v4()));
+        let p = amend_explore_summary_file_path(&tmp, "my-change", 2);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "  ").unwrap();
+        assert_eq!(load_disk_amend_explore_summary(&tmp, "my-change", 2), None);
+        std::fs::write(&p, "\n# 影响探索摘要\n影响 module A\n").unwrap();
+        assert_eq!(
+            load_disk_amend_explore_summary(&tmp, "my-change", 2).as_deref(),
+            Some("# 影响探索摘要\n影响 module A")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

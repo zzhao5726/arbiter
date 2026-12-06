@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
 use arbiter_swarm::{
-    critic_version, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay, FlowTask,
-    StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
+    critic_version, overlay_storage_key, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay,
+    FlowTask, StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, Size, Theme};
 use gpui_kit::base::Disableable as _;
@@ -19,7 +20,8 @@ use gpui_kit::*;
 
 use crate::board::subbar::render_board_session_selector_weak;
 use crate::state::{
-    is_manual_acceptance_task, ArbiterApp, ArchiveConfirmStep, BoardSubView, NewRequirementMode,
+    is_critic_ok, is_manual_acceptance_task, ArbiterApp, ArchiveConfirmStep, BoardSubView,
+    NewRequirementMode, ReqSubTab,
 };
 use crate::ui_tokens;
 
@@ -80,36 +82,6 @@ pub(crate) fn is_archive_ready_hint(
         && deliver_count == 0
         && has_active_change
         && !already_archived
-}
-
-fn is_critic_ok(
-    overlay: &FlowRuntimeOverlay,
-    cur_ver: u32,
-) -> bool {
-    let cur_design_rev = overlay.design_revision;
-    let skip_note = format!("critic_skip:v{cur_ver}");
-    let skip_marked = overlay
-        .stage_history
-        .iter()
-        .any(|e| e.stage == "design" && e.kind == StageFlowKind::Skip && e.note == skip_note);
-    if skip_marked {
-        return true;
-    }
-    let Some(verdict) = overlay.design_critic_verdict.as_ref() else {
-        return false;
-    };
-    if verdict.outcome != CriticOutcome::Pass || verdict.version != cur_ver {
-        return false;
-    }
-    if cur_design_rev == 0 {
-        overlay
-            .design_critic_reviewed_version
-            .is_none_or(|rv| rv == cur_ver)
-    } else {
-        verdict.design_revision == cur_design_rev
-            && overlay.design_critic_reviewed_version == Some(cur_ver)
-            && overlay.design_critic_reviewed_design_rev == Some(cur_design_rev)
-    }
 }
 
 fn menu_action_row(
@@ -581,7 +553,15 @@ pub fn render_board_view(
     let finalizing_proposal = active_phase == Some("proposal_finalize");
     let plan_generating = matches!(
         active_phase,
-        Some("plan_bundle" | "design" | "specs" | "tasks" | "test-plan" | "overall-design")
+        Some(
+            "plan_bundle"
+                | "incremental_recompute"
+                | "design"
+                | "specs"
+                | "tasks"
+                | "test-plan"
+                | "overall-design"
+        )
     );
     let all_auto_tasks_done = !tasks.is_empty()
         && tasks
@@ -674,7 +654,21 @@ pub fn render_board_view(
     // 右侧控件 1：[唯一主 CTA]
     let primary_cta: AnyElement = match cur_sub_view {
         BoardSubView::Requirement => {
-            if !has_active_change {
+            let req_subtab = app
+                .board_req_subtab
+                .get(&ws_id)
+                .copied()
+                .unwrap_or_default();
+            if req_subtab == ReqSubTab::Discovery {
+                Button::new("board-primary-req-incubate")
+                    .primary()
+                    .with_size(Size::XSmall)
+                    .label("新建孵化")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
+                    }))
+                    .into_any_element()
+            } else if !has_active_change {
                 let rid_opt = ready_discovery_id.clone();
                 Button::new("board-primary-req-finalize")
                     .primary()
@@ -721,15 +715,38 @@ pub fn render_board_view(
                     }))
                     .into_any_element()
             } else if !critic_ok {
-                Button::new("board-primary-design-critic")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .label("方案挑刺")
-                    .disabled(!has_active_change || critic_running || plan_generating)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.board_dispatch_design_critic(window, cx);
-                    }))
-                    .into_any_element()
+                let is_cur_block = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+                    v.outcome == CriticOutcome::Block
+                        && v.version == cur_design_ver
+                        && (overlay.design_revision == 0
+                            || v.design_revision == overlay.design_revision)
+                });
+                let skey = overlay_storage_key(cfg.active_change.as_deref());
+                let auto_suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
+                let replan_exhausted = !cfg.auto_critic_replan
+                    || overlay.auto_critic_replan_rounds >= cfg.max_auto_review_rounds.max(1)
+                    || auto_suppressed;
+                if is_cur_block && replan_exhausted {
+                    Button::new("board-primary-design-revise")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .label("修订方案")
+                        .disabled(!has_active_change || critic_running || plan_generating)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dispatch_critic_block_revision(ws_id, false, Some(window), cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    Button::new("board-primary-design-critic")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .label("方案挑刺")
+                        .disabled(!has_active_change || critic_running || plan_generating)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.board_dispatch_design_critic(window, cx);
+                        }))
+                        .into_any_element()
+                }
             } else {
                 Button::new("board-primary-design-gen-tasks")
                     .primary()
@@ -918,7 +935,7 @@ pub fn render_board_view(
                 w_menu_act.clone(),
             );
             let picker_input =
-                ChangePickerInput::from_app(app_ref, cfg_now, snap_now.as_ref());
+                ChangePickerInput::from_app(app_ref, cfg_now.clone(), snap_now.as_ref());
 
             let mut col = v_flex()
                 .id("board-overflow-menu-scroll")
@@ -1011,6 +1028,40 @@ pub fn render_board_view(
                             )),
                     )
                     .child(session_selector_el),
+            );
+
+            let w_ext = w_menu_act.clone();
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .px_1p5()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(ui_tokens::RADIUS_SM))
+                    .child(
+                        Switch::new("board-overflow-external-code-review-switch")
+                            .with_size(Size::XSmall)
+                            .checked(cfg_now.external_code_review)
+                            .label("外部代码交叉互审")
+                            .on_change(move |_, _, cx| {
+                                if let Some(ent) = w_ext.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.toggle_external_code_review(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if cfg_now.external_code_review {
+                                "开启"
+                            } else {
+                                "关闭"
+                            }),
+                    ),
             );
 
             // 2. 同工作空间改绑变更

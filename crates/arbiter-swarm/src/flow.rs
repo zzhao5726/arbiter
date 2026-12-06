@@ -437,6 +437,12 @@ pub struct WorkspaceFlowConfig {
     pub auto_mount_missing_repos: bool,
     #[serde(default)]
     pub stage_agent_routes: Option<StageAgentRoutes>,
+    /// 挑刺阻塞后是否自动回流给规划终端增量修订（默认开启，可持久化关闭）
+    #[serde(default = "default_true_bool")]
+    pub auto_critic_replan: bool,
+    /// 并行开发 / 提交审查是否开启外部代码交叉互审（默认关闭，与方案挑刺解耦）
+    #[serde(default)]
+    pub external_code_review: bool,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -457,6 +463,8 @@ impl Default for WorkspaceFlowConfig {
             decisions: Vec::new(),
             auto_mount_missing_repos: true,
             stage_agent_routes: None,
+            auto_critic_replan: true,
+            external_code_review: false,
         }
     }
 }
@@ -501,6 +509,9 @@ pub struct FlowTask {
     pub findings: Vec<ReviewFinding>,
     #[serde(default)]
     pub escalated: bool,
+    /// 最近一次进入 `Review` 态时是否已成功向独立代码审查终端自动投递审查交接包
+    #[serde(default)]
+    pub review_delivered: bool,
 }
 
 /// Proposal 文档基线快照元数据（用于检测外部规范仓与本地内容漂移）
@@ -619,6 +630,18 @@ pub struct FlowRuntimeOverlay {
     pub next_bug_id: u32,
     #[serde(default)]
     pub deliveries: Vec<DeliveryRecord>,
+    /// 已自动派发方案挑刺的 `(proposal_version, design_revision)` 幂等键
+    #[serde(default)]
+    pub auto_critic_last_key: Option<(u32, u32)>,
+    /// 已自动回流修订的 `(proposal_version, design_revision)` 幂等键
+    #[serde(default)]
+    pub auto_replan_last_key: Option<(u32, u32)>,
+    /// 当前提案版本阻塞后自动回流修订的累计轮次
+    #[serde(default)]
+    pub auto_critic_replan_rounds: u32,
+    /// 方案同步写盘置位的自动挑刺事件门禁键（存量未挑刺旧变更默认 `None` 不误触发）
+    #[serde(default)]
+    pub pending_auto_critic_key: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -859,8 +882,30 @@ impl Default for FlowRuntimeOverlay {
             bugs: Vec::new(),
             next_bug_id: 1,
             deliveries: Vec::new(),
+            auto_critic_last_key: None,
+            auto_replan_last_key: None,
+            auto_critic_replan_rounds: 0,
+            pending_auto_critic_key: None,
         }
     }
+}
+
+/// 变更专属代码审查会话 `phase_tag` 前缀（与 `StageSlot` 严格隔离）
+pub const CODE_REVIEW_PHASE_PREFIX: &str = "code_review:";
+
+/// 生成指定变更键的专属代码审查终端标签 `code_review:<change_key>`
+pub fn code_review_phase_tag(change_key: &str) -> String {
+    format!("{CODE_REVIEW_PHASE_PREFIX}{}", change_key.trim())
+}
+
+/// 校验终端 `phase_tag` 是否为目标变更的专属代码审查会话
+pub fn is_code_review_phase_tag(tag: Option<&str>, change_key: &str) -> bool {
+    let clean_key = change_key.trim();
+    if clean_key.is_empty() {
+        return false;
+    }
+    tag.map(str::trim)
+        .is_some_and(|t| t == format!("{CODE_REVIEW_PHASE_PREFIX}{clean_key}"))
 }
 
 pub fn now_unix_ts() -> i64 {
@@ -930,13 +975,21 @@ pub fn merge_openspec_tasks_with_revision(
             prev.key = md.task_key.clone();
             prev.group = md.group.clone();
             prev.title = md.text.clone();
+            let is_manual = is_manual_acceptance_task(&prev);
+            if is_manual && prev.reviewer.is_some() {
+                prev.reviewer = None;
+                changed = true;
+            }
             if md.done && prev.status != SwarmTaskStatus::Done {
-                let effective_rev = prev
-                    .reviewer
-                    .as_deref()
-                    .or(default_reviewer)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let effective_rev = if is_manual {
+                    None
+                } else {
+                    prev.reviewer
+                        .as_deref()
+                        .or(default_reviewer)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
                 let has_independent_rev =
                     effective_rev.is_some_and(|r| prev.assignee.as_deref() != Some(r));
                 if has_independent_rev
@@ -945,6 +998,7 @@ pub fn merge_openspec_tasks_with_revision(
                 {
                     prev.status = SwarmTaskStatus::Review;
                     prev.reviewer = effective_rev.map(str::to_string);
+                    prev.review_delivered = false;
                     prev.history.push(FlowTaskEvent {
                         timestamp: now,
                         actor: "tasks.md".to_string(),
@@ -965,7 +1019,7 @@ pub fn merge_openspec_tasks_with_revision(
             prev
         } else {
             changed = true;
-            FlowTask {
+            let mut t = FlowTask {
                 key: md.task_key.clone(),
                 group: md.group.clone(),
                 title: md.text.clone(),
@@ -975,7 +1029,7 @@ pub fn merge_openspec_tasks_with_revision(
                     SwarmTaskStatus::Todo
                 },
                 assignee: None,
-                reviewer: default_reviewer.map(str::to_string),
+                reviewer: None,
                 depends_on: Vec::new(),
                 note: String::new(),
                 review_rounds: 0,
@@ -986,9 +1040,15 @@ pub fn merge_openspec_tasks_with_revision(
                 stale: false,
                 findings: Vec::new(),
                 escalated: false,
+                review_delivered: false,
+            };
+            if !is_manual_acceptance_task(&t) {
+                t.reviewer = default_reviewer.map(str::to_string);
             }
+            t
         };
         if task.reviewer.is_none()
+            && !is_manual_acceptance_task(&task)
             && let Some(rev) = default_reviewer
         {
             task.reviewer = Some(rev.to_string());
@@ -1216,6 +1276,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         };
         assert!(check_claim_conflict(&doing_task, "claude-1").is_some());
         assert!(check_claim_conflict(&doing_task, "codex-1").is_none());
@@ -1241,6 +1302,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
         overlay.tasks.push(FlowTask {
             key: "STAGE-critic".to_string(),
@@ -1259,6 +1321,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
 
         let md = vec![mk_md("1.1", "1.1 真实任务", false)];
@@ -1288,6 +1351,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
         assert!(merge_openspec_tasks(&[], &mut overlay, None));
         assert!(overlay.tasks.is_empty());
@@ -1615,6 +1679,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         };
         let mk_bug = || BugRecord {
             id: 1,
@@ -1722,6 +1787,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         };
 
         assert!(is_manual_acceptance_task(&mk_task(
@@ -1770,6 +1836,7 @@ mod tests {
                     stale: false,
                     findings: Vec::new(),
                     escalated: false,
+                    review_delivered: false,
                 }
             };
 
@@ -1799,5 +1866,53 @@ mod tests {
         ];
         assert_eq!(unblocked_next_todo(&blocked_by_manual, Some("agy-1")), None);
         assert_eq!(unblocked_next_todo(&blocked_by_manual, None), None);
+    }
+
+    #[test]
+    fn v3_flow_config_and_overlay_deserialize_with_safe_defaults() {
+        let cfg: WorkspaceFlowConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.auto_critic_replan);
+        assert!(!cfg.external_code_review);
+
+        let overlay: FlowRuntimeOverlay = serde_json::from_str("{}").unwrap();
+        assert_eq!(overlay.auto_critic_last_key, None);
+        assert_eq!(overlay.auto_replan_last_key, None);
+        assert_eq!(overlay.auto_critic_replan_rounds, 0);
+        assert_eq!(overlay.pending_auto_critic_key, None);
+
+        let task: FlowTask = serde_json::from_str(r#"{"key":"1.1","title":"demo"}"#).unwrap();
+        assert!(!task.review_delivered);
+
+        let tag = code_review_phase_tag("change-a");
+        assert_eq!(tag, "code_review:change-a");
+        assert!(is_code_review_phase_tag(Some(&tag), "change-a"));
+        assert!(!is_code_review_phase_tag(Some(&tag), "change-b"));
+        assert!(!is_code_review_phase_tag(Some("critic"), "change-a"));
+        assert_eq!(StageSlot::from_tag(&tag), None);
+    }
+
+    #[test]
+    fn merge_openspec_tasks_clears_manual_reviewer_and_marks_checked_done() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md_init = vec![
+            mk_md("1.1", "1.1 [人工验收] 人工验证", false),
+            mk_md("1.2", "1.2 研发任务", false),
+        ];
+        assert!(merge_openspec_tasks(&md_init, &mut overlay, Some("rev-1")));
+        let t1 = overlay.tasks.iter().find(|t| t.key == "1.1").unwrap();
+        let t2 = overlay.tasks.iter().find(|t| t.key == "1.2").unwrap();
+        assert_eq!(t1.reviewer, None);
+        assert_eq!(t2.reviewer.as_deref(), Some("rev-1"));
+
+        // 即使历史任务曾带脏 reviewer，人工验收勾选 [x] 时也直接 Done 且清除 reviewer
+        overlay.tasks[0].reviewer = Some("dirty-rev".to_string());
+        let md_checked = vec![
+            mk_md("1.1", "1.1 [人工验收] 人工验证", true),
+            mk_md("1.2", "1.2 研发任务", true),
+        ];
+        assert!(merge_openspec_tasks(&md_checked, &mut overlay, None));
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Done);
+        assert_eq!(overlay.tasks[0].reviewer, None);
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Review);
     }
 }
