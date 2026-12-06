@@ -1039,7 +1039,17 @@ pub fn has_stale_or_drifted_state(overlay: &FlowRuntimeOverlay) -> bool {
     overlay.tasks.iter().any(|t| t.stale) || is_proposal_design_drifted(overlay)
 }
 
-/// 查找下一个未阻塞的 Todo 任务（存在 stale 任务时阻断自动续派，优先匹配同一实现者或未指派的任务）
+/// 判断任务是否为需人工验收的任务（标题或分组包含 `[人工验收]`）
+pub fn is_manual_acceptance_task(task: &FlowTask) -> bool {
+    task.title.contains("[人工验收]") || task.group.contains("[人工验收]")
+}
+
+/// 判断操作者是否为人工角色（`user` / `human`，兼容空白与 `@` 前缀）
+pub fn is_human_actor(actor: &str) -> bool {
+    matches!(actor.trim().trim_start_matches('@'), "user" | "human")
+}
+
+/// 查找下一个未阻塞的 Todo 任务（存在 stale 任务时阻断自动续派，排除 `[人工验收]` 任务，优先匹配同一实现者或未指派的任务）
 pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>) -> Option<String> {
     if tasks.iter().any(|t| t.stale) {
         return None;
@@ -1048,6 +1058,7 @@ pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>)
         && let Some(t) = tasks.iter().find(|t| {
             !t.stale
                 && t.status == SwarmTaskStatus::Todo
+                && !is_manual_acceptance_task(t)
                 && !is_task_blocked(t, tasks)
                 && t.assignee.as_deref() == Some(pref)
         })
@@ -1056,7 +1067,12 @@ pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>)
     }
     tasks
         .iter()
-        .find(|t| !t.stale && t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, tasks))
+        .find(|t| {
+            !t.stale
+                && t.status == SwarmTaskStatus::Todo
+                && !is_manual_acceptance_task(t)
+                && !is_task_blocked(t, tasks)
+        })
         .map(|t| t.key.clone())
 }
 
@@ -1685,5 +1701,103 @@ mod tests {
 
         bug.revision_pending = true;
         assert_eq!(bug_stage(&bug, &tasks), "修订中");
+    }
+
+    #[test]
+    fn manual_acceptance_and_human_actor_helpers() {
+        let mk_task = |key: &str, group: &str, title: &str| FlowTask {
+            key: key.to_string(),
+            group: group.to_string(),
+            title: title.to_string(),
+            status: SwarmTaskStatus::Todo,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+        };
+
+        assert!(is_manual_acceptance_task(&mk_task(
+            "1.1",
+            "1. Core",
+            "1.1 [人工验收] 冒烟验证"
+        )));
+        assert!(is_manual_acceptance_task(&mk_task(
+            "1.2",
+            "2. [人工验收] 发布前检查",
+            "1.2 核对配置"
+        )));
+        assert!(!is_manual_acceptance_task(&mk_task(
+            "1.3",
+            "1. Core",
+            "1.3 实现逻辑"
+        )));
+
+        assert!(is_human_actor("user"));
+        assert!(is_human_actor("@user"));
+        assert!(is_human_actor(" human "));
+        assert!(is_human_actor("@human"));
+        assert!(!is_human_actor("agy-1"));
+        assert!(!is_human_actor("@codex-2"));
+        assert!(!is_human_actor(""));
+    }
+
+    #[test]
+    fn unblocked_next_todo_excludes_manual_acceptance_tasks() {
+        let mk_task =
+            |key: &str, group: &str, title: &str, assignee: Option<&str>, deps: Vec<&str>| {
+                FlowTask {
+                    key: key.to_string(),
+                    group: group.to_string(),
+                    title: title.to_string(),
+                    status: SwarmTaskStatus::Todo,
+                    assignee: assignee.map(str::to_string),
+                    reviewer: None,
+                    depends_on: deps.into_iter().map(str::to_string).collect(),
+                    note: String::new(),
+                    review_rounds: 0,
+                    updated_at: 0,
+                    history: Vec::new(),
+                    stop_hook_hint: false,
+                    revision: 1,
+                    stale: false,
+                    findings: Vec::new(),
+                    escalated: false,
+                }
+            };
+
+        // 1. 前置就绪的 [人工验收] 任务应被跳过，选中后续自动任务；preferred_assignee 匹配 [人工验收] 时也不应选中
+        let tasks = vec![
+            mk_task("1.1", "1. Core", "1.1 [人工验收] 人工核验", Some("agy-1"), vec![]),
+            mk_task("1.2", "1. Core", "1.2 自动实现", Some("agy-2"), vec![]),
+        ];
+        assert_eq!(
+            unblocked_next_todo(&tasks, Some("agy-1")).as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(unblocked_next_todo(&tasks, None).as_deref(), Some("1.2"));
+
+        // 2. 仅剩 [人工验收] 任务时返回 None
+        let only_manual = vec![
+            mk_task("2.1", "2. [人工验收]", "2.1 核对页面", Some("agy-1"), vec![]),
+            mk_task("2.2", "1. Core", "2.2 [人工验收] 回归", None, vec![]),
+        ];
+        assert_eq!(unblocked_next_todo(&only_manual, Some("agy-1")), None);
+        assert_eq!(unblocked_next_todo(&only_manual, None), None);
+
+        // 3. [人工验收] 任务未 Done 且作为前置依赖阻塞后续任务时返回 None
+        let blocked_by_manual = vec![
+            mk_task("3.1", "1. Core", "3.1 [人工验收] 确认上线条件", None, vec![]),
+            mk_task("3.2", "1. Core", "3.2 自动后续任务", Some("agy-1"), vec!["3.1"]),
+        ];
+        assert_eq!(unblocked_next_todo(&blocked_by_manual, Some("agy-1")), None);
+        assert_eq!(unblocked_next_todo(&blocked_by_manual, None), None);
     }
 }

@@ -5,6 +5,7 @@ use arbiter_swarm::{
     SwarmTaskStatus, is_task_blocked,
 };
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -13,7 +14,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::subbar::{self, SubbarItem};
-use crate::state::{ArbiterApp, BoardSubView, TaskFilterTab, is_manual_acceptance_task};
+use crate::state::{
+    ArbiterApp, BoardSubView, TaskFilterTab, is_human_actor, is_manual_acceptance_task,
+};
 use crate::ui_tokens::{self, SemanticTone, UiTokens};
 
 /// 任务阶段进度与完成率判定结果（排除纯 `[人工验收]` 任务）
@@ -111,11 +114,26 @@ fn task_event_kind_label(kind: &str) -> &str {
         "approved" => "通过",
         "rejected" => "打回",
         "reopened" => "重开",
-        "manual_complete" => "标记完成",
+        "manual_complete" | "manual_completed" => "标记完成",
         "hot_swap" => "转交",
         "escalated" => "升级裁决",
         "escalation_resolved" => "裁决完成",
         _ => kind,
+    }
+}
+
+fn should_show_stop_hook_hint(task: &FlowTask) -> bool {
+    task.stop_hook_hint
+        && task.status == SwarmTaskStatus::Doing
+        && !is_manual_acceptance_task(task)
+        && !task.assignee.as_deref().is_some_and(is_human_actor)
+}
+
+fn stop_hook_hint_message(agent_name: &str, target_alive: bool) -> String {
+    if target_alive {
+        format!("@{agent_name} 已空闲，任务仍在进行中")
+    } else {
+        format!("@{agent_name} 已离线")
     }
 }
 
@@ -295,6 +313,10 @@ fn render_task_list_pane(
             trailing,
             theme,
             move |this, _, cx| {
+                if this.board_selected_task_key.as_deref() != Some(key_click.as_str()) {
+                    this.pending_manual_accept_note_clear = true;
+                    this.confirming_manual_complete_task = None;
+                }
                 this.board_selected_task_key = Some(key_click.clone());
                 this.board_editing_task_key = None;
                 cx.notify();
@@ -308,11 +330,13 @@ fn render_task_list_pane(
 fn render_manual_complete_confirm(
     key: &str,
     reasons: &[String],
+    note: Option<String>,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let tokens = UiTokens::from_theme(theme);
     let key_confirm = key.to_string();
+    let note_confirm = note;
     let mut card = v_flex()
         .w_full()
         .p_2p5()
@@ -365,8 +389,13 @@ fn render_manual_complete_confirm(
                     .with_size(Size::XSmall)
                     .icon(LucideIcon::Check)
                     .label("确认完成")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.board_manual_complete_task(key_confirm.clone(), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.board_manual_complete_task_with_note(
+                            key_confirm.clone(),
+                            note_confirm.clone(),
+                            window,
+                            cx,
+                        );
                     })),
             ),
     )
@@ -525,27 +554,81 @@ fn render_task_detail_header(
             );
         }
         SwarmTaskStatus::Doing => {
-            right = right
-                .child(
-                    Button::new("task-detail-advance")
-                        .primary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::SendHorizontal)
-                        .label("提交审查")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.board_submit_task(key_adv.clone(), cx);
-                        })),
-                )
-                .child(
-                    Button::new("task-detail-manual-done")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Check)
-                        .label("标记完成")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request_manual_complete_task(key_manual.clone(), cx);
-                        })),
-                );
+            if is_manual {
+                let key_bug = key.clone();
+                let title_bug = task.title.clone();
+                let key_reopen = key.clone();
+                right = right
+                    .child(
+                        Button::new("task-detail-manual-accept")
+                            .primary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::Check)
+                            .label("验收通过")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let note_raw = this
+                                    .board_manual_accept_note_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let note = (!note_raw.is_empty()).then_some(note_raw);
+                                this.request_manual_complete_task_with_note(
+                                    key_manual.clone(),
+                                    note,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("task-detail-manual-bug")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::Bug)
+                            .label("提 Bug")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_bug_modal_for_task(
+                                    key_bug.clone(),
+                                    title_bug.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("task-detail-manual-reopen")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::RotateCcw)
+                            .label("退回待办")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.board_reopen_task(key_reopen.clone(), cx);
+                            })),
+                    );
+            } else {
+                right = right
+                    .child(
+                        Button::new("task-detail-advance")
+                            .primary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::SendHorizontal)
+                            .label("提交审查")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.board_submit_task(key_adv.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("task-detail-manual-done")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::Check)
+                            .label("标记完成")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_manual_complete_task(key_manual.clone(), cx);
+                            })),
+                    );
+            }
         }
         SwarmTaskStatus::Review => {
             right = right.child(
@@ -558,6 +641,19 @@ fn render_task_detail_header(
                         this.board_approve_task(key_adv.clone(), cx);
                     })),
             );
+            if is_manual {
+                let key_reopen = key.clone();
+                right = right.child(
+                    Button::new("task-detail-review-reopen")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::RotateCcw)
+                        .label("重开待办")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.board_reopen_task(key_reopen.clone(), cx);
+                        })),
+                );
+            }
         }
         SwarmTaskStatus::Done => {
             right = right.child(
@@ -602,9 +698,6 @@ fn render_task_detail_attrs(
     let key = task.key.clone();
     let is_manual = is_manual_acceptance_task(task);
 
-    let k_assign = key.clone();
-    let w_assign = app_weak.clone();
-    let names_a = ai_names.to_vec();
     let cur_assign = task.assignee.clone();
 
     let k_rev = key.clone();
@@ -794,56 +887,66 @@ fn render_task_detail_attrs(
                         .text_color(tokens.text_secondary)
                         .child("执行者"),
                 )
-                .child(
-                    h_flex().flex_1().min_w(px(0.)).child(
-                        Button::new("task-attr-assignee-picker")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .label(format!(
-                                "{} ▾",
-                                cur_assign
-                                    .as_deref()
-                                    .map(|a| format!("@{a}"))
-                                    .unwrap_or_else(|| "待分配".to_string())
-                            ))
-                            .dropdown_menu(move |mut menu, _, _| {
-                                if names_a.is_empty() {
-                                    menu = menu.item(PopupMenuItem::new("暂无在线 AI 终端"));
-                                } else {
-                                    for n in &names_a {
-                                        let nc = n.clone();
-                                        let w = w_assign.clone();
-                                        let kc = k_assign.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(format!("@{n}"))
-                                                .checked(cur_assign.as_deref() == Some(n.as_str()))
-                                                .on_click(move |_, _, cx| {
-                                                    if let Some(ent) = w.upgrade() {
-                                                        ent.update(cx, |this, cx| {
-                                                            if let Some(ws_id) =
-                                                                this.active_workspace_id
-                                                            {
-                                                                let _ = this
-                                                                    .hub
-                                                                    .flow_update_task_meta(
-                                                                        ws_id,
-                                                                        &kc,
-                                                                        Some(nc.clone()),
-                                                                        None,
-                                                                        None,
-                                                                    );
-                                                                cx.notify();
-                                                            }
-                                                        });
-                                                    }
-                                                }),
-                                        );
-                                    }
+                .child(h_flex().flex_1().min_w(px(0.)).child(if is_manual {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.text_secondary)
+                        .child(if cur_assign.is_some() {
+                            "@user（人工验收）"
+                        } else {
+                            "待人工认领"
+                        })
+                        .into_any_element()
+                } else {
+                    let k_assign = key.clone();
+                    let w_assign = cx.weak_entity();
+                    let names_a = ai_names.to_vec();
+                    Button::new("task-attr-assignee-picker")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .label(format!(
+                            "{} ▾",
+                            cur_assign
+                                .as_deref()
+                                .map(|a| format!("@{a}"))
+                                .unwrap_or_else(|| "待分配".to_string())
+                        ))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            if names_a.is_empty() {
+                                menu = menu.item(PopupMenuItem::new("暂无在线 AI 终端"));
+                            } else {
+                                for n in &names_a {
+                                    let nc = n.clone();
+                                    let w = w_assign.clone();
+                                    let kc = k_assign.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("@{n}"))
+                                            .checked(cur_assign.as_deref() == Some(n.as_str()))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(ent) = w.upgrade() {
+                                                    ent.update(cx, |this, cx| {
+                                                        if let Some(ws_id) =
+                                                            this.active_workspace_id
+                                                        {
+                                                            let _ = this.hub.flow_update_task_meta(
+                                                                ws_id,
+                                                                &kc,
+                                                                Some(nc.clone()),
+                                                                None,
+                                                                None,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    );
                                 }
-                                menu
-                            }),
-                    ),
-                ),
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                })),
         )
         .child(
             h_flex()
@@ -1129,6 +1232,7 @@ fn render_task_detail_pane(
 ) -> AnyElement {
     let tokens = UiTokens::from_theme(theme);
     let key = task.key.clone();
+    let is_manual = is_manual_acceptance_task(task);
     let is_editing = app.board_editing_task_key.as_deref() == Some(key.as_str());
     let ai_names: Vec<String> = terminals
         .iter()
@@ -1194,9 +1298,20 @@ fn render_task_detail_pane(
         );
     }
 
-    if task.stop_hook_hint && task.status == SwarmTaskStatus::Doing {
+    if should_show_stop_hook_hint(task) {
         let assign_name = task.assignee.clone().unwrap_or_else(|| "终端".to_string());
+        let target_alive = terminals
+            .iter()
+            .any(|t| t.agent_name == assign_name && t.is_alive());
+        let hint_msg = stop_hook_hint_message(&assign_name, target_alive);
+        let assign_focus = assign_name.clone();
+        let focus_tooltip = if target_alive {
+            format!("跳转并聚焦 @{assign_name} 终端")
+        } else {
+            "目标终端已离线".to_string()
+        };
         let key_hint = key.clone();
+        let key_dismiss = key.clone();
         body = body.child(
             h_flex()
                 .w_full()
@@ -1213,26 +1328,61 @@ fn render_task_detail_pane(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.warning.fg)
-                        .child(format!("@{assign_name} 已停止输出")),
+                        .child(hint_msg),
                 )
                 .child(
-                    Button::new("task-detail-stop-hint-submit")
-                        .primary()
-                        .with_size(Size::XSmall)
-                        .label("提交审查")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.board_submit_task(key_hint.clone(), cx);
-                        })),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("task-detail-stop-hint-focus")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .disabled(!target_alive)
+                                .tooltip(focus_tooltip)
+                                .label("查看终端")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_workspace_terminal(
+                                        ws_id,
+                                        &assign_focus,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("task-detail-stop-hint-submit")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .label("提交审查")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.board_submit_task(key_hint.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("task-detail-stop-hint-dismiss")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("× 忽略")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.board_dismiss_stop_hook_hint(key_dismiss.clone(), cx);
+                                })),
+                        ),
                 ),
         );
     }
 
-    if let Some((confirm_key, reasons)) = &app.confirming_manual_complete_task
+    if let Some((confirm_key, reasons, confirm_note)) = &app.confirming_manual_complete_task
         && confirm_key == &key
         && task.status != SwarmTaskStatus::Done
     {
         body = body.child(render_manual_complete_confirm(
-            &key, reasons, theme, cx,
+            &key,
+            reasons,
+            confirm_note.clone(),
+            theme,
+            cx,
         ));
     }
 
@@ -1318,8 +1468,27 @@ fn render_task_detail_pane(
         body = body.child(findings_el);
     }
 
-    // 5. 进行中热转交 / 待审查与已完成备注输入与推进动作
-    if task.status == SwarmTaskStatus::Doing && ai_names.len() > 1 {
+    // 5. 进行中人工验收结论 / 热转交 / 待审查与已完成备注输入与推进动作
+    if task.status == SwarmTaskStatus::Doing && is_manual {
+        body = body.child(
+            v_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .rounded(px(ui_tokens::RADIUS_MD))
+                .border_1()
+                .border_color(tokens.border_default)
+                .bg(ui_tokens::card_surface_bg(theme))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_primary)
+                        .child("验收结论（可选）"),
+                )
+                .child(Input::new(&app.board_manual_accept_note_input).small()),
+        );
+    } else if task.status == SwarmTaskStatus::Doing && !is_manual && ai_names.len() > 1 {
         let w_swap = cx.weak_entity();
         let k_swap = key.clone();
         let cur_asg = task.assignee.clone();
@@ -1448,7 +1617,7 @@ pub(crate) fn render_tasks_view(
     window: &mut Window,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
-    let _ = window;
+    app.consume_pending_manual_accept_note_clear(window, cx);
     let theme = cx.theme().clone();
     let Some(ws_id) = app.active_workspace_id else {
         return v_flex()
@@ -1608,5 +1777,44 @@ mod tests {
         assert!(!tasks_step_flags(&tasks, &[], 2, false).step4_done);
         assert!(!tasks_step_flags(&[], &[], 0, false).step2_done);
         assert!(tasks_step_flags(&[], &[], 0, true).step4_done);
+    }
+
+    #[::core::prelude::v1::test]
+    fn event_kind_label_maps_manual_complete_variants() {
+        assert_eq!(task_event_kind_label("manual_complete"), "标记完成");
+        assert_eq!(task_event_kind_label("manual_completed"), "标记完成");
+    }
+
+    #[::core::prelude::v1::test]
+    fn stop_hook_hint_visibility_and_messages() {
+        let mut normal_doing = task("1.1", "实现功能", SwarmTaskStatus::Doing);
+        normal_doing.stop_hook_hint = true;
+        normal_doing.assignee = Some("agy-1".to_string());
+        assert!(should_show_stop_hook_hint(&normal_doing));
+
+        let mut manual_doing = task("9.1", "[人工验收] 验证页面", SwarmTaskStatus::Doing);
+        manual_doing.stop_hook_hint = true;
+        assert!(!should_show_stop_hook_hint(&manual_doing));
+
+        let mut human_doing = task("1.2", "普通任务", SwarmTaskStatus::Doing);
+        human_doing.stop_hook_hint = true;
+        human_doing.assignee = Some("user".to_string());
+        assert!(!should_show_stop_hook_hint(&human_doing));
+
+        let mut human_at = task("1.3", "普通任务", SwarmTaskStatus::Doing);
+        human_at.stop_hook_hint = true;
+        human_at.assignee = Some("@user".to_string());
+        assert!(!should_show_stop_hook_hint(&human_at));
+
+        let mut normal_review = task("1.4", "待审任务", SwarmTaskStatus::Review);
+        normal_review.stop_hook_hint = true;
+        normal_review.assignee = Some("agy-1".to_string());
+        assert!(!should_show_stop_hook_hint(&normal_review));
+
+        assert_eq!(
+            stop_hook_hint_message("agy-1", true),
+            "@agy-1 已空闲，任务仍在进行中"
+        );
+        assert_eq!(stop_hook_hint_message("agy-1", false), "@agy-1 已离线");
     }
 }

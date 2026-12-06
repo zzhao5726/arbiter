@@ -34,9 +34,10 @@ use crate::flow::{
     FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask,
     FlowTaskEvent, ProposalBaseline, ReviewFinding, SpecAmendment, StageAgentRoutes,
     StageFlowEvent, StageFlowKind, StageSlot, ValidateSnapshot, WorkspaceFlowConfig, bug_stage,
-    check_claim_conflict, has_stale_or_drifted_state, is_proposal_design_drifted,
-    is_task_blocked, load_global_stage_agent_routes, merge_openspec_tasks_with_revision,
-    now_unix_ts, overlay_storage_key, save_global_stage_agent_routes, unblocked_next_todo,
+    check_claim_conflict, has_stale_or_drifted_state, is_human_actor,
+    is_manual_acceptance_task, is_proposal_design_drifted, is_task_blocked,
+    load_global_stage_agent_routes, merge_openspec_tasks_with_revision, now_unix_ts,
+    overlay_storage_key, save_global_stage_agent_routes, unblocked_next_todo,
 };
 use crate::protocol::{
     AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
@@ -321,6 +322,7 @@ impl SwarmHub {
 
                     for (ws_id, ws_state) in map.iter_mut() {
                         let mut idle_agents: Vec<String> = Vec::new();
+                        let mut busy_agents: Vec<String> = Vec::new();
                         for term in &ws_state.terminals {
                             let settled_idle = term.try_settle_idle(sys_ref, 2000);
                             if settled_idle {
@@ -331,6 +333,9 @@ impl SwarmHub {
                             }
 
                             if term.is_alive() && term.provider_id != "shell" {
+                                if term.agent_state() == AgentState::Busy {
+                                    busy_agents.push(term.agent_name.clone());
+                                }
                                 let cur_sid = term.session_id();
                                 if let Some(ref existing_sid) = cur_sid
                                     && (settled_idle || periodic_probe)
@@ -380,6 +385,17 @@ impl SwarmHub {
 
                         for agent in idle_agents {
                             if Self::mark_stop_hook_hint_locked(
+                                &hub.arbiter_home,
+                                *ws_id,
+                                ws_state,
+                                &agent,
+                            ) {
+                                changed = true;
+                            }
+                        }
+
+                        for agent in busy_agents {
+                            if Self::clear_stop_hook_hint_for_agent_locked(
                                 &hub.arbiter_home,
                                 *ws_id,
                                 ws_state,
@@ -2429,6 +2445,13 @@ impl SwarmHub {
                             ws,
                             &env.from_agent,
                         );
+                    } else if state == AgentState::Busy {
+                        Self::clear_stop_hook_hint_for_agent_locked(
+                            &self.arbiter_home,
+                            env.workspace_id,
+                            ws,
+                            &env.from_agent,
+                        );
                     }
                 }
                 self.notify_ui();
@@ -4169,6 +4192,9 @@ impl SwarmHub {
         ws: &mut WorkspaceSwarmState,
         agent_name: &str,
     ) -> bool {
+        if is_human_actor(agent_name) {
+            return false;
+        }
         let cfg = Self::ensure_flow_config_locked(arbiter_home, ws_id, ws);
         let skey = active_overlay_key(&cfg);
         let overlay = Self::ensure_overlay_locked(arbiter_home, ws_id, ws, &skey);
@@ -4177,8 +4203,37 @@ impl SwarmHub {
             if t.status == SwarmTaskStatus::Doing
                 && t.assignee.as_deref() == Some(agent_name)
                 && !t.stop_hook_hint
+                && !is_manual_acceptance_task(t)
+                && !t.assignee.as_deref().is_some_and(is_human_actor)
             {
                 t.stop_hook_hint = true;
+                touched = true;
+            }
+        }
+        if touched {
+            let snap = overlay.clone();
+            Self::save_overlay_disk(arbiter_home, ws_id, &skey, &snap);
+        }
+        touched
+    }
+
+    /// 终端恢复忙碌时清除其名下进行中任务的 stop_hook_hint 提示
+    fn clear_stop_hook_hint_for_agent_locked(
+        arbiter_home: &PathBuf,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        agent_name: &str,
+    ) -> bool {
+        let cfg = Self::ensure_flow_config_locked(arbiter_home, ws_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(arbiter_home, ws_id, ws, &skey);
+        let mut touched = false;
+        for t in &mut overlay.tasks {
+            if t.status == SwarmTaskStatus::Doing
+                && t.assignee.as_deref() == Some(agent_name)
+                && t.stop_hook_hint
+            {
+                t.stop_hook_hint = false;
                 touched = true;
             }
         }
@@ -4640,20 +4695,27 @@ impl SwarmHub {
         Ok(cloned)
     }
 
-    pub fn flow_clear_stop_hint(&self, workspace_id: Uuid, key: &str) {
+    pub fn flow_clear_stop_hint(&self, workspace_id: Uuid, key: &str) -> bool {
+        let mut cleared = false;
         if let Ok(mut map) = self.workspaces.lock()
             && let Some(ws) = map.get_mut(&workspace_id)
         {
             let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
             let skey = active_overlay_key(&cfg);
             let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
-            if let Some(t) = overlay.tasks.iter_mut().find(|t| t.key == key) {
+            if let Some(t) = overlay.tasks.iter_mut().find(|t| t.key == key)
+                && t.stop_hook_hint
+            {
                 t.stop_hook_hint = false;
                 let snap = overlay.clone();
                 Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                cleared = true;
             }
         }
-        self.notify_ui();
+        if cleared {
+            self.notify_ui();
+        }
+        cleared
     }
 
     pub fn flow_dispatch_task(
@@ -4731,10 +4793,12 @@ impl SwarmHub {
                     task.reviewer.clone(),
                 )
             };
-            let target = explicit_assignee
-                .map(|s| s.trim().trim_start_matches('@').to_string())
-                .filter(|s| !s.is_empty())
-                .or(task_assignee)
+            let sanitize_ai_assignee = |raw: Option<String>| {
+                raw.map(|s| s.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty() && !is_human_actor(s))
+            };
+            let target = sanitize_ai_assignee(explicit_assignee)
+                .or_else(|| sanitize_ai_assignee(task_assignee))
                 .or_else(|| {
                     Self::resolve_stage_agent_locked(
                         arbiter_home,
@@ -4852,6 +4916,7 @@ impl SwarmHub {
             .filter(|t| {
                 t.group == group
                     && t.status == SwarmTaskStatus::Todo
+                    && !is_manual_acceptance_task(t)
                     && !is_task_blocked(t, &snapshot_tasks)
             })
             .map(|t| (t.key.clone(), t.title.clone()))
@@ -4949,6 +5014,7 @@ impl SwarmHub {
                 }
                 if let Some(t) = overlay.tasks.iter_mut().find(|t| t.key == key)
                     && t.status == SwarmTaskStatus::Todo
+                    && !is_manual_acceptance_task(t)
                     && !is_task_blocked(t, &snapshot_tasks)
                     && Self::bug_dispatch_block(&bugs, &snapshot_tasks, key).is_none()
                 {
@@ -5262,10 +5328,11 @@ impl SwarmHub {
                 }
             }
             let drifted_or_stale = was_task_stale || has_stale_or_drifted_state(overlay);
+            let preferred_ai = assignee.as_deref().filter(|a| !is_human_actor(a));
             let next_key = if drifted_or_stale {
                 None
             } else {
-                unblocked_next_todo(&overlay.tasks, assignee.as_deref())
+                unblocked_next_todo(&overlay.tasks, preferred_ai)
             };
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -5275,6 +5342,7 @@ impl SwarmHub {
         // 验收通过后原子勾选 tasks.md
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, true);
 
+        let explicit_ai = task_assignee.filter(|a| !is_human_actor(a));
         let mut auto_dispatched = None;
         if cfg.advance_mode == AdvanceMode::Auto
             && !drifted_or_stale
@@ -5286,7 +5354,7 @@ impl SwarmHub {
                 ws,
                 &next_k,
                 &actor_clean,
-                task_assignee,
+                explicit_ai,
             )
             .is_ok()
         {
@@ -5368,10 +5436,11 @@ impl SwarmHub {
             let cloned = overlay.tasks[idx].clone();
             let assignee = cloned.assignee.clone();
             let still_drifted = has_stale_or_drifted_state(overlay);
+            let preferred_ai = assignee.as_deref().filter(|a| !is_human_actor(a));
             let next_key = if was_stale_or_drifted || still_drifted {
                 None
             } else {
-                unblocked_next_todo(&overlay.tasks, assignee.as_deref())
+                unblocked_next_todo(&overlay.tasks, preferred_ai)
             };
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -5387,6 +5456,7 @@ impl SwarmHub {
         // 人工标记完成后原子勾选 tasks.md
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, true);
 
+        let explicit_ai = task_assignee.filter(|a| !is_human_actor(a));
         let mut auto_dispatched = None;
         if cfg.advance_mode == AdvanceMode::Auto
             && !was_stale_or_drifted
@@ -5399,7 +5469,7 @@ impl SwarmHub {
                 ws,
                 &next_k,
                 &actor_clean,
-                task_assignee,
+                explicit_ai,
             )
             .is_ok()
         {
@@ -9214,10 +9284,6 @@ fn describe_agent_spec_roles(
     }
 }
 
-fn is_human_actor(actor: &str) -> bool {
-    matches!(actor.trim().trim_start_matches('@'), "user" | "human")
-}
-
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -12213,6 +12279,280 @@ mod tests {
         assert!(ov.design_sync_in_progress);
         assert_ne!(ov.validate_snapshot.as_ref().unwrap().fingerprint, 777);
         assert_eq!(hub.timeline_events(ws_id).len(), timeline_len_before);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn scratch_test_hub(
+        tag: &str,
+        tasks: Vec<FlowTask>,
+        with_ai_terminal: bool,
+    ) -> (Arc<SwarmHub>, Uuid, PathBuf) {
+        let base = std::env::temp_dir().join(format!("arbiter-hub-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let hub = SwarmHub::new(base.join("home"), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.entry(ws_id).or_default();
+            if with_ai_terminal {
+                let term = spawn_dummy_terminal_with_stage(
+                    ws_id,
+                    &base,
+                    "agy-1",
+                    "coder",
+                    "codex",
+                    "Codex",
+                    None,
+                    Some("implement"),
+                    None,
+                );
+                term.set_explicit_state(AgentState::Starting);
+                ws.terminals.push(term);
+            }
+            ws.flow_config = Some(WorkspaceFlowConfig {
+                mode: FlowMode::Scratch,
+                advance_mode: AdvanceMode::Auto,
+                ..Default::default()
+            });
+            ws.flow_overlays.insert(
+                "_scratch".to_string(),
+                FlowRuntimeOverlay {
+                    next_scratch_id: 10,
+                    tasks,
+                    ..Default::default()
+                },
+            );
+        }
+        (hub, ws_id, base)
+    }
+
+    #[test]
+    fn dispatch_group_and_parallel_doing_skip_manual_acceptance_tasks() {
+        let t1 = mk_flow_task("1.1", "普通开发任务");
+        let t2 = mk_flow_task("1.2", "[人工验收] 确认交互表现");
+        let mut t3 = mk_flow_task("2.1", "整组验收项");
+        t3.group = "2. [人工验收] 验收分组".to_string();
+        let mut t4 = mk_flow_task("3.1", "并行开发项");
+        t4.group = "3. Parallel".to_string();
+        let mut t5 = mk_flow_task("3.2", "[人工验收] 并行人工项");
+        t5.group = "3. Parallel".to_string();
+
+        let (hub, ws_id, base) = scratch_test_hub("skip-manual", vec![t1, t2, t3, t4, t5], true);
+
+        let dispatched = hub
+            .flow_dispatch_group(ws_id, "1. Core", "agy-1", "user")
+            .unwrap();
+        assert_eq!(dispatched, 1);
+
+        let only_manual_err = hub
+            .flow_dispatch_group(ws_id, "2. [人工验收] 验收分组", "agy-1", "user")
+            .unwrap_err();
+        assert!(format!("{only_manual_err:#}").contains("暂无未阻塞的待办任务"));
+
+        let parallel_done = hub
+            .flow_mark_parallel_tasks_doing(
+                ws_id,
+                &["3.1".to_string(), "3.2".to_string()],
+                "agy-1",
+            )
+            .unwrap();
+        assert_eq!(parallel_done.len(), 1);
+        assert_eq!(parallel_done[0].key, "3.1");
+
+        let ov = hub.flow_get_overlay(ws_id);
+        let find = |k: &str| ov.tasks.iter().find(|t| t.key == k).unwrap();
+        assert_eq!(find("1.1").status, SwarmTaskStatus::Doing);
+        assert_eq!(find("1.1").assignee.as_deref(), Some("agy-1"));
+        assert_eq!(find("1.2").status, SwarmTaskStatus::Todo);
+        assert_eq!(find("1.2").assignee, None);
+        assert_eq!(find("2.1").status, SwarmTaskStatus::Todo);
+        assert_eq!(find("3.1").status, SwarmTaskStatus::Doing);
+        assert_eq!(find("3.1").assignee.as_deref(), Some("agy-1"));
+        assert_eq!(find("3.2").status, SwarmTaskStatus::Todo);
+        assert_eq!(find("3.2").assignee, None);
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_complete_and_approve_filter_human_assignee_and_dispatch_to_ai() {
+        let mut t1 = mk_flow_task("1.1", "人工完成原任务");
+        t1.status = SwarmTaskStatus::Doing;
+        t1.assignee = Some("user".to_string());
+        let mut t2 = mk_flow_task("1.2", "预绑@user的后续任务");
+        t2.assignee = Some("@user".to_string());
+        let t3 = mk_flow_task("1.3", "[人工验收] 人工卡点");
+
+        let (hub, ws_id, base) =
+            scratch_test_hub("human-handoff-complete", vec![t1, t2, t3], true);
+
+        let (done_t1, auto1) = hub
+            .flow_manual_complete_task(ws_id, "1.1", "user", None)
+            .unwrap();
+        assert_eq!(done_t1.status, SwarmTaskStatus::Done);
+        assert_eq!(auto1.as_deref(), Some("1.2"));
+
+        let ov = hub.flow_get_overlay(ws_id);
+        let t2_after = ov.tasks.iter().find(|t| t.key == "1.2").unwrap();
+        assert_eq!(t2_after.status, SwarmTaskStatus::Doing);
+        assert_eq!(t2_after.assignee.as_deref(), Some("agy-1"));
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+
+        // 审批续派同样过滤原任务 @user 与后续预绑 human，回退派给在线 AI 终端
+        let mut a1 = mk_flow_task("2.1", "待审批任务");
+        a1.status = SwarmTaskStatus::Review;
+        a1.assignee = Some("@user".to_string());
+        let mut a2 = mk_flow_task("2.2", "预绑human的后续任务");
+        a2.assignee = Some("human".to_string());
+
+        let (hub2, ws_id2, base2) =
+            scratch_test_hub("human-handoff-approve", vec![a1, a2], true);
+
+        let (done_a1, auto2) = hub2
+            .flow_approve_task(ws_id2, "2.1", "user", None)
+            .unwrap();
+        assert_eq!(done_a1.status, SwarmTaskStatus::Done);
+        assert_eq!(auto2.as_deref(), Some("2.2"));
+
+        let ov2 = hub2.flow_get_overlay(ws_id2);
+        let a2_after = ov2.tasks.iter().find(|t| t.key == "2.2").unwrap();
+        assert_eq!(a2_after.status, SwarmTaskStatus::Doing);
+        assert_eq!(a2_after.assignee.as_deref(), Some("agy-1"));
+
+        hub2.shutdown_all();
+        let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn mark_stop_hook_hint_skips_manual_acceptance_and_human_tasks() {
+        let mut t1 = mk_flow_task("1.1", "AI 正常进行中任务");
+        t1.status = SwarmTaskStatus::Doing;
+        t1.assignee = Some("agy-1".to_string());
+
+        let mut t2 = mk_flow_task("1.2", "[人工验收] 验收任务");
+        t2.status = SwarmTaskStatus::Doing;
+        t2.assignee = Some("agy-1".to_string());
+
+        let mut t3 = mk_flow_task("1.3", "人类认领任务");
+        t3.status = SwarmTaskStatus::Doing;
+        t3.assignee = Some("user".to_string());
+
+        let mut t4 = mk_flow_task("1.4", "人类@human认领任务");
+        t4.status = SwarmTaskStatus::Doing;
+        t4.assignee = Some("@human".to_string());
+
+        let (hub, ws_id, base) =
+            scratch_test_hub("stop-hint-skip", vec![t1, t2, t3, t4], false);
+
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.get_mut(&ws_id).unwrap();
+            assert!(!SwarmHub::mark_stop_hook_hint_locked(
+                &hub.arbiter_home,
+                ws_id,
+                ws,
+                "user",
+            ));
+            assert!(!SwarmHub::mark_stop_hook_hint_locked(
+                &hub.arbiter_home,
+                ws_id,
+                ws,
+                "@human",
+            ));
+            assert!(SwarmHub::mark_stop_hook_hint_locked(
+                &hub.arbiter_home,
+                ws_id,
+                ws,
+                "agy-1",
+            ));
+        }
+
+        let ov = hub.flow_get_overlay(ws_id);
+        let find = |k: &str| ov.tasks.iter().find(|t| t.key == k).unwrap();
+        assert!(find("1.1").stop_hook_hint);
+        assert!(!find("1.2").stop_hook_hint);
+        assert!(!find("1.3").stop_hook_hint);
+        assert!(!find("1.4").stop_hook_hint);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_stop_hook_hint_for_agent_and_notify_state_busy_persists() {
+        let mut t1 = mk_flow_task("1.1", "agy-1 的提示任务");
+        t1.status = SwarmTaskStatus::Doing;
+        t1.assignee = Some("agy-1".to_string());
+        t1.stop_hook_hint = true;
+
+        let mut t2 = mk_flow_task("1.2", "agy-2 的提示任务");
+        t2.status = SwarmTaskStatus::Doing;
+        t2.assignee = Some("agy-2".to_string());
+        t2.stop_hook_hint = true;
+
+        let (hub, ws_id, base) =
+            scratch_test_hub("clear-hint-busy", vec![t1, t2], true);
+
+        let resp = hub.handle_ipc(IpcRequestEnvelope {
+            workspace_id: ws_id,
+            from_agent: "agy-1".to_string(),
+            auth_token: String::new(),
+            request: IpcRequest::NotifyState {
+                state: AgentState::Busy,
+            },
+        });
+        assert!(resp.ok, "{}", resp.message);
+
+        let disk_path = hub
+            .arbiter_home
+            .join("workspaces")
+            .join(ws_id.to_string())
+            .join("flows")
+            .join("_scratch.json");
+        let disk_ov: FlowRuntimeOverlay =
+            serde_json::from_str(&fs::read_to_string(&disk_path).unwrap()).unwrap();
+        assert!(!disk_ov.tasks.iter().find(|t| t.key == "1.1").unwrap().stop_hook_hint);
+        assert!(disk_ov.tasks.iter().find(|t| t.key == "1.2").unwrap().stop_hook_hint);
+
+        {
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.get_mut(&ws_id).unwrap();
+            assert!(!SwarmHub::clear_stop_hook_hint_for_agent_locked(
+                &hub.arbiter_home,
+                ws_id,
+                ws,
+                "agy-1",
+            ));
+            assert!(SwarmHub::clear_stop_hook_hint_for_agent_locked(
+                &hub.arbiter_home,
+                ws_id,
+                ws,
+                "agy-2",
+            ));
+        }
+        let disk_ov2: FlowRuntimeOverlay =
+            serde_json::from_str(&fs::read_to_string(&disk_path).unwrap()).unwrap();
+        assert!(!disk_ov2.tasks.iter().find(|t| t.key == "1.2").unwrap().stop_hook_hint);
+
+        hub.shutdown_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn flow_clear_stop_hint_returns_true_only_when_cleared() {
+        let mut t1 = mk_flow_task("1.1", "带停顿提示的任务");
+        t1.status = SwarmTaskStatus::Doing;
+        t1.stop_hook_hint = true;
+
+        let (hub, ws_id, base) = scratch_test_hub("clear-hint-ret", vec![t1], false);
+
+        assert!(hub.flow_clear_stop_hint(ws_id, "1.1"));
+        assert!(!hub.flow_get_overlay(ws_id).tasks[0].stop_hook_hint);
+        assert!(!hub.flow_clear_stop_hint(ws_id, "1.1"));
+        assert!(!hub.flow_clear_stop_hint(ws_id, "9.9"));
 
         let _ = fs::remove_dir_all(&base);
     }

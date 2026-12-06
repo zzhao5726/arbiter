@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
 use arbiter_swarm::{
-    critic_version, CriticOutcome, FlowMode, StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
+    critic_version, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay, FlowTask,
+    StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +18,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::subbar::render_board_session_selector_weak;
-use crate::state::{is_manual_acceptance_task, ArbiterApp, BoardSubView, NewRequirementMode};
+use crate::state::{
+    is_manual_acceptance_task, ArbiterApp, ArchiveConfirmStep, BoardSubView, NewRequirementMode,
+};
 use crate::ui_tokens;
 
 pub(crate) mod bugs_view;
@@ -56,8 +59,31 @@ fn format_flow_ts(ts: i64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
+/// 判断运行时 overlay 的阶段历史中是否已包含归档完成记录
+pub(crate) fn is_overlay_archived(overlay: &FlowRuntimeOverlay) -> bool {
+    overlay.stage_history.iter().any(|e| {
+        e.stage == "archive" && matches!(e.kind, StageFlowKind::Advance | StageFlowKind::StageDeliver)
+    })
+}
+
+/// 判断顶栏交付按钮是否应提示「交付 · 可归档」
+pub(crate) fn is_archive_ready_hint(
+    tasks: &[FlowTask],
+    bugs: &[BugRecord],
+    deliver_count: usize,
+    has_active_change: bool,
+    already_archived: bool,
+) -> bool {
+    !tasks.is_empty()
+        && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done)
+        && !bugs.iter().any(|b| b.closed_at.is_none())
+        && deliver_count == 0
+        && has_active_change
+        && !already_archived
+}
+
 fn is_critic_ok(
-    overlay: &arbiter_swarm::FlowRuntimeOverlay,
+    overlay: &FlowRuntimeOverlay,
     cur_ver: u32,
 ) -> bool {
     let cur_design_rev = overlay.design_revision;
@@ -557,10 +583,12 @@ pub fn render_board_view(
         active_phase,
         Some("plan_bundle" | "design" | "specs" | "tasks" | "test-plan" | "overall-design")
     );
-    let all_tasks_done = !tasks.is_empty()
+    let all_auto_tasks_done = !tasks.is_empty()
         && tasks
             .iter()
             .all(|t| t.status == SwarmTaskStatus::Done || is_manual_acceptance_task(t));
+    let all_tasks_including_manual_done =
+        !tasks.is_empty() && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done);
 
     // 左侧：4 个纯文字主 Tab（需求 | 方案 | 开发 | BUG），激活项 2px 底线，非激活项仅在活跃派发时渲染 6px 微点
     let tab_specs: [(BoardSubView, &'static str, &'static str, Option<&'static str>); 4] = [
@@ -733,9 +761,11 @@ pub fn render_board_view(
                 .primary()
                 .with_size(Size::XSmall)
                 .label("开始执行")
-                .disabled(all_tasks_done)
-                .tooltip(if all_tasks_done {
+                .disabled(all_auto_tasks_done)
+                .tooltip(if all_tasks_including_manual_done {
                     "全部任务已完成，可通过右侧「交付」归档收尾"
+                } else if all_auto_tasks_done {
+                    "研发任务已全部完成，尚有人工验收任务待手动确认"
                 } else {
                     "按前置依赖自动并发调度就绪任务"
                 })
@@ -759,36 +789,65 @@ pub fn render_board_view(
             .into_any_element(),
     };
 
-    // 右侧控件 2：[交付 (N)]
+    // 右侧控件 2：[交付 (N)] / [交付 · 可归档]
     let deliver_count = app.deliver_pending_repo_count();
-    let archive_ready_hint = all_tasks_done && !tasks.is_empty() && has_active_change;
-    let deliver_btn = Button::new("board-deliver-drawer-toggle")
-        .with_size(Size::XSmall)
-        .label(format!("交付 ({deliver_count})"))
-        .tooltip("展开/收起交付抽屉 (⌘D)")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_deliver_drawer(cx);
-        }));
-    let deliver_btn = if app.deliver_drawer_open {
-        deliver_btn.outline()
-    } else {
-        deliver_btn.secondary()
-    };
-    let deliver_control = div()
-        .relative()
-        .child(deliver_btn)
-        .when(archive_ready_hint, |el| {
-            el.child(
-                div()
-                    .w(px(6.))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(ui_tokens::semantic_success(&theme))
-                    .absolute()
-                    .top(px(2.))
-                    .right(px(2.)),
+    let already_archived = app.has_executed_irreversible_archive_action()
+        || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed
+        || is_overlay_archived(&overlay);
+    let archive_ready_hint = is_archive_ready_hint(
+        &tasks,
+        &overlay.bugs,
+        deliver_count,
+        has_active_change,
+        already_archived,
+    );
+    let deliver_control: AnyElement = if archive_ready_hint {
+        h_flex()
+            .id("board-deliver-drawer-toggle")
+            .h(px(24.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .rounded(px(ui_tokens::RADIUS_SM))
+            .border_1()
+            .border_color(tokens.success.border)
+            .bg(tokens.success.bg)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .child(
+                Icon::new(LucideIcon::Check)
+                    .size(px(12.))
+                    .text_color(tokens.success.fg),
             )
-        });
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.success.fg)
+                    .child("交付 · 可归档"),
+            )
+            .tooltip(|window, cx| {
+                Tooltip::new("全部任务已完成且无待交付变动，点击打开归档收尾").build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_or_toggle_deliver_drawer_at_archive(cx);
+            }))
+            .into_any_element()
+    } else {
+        let deliver_btn = Button::new("board-deliver-drawer-toggle")
+            .with_size(Size::XSmall)
+            .label(format!("交付 ({deliver_count})"))
+            .tooltip("展开/收起交付抽屉 (⌘D)")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_deliver_drawer(cx);
+            }));
+        let deliver_btn = if app.deliver_drawer_open {
+            deliver_btn.outline()
+        } else {
+            deliver_btn.secondary()
+        };
+        deliver_btn.into_any_element()
+    };
 
     // 右侧控件 3：[···] 收口菜单
     let w_menu_open = cx.weak_entity();
@@ -1461,4 +1520,101 @@ pub fn render_board_view(
         .when_some(precheck_banner, |el, banner| el.child(banner))
         .child(div().flex_1().overflow_hidden().child(workspace_area))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbiter_swarm::StageFlowEvent;
+
+    fn make_task(key: &str, title: &str, status: SwarmTaskStatus) -> FlowTask {
+        serde_json::from_value(serde_json::json!({
+            "key": key,
+            "title": title,
+            "status": status,
+        }))
+        .unwrap()
+    }
+
+    fn make_bug(id: u32, closed_at: Option<i64>) -> BugRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": format!("bug-{id}"),
+            "created_at": 100,
+            "doc_path": format!("bug-{id}.md"),
+            "closed_at": closed_at,
+        }))
+        .unwrap()
+    }
+
+    fn make_stage_event(stage: &str, kind: StageFlowKind) -> StageFlowEvent {
+        StageFlowEvent {
+            timestamp: 100,
+            stage: stage.to_string(),
+            from_step: 3,
+            to_step: 4,
+            kind,
+            actor: String::new(),
+            note: String::new(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlay_archived_checks_archive_advance_or_stage_deliver() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        assert!(!is_overlay_archived(&overlay));
+
+        overlay
+            .stage_history
+            .push(make_stage_event("design", StageFlowKind::Advance));
+        overlay
+            .stage_history
+            .push(make_stage_event("archive", StageFlowKind::Rollback));
+        overlay
+            .stage_history
+            .push(make_stage_event("archive", StageFlowKind::Skip));
+        assert!(!is_overlay_archived(&overlay));
+
+        let mut advance_overlay = FlowRuntimeOverlay::default();
+        advance_overlay
+            .stage_history
+            .push(make_stage_event("archive", StageFlowKind::Advance));
+        assert!(is_overlay_archived(&advance_overlay));
+
+        let mut deliver_overlay = FlowRuntimeOverlay::default();
+        deliver_overlay
+            .stage_history
+            .push(make_stage_event("archive", StageFlowKind::StageDeliver));
+        assert!(is_overlay_archived(&deliver_overlay));
+    }
+
+    #[::core::prelude::v1::test]
+    fn archive_ready_hint_covers_all_boundary_conditions() {
+        let all_done_tasks = vec![
+            make_task("1.1", "自动任务", SwarmTaskStatus::Done),
+            make_task("9.1", "[人工验收] 手工确认", SwarmTaskStatus::Done),
+        ];
+
+        assert!(!is_archive_ready_hint(&[], &[], 0, true, false));
+
+        let unfinished_auto = vec![make_task("1.1", "自动任务", SwarmTaskStatus::Doing)];
+        assert!(!is_archive_ready_hint(&unfinished_auto, &[], 0, true, false));
+
+        let unfinished_manual = vec![
+            make_task("1.1", "自动任务", SwarmTaskStatus::Done),
+            make_task("9.1", "[人工验收] 手工确认", SwarmTaskStatus::Todo),
+        ];
+        assert!(!is_archive_ready_hint(&unfinished_manual, &[], 0, true, false));
+
+        let open_bugs = vec![make_bug(1, None)];
+        assert!(!is_archive_ready_hint(&all_done_tasks, &open_bugs, 0, true, false));
+
+        let closed_bugs = vec![make_bug(1, Some(200))];
+        assert!(is_archive_ready_hint(&all_done_tasks, &closed_bugs, 0, true, false));
+
+        assert!(!is_archive_ready_hint(&all_done_tasks, &[], 1, true, false));
+        assert!(!is_archive_ready_hint(&all_done_tasks, &[], 0, false, false));
+        assert!(!is_archive_ready_hint(&all_done_tasks, &[], 0, true, true));
+        assert!(is_archive_ready_hint(&all_done_tasks, &[], 0, true, false));
+    }
 }

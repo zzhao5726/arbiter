@@ -85,6 +85,7 @@ use arbiter_swarm::{
     StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSessionPolicy, StageSlot, SwarmHub,
     SwarmTaskStatus, WorkspaceSessionRecord, bug_stage, is_task_blocked,
 };
+pub(crate) use arbiter_swarm::{is_human_actor, is_manual_acceptance_task};
 use arbiter_workspace::{
     BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RemoveSubRepoOptions,
     RepoMountPlan, RepoRemoveReadiness, RootProject, SpecHubConfig, SpecHubMode, Workspace,
@@ -2117,6 +2118,8 @@ pub struct ArbiterApp {
     pub board_assignee_filter: Option<String>,
     pub board_selected_task_key: Option<String>,
     pub board_reject_input: Entity<InputState>,
+    pub board_manual_accept_note_input: Entity<InputState>,
+    pub pending_manual_accept_note_clear: bool,
     pub board_new_task_input: Entity<InputState>,
     pub board_new_task_group_input: Entity<InputState>,
     pub board_show_new_task: bool,
@@ -2144,6 +2147,7 @@ pub struct ArbiterApp {
     /// 「提 Bug」弹窗复用 `show_amend_modal` 承载（Esc 关闭链与 `close_all_modals` 同步覆盖），本标记区分渲染内容
     pub bug_modal_open: bool,
     pub bug_title_input: Entity<InputState>,
+    pub bug_last_auto_title: Option<String>,
     pub bug_task_input: Entity<InputState>,
     pub bug_modal_input: Entity<EditorState>,
     pub bug_draft_has_text: bool,
@@ -2180,7 +2184,7 @@ pub struct ArbiterApp {
     pub global_stage_model_inputs: [Entity<InputState>; 3],
     pub ws_stage_model_inputs: [Entity<InputState>; 3],
     pub board_stage_routes_popover_open: bool,
-    pub confirming_manual_complete_task: Option<(String, Vec<String>)>,
+    pub confirming_manual_complete_task: Option<(String, Vec<String>, Option<String>)>,
     pub mermaid_lightbox: Option<crate::mermaid_plugin::MermaidLightboxState>,
     pub check_new_name_input: Entity<InputState>,
     pub check_new_cmd_input: Entity<InputState>,
@@ -2640,6 +2644,8 @@ impl ArbiterApp {
         });
         let board_reject_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("填写打回修改意见..."));
+        let board_manual_accept_note_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选填写验收结论或备注..."));
         let board_new_task_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新任务内容与验证要求..."));
         let create_task_title_input =
@@ -3477,6 +3483,8 @@ impl ArbiterApp {
             board_assignee_filter: None,
             board_selected_task_key: None,
             board_reject_input,
+            board_manual_accept_note_input,
+            pending_manual_accept_note_clear: false,
             board_new_task_input,
             board_new_task_group_input,
             board_show_new_task: false,
@@ -3503,6 +3511,7 @@ impl ArbiterApp {
             amend_modal_two_phase: true,
             bug_modal_open: false,
             bug_title_input,
+            bug_last_auto_title: None,
             bug_task_input,
             bug_modal_input,
             bug_draft_has_text: false,
@@ -4333,6 +4342,22 @@ impl ArbiterApp {
         self.hub.persist_workspace_terminals(ws_id);
     }
 
+    /// 切换工作区并聚焦指定 Agent 终端（自动切到 Swarm 页签并设置焦点）
+    pub fn focus_workspace_terminal(
+        &mut self,
+        ws_id: WorkspaceId,
+        agent_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_workspace_id = Some(ws_id);
+        self.active_tab = MainTab::Swarm;
+        self.activate_workspace_terminal(ws_id, Some(agent_name.to_string()));
+        let fh = self.ensure_terminal_focus_handle(ws_id, agent_name, cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
     pub fn select_workspace(
         &mut self,
         project_id: ProjectId,
@@ -4373,7 +4398,9 @@ impl ArbiterApp {
             self.discard_uncommitted_bug_draft_dir();
             self.confirming_delete_discovery_id = None;
             self.confirming_clear_discovery_history = false;
-            self.confirming_manual_complete_task = None;
+            if self.confirming_manual_complete_task.take().is_some() {
+                self.pending_manual_accept_note_clear = true;
+            }
         }
         self.active_project_id = Some(project_id);
         self.active_workspace_id = Some(workspace_id);
@@ -7595,7 +7622,9 @@ impl ArbiterApp {
         self.pending_delete_fs_target = None;
         self.confirming_delete_discovery_id = None;
         self.confirming_clear_discovery_history = false;
-        self.confirming_manual_complete_task = None;
+        if self.confirming_manual_complete_task.take().is_some() {
+            self.pending_manual_accept_note_clear = true;
+        }
         self.mermaid_lightbox = None;
         self.rename_target = None;
         self.show_cli_settings = false;
@@ -15067,38 +15096,18 @@ impl ArbiterApp {
             None
         };
 
-        let parallel_tasks: Vec<ParallelApplyTask> = all_tasks
-            .iter()
-            .filter(|t| t.status != SwarmTaskStatus::Done)
-            .map(|t| {
-                let parsed_repo = t
-                    .key
-                    .split_once(':')
-                    .map(|(prefix, _)| prefix.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        t.group
-                            .strip_prefix('[')
-                            .and_then(|rest| rest.split_once(']'))
-                            .map(|(r, _)| r.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| single_repo_fallback.clone());
-                let ready =
-                    t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, &all_tasks);
-                ParallelApplyTask {
-                    key: t.key.clone(),
-                    group: t.group.clone(),
-                    title: t.title.clone(),
-                    repo_name: parsed_repo,
-                    depends_on: t.depends_on.clone(),
-                    ready,
-                }
-            })
-            .collect();
+        let parallel_tasks =
+            build_parallel_apply_tasks(&all_tasks, single_repo_fallback.as_deref());
 
         if parallel_tasks.is_empty() {
-            self.set_notice(true, "当前没有待实现的未完成任务", cx);
+            if all_tasks
+                .iter()
+                .any(|t| t.status != SwarmTaskStatus::Done && is_manual_acceptance_task(t))
+            {
+                self.set_notice(false, "当前仅剩人工验收任务，请直接在任务详情中执行验收", cx);
+            } else {
+                self.set_notice(true, "当前没有待实现的未完成任务", cx);
+            }
             return;
         }
         if !parallel_tasks.iter().any(|t| t.ready) {
@@ -15402,51 +15411,19 @@ impl ArbiterApp {
 
     /// 检查全状态人工标记完成前的风险提示（未完成依赖 / Doing 执行中 / stale 或需求漂移）
     pub fn manual_complete_risk_reasons(&self, ws_id: WorkspaceId, key: &str) -> Vec<String> {
-        let mut reasons = Vec::new();
         let all_tasks = self.active_flow_tasks(ws_id);
-        if let Some(task) = all_tasks.iter().find(|t| t.key == key) {
-            if is_task_blocked(task, &all_tasks) {
-                let pending_deps: Vec<String> = task
-                    .depends_on
-                    .iter()
-                    .filter(|dep| {
-                        all_tasks
-                            .iter()
-                            .find(|t| t.key == **dep)
-                            .is_some_and(|t| t.status != SwarmTaskStatus::Done)
-                    })
-                    .map(|d| format!("#{d}"))
-                    .collect();
-                if pending_deps.is_empty() {
-                    reasons.push("存在未完成前置依赖（depends_on）".to_string());
-                } else {
-                    reasons.push(format!("存在未完成前置依赖（{}）", pending_deps.join("、")));
-                }
-            }
-            if task.status == SwarmTaskStatus::Doing {
-                let owner = task
-                    .assignee
-                    .as_deref()
-                    .map(|a| format!("（@{a}）"))
-                    .unwrap_or_default();
-                reasons.push(format!("任务正在执行中{owner}"));
-            }
-            let overlay = self.hub.flow_get_overlay(ws_id);
-            let ext_drifted = self.external_proposal_drift.as_ref().is_some_and(|d| {
-                d.local_drifted
-                    || !d.diff_unified.trim().is_empty()
-                    || d.remote_probe.as_ref().is_some_and(|p| {
-                        p.behind_count > 0
-                            || p.default_branch_behind_count > 0
-                            || !p.default_branch_proposal_diff.trim().is_empty()
-                    })
-            });
-            let drifted = arbiter_swarm::is_proposal_design_drifted(&overlay) || ext_drifted;
-            if task.stale || drifted {
-                reasons.push("需求已变更或任务已标记 stale，待同步后才能恢复自动续派".to_string());
-            }
-        }
-        reasons
+        let overlay = self.hub.flow_get_overlay(ws_id);
+        let ext_drifted = self.external_proposal_drift.as_ref().is_some_and(|d| {
+            d.local_drifted
+                || !d.diff_unified.trim().is_empty()
+                || d.remote_probe.as_ref().is_some_and(|p| {
+                    p.behind_count > 0
+                        || p.default_branch_behind_count > 0
+                        || !p.default_branch_proposal_diff.trim().is_empty()
+                })
+        });
+        let drifted = arbiter_swarm::is_proposal_design_drifted(&overlay) || ext_drifted;
+        collect_manual_complete_risk_reasons(&all_tasks, key, drifted)
     }
 
     /// 请求人工标记任务完成：无风险直接执行，存在风险时进入轻确认弹窗
@@ -15458,13 +15435,37 @@ impl ArbiterApp {
         if reasons.is_empty() {
             self.board_manual_complete_task(key, cx);
         } else {
-            self.confirming_manual_complete_task = Some((key, reasons));
+            self.confirming_manual_complete_task = Some((key, reasons, None));
+            cx.notify();
+        }
+    }
+
+    /// 请求带验收结论的人工标记任务完成：无风险直接提交并清空备注框，存在风险时进入轻确认弹窗
+    pub fn request_manual_complete_task_with_note(
+        &mut self,
+        key: String,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let note = note
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let reasons = self.manual_complete_risk_reasons(ws_id, &key);
+        if reasons.is_empty() {
+            self.board_manual_complete_task_with_note(key, note, window, cx);
+        } else {
+            self.confirming_manual_complete_task = Some((key, reasons, note));
             cx.notify();
         }
     }
 
     pub fn cancel_manual_complete_task(&mut self, cx: &mut Context<Self>) {
         self.confirming_manual_complete_task = None;
+        self.pending_manual_accept_note_clear = true;
         cx.notify();
     }
 
@@ -15484,6 +15485,46 @@ impl ArbiterApp {
                 self.set_notice(false, format!("任务 #{} 已人工标记完成并勾选{extra}", t.key), cx);
             }
             Err(e) => self.set_notice(true, format!("人工标记完成失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// 执行带验收结论的全状态人工标记任务完成，成功后直接清空验收结论输入框
+    pub fn board_manual_complete_task_with_note(
+        &mut self,
+        key: String,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_manual_complete_task = None;
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let note = note
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match self.hub.flow_manual_complete_task(ws_id, &key, "user", note) {
+            Ok((t, next_opt)) => {
+                self.board_manual_accept_note_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.pending_manual_accept_note_clear = false;
+                self.refresh_openspec_snapshot(cx);
+                let extra = next_opt
+                    .as_deref()
+                    .map(|n| format!("，已自动续派 #{n}"))
+                    .unwrap_or_default();
+                self.set_notice(false, format!("任务 #{} 已人工标记完成并勾选{extra}", t.key), cx);
+            }
+            Err(e) => self.set_notice(true, format!("人工标记完成失败: {e:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// 清除任务的 Agent 空闲未提交提示（stop_hook_hint）
+    pub fn board_dismiss_stop_hook_hint(&mut self, key: String, cx: &mut Context<Self>) {
+        if let Some(ws_id) = self.active_workspace_id {
+            let _ = self.hub.flow_clear_stop_hint(ws_id, &key);
         }
         cx.notify();
     }
@@ -17501,6 +17542,30 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 从指定任务打开「提 Bug」弹窗并自动关联任务 Key 与默认标题（未手工改写时联动刷新）
+    pub fn open_bug_modal_for_task(
+        &mut self,
+        key: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bug_modal(window, cx);
+        if self.active_workspace_id.is_none() {
+            return;
+        }
+        self.bug_task_input
+            .update(cx, |i, cx| i.set_value(key.clone(), window, cx));
+        let cur_title = self.bug_title_input.read(cx).value().to_string();
+        if let Some(auto_title) =
+            resolve_bug_modal_autofill_title(&cur_title, &mut self.bug_last_auto_title, &key, &title)
+        {
+            self.bug_title_input
+                .update(cx, |i, cx| i.set_value(auto_title, window, cx));
+        }
+        cx.notify();
+    }
+
     /// 关闭「提 Bug」弹窗并保留草稿（有正文或附件时保留草稿目录，否则回收）
     pub fn close_bug_modal(&mut self, cx: &mut Context<Self>) {
         if should_discard_draft_dir(self.bug_draft_has_text, self.bug_modal_attachments.is_empty())
@@ -17520,6 +17585,7 @@ impl ArbiterApp {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.bug_task_input
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.bug_last_auto_title = None;
         self.bug_draft_has_text = false;
         self.bug_modal_attachments.clear();
         self.bug_modal_view_mode = DiscoveryEditorViewMode::Edit;
@@ -17560,6 +17626,7 @@ impl ArbiterApp {
         ) {
             Ok(bug) => {
                 self.active_bug_draft_id = None;
+                self.bug_last_auto_title = None;
                 self.bug_modal_attachments.clear();
                 self.bug_modal_input
                     .update(cx, |ed, cx| ed.set_value("", window, cx));
@@ -18649,6 +18716,9 @@ impl ArbiterApp {
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
         self.confirming_delete_discovery_id = None;
         self.confirming_clear_discovery_history = false;
+        self.confirming_manual_complete_task = None;
+        self.pending_manual_accept_note_clear = true;
+        self.bug_last_auto_title = None;
         self.board_overview_changes.clear();
         self.pending_amend_input_clear = true;
         self.pending_discovery_input_clear = true;
@@ -18679,6 +18749,18 @@ impl ArbiterApp {
             self.amend_draft_has_text = false;
             self.amend_modal_attachments.clear();
             self.active_amend_draft_id = None;
+        }
+    }
+
+    /// 消费待清空的人工验收结论输入框标记（在渲染上下文拿到 `&mut Window` 后执行）
+    pub fn consume_pending_manual_accept_note_clear(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.pending_manual_accept_note_clear) {
+            self.board_manual_accept_note_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
         }
     }
 
@@ -19876,6 +19958,31 @@ impl ArbiterApp {
             self.deliver_modal_scope = default_scope;
             self.reset_deliver_selected_files_for_scope(default_scope);
             self.refresh_diffs(cx);
+        }
+        cx.notify();
+    }
+
+    /// 打开或切换右侧交付抽屉至「归档与收尾」页签（已在该页签打开时再次点击则收起）
+    pub fn open_or_toggle_deliver_drawer_at_archive(&mut self, cx: &mut Context<Self>) {
+        if !self.deliver_drawer_open || self.deliver_drawer_tab != DeliverDrawerTab::Archive {
+            self.deliver_drawer_open = true;
+            if let Some(ws_id) = self.active_workspace_id {
+                crate::board::deliver_drawer::clear_drawer_user_cleared_flag(ws_id);
+            }
+            self.deliver_drawer_tab = DeliverDrawerTab::Archive;
+            let already_archived = self.has_executed_irreversible_archive_action()
+                || self.active_workspace_id.is_some_and(|id| {
+                    crate::board::is_overlay_archived(&self.hub.flow_get_overlay(id))
+                });
+            self.archive_modal_confirm_step = if already_archived {
+                ArchiveConfirmStep::ArchivedPushed
+            } else {
+                ArchiveConfirmStep::Overview
+            };
+            self.refresh_diffs(cx);
+            self.refresh_openspec_snapshot(cx);
+        } else {
+            self.deliver_drawer_open = false;
         }
         cx.notify();
     }
@@ -27256,9 +27363,100 @@ fn now_unix_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// 判断任务是否为纯 `[人工验收]` 任务
-pub(crate) fn is_manual_acceptance_task(task: &FlowTask) -> bool {
-    task.title.contains("[人工验收]") || task.group.contains("[人工验收]")
+/// 构建可并行派发实现的未完成任务列表（自动过滤 `[人工验收]` 任务）
+fn build_parallel_apply_tasks(
+    all_tasks: &[FlowTask],
+    single_repo_fallback: Option<&str>,
+) -> Vec<ParallelApplyTask> {
+    all_tasks
+        .iter()
+        .filter(|t| t.status != SwarmTaskStatus::Done && !is_manual_acceptance_task(t))
+        .map(|t| {
+            let parsed_repo = t
+                .key
+                .split_once(':')
+                .map(|(prefix, _)| prefix.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    t.group
+                        .strip_prefix('[')
+                        .and_then(|rest| rest.split_once(']'))
+                        .map(|(r, _)| r.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| single_repo_fallback.map(str::to_string));
+            let ready = t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, all_tasks);
+            ParallelApplyTask {
+                key: t.key.clone(),
+                group: t.group.clone(),
+                title: t.title.clone(),
+                repo_name: parsed_repo,
+                depends_on: t.depends_on.clone(),
+                ready,
+            }
+        })
+        .collect()
+}
+
+/// 收集指定任务在人工标记完成前的风险原因（排除 `[人工验收]` 或人类认领者的执行中误告警）
+fn collect_manual_complete_risk_reasons(
+    all_tasks: &[FlowTask],
+    key: &str,
+    drifted: bool,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if let Some(task) = all_tasks.iter().find(|t| t.key == key) {
+        if is_task_blocked(task, all_tasks) {
+            let pending_deps: Vec<String> = task
+                .depends_on
+                .iter()
+                .filter(|dep| {
+                    all_tasks
+                        .iter()
+                        .find(|t| t.key == **dep)
+                        .is_some_and(|t| t.status != SwarmTaskStatus::Done)
+                })
+                .map(|d| format!("#{d}"))
+                .collect();
+            if pending_deps.is_empty() {
+                reasons.push("存在未完成前置依赖（depends_on）".to_string());
+            } else {
+                reasons.push(format!("存在未完成前置依赖（{}）", pending_deps.join("、")));
+            }
+        }
+        if task.status == SwarmTaskStatus::Doing
+            && !is_manual_acceptance_task(task)
+            && !task.assignee.as_deref().is_some_and(is_human_actor)
+        {
+            let owner = task
+                .assignee
+                .as_deref()
+                .map(|a| format!("（@{a}）"))
+                .unwrap_or_default();
+            reasons.push(format!("任务正在执行中{owner}"));
+        }
+        if task.stale || drifted {
+            reasons.push("需求已变更或任务已标记 stale，待同步后才能恢复自动续派".to_string());
+        }
+    }
+    reasons
+}
+
+/// 按当前标题与上次自动填充标题判定是否联动覆盖「提 Bug」标题
+fn resolve_bug_modal_autofill_title(
+    cur_title: &str,
+    last_auto_title: &mut Option<String>,
+    key: &str,
+    title: &str,
+) -> Option<String> {
+    let trimmed = cur_title.trim();
+    if trimmed.is_empty() || last_auto_title.as_deref() == Some(trimmed) {
+        let auto_title = format!("[验收不通过] #{key} {title}");
+        *last_auto_title = Some(auto_title.clone());
+        Some(auto_title)
+    } else {
+        None
+    }
 }
 
 /// 判断给定派发态与任务列表是否存在活跃并行开发
@@ -29969,5 +30167,125 @@ mod tests {
         let replan = build_plan_bundle_mode_brief(false, &tasks, None).expect("replan brief");
         assert!(replan.contains("全部重规划模式"));
         assert!(!replan.contains("1.1 完成领域模型"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_manual_complete_risk_reasons_skips_manual_and_human_doing() {
+        let mut dep_todo = make_flow_task("1.1", "前置接口", SwarmTaskStatus::Todo);
+        dep_todo.assignee = Some("agy-1".to_string());
+
+        // [人工验收] Doing 不应触发执行中误告警
+        let mut manual_doing =
+            make_flow_task("2.1", "[人工验收] 桌面端验收", SwarmTaskStatus::Doing);
+        manual_doing.assignee = Some("agy-2".to_string());
+
+        // @user / human 认领的 Doing 不应触发执行中误告警
+        let mut human_doing = make_flow_task("2.2", "人工核对数据", SwarmTaskStatus::Doing);
+        human_doing.assignee = Some("@user".to_string());
+
+        // AI 认领的普通开发 Doing 应保留执行中告警
+        let mut ai_doing = make_flow_task("2.3", "普通后端开发", SwarmTaskStatus::Doing);
+        ai_doing.assignee = Some("agy-3".to_string());
+
+        // [人工验收] 仍应保留前置依赖未完成与 stale/漂移告警
+        let mut manual_blocked_stale =
+            make_flow_task("2.4", "[人工验收] 阻塞且过期验收", SwarmTaskStatus::Doing);
+        manual_blocked_stale.depends_on = vec!["1.1".to_string()];
+        manual_blocked_stale.stale = true;
+
+        let tasks = vec![
+            dep_todo,
+            manual_doing,
+            human_doing,
+            ai_doing,
+            manual_blocked_stale,
+        ];
+
+        assert!(collect_manual_complete_risk_reasons(&tasks, "2.1", false).is_empty());
+        assert!(collect_manual_complete_risk_reasons(&tasks, "2.2", false).is_empty());
+
+        let ai_reasons = collect_manual_complete_risk_reasons(&tasks, "2.3", false);
+        assert_eq!(ai_reasons, vec!["任务正在执行中（@agy-3）"]);
+
+        let blocked_reasons = collect_manual_complete_risk_reasons(&tasks, "2.4", true);
+        assert_eq!(blocked_reasons.len(), 2);
+        assert!(blocked_reasons[0].contains("#1.1"));
+        assert!(blocked_reasons[1].contains("stale"));
+        assert!(!blocked_reasons.iter().any(|r| r.contains("执行中")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_build_parallel_apply_tasks_filters_manual_acceptance() {
+        let done_dev = make_flow_task("1.1", "已完成开发", SwarmTaskStatus::Done);
+        let manual_todo =
+            make_flow_task("2.1", "[人工验收] 桌面端验收", SwarmTaskStatus::Todo);
+        let mut manual_by_group = make_flow_task("2.2", "核对看板交互", SwarmTaskStatus::Todo);
+        manual_by_group.group = "2. [人工验收] 收尾".to_string();
+        let dev_todo = make_flow_task("1.2", "普通开发任务", SwarmTaskStatus::Todo);
+
+        let only_manual = vec![done_dev.clone(), manual_todo.clone(), manual_by_group.clone()];
+        assert!(build_parallel_apply_tasks(&only_manual, Some("arbiter")).is_empty());
+        assert!(only_manual
+            .iter()
+            .any(|t| t.status != SwarmTaskStatus::Done && is_manual_acceptance_task(t)));
+
+        let mixed = vec![done_dev, manual_todo, manual_by_group, dev_todo];
+        let filtered = build_parallel_apply_tasks(&mixed, Some("arbiter"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "1.2");
+        assert!(filtered[0].ready);
+        assert_eq!(filtered[0].repo_name.as_deref(), Some("arbiter"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_bug_last_auto_title_autofill_and_cleanup_guards() {
+        let mut last_auto_title: Option<String> = None;
+
+        // 标题为空时自动填充并记录
+        assert_eq!(
+            resolve_bug_modal_autofill_title("", &mut last_auto_title, "2.1", "人工验收"),
+            Some("[验收不通过] #2.1 人工验收".to_string())
+        );
+        assert_eq!(
+            last_auto_title.as_deref(),
+            Some("[验收不通过] #2.1 人工验收")
+        );
+
+        // 标题仍等于上次自动填充值时，切换到另一任务会联动覆盖
+        assert_eq!(
+            resolve_bug_modal_autofill_title(
+                "[验收不通过] #2.1 人工验收",
+                &mut last_auto_title,
+                "2.2",
+                "回归验收"
+            ),
+            Some("[验收不通过] #2.2 回归验收".to_string())
+        );
+        assert_eq!(
+            last_auto_title.as_deref(),
+            Some("[验收不通过] #2.2 回归验收")
+        );
+
+        // 用户手工改写标题后，切换任务不得覆盖用户输入
+        assert_eq!(
+            resolve_bug_modal_autofill_title(
+                "自定义 Bug 标题",
+                &mut last_auto_title,
+                "2.3",
+                "其他验收"
+            ),
+            None
+        );
+        assert_eq!(
+            last_auto_title.as_deref(),
+            Some("[验收不通过] #2.2 回归验收")
+        );
+
+        // 清空草稿 / 提交 / 重置状态将 last_auto_title 置 None 后，空标题可重新自动填充
+        last_auto_title = None;
+        assert_eq!(
+            resolve_bug_modal_autofill_title("  ", &mut last_auto_title, "2.3", "其他验收"),
+            Some("[验收不通过] #2.3 其他验收".to_string())
+        );
     }
 }
