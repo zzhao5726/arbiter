@@ -28,7 +28,7 @@
 ## Group 5: 编译校验、单元测试与端到端人工验收（依赖 Group 4，串行收尾）
 
 - [x] 5.1 [本仓开发] 在 `/Users/zhao.zhao/project/self-dev/.worktrees/async-multi-lsp-and-ide-navigation/arbiter` 执行 `cargo check --workspace`、`cargo test -p arbiter-index`、`cargo run -p arbiter-app -- --self-check` 及 `openspec validate async-multi-lsp-and-ide-navigation --strict --no-interactive`，修复全部编译告警、测试失败或校验问题。
-- [ ] 5.2 [人工验收] 启动 Arbiter 桌面端对照 `test-plan.md` 完成全部场景验收（`jdtls`+Lombok 高压索引不死锁、7 语言探测与 `max_active_servers=2` LRU 淘汰、`jdt://`/`jar://` 只读虚拟 Tab、轻索引 Ready/5min 内存释放、Hover 防抖与代际跳转、内联 Peek ±15 行预览、`⌘O`/`⌘⌥O` 模糊跳转、顶部符号面包屑下拉切换及异常熔断恢复）。
+- [x] 5.2 [人工验收] 启动 Arbiter 桌面端对照 `test-plan.md` 完成全部场景验收（`jdtls`+Lombok 高压索引不死锁、7 语言探测与 `max_active_servers=2` LRU 淘汰、`jdt://`/`jar://` 只读虚拟 Tab、轻索引 Ready/5min 内存释放、Hover 防抖与代际跳转、内联 Peek ±15 行预览、`⌘O`/`⌘⌥O` 模糊跳转、顶部符号面包屑下拉切换及异常熔断恢复）。
 
 ## Group 6: v2 独立 LSP 服务管理中心与全语言安装卸载闭环（依赖 Group 2，组内 6.1 -> 6.2 -> 6.3 串行，与重开的 4.1 协同后触发 5.1/5.2）
 

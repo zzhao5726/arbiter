@@ -268,6 +268,12 @@ impl TerminalView {
         }
     }
 
+    fn has_blocking_modal(&self, cx: &App) -> bool {
+        self.app
+            .upgrade()
+            .is_some_and(|a| a.read(cx).has_blocking_modal_for_terminal_shortcuts())
+    }
+
     fn refresh_search_matches_for_snap(
         &mut self,
         snap: &TerminalSnapshot,
@@ -784,6 +790,11 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 搜索框等子组件聚焦时，避免冒泡的编辑键被父级 TerminalView 劫持透传至 PTY
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+
         let ks = &event.keystroke;
 
         // 输入法拼写期间：仅拦截 Escape 用于取消本地预编辑，其余交由系统输入法处理
@@ -808,6 +819,9 @@ impl TerminalView {
             if self.context_menu_pos.is_some() {
                 self.close_context_menu(cx);
                 cx.stop_propagation();
+                return;
+            }
+            if self.has_blocking_modal(cx) {
                 return;
             }
             if self.search_open {
@@ -1417,6 +1431,9 @@ impl TerminalView {
                     && !ks.modifiers.platform
                     && !ks.modifiers.shift
                 {
+                    if this.has_blocking_modal(cx) {
+                        return;
+                    }
                     this.close_search_bar(window, cx);
                     cx.stop_propagation();
                 }
@@ -2033,6 +2050,7 @@ impl Render for TerminalView {
                                         || snap.layout_epoch != this.search_last_layout_epoch)
                                 {
                                     this.refresh_search_matches_for_snap(&snap, false, cx);
+                                    cx.notify();
                                 }
                                 let current = if this.search_open {
                                     this.search_matches.get(this.search_current_idx).copied()

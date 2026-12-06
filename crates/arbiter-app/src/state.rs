@@ -4306,7 +4306,9 @@ impl ArbiterApp {
             && let Some(tv) = self
                 .terminal_views
                 .iter()
-                .find(|((w, _), tv)| *w == ws_id && tv.read(cx).focus_handle.is_focused(window))
+                .find(|((w, _), tv)| {
+                    *w == ws_id && tv.read(cx).focus_handle.contains_focused(window, cx)
+                })
                 .map(|(_, tv)| tv.clone())
         {
             return Some(tv);
@@ -4314,7 +4316,7 @@ impl ArbiterApp {
         if let Some(tv) = self
             .terminal_views
             .values()
-            .find(|tv| tv.read(cx).focus_handle.is_focused(window))
+            .find(|tv| tv.read(cx).focus_handle.contains_focused(window, cx))
             .cloned()
         {
             return Some(tv);

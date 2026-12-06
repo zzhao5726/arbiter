@@ -733,7 +733,7 @@ impl Render for ArbiterApp {
                 let any_terminal_focused = this
                     .terminal_views
                     .values()
-                    .any(|tv| tv.read(cx).focus_handle.is_focused(window));
+                    .any(|tv| tv.read(cx).focus_handle.contains_focused(window, cx));
                 let is_term_find = (cfg!(target_os = "macos")
                     && primary_mod
                     && !ks.modifiers.shift
@@ -850,10 +850,7 @@ impl Render for ArbiterApp {
                     && !this.file_find_open
                     && (this.inline_peek_focus.is_focused(window)
                         || !this.code_editor.read(cx).focus_handle(cx).is_focused(window))
-                    && !this
-                        .terminal_views
-                        .values()
-                        .any(|tv| tv.read(cx).focus_handle.is_focused(window))
+                    && !any_terminal_focused
                     && matches!(ks.key.as_str(), "down" | "up" | "enter")
                 {
                     match ks.key.as_str() {
