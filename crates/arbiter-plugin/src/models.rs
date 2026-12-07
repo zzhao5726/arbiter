@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use crate::sessions::user_home_dir;
 pub const DEFAULT_MODEL_CACHE_TTL_SECS: i64 = 600;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+static MODEL_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
@@ -94,15 +96,24 @@ pub fn load_model_cache() -> ModelCache {
 /// 将模型探测缓存持久化至 ~/.arbiter/model-cache.json
 pub fn save_model_cache(cache: &ModelCache) -> Result<()> {
     let path = model_cache_path().context("无法定位 ~/.arbiter/model-cache.json 路径")?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建缓存目录失败: {}", parent.display()))?;
-    }
+    let parent = path.parent().context("无法定位模型缓存父目录")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("创建缓存目录失败: {}", parent.display()))?;
     let raw = serde_json::to_string_pretty(cache).context("序列化模型缓存失败")?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw).with_context(|| format!("写入临时缓存文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .with_context(|| format!("替换模型缓存文件失败: {}", path.display()))?;
+    let seq = MODEL_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "model-cache.json.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    if let Err(err) = fs::write(&tmp, raw) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("写入临时缓存文件失败: {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("替换模型缓存文件失败: {}", path.display()));
+    }
     Ok(())
 }
 
@@ -112,33 +123,27 @@ pub fn discover_provider_models(provider: &CliProvider) -> Result<ModelDiscovery
         bail!("终端 Shell 不支持模型探测");
     }
 
-    let probe_res = run_live_model_probe(provider);
-    match probe_res {
-        Ok(models) if !models.is_empty() => Ok(ModelDiscoveryResult {
+    match run_live_model_probe(provider) {
+        Some(Ok(models)) if !models.is_empty() => Ok(ModelDiscoveryResult {
             provider_id: provider.id.clone(),
             models,
             updated_at_unix: current_unix_secs(),
         }),
-        Ok(_) => {
-            if !provider.models.is_empty() {
+        Some(Ok(_)) => bail!("Provider {} 实时探测返回空模型列表", provider.id),
+        Some(Err(err)) => Err(err),
+        None => {
+            let static_models = models_from_static(&provider.models);
+            if !static_models.is_empty() {
                 Ok(ModelDiscoveryResult {
                     provider_id: provider.id.clone(),
-                    models: models_from_static(&provider.models),
+                    models: static_models,
                     updated_at_unix: current_unix_secs(),
                 })
             } else {
-                bail!("Provider {} 未探测到可用模型", provider.id)
-            }
-        }
-        Err(err) => {
-            if !provider.models.is_empty() {
-                Ok(ModelDiscoveryResult {
-                    provider_id: provider.id.clone(),
-                    models: models_from_static(&provider.models),
-                    updated_at_unix: current_unix_secs(),
-                })
-            } else {
-                Err(err)
+                bail!(
+                    "Provider {} 未配置模型探测命令且无静态兜底模型",
+                    provider.id
+                )
             }
         }
     }
@@ -179,21 +184,38 @@ fn resolve_cmd_bin_and_args<'a>(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .context("models_cmd 为空")?;
+
+    if first.starts_with('-') {
+        let exe = resolve_executable_in_env(&provider.bin)
+            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+        return Ok((exe, cmd_spec));
+    }
+
+    if first.contains('/') || first.contains('\\') {
+        let exe = resolve_executable_in_env(first)
+            .with_context(|| format!("未找到可执行文件: {first}"))?;
+        return Ok((exe, &cmd_spec[1..]));
+    }
+
     let matches_provider_bin =
         first == provider.bin.trim() || bin_stem(first) == bin_stem(&provider.bin);
     if matches_provider_bin {
         let exe = resolve_executable_in_env(first)
             .or_else(|| resolve_executable_in_env(&provider.bin))
             .with_context(|| format!("未找到可执行文件: {first}"))?;
-        Ok((exe, &cmd_spec[1..]))
-    } else {
-        let exe = resolve_executable_in_env(&provider.bin)
-            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
-        Ok((exe, cmd_spec))
+        return Ok((exe, &cmd_spec[1..]));
     }
+
+    if let Some(exe) = resolve_executable_in_env(first) {
+        return Ok((exe, &cmd_spec[1..]));
+    }
+
+    let exe = resolve_executable_in_env(&provider.bin)
+        .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+    Ok((exe, cmd_spec))
 }
 
-fn run_live_model_probe(provider: &CliProvider) -> Result<Vec<DiscoveredModel>> {
+fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredModel>>> {
     let probe_kind = provider
         .models_probe
         .as_deref()
@@ -207,85 +229,89 @@ fn run_live_model_probe(provider: &CliProvider) -> Result<Vec<DiscoveredModel>> 
         .filter(|c| !c.is_empty());
 
     if let Some(kind) = probe_kind.as_deref() {
-        return match kind {
-            "codex" | "codex_app_server" | "app-server" => {
-                let (exe, extra) = if let Some(cmd) = custom_cmd {
-                    let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
-                    (b, Some(a))
-                } else {
-                    let b = resolve_executable_in_env(&provider.bin)
-                        .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
-                    (b, None)
-                };
-                probe_codex_models(&exe, provider, extra)
-            }
-            "claude" | "claude_stream_json" | "stream-json" => {
-                let (exe, extra) = if let Some(cmd) = custom_cmd {
-                    let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
-                    (b, Some(a))
-                } else {
-                    let b = resolve_executable_in_env(&provider.bin)
-                        .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
-                    (b, None)
-                };
-                probe_claude_models(&exe, provider, extra)
-            }
-            "agy" | "cursor-agent" | "cursor" | "grok" | "opencode" | "aider" => {
-                let default_args: Vec<String> = match kind {
-                    "cursor-agent" | "cursor" => vec!["--list-models".to_string()],
-                    "aider" => vec!["--list-models".to_string(), String::new()],
-                    _ => vec!["models".to_string()],
-                };
-                let (exe, args) = if let Some(cmd) = custom_cmd {
-                    let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
-                    (b, a.to_vec())
-                } else {
-                    let b = resolve_executable_in_env(&provider.bin)
-                        .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
-                    (b, default_args)
-                };
-                let mut cmd = build_probe_command(&exe, provider, false);
-                cmd.args(&args);
-                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-                Ok(match kind {
-                    "agy" => parse_agy_models_output(&out),
-                    "cursor-agent" | "cursor" => parse_cursor_models_output(&out),
-                    "grok" => parse_grok_models_output(&out),
-                    "opencode" => parse_opencode_models_output(&out),
-                    "aider" => parse_aider_models_output(&out),
-                    _ => Vec::new(),
-                })
-            }
-            "json" => {
-                let cmd_spec = custom_cmd.context("models_probe=json 需要配合 models_cmd")?;
-                let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
-                let mut cmd = build_probe_command(&exe, provider, false);
-                cmd.args(args);
-                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-                parse_generic_json_models(&out)
-            }
-            "text" | "lines" | "auto" => {
-                let cmd_spec = custom_cmd.context("自定义 models_probe 需要配合 models_cmd")?;
-                let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
-                let mut cmd = build_probe_command(&exe, provider, false);
-                cmd.args(args);
-                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-                if kind == "auto" {
-                    parse_generic_models_output(&out)
-                } else {
-                    Ok(parse_generic_line_models(&out))
+        return Some((|| -> Result<Vec<DiscoveredModel>> {
+            match kind {
+                "codex" | "codex_app_server" | "app-server" => {
+                    let (exe, extra) = if let Some(cmd) = custom_cmd {
+                        let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
+                        (b, Some(a))
+                    } else {
+                        let b = resolve_executable_in_env(&provider.bin)
+                            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+                        (b, None)
+                    };
+                    probe_codex_models(&exe, provider, extra)
                 }
+                "claude" | "claude_stream_json" | "stream-json" => {
+                    let (exe, extra) = if let Some(cmd) = custom_cmd {
+                        let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
+                        (b, Some(a))
+                    } else {
+                        let b = resolve_executable_in_env(&provider.bin)
+                            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+                        (b, None)
+                    };
+                    probe_claude_models(&exe, provider, extra)
+                }
+                "agy" | "cursor-agent" | "cursor" | "grok" | "opencode" | "aider" => {
+                    let default_args: Vec<String> = match kind {
+                        "cursor-agent" | "cursor" => vec!["--list-models".to_string()],
+                        "aider" => vec!["--list-models".to_string(), String::new()],
+                        _ => vec!["models".to_string()],
+                    };
+                    let (exe, args) = if let Some(cmd) = custom_cmd {
+                        let (b, a) = resolve_cmd_bin_and_args(provider, cmd)?;
+                        (b, a.to_vec())
+                    } else {
+                        let b = resolve_executable_in_env(&provider.bin)
+                            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+                        (b, default_args)
+                    };
+                    let mut cmd = build_probe_command(&exe, provider, false);
+                    cmd.args(&args);
+                    let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                    Ok(match kind {
+                        "agy" => parse_agy_models_output(&out),
+                        "cursor-agent" | "cursor" => parse_cursor_models_output(&out),
+                        "grok" => parse_grok_models_output(&out),
+                        "opencode" => parse_opencode_models_output(&out),
+                        "aider" => parse_aider_models_output(&out),
+                        _ => Vec::new(),
+                    })
+                }
+                "json" => {
+                    let cmd_spec = custom_cmd.context("models_probe=json 需要配合 models_cmd")?;
+                    let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
+                    let mut cmd = build_probe_command(&exe, provider, false);
+                    cmd.args(args);
+                    let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                    parse_generic_json_models(&out)
+                }
+                "text" | "lines" | "auto" => {
+                    let cmd_spec = custom_cmd.context("自定义 models_probe 需要配合 models_cmd")?;
+                    let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
+                    let mut cmd = build_probe_command(&exe, provider, false);
+                    cmd.args(args);
+                    let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                    if kind == "auto" {
+                        parse_generic_models_output(&out)
+                    } else {
+                        Ok(parse_generic_line_models(&out))
+                    }
+                }
+                other => bail!("不支持的 models_probe 类型: {other}"),
             }
-            other => bail!("不支持的 models_probe 类型: {other}"),
-        };
+        })());
     }
 
     if let Some(cmd_spec) = custom_cmd {
-        let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
-        let mut cmd = build_probe_command(&exe, provider, false);
-        cmd.args(args);
-        let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-        return parse_generic_models_output(&out);
+        return Some((|| -> Result<Vec<DiscoveredModel>> {
+            let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
+            let mut cmd = build_probe_command(&exe, provider, false);
+            cmd.args(args);
+            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+            parse_generic_models_output(&out)
+        })());
     }
 
     let stem = bin_stem(&provider.bin);
@@ -301,48 +327,50 @@ fn run_live_model_probe(provider: &CliProvider) -> Result<Vec<DiscoveredModel>> 
             "grok" => "grok",
             "opencode" => "opencode",
             "aider" => "aider",
-            _ => bail!("Provider {} 未配置模型探测命令", provider.id),
+            _ => return None,
         },
     };
 
-    let exe = resolve_executable_in_env(&provider.bin)
-        .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
+    Some((|| -> Result<Vec<DiscoveredModel>> {
+        let exe = resolve_executable_in_env(&provider.bin)
+            .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
 
-    match effective_kind {
-        "codex" => probe_codex_models(&exe, provider, None),
-        "claude" => probe_claude_models(&exe, provider, None),
-        "agy" => {
-            let mut cmd = build_probe_command(&exe, provider, false);
-            cmd.arg("models");
-            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-            Ok(parse_agy_models_output(&out))
+        match effective_kind {
+            "codex" => probe_codex_models(&exe, provider, None),
+            "claude" => probe_claude_models(&exe, provider, None),
+            "agy" => {
+                let mut cmd = build_probe_command(&exe, provider, false);
+                cmd.arg("models");
+                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                Ok(parse_agy_models_output(&out))
+            }
+            "cursor-agent" => {
+                let mut cmd = build_probe_command(&exe, provider, false);
+                cmd.arg("--list-models");
+                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                Ok(parse_cursor_models_output(&out))
+            }
+            "grok" => {
+                let mut cmd = build_probe_command(&exe, provider, false);
+                cmd.arg("models");
+                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                Ok(parse_grok_models_output(&out))
+            }
+            "opencode" => {
+                let mut cmd = build_probe_command(&exe, provider, false);
+                cmd.arg("models");
+                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                Ok(parse_opencode_models_output(&out))
+            }
+            "aider" => {
+                let mut cmd = build_probe_command(&exe, provider, false);
+                cmd.args(["--list-models", ""]);
+                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+                Ok(parse_aider_models_output(&out))
+            }
+            _ => bail!("Provider {} 未配置模型探测命令", provider.id),
         }
-        "cursor-agent" => {
-            let mut cmd = build_probe_command(&exe, provider, false);
-            cmd.arg("--list-models");
-            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-            Ok(parse_cursor_models_output(&out))
-        }
-        "grok" => {
-            let mut cmd = build_probe_command(&exe, provider, false);
-            cmd.arg("models");
-            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-            Ok(parse_grok_models_output(&out))
-        }
-        "opencode" => {
-            let mut cmd = build_probe_command(&exe, provider, false);
-            cmd.arg("models");
-            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-            Ok(parse_opencode_models_output(&out))
-        }
-        "aider" => {
-            let mut cmd = build_probe_command(&exe, provider, false);
-            cmd.args(["--list-models", ""]);
-            let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-            Ok(parse_aider_models_output(&out))
-        }
-        _ => bail!("Provider {} 未配置模型探测命令", provider.id),
-    }
+    })())
 }
 
 fn reap_child(child: &mut Child) {
