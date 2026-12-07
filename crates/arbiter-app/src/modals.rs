@@ -1649,11 +1649,20 @@ pub(crate) fn render_searchable_model_picker(
         cx.subscribe_in(
             &input,
             window,
-            move |this, input_ent, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+            move |this, input_ent, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if let Some(pop_weak) =
+                        popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                    {
+                        pop_weak.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     let trimmed = input_ent.read(cx).value().trim().to_string();
                     if !trimmed.is_empty() {
-                        if let Some(pop_weak) = popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                        if let Some(pop_weak) =
+                            popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
                         {
                             pop_weak.update(cx, |pop_state, cx| {
                                 pop_state.dismiss(window, cx);
@@ -1662,8 +1671,10 @@ pub(crate) fn render_searchable_model_picker(
                         if let Some(cb) = on_select_cb.borrow().as_ref().cloned() {
                             cb(this, Some(trimmed), cx);
                         }
+                        cx.notify();
                     }
                 }
+                _ => {}
             },
         )
         .detach();

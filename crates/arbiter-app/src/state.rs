@@ -7891,9 +7891,14 @@ impl ArbiterApp {
             }
         };
 
-        let model_override = model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
+        let model_override =
+            if provider_supports_model_flag(&provider) && provider.id == target_id {
+                model
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+            } else {
+                None
+            };
         match self.hub.spawn_terminal_with_stage(
             ws_id,
             agent_name,
