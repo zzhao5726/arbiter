@@ -9657,7 +9657,7 @@ fn render_amend_requirement_modal(
         .map(|p| format!("规范根目录: {}", p.display()));
     let mut linked_bug_ids = app.amend_source_bug_ids.clone();
     if let Some(ws_id) = target_ws_id
-        && let Some(ds) = app.board_dispatch_state.get(&ws_id)
+        && let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
         && ds.active_phase.as_deref() == Some("amend_explore")
         && !ds.amend_source_bug_ids.is_empty()
     {

@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::board::subbar;
 use crate::state::{
-    ArbiterApp, DesignSubTab, ValidateReportState, visible_repo_scope_suggestions,
+    ArbiterApp, DesignSubTab, visible_repo_scope_suggestions,
 };
 use crate::ui_tokens::{self, UiTokens};
 
@@ -61,6 +61,7 @@ pub(crate) fn critic_skip_note(cur_ver: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CriticStepInput {
     pub running: bool,
+    pub plan_revising: bool,
     pub verdict: Option<(CriticOutcome, u32)>,
     pub verdict_design_rev: u32,
     pub skip_marked: bool,
@@ -110,10 +111,12 @@ impl CriticStepInput {
                 || self.dispatched_design_rev == Some(self.cur_design_rev))
     }
 
-    /// 徽标优先级：派发中(None) > 已跳过 > 挑刺阻塞 > 已通过 > 已挑刺·待确认 > 已过期 · 需重审 > 未审查
+    /// 徽标优先级：派发中(None) > 方案修订中 > 已跳过 > 挑刺阻塞 > 已通过 > 已挑刺·待确认 > 已修订·待重审 / 已过期·需重审 > 未审查
     pub fn badge(&self) -> Option<&'static str> {
         if self.running {
             None
+        } else if self.plan_revising {
+            Some("方案修订中")
         } else if self.skip_marked {
             Some("已跳过")
         } else if self.verdict_block_aligned() {
@@ -122,14 +125,40 @@ impl CriticStepInput {
             Some("已通过")
         } else if self.dispatched_aligned() {
             Some("已挑刺·待确认")
-        } else if self
+        } else if let Some((outcome, _)) = self
             .verdict
-            .is_some_and(|(_, v)| (v, self.verdict_design_rev) != (self.cur_ver, self.cur_design_rev))
+            .filter(|(_, v)| (*v, self.verdict_design_rev) != (self.cur_ver, self.cur_design_rev))
         {
-            Some("已过期 · 需重审")
+            match outcome {
+                CriticOutcome::Block => Some("已修订 · 待重审"),
+                CriticOutcome::Pass => Some("已过期 · 需重审"),
+            }
         } else {
             Some("未审查")
         }
+    }
+}
+
+/// 左栏「审查与校验」列表的紧凑短状态词
+pub(crate) fn critic_list_short_label(badge: Option<&str>) -> &'static str {
+    match badge {
+        None => "挑刺中",
+        Some("方案修订中") => "修订中",
+        Some("已通过") => "已通过",
+        Some("已跳过") => "已跳过",
+        Some("挑刺阻塞") => "阻塞",
+        Some("已挑刺·待确认") => "待确认",
+        Some("已修订 · 待重审") => "待重审",
+        Some("已过期 · 需重审") => "已过期",
+        _ => "未审查",
+    }
+}
+
+/// 历史挑刺结论版本号与当前不一致时的提示胶囊文案
+pub(crate) fn stale_verdict_pill_label(outcome: CriticOutcome) -> &'static str {
+    match outcome {
+        CriticOutcome::Block => "历史阻塞 · 方案已修订",
+        CriticOutcome::Pass => "版本已过期",
     }
 }
 
@@ -262,6 +291,20 @@ pub(crate) fn render_design_view(
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
     let critic_running = active_phase == Some("critic");
+    let plan_generating = matches!(
+        active_phase,
+        Some(
+            "plan_bundle"
+                | "incremental_recompute"
+                | "design"
+                | "specs"
+                | "tasks"
+                | "test-plan"
+                | "overall-design"
+        )
+    );
+    let replan_in_flight = app.auto_replan_in_flight.contains(&ws_id);
+    let plan_revising = plan_generating || replan_in_flight;
     let current_design_ver = arbiter_swarm::critic_version(&overlay);
     let cur_design_rev = overlay.design_revision;
     let skip_note = critic_skip_note(current_design_ver);
@@ -270,6 +313,7 @@ pub(crate) fn render_design_view(
     });
     let critic_in = CriticStepInput {
         running: critic_running,
+        plan_revising,
         verdict: overlay
             .design_critic_verdict
             .as_ref()
@@ -289,40 +333,44 @@ pub(crate) fn render_design_view(
 
     let (status_label, status_color) = match critic_in.badge() {
         None => ("挑刺中", tokens.info.fg),
+        Some("方案修订中") => ("方案修订中", tokens.info.fg),
         Some("已通过") => ("挑刺已过", tokens.success.fg),
         Some("已跳过") => ("已跳过", tokens.text_muted),
         Some("挑刺阻塞") => ("挑刺阻塞", tokens.danger.fg),
         Some("已挑刺·待确认") => ("已挑刺·待确认", tokens.warning.fg),
+        Some("已修订 · 待重审") => ("已修订 · 待重审", tokens.warning.fg),
         Some("已过期 · 需重审") => ("已过期 · 需重审", tokens.warning.fg),
         Some(_) => ("未审查", tokens.text_muted),
     };
 
-    let right_slot = h_flex()
-        .id("design-subbar-critic-status")
-        .gap(px(6.0))
-        .items_center()
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.board_design_subtab.insert(ws_id, DesignSubTab::Critic);
-            set_selected_critic_item(ws_id, CriticListItem::Critic);
-            cx.notify();
-        }))
-        .child(
-            div()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(status_color),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(status_color)
-                .child(status_label),
-        )
-        .into_any_element();
+    let right_slot = (cur_subtab != DesignSubTab::Critic).then(|| {
+        h_flex()
+            .id("design-subbar-critic-status")
+            .gap(px(6.0))
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.board_design_subtab.insert(ws_id, DesignSubTab::Critic);
+                set_selected_critic_item(ws_id, CriticListItem::Critic);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(status_color),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(status_color)
+                    .child(status_label),
+            )
+            .into_any_element()
+    });
 
     let subbar_items = vec![
         subbar::SubbarItem::new(
@@ -354,7 +402,7 @@ pub(crate) fn render_design_view(
         ),
     ];
 
-    let subbar_el = subbar::render_board_subbar(subbar_items, Some(right_slot), &theme, cx);
+    let subbar_el = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
 
     let dispatch_bar = subbar::render_active_dispatch_bar(
         app,
@@ -477,6 +525,8 @@ pub(crate) fn render_design_view(
             &cfg,
             &overlay,
             &critic_in,
+            plan_generating,
+            replan_in_flight,
             current_design_ver,
             &theme,
             cx,
@@ -950,6 +1000,8 @@ fn render_critic_subtab(
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
+    plan_generating: bool,
+    replan_in_flight: bool,
     current_design_ver: u32,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
@@ -960,17 +1012,18 @@ fn render_critic_subtab(
     let skey = overlay_storage_key(cfg.active_change.as_deref());
     let auto_suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
 
-    let val_state = resolve_validate_display_state(app, overlay);
+    let val_state = resolve_validate_display_state(app, ws_id, overlay);
     let validate_badge = validate_sub_badge(val_state.as_ref().map(|r| (r.ok, r.stale)));
 
-    let critic_dot = match critic_in.badge() {
-        None => tokens.info.fg,
+    let badge = critic_in.badge();
+    let critic_dot = match badge {
+        None | Some("方案修订中") => tokens.info.fg,
         Some("已通过") => tokens.success.fg,
         Some("挑刺阻塞") => tokens.danger.fg,
-        Some("已挑刺·待确认" | "已过期 · 需重审") => tokens.warning.fg,
+        Some("已挑刺·待确认" | "已修订 · 待重审" | "已过期 · 需重审") => tokens.warning.fg,
         Some(_) => tokens.text_muted,
     };
-    let critic_trailing = critic_in.badge().unwrap_or("挑刺中");
+    let critic_trailing = critic_list_short_label(badge);
 
     let validate_dot = if is_validating {
         tokens.info.fg
@@ -1039,6 +1092,8 @@ fn render_critic_subtab(
             cfg,
             overlay,
             critic_in,
+            plan_generating,
+            replan_in_flight,
             current_design_ver,
             auto_suppressed,
             is_validating,
@@ -1066,6 +1121,8 @@ fn render_critic_detail_pane(
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
+    plan_generating: bool,
+    replan_in_flight: bool,
     current_design_ver: u32,
     auto_suppressed: bool,
     is_validating: bool,
@@ -1075,10 +1132,10 @@ fn render_critic_detail_pane(
     let tokens = UiTokens::from_theme(theme);
     let badge_text = critic_in.badge().unwrap_or("挑刺中");
     let badge_tone = match critic_in.badge() {
-        None => &tokens.info,
+        None | Some("方案修订中") => &tokens.info,
         Some("已通过") => &tokens.success,
         Some("挑刺阻塞") => &tokens.danger,
-        Some("已挑刺·待确认" | "已过期 · 需重审") => &tokens.warning,
+        Some("已挑刺·待确认" | "已修订 · 待重审" | "已过期 · 需重审") => &tokens.warning,
         Some(_) => &tokens.info,
     };
 
@@ -1117,7 +1174,7 @@ fn render_critic_detail_pane(
                         .with_size(Size::XSmall)
                         .icon(LucideIcon::Check)
                         .label("标为通过")
-                        .disabled(!has_active_change || critic_in.verdict_ok())
+                        .disabled(!has_active_change || critic_in.verdict_ok() || critic_in.plan_revising)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_design_critic_reviewed(Some(current_design_ver), cx);
                         })),
@@ -1128,7 +1185,7 @@ fn render_critic_detail_pane(
                         .with_size(Size::XSmall)
                         .icon(LucideIcon::Sparkles)
                         .label("重新挑刺")
-                        .disabled(!has_active_change || critic_in.running)
+                        .disabled(!has_active_change || critic_in.running || critic_in.plan_revising)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.board_dispatch_design_critic(window, cx);
                         })),
@@ -1150,10 +1207,12 @@ fn render_critic_detail_pane(
 
     let status_desc = match critic_in.badge() {
         None => "Reviewer 正在执行只读方案挑刺，完成后将回传结论并通知看板。",
+        Some("方案修订中") => "方案正在针对阻塞结论生成或增量修订中，完成后将自动或手动重新发起挑刺审查。",
         Some("已通过") => "当前方案与需求基线已完成挑刺对齐并确认通过，可进入「生成开发」或「开发」阶段。",
         Some("已跳过") => "当前版本已记录显式跳过挑刺。",
         Some("挑刺阻塞") => "Reviewer 发现阻塞性方案缺陷，请查看下方完整挑刺结论并修订方案后重新挑刺。",
         Some("已挑刺·待确认") => "已派发当前版本的方案挑刺；若人工确认方案已达标，可点击右上角「标为通过」。",
+        Some("已修订 · 待重审") => "上版挑刺阻塞后方案已完成修订，请等待自动重新挑刺或点击右上角「重新挑刺」复核。",
         Some("已过期 · 需重审") => "方案或需求在最近一次挑刺后发生了变更，历史结论已失效，建议点击「重新挑刺」或确认后「标为通过」。",
         Some(_) => "当前方案尚未执行挑刺审查，点击「重新挑刺」派发只读 Reviewer 检查架构、边界与任务覆盖度。",
     };
@@ -1167,13 +1226,6 @@ fn render_critic_detail_pane(
             .border_1()
             .border_color(badge_tone.border)
             .bg(badge_tone.bg)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(badge_tone.fg)
-                    .child(format!("当前状态：{badge_text}")),
-            )
             .child(
                 div()
                     .text_xs()
@@ -1304,7 +1356,7 @@ fn render_critic_detail_pane(
                                 .child(ui_tokens::status_pill(outcome_label, outcome_tone))
                                 .when(!version_aligned, |el| {
                                     el.child(ui_tokens::status_pill(
-                                        "版本已过期",
+                                        stale_verdict_pill_label(verdict.outcome),
                                         &tokens.warning,
                                     ))
                                 }),
@@ -1345,21 +1397,24 @@ fn render_critic_detail_pane(
                         .child(summary_text),
                 )
                 .when(
-                    verdict.outcome == CriticOutcome::Block
-                        && version_aligned
-                        && (!cfg.auto_critic_replan
-                            || overlay.auto_critic_replan_rounds >= max_rounds
-                            || auto_suppressed),
+                    verdict.outcome == CriticOutcome::Block && version_aligned,
                     |el| {
-                        let hint = if overlay.auto_critic_replan_rounds >= max_rounds {
+                        let hint = if critic_in.running || plan_generating || replan_in_flight {
+                            "方案侧正在执行派发，完成后可查看最新结论或继续修订".to_string()
+                        } else if overlay.auto_critic_replan_rounds >= max_rounds {
                             format!(
                                 "已达自动回流上限（{}/{max_rounds}），请人工裁决或点击「修订方案」继续增量修订",
                                 overlay.auto_critic_replan_rounds
                             )
                         } else if auto_suppressed {
                             "当前版本已手动取消自动闭环，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
-                        } else {
+                        } else if !cfg.auto_critic_replan {
                             "自动回流修订已关闭，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
+                        } else {
+                            format!(
+                                "自动回流修订已开启（已用 {}/{max_rounds} 轮）；若未自动拉起或需立即处理，可点击「修订方案」携带最新阻塞结论增量修订",
+                                overlay.auto_critic_replan_rounds
+                            )
                         };
                         el.child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
                             .child(
@@ -1381,7 +1436,12 @@ fn render_critic_detail_pane(
                                             .primary()
                                             .with_size(Size::XSmall)
                                             .label("修订方案")
-                                            .disabled(!has_active_change)
+                                            .disabled(
+                                                !has_active_change
+                                                    || critic_in.running
+                                                    || plan_generating
+                                                    || replan_in_flight,
+                                            )
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.dispatch_critic_block_revision(
                                                     ws_id,
@@ -1431,39 +1491,27 @@ struct ValidateDisplayState {
 
 fn resolve_validate_display_state(
     app: &ArbiterApp,
+    ws_id: Uuid,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
 ) -> Option<ValidateDisplayState> {
-    if let Some(ValidateReportState {
-        ok,
-        report,
-        stale,
-        at,
-        ..
-    }) = app.active_validate_report()
-    {
-        let source = overlay
-            .validate_snapshot
-            .as_ref()
-            .filter(|s| s.at == *at)
-            .map(|s| s.source.clone());
-        return Some(ValidateDisplayState {
-            ok: *ok,
-            report: report.clone(),
-            stale: *stale,
-            at: *at,
-            source,
-        });
-    }
-    overlay
+    let rep = app.resolve_validate_report_for(ws_id, overlay)?;
+    let source = overlay
         .validate_snapshot
         .as_ref()
-        .map(|s| ValidateDisplayState {
-            ok: s.ok,
-            report: s.report.clone(),
-            stale: false,
-            at: s.at,
-            source: Some(s.source.clone()),
+        .filter(|s| {
+            s.at == rep.at
+                && s.ok == rep.ok
+                && s.docs_sha256 == rep.docs_sha256
+                && s.report == rep.report
         })
+        .map(|s| s.source.clone());
+    Some(ValidateDisplayState {
+        ok: rep.ok,
+        report: rep.report,
+        stale: rep.stale,
+        at: rep.at,
+        source,
+    })
 }
 
 fn render_validate_detail_pane(
@@ -2829,6 +2877,7 @@ mod tests {
     ) -> CriticStepInput {
         CriticStepInput {
             running,
+            plan_revising: false,
             verdict,
             verdict_design_rev: 0,
             skip_marked: skip,
@@ -2854,6 +2903,7 @@ mod tests {
     ) -> CriticStepInput {
         CriticStepInput {
             running,
+            plan_revising: false,
             verdict,
             verdict_design_rev,
             skip_marked: false,
@@ -2889,9 +2939,13 @@ mod tests {
         assert_eq!(stale_pass_dispatched.badge(), Some("已挑刺·待确认"));
         assert!(!stale_pass_dispatched.step_done());
 
-        // 历史 verdict 与当前版本不匹配且当前版本未派发：已过期 · 需重审
+        // 历史 verdict 与当前版本不匹配且当前版本未派发：区分 Block（已修订 · 待重审）与 Pass（已过期 · 需重审）
         assert_eq!(
             legacy_input(false, Some((Block, 1)), false, None).badge(),
+            Some("已修订 · 待重审")
+        );
+        assert_eq!(
+            legacy_input(false, Some((Pass, 1)), false, None).badge(),
             Some("已过期 · 需重审")
         );
         // 无 verdict 且未对齐派发：未审查
@@ -2975,6 +3029,53 @@ mod tests {
         );
         assert_eq!(dual_block.badge(), Some("挑刺阻塞"));
         assert!(!dual_block.step_done());
+
+        // 历史 Block 在 design_revision 递增后仍清晰标示「已修订 · 待重审」
+        let block_revised = dual_input(
+            false,
+            Some((Block, 2)),
+            3,
+            Some(2),
+            Some(3),
+            None,
+            None,
+            2,
+            4,
+        );
+        assert_eq!(block_revised.badge(), Some("已修订 · 待重审"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn critic_plan_revising_priority_and_short_labels() {
+        // plan_revising 低于 running，高于 skip_marked / verdict_block_aligned / verdict_ok
+        let mut input = legacy_input(true, Some((Pass, 2)), true, Some(2));
+        input.plan_revising = true;
+        assert_eq!(input.badge(), None);
+
+        input.running = false;
+        assert_eq!(input.badge(), Some("方案修订中"));
+
+        input.skip_marked = false;
+        input.verdict = Some((Block, 2));
+        assert_eq!(input.badge(), Some("方案修订中"));
+
+        input.verdict = Some((Pass, 2));
+        assert_eq!(input.badge(), Some("方案修订中"));
+
+        // stale_verdict_pill_label 区分历史 Block 与历史 Pass
+        assert_eq!(stale_verdict_pill_label(Block), "历史阻塞 · 方案已修订");
+        assert_eq!(stale_verdict_pill_label(Pass), "版本已过期");
+
+        // critic_list_short_label 完整覆盖全部状态词
+        assert_eq!(critic_list_short_label(None), "挑刺中");
+        assert_eq!(critic_list_short_label(Some("方案修订中")), "修订中");
+        assert_eq!(critic_list_short_label(Some("已通过")), "已通过");
+        assert_eq!(critic_list_short_label(Some("已跳过")), "已跳过");
+        assert_eq!(critic_list_short_label(Some("挑刺阻塞")), "阻塞");
+        assert_eq!(critic_list_short_label(Some("已挑刺·待确认")), "待确认");
+        assert_eq!(critic_list_short_label(Some("已修订 · 待重审")), "待重审");
+        assert_eq!(critic_list_short_label(Some("已过期 · 需重审")), "已过期");
+        assert_eq!(critic_list_short_label(Some("未审查")), "未审查");
     }
 
     #[::core::prelude::v1::test]

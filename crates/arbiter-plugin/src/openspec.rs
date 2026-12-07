@@ -4969,6 +4969,166 @@ pub fn compute_change_dir_fingerprint(spec_root: &Path, change: &str) -> u64 {
     compute_change_dir_fingerprint_multi(spec_root, change, &[])
 }
 
+/// v2 设计文档指纹版本前缀（排除 `tasks.md` 与 `bugs/`）
+pub const DESIGN_DOCS_FINGERPRINT_PREFIX: &str = "v2:";
+
+/// 判断持久化设计文档指纹是否属于旧版（未带 `v2:` 前缀）格式
+pub fn is_legacy_design_docs_fingerprint(fp: &str) -> bool {
+    !fp.trim().is_empty() && !fp.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX)
+}
+
+fn collect_markdown_rel_paths_in(base_dir: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    if !dir.is_dir() {
+        return;
+    }
+    for path in collect_all_markdown_in(dir) {
+        if path.is_file()
+            && let Ok(rel) = path.strip_prefix(base_dir)
+        {
+            out.push((rel.to_string_lossy().replace('\\', "/"), path));
+        }
+    }
+}
+
+fn compute_repo_docs_sha256(
+    repo_change_dirs: &[(String, PathBuf)],
+    fixed_files: &[&str],
+    prefix: Option<&str>,
+) -> Option<String> {
+    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    for (repo_name, dir) in repo_change_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for fixed in fixed_files {
+            let p = dir.join(fixed);
+            if p.is_file() {
+                entries.push((repo_name.clone(), (*fixed).to_string(), p));
+            }
+        }
+        let mut spec_files = Vec::new();
+        collect_markdown_rel_paths_in(dir, &dir.join("specs"), &mut spec_files);
+        for (rel, p) in spec_files {
+            entries.push((repo_name.clone(), rel, p));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut payload = String::new();
+    let mut read_any = false;
+    for (repo_name, rel_path, full_path) in entries {
+        let Ok(bytes) = fs::read(&full_path) else {
+            continue;
+        };
+        read_any = true;
+        let content = String::from_utf8_lossy(&bytes);
+        payload.push_str(&repo_name);
+        payload.push('\0');
+        payload.push_str(&rel_path);
+        payload.push('\0');
+        payload.push_str(&content);
+        payload.push('\0');
+    }
+    if !read_any {
+        return None;
+    }
+    let hex = compute_sha256_hex(&payload);
+    Some(match prefix {
+        Some(pfx) => format!("{pfx}{hex}"),
+        None => hex,
+    })
+}
+
+/// 计算主仓及全部业务子仓变更目录的设计文档内容 SHA-256（带 `v2:` 前缀，显式排除 `proposal.md`、`tasks.md` 与 `bugs/`）
+pub fn compute_design_docs_sha256(repo_change_dirs: &[(String, PathBuf)]) -> Option<String> {
+    compute_repo_docs_sha256(
+        repo_change_dirs,
+        &["overall-design.md", "design.md", "test-plan.md"],
+        Some(DESIGN_DOCS_FINGERPRINT_PREFIX),
+    )
+}
+
+/// 计算旧版（v1）设计文档汇总 SHA-256（含 `tasks.md`，无 `v2:` 前缀，用于存量迁移判定）
+pub fn compute_legacy_design_docs_sha256(repo_change_dirs: &[(String, PathBuf)]) -> Option<String> {
+    compute_repo_docs_sha256(
+        repo_change_dirs,
+        &["overall-design.md", "design.md", "tasks.md", "test-plan.md"],
+        None,
+    )
+}
+
+/// 计算 OpenSpec 校验规范文档的内容 SHA-256（基于规范化绝对路径去重，排除 `tasks.md`、`bugs/` 与 `mtime`）
+pub fn compute_validate_docs_sha256(
+    spec_root: &Path,
+    change: &str,
+    extra_change_dirs: &[PathBuf],
+) -> Option<String> {
+    let hub_change_dir = spec_root.join("openspec").join("changes").join(change);
+    let fixed_files = [
+        ".openspec.yaml",
+        "proposal.md",
+        "overall-design.md",
+        "design.md",
+        "design-constraints.md",
+        "test-plan.md",
+        "changes.sql",
+    ];
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for dir in std::iter::once(&hub_change_dir).chain(extra_change_dirs.iter()) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut candidates: Vec<PathBuf> = fixed_files.iter().map(|f| dir.join(f)).collect();
+        if let Ok(read_dir) = fs::read_dir(dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.starts_with("config-changes."))
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+        candidates.extend(collect_all_markdown_in(&dir.join("specs")));
+        for p in candidates {
+            if !p.is_file() {
+                continue;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let norm_key = canon.to_string_lossy().replace('\\', "/");
+            entries.push((norm_key, canon));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut payload = String::new();
+    let mut read_any = false;
+    for (norm_key, path) in entries {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        read_any = true;
+        payload.push_str(&norm_key);
+        payload.push('\0');
+        payload.push_str(&String::from_utf8_lossy(&bytes));
+        payload.push('\0');
+    }
+    if !read_any {
+        return None;
+    }
+    Some(compute_sha256_hex(&payload))
+}
+
 /// Worktree 内单仓 OpenSpec 规范单元进度
 #[derive(Debug, Clone)]
 pub struct RepoSpecUnit {
@@ -8499,6 +8659,229 @@ mod tests {
         assert!(row.starts_with("| TC-BUG-3 |") && row.ends_with("|\n"));
         assert!(row.contains("a\\|b") && row.contains("#2.1") && row.contains("#9.1"));
         assert!(!render_bug_regression_case(4, "t", None, None).contains("关联任务"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn docs_sha256_dedup_ignores_tasks_and_mtime_and_matches_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-docs-sha256-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let hub_change = base.join("hub").join("openspec").join("changes").join("chg-1");
+        let sub_a = base.join("repo-a").join("openspec").join("changes").join("chg-1");
+        let sub_b = base.join("repo-b").join("openspec").join("changes").join("chg-1");
+        let missing = base.join("missing").join("openspec").join("changes").join("chg-1");
+
+        // 1. 无文件时全部返回 None
+        assert_eq!(compute_design_docs_sha256(&[]), None);
+        assert_eq!(
+            compute_design_docs_sha256(&[("missing".to_string(), missing.clone())]),
+            None
+        );
+        assert_eq!(compute_legacy_design_docs_sha256(&[]), None);
+        assert_eq!(
+            compute_validate_docs_sha256(&base.join("hub"), "chg-1", &[missing.clone()]),
+            None
+        );
+
+        // 2. 仅存在被排除文件时返回 None
+        fs::create_dir_all(hub_change.join("bugs")).unwrap();
+        fs::write(hub_change.join("tasks.md"), "- [ ] 1.1 todo\n").unwrap();
+        fs::write(hub_change.join("bugs").join("bug-1.md"), "bug\n").unwrap();
+        assert_eq!(
+            compute_validate_docs_sha256(&base.join("hub"), "chg-1", &[]),
+            None
+        );
+        fs::write(hub_change.join("proposal.md"), "# Proposal\n").unwrap();
+        assert_eq!(
+            compute_design_docs_sha256(&[("hub".to_string(), hub_change.clone())]),
+            None
+        );
+        // legacy 含 tasks.md，此时应有值且无 v2: 前缀
+        let legacy_only_tasks =
+            compute_legacy_design_docs_sha256(&[("hub".to_string(), hub_change.clone())]).unwrap();
+        assert!(!legacy_only_tasks.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+
+        // 3. 构造多仓与重复/别名路径输入
+        fs::create_dir_all(sub_a.join("specs").join("api")).unwrap();
+        fs::create_dir_all(sub_b.join("specs").join("core")).unwrap();
+        fs::write(hub_change.join("overall-design.md"), "# Overall\n").unwrap();
+        fs::write(sub_a.join("design.md"), "# Design A\n").unwrap();
+        fs::write(sub_a.join("test-plan.md"), "# Plan A\n").unwrap();
+        fs::write(sub_a.join("tasks.md"), "- [ ] 2.1 sub a\n").unwrap();
+        fs::write(sub_a.join("specs").join("api").join("spec.md"), "## API\n").unwrap();
+        fs::write(sub_a.join("config-changes.toml"), "k = \"v\"\n").unwrap();
+        fs::write(sub_b.join("design.md"), "# Design B\n").unwrap();
+        fs::write(sub_b.join("specs").join("core").join("spec.md"), "## Core\n").unwrap();
+
+        let alias_sub_a = sub_a.join(".").join("..").join("chg-1");
+        let design_base = compute_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        assert!(design_base.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+        // 乱序 + 重复 + 别名路径输入一致
+        let design_dup = compute_design_docs_sha256(&[
+            ("repo-b".to_string(), sub_b.clone()),
+            ("repo-a".to_string(), alias_sub_a.clone()),
+            ("repo-a".to_string(), sub_a.clone()),
+            ("missing".to_string(), missing),
+        ]);
+        assert_eq!(design_dup.as_deref(), Some(design_base.as_str()));
+
+        let validate_base = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        )
+        .unwrap();
+        assert!(!validate_base.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+        // 把 hub_change、alias_sub_a、重复 sub_b 混入 extra_change_dirs，结果必须完全一致
+        let validate_dup = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_b.clone(), alias_sub_a, hub_change.clone(), sub_a.clone()],
+        );
+        assert_eq!(validate_dup.as_deref(), Some(validate_base.as_str()));
+
+        // 4. 修改 tasks.md：两类新 SHA-256 不变，legacy 与 1.5s 指纹变化
+        let legacy_before = compute_legacy_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        let fp_before = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        fs::write(sub_a.join("tasks.md"), "- [x] 2.1 sub a\n- [ ] 2.2 extra\n").unwrap();
+        let fp_after_tasks = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        assert_ne!(fp_before, fp_after_tasks);
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        assert_eq!(
+            compute_validate_docs_sha256(
+                &base.join("hub"),
+                "chg-1",
+                &[sub_a.clone(), sub_b.clone()],
+            )
+            .as_deref(),
+            Some(validate_base.as_str())
+        );
+        let legacy_after = compute_legacy_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        assert_ne!(legacy_before, legacy_after);
+
+        // 5. 仅修改 mtime（内容不变）：两类 SHA-256 不变，1.5s 指纹变化
+        let bumped_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(sub_a.join("design.md"))
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+        let fp_after_mtime = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        assert_ne!(fp_after_tasks, fp_after_mtime);
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        assert_eq!(
+            compute_validate_docs_sha256(
+                &base.join("hub"),
+                "chg-1",
+                &[sub_a.clone(), sub_b.clone()],
+            )
+            .as_deref(),
+            Some(validate_base.as_str())
+        );
+
+        // 6. 验证 legacy 算法精确等价性
+        let expected_legacy_payload = [
+            "repo-a",
+            "design.md",
+            "# Design A\n",
+            "repo-a",
+            "specs/api/spec.md",
+            "## API\n",
+            "repo-a",
+            "tasks.md",
+            "- [x] 2.1 sub a\n- [ ] 2.2 extra\n",
+            "repo-a",
+            "test-plan.md",
+            "# Plan A\n",
+            "repo-b",
+            "design.md",
+            "# Design B\n",
+            "repo-b",
+            "specs/core/spec.md",
+            "## Core\n",
+        ]
+        .into_iter()
+        .map(|s| format!("{s}\0"))
+        .collect::<String>();
+        assert_eq!(legacy_after, compute_sha256_hex(&expected_legacy_payload));
+
+        // 7. 修改 proposal.md 与 config-changes.*：仅 validate SHA-256 变化，design SHA-256 不变
+        fs::write(hub_change.join("proposal.md"), "# Proposal v2\n").unwrap();
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        let validate_after_proposal = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        )
+        .unwrap();
+        assert_ne!(validate_base, validate_after_proposal);
+
+        fs::write(sub_a.join("config-changes.toml"), "k = \"v2\"\n").unwrap();
+        let validate_after_cfg = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a, sub_b],
+        )
+        .unwrap();
+        assert_ne!(validate_after_proposal, validate_after_cfg);
+
+        // 8. is_legacy_design_docs_fingerprint 边界
+        assert!(!is_legacy_design_docs_fingerprint(""));
+        assert!(!is_legacy_design_docs_fingerprint("   "));
+        assert!(is_legacy_design_docs_fingerprint("deadbeef1234"));
+        assert!(is_legacy_design_docs_fingerprint(&legacy_after));
+        assert!(!is_legacy_design_docs_fingerprint(&design_base));
+        assert!(!is_legacy_design_docs_fingerprint("v2:0000"));
 
         let _ = fs::remove_dir_all(&base);
     }

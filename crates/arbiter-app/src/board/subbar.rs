@@ -377,6 +377,13 @@ pub(crate) fn render_active_dispatch_bar(
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> Option<AnyElement> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DispatchSlotKind {
+        Apply,
+        Req,
+        Plan,
+    }
+
     let terminals = app.hub.workspace_terminals(ws_id);
 
     let sync_seen_busy = |ds: &mut OpenSpecDispatchState| {
@@ -398,21 +405,36 @@ pub(crate) fn render_active_dispatch_bar(
     if let Some(ds) = app.board_dispatch_state.get_mut(&ws_id) {
         sync_seen_busy(ds);
     }
+    if let Some(ds) = app.board_req_dispatch_state.get_mut(&ws_id) {
+        sync_seen_busy(ds);
+    }
     if let Some(ds) = app.board_apply_dispatch_state.get_mut(&ws_id) {
         sync_seen_busy(ds);
     }
 
-    let (is_apply, phase, ds) = app
+    let (slot_kind, phase, ds) = app
         .board_apply_dispatch_state
         .get(&ws_id)
         .and_then(|ds| {
             let phase = ds.active_phase.as_deref()?;
-            target_phases.contains(&phase).then_some((true, phase, ds))
+            target_phases
+                .contains(&phase)
+                .then_some((DispatchSlotKind::Apply, phase, ds))
+        })
+        .or_else(|| {
+            app.board_req_dispatch_state.get(&ws_id).and_then(|ds| {
+                let phase = ds.active_phase.as_deref()?;
+                target_phases
+                    .contains(&phase)
+                    .then_some((DispatchSlotKind::Req, phase, ds))
+            })
         })
         .or_else(|| {
             app.board_dispatch_state.get(&ws_id).and_then(|ds| {
                 let phase = ds.active_phase.as_deref()?;
-                target_phases.contains(&phase).then_some((false, phase, ds))
+                target_phases
+                    .contains(&phase)
+                    .then_some((DispatchSlotKind::Plan, phase, ds))
             })
         })?;
 
@@ -458,25 +480,19 @@ pub(crate) fn render_active_dispatch_bar(
     };
 
     let tokens = UiTokens::from_theme(theme);
-    let tone = if is_apply {
-        &tokens.purple
-    } else {
-        &tokens.info
-    };
-    let icon = if is_apply {
-        LucideIcon::Zap
-    } else {
-        LucideIcon::Sparkles
+    let (tone, icon) = match slot_kind {
+        DispatchSlotKind::Apply => (&tokens.purple, LucideIcon::Zap),
+        DispatchSlotKind::Req | DispatchSlotKind::Plan => (&tokens.info, LucideIcon::Sparkles),
     };
     let hover_bg = tone.border.opacity(0.22);
     let clear_hover_bg = tone.border.opacity(0.45);
     let clear_fg = tone.fg;
 
     let mut bar = h_flex()
-        .id(if is_apply {
-            "board-active-dispatch-bar-apply"
-        } else {
-            "board-active-dispatch-bar"
+        .id(match slot_kind {
+            DispatchSlotKind::Apply => "board-active-dispatch-bar-apply",
+            DispatchSlotKind::Req => "board-active-dispatch-bar-req",
+            DispatchSlotKind::Plan => "board-active-dispatch-bar",
         })
         .w_full()
         .h(px(DRIFT_BANNER_H))
@@ -525,10 +541,10 @@ pub(crate) fn render_active_dispatch_bar(
         )
         .child(
             div()
-                .id(if is_apply {
-                    "board-active-dispatch-clear-apply"
-                } else {
-                    "board-active-dispatch-clear"
+                .id(match slot_kind {
+                    DispatchSlotKind::Apply => "board-active-dispatch-clear-apply",
+                    DispatchSlotKind::Req => "board-active-dispatch-clear-req",
+                    DispatchSlotKind::Plan => "board-active-dispatch-clear",
                 })
                 .flex_shrink_0()
                 .cursor_pointer()
@@ -542,10 +558,10 @@ pub(crate) fn render_active_dispatch_bar(
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if is_apply {
-                        this.clear_board_apply_dispatch_state(cx);
-                    } else {
-                        this.clear_board_dispatch_state(cx);
+                    match slot_kind {
+                        DispatchSlotKind::Apply => this.clear_board_apply_dispatch_state(cx),
+                        DispatchSlotKind::Req => this.clear_board_req_dispatch_state(cx),
+                        DispatchSlotKind::Plan => this.clear_board_dispatch_state(cx),
                     }
                 }))
                 .child(Icon::new(LucideIcon::X).size(px(12.0))),

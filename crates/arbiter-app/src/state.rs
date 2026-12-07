@@ -49,11 +49,13 @@ use arbiter_plugin::{
     archive_openspec_repo_with_branch_and_mr, archive_openspec_workspace_with_branches,
     build_terminal_resume_shell_cmd, builtin_shell_provider,
     collect_local_token_usage, collect_search_paths,
-    compute_proposal_line_diff, compute_sha256_hex, create_openspec_change_ex,
+    compute_design_docs_sha256, compute_proposal_line_diff, compute_sha256_hex,
+    compute_validate_docs_sha256, create_openspec_change_ex,
     default_model_flag_for_bin, delete_native_session, detect_native_default_model,
     dir_has_openspec, discover_native_sessions,
     extract_chinese_proposal_title, extract_proposal_title_from_file, find_subrepo_change_dir,
-    init_openspec_repo, init_unqueried_agent_cards, list_openspec_change_summaries,
+    init_openspec_repo, init_unqueried_agent_cards, is_legacy_design_docs_fingerprint,
+    list_openspec_change_summaries,
     list_openspec_stores, load_cached_cli_version_statuses, load_openspec_cli_config,
     load_openspec_workspace_with_change_id, native_session_exists, parse_proposal_version_header,
     precheck_plan_repos, prepare_openspec_amend_explore_dispatch_with_prompt_dir,
@@ -81,10 +83,10 @@ use arbiter_swarm::{
     AgentRole, AgentState, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
     CriticOutcome, DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, IpcRequest, IpcRequestEnvelope, IpcServer, ManagedTerminal,
-    ProposalBaseline, RepoScopeSuggestionStatus, RepoTopologyEvent, ReviewFinding,
-    SavedTerminalEntry, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
-    StageSessionPolicy, StageSlot, SwarmHub, SwarmTaskStatus, WorkspaceFlowConfig,
-    WorkspaceSessionRecord, bug_stage, code_review_phase_tag, critic_version,
+    ProposalBaseline, RepoScopeSuggestionStatus, RepoTopologyEvent, ReviewDeliveryOutcome,
+    ReviewFinding, SavedTerminalEntry, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
+    StageSessionPolicy, StageSlot, SwarmHub, SwarmTaskStatus, ValidateSnapshot,
+    WorkspaceFlowConfig, WorkspaceSessionRecord, bug_stage, code_review_phase_tag, critic_version,
     is_proposal_design_drifted, is_task_blocked, overlay_storage_key,
 };
 pub(crate) use arbiter_swarm::{is_human_actor, is_manual_acceptance_task};
@@ -797,15 +799,22 @@ pub struct OpenSpecDispatchState {
     pub amend_source_bug_ids: Vec<u32>,
 }
 
-/// OpenSpec 校验报告缓存状态（包含目录指纹与过期标记）
+/// OpenSpec 校验报告缓存状态（包含目录指纹、纯内容 SHA-256 与过期标记）
 #[derive(Debug, Clone)]
 pub struct ValidateReportState {
     pub ok: bool,
     pub report: String,
     pub fingerprint: u64,
+    pub docs_sha256: Option<String>,
     pub stale: bool,
     /// 校验时间戳（与 overlay 快照比对新旧）
     pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AutoChainKind {
+    Critic,
+    Replan,
 }
 
 /// 统一「+ 新建需求」弹窗工作模式
@@ -2068,9 +2077,15 @@ pub struct ArbiterApp {
     pub openspec_selected_change: Option<String>,
     pub openspec_stores: Vec<OpenSpecStoreEntry>,
     pub board_validate_reports: HashMap<WorkspaceId, ValidateReportState>,
+    pub board_req_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     pub board_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     pub board_apply_dispatch_state: HashMap<WorkspaceId, OpenSpecDispatchState>,
     pub auto_chain_suppressed: HashSet<(WorkspaceId, String)>,
+    pub auto_replan_in_flight: HashSet<WorkspaceId>,
+    pub auto_chain_retry_backoff: HashMap<(WorkspaceId, String, AutoChainKind, (u32, u32)), (u32, i64)>,
+    pub aborted_plan_reconcile_guard: HashMap<(WorkspaceId, String), Option<String>>,
+    pub last_validate_docs_sha256: HashMap<WorkspaceId, Option<String>>,
+    pub last_change_dir_fingerprint: HashMap<WorkspaceId, u64>,
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
     last_design_docs_sha256: HashMap<WorkspaceId, Option<String>>,
     pub board_sub_views: HashMap<WorkspaceId, BoardSubView>,
@@ -3249,6 +3264,7 @@ impl ArbiterApp {
                         if this.global_stage_routes.slot(slot).model != next_model {
                             this.global_stage_routes.slot_mut(slot).model = next_model;
                             let _ = this.hub.save_global_stage_agent_routes(&this.global_stage_routes);
+                            this.auto_chain_retry_backoff.clear();
                             cx.notify();
                         }
                     }
@@ -3272,6 +3288,8 @@ impl ArbiterApp {
                             routes.slot_mut(slot).model = next_model;
                             cfg.stage_agent_routes = Some(routes);
                             this.hub.set_workspace_flow_config(ws_id, cfg);
+                            this.auto_chain_retry_backoff
+                                .retain(|(w, _, _, _), _| *w != ws_id);
                             cx.notify();
                         }
                     }
@@ -3444,9 +3462,15 @@ impl ArbiterApp {
             openspec_selected_change: None,
             openspec_stores: Vec::new(),
             board_validate_reports: HashMap::new(),
+            board_req_dispatch_state: HashMap::new(),
             board_dispatch_state: HashMap::new(),
             board_apply_dispatch_state: HashMap::new(),
             auto_chain_suppressed: HashSet::new(),
+            auto_replan_in_flight: HashSet::new(),
+            auto_chain_retry_backoff: HashMap::new(),
+            aborted_plan_reconcile_guard: HashMap::new(),
+            last_validate_docs_sha256: HashMap::new(),
+            last_change_dir_fingerprint: HashMap::new(),
             last_tasks_poll_hash: HashMap::new(),
             last_design_docs_sha256: HashMap::new(),
             board_sub_views: HashMap::new(),
@@ -3893,6 +3917,11 @@ impl ArbiterApp {
                         {
                             ds.seen_busy = true;
                         }
+                        if let Some(ds) = app.board_req_dispatch_state.get_mut(&ws_id)
+                            && is_target_busy(ds)
+                        {
+                            ds.seen_busy = true;
+                        }
                         if let Some(ds) = app.board_apply_dispatch_state.get_mut(&ws_id)
                             && is_target_busy(ds)
                         {
@@ -3913,18 +3942,28 @@ impl ArbiterApp {
                         if cur_meta != last_ui_meta {
                             let mut finished_agents: Vec<String> = Vec::new();
                             for (name, cur_state, _, _) in &cur_meta {
-                                if matches!(cur_state, AgentState::Idle | AgentState::Exited)
-                                    && last_ui_meta
-                                        .iter()
-                                        .find(|(n, _, _, _)| n == name)
-                                        .is_some_and(|(_, prev_state, _, _)| {
-                                            matches!(
-                                                prev_state,
-                                                AgentState::Busy | AgentState::WaitingApproval
-                                            )
-                                        })
-                                {
+                                let prev_opt = last_ui_meta.iter().find(|(n, _, _, _)| n == name);
+                                let became_idle_from_busy = matches!(cur_state, AgentState::Idle)
+                                    && prev_opt.is_some_and(|(_, prev_state, _, _)| {
+                                        matches!(
+                                            prev_state,
+                                            AgentState::Busy | AgentState::WaitingApproval
+                                        )
+                                    });
+                                let became_exited = matches!(cur_state, AgentState::Exited)
+                                    && prev_opt.is_some_and(|(_, prev_state, _, _)| {
+                                        !matches!(prev_state, AgentState::Exited)
+                                    });
+                                if became_idle_from_busy || became_exited {
                                     finished_agents.push(name.clone());
+                                }
+                            }
+                            for (prev_name, prev_state, _, _) in &last_ui_meta {
+                                if !matches!(prev_state, AgentState::Exited)
+                                    && !cur_meta.iter().any(|(n, _, _, _)| n == prev_name)
+                                    && !finished_agents.contains(prev_name)
+                                {
+                                    finished_agents.push(prev_name.clone());
                                 }
                             }
                             if !finished_agents.is_empty() && !app.openspec_loading {
@@ -3942,6 +3981,10 @@ impl ArbiterApp {
                                     .get(&ws_id)
                                     .is_some_and(matches_finished)
                                     || app
+                                        .board_req_dispatch_state
+                                        .get(&ws_id)
+                                        .is_some_and(matches_finished)
+                                    || app
                                         .board_apply_dispatch_state
                                         .get(&ws_id)
                                         .is_some_and(matches_finished);
@@ -3956,9 +3999,50 @@ impl ArbiterApp {
                         if check_dispatch_poll {
                             let now = now_unix_i64();
                             let mut triggered_dispatch_cleanup = false;
+                            let mut aborted_plan_needs_refresh = false;
                             if let Some(ds) = app.board_dispatch_state.get(&ws_id)
                                 && let Some(phase) = ds.active_phase.as_deref()
-                                && matches!(phase, "critic" | "proposal_finalize")
+                            {
+                                let term_opt = ds
+                                    .target_agent
+                                    .as_deref()
+                                    .and_then(|name| terms.iter().find(|t| t.agent_name == name));
+                                let agent_exited = ds.target_agent.is_some()
+                                    && term_opt.is_none_or(|t| {
+                                        matches!(t.agent_state(), AgentState::Exited)
+                                    });
+                                let target_idle = term_opt
+                                    .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
+                                if is_plan_write_phase(Some(phase)) {
+                                    if agent_exited {
+                                        app.board_dispatch_state.remove(&ws_id);
+                                        app.auto_replan_in_flight.remove(&ws_id);
+                                        let _ =
+                                            app.hub.flow_set_design_sync_in_progress(ws_id, false);
+                                        let cfg = app.hub.workspace_flow_config(ws_id);
+                                        let skey = overlay_storage_key(cfg.active_change.as_deref());
+                                        app.aborted_plan_reconcile_guard.insert((ws_id, skey), None);
+                                        triggered_dispatch_cleanup = true;
+                                        aborted_plan_needs_refresh = true;
+                                    }
+                                } else if phase == "critic" {
+                                    if should_clear_critic_dispatch(
+                                        ds,
+                                        now,
+                                        agent_exited,
+                                        target_idle,
+                                        false,
+                                    ) {
+                                        app.board_dispatch_state.remove(&ws_id);
+                                        triggered_dispatch_cleanup = true;
+                                    }
+                                } else if agent_exited {
+                                    app.board_dispatch_state.remove(&ws_id);
+                                    triggered_dispatch_cleanup = true;
+                                }
+                            }
+                            if let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
+                                && let Some(phase) = ds.active_phase.as_deref()
                             {
                                 let term_opt = ds
                                     .target_agent
@@ -3971,20 +4055,19 @@ impl ArbiterApp {
                                 let target_idle = term_opt
                                     .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
                                 let ready = match phase {
-                                    "critic" => should_clear_critic_dispatch(
-                                        ds,
-                                        now,
-                                        agent_exited,
-                                        target_idle,
-                                        false,
-                                    ),
                                     "proposal_finalize" => {
                                         agent_exited || dispatch_cooldown_ready(ds, now, target_idle)
                                     }
-                                    _ => false,
+                                    "amend_explore" | "proposal" => agent_exited,
+                                    _ => agent_exited,
                                 };
                                 if ready {
-                                    app.board_dispatch_state.remove(&ws_id);
+                                    if let Some(removed) =
+                                        app.board_req_dispatch_state.remove(&ws_id)
+                                        && removed.active_phase.as_deref() == Some("amend_explore")
+                                    {
+                                        app.amend_explore_session_choices.remove(&ws_id);
+                                    }
                                     triggered_dispatch_cleanup = true;
                                 }
                             }
@@ -4014,7 +4097,10 @@ impl ArbiterApp {
                                     triggered_dispatch_cleanup = true;
                                 }
                             }
-                            if triggered_dispatch_cleanup {
+                            if aborted_plan_needs_refresh {
+                                app.refresh_openspec_snapshot(cx);
+                                cx.notify();
+                            } else if triggered_dispatch_cleanup {
                                 if !app.openspec_loading {
                                     app.refresh_openspec_snapshot(cx);
                                 }
@@ -5312,12 +5398,21 @@ impl ArbiterApp {
                         app.ws_open_files_cache.remove(&wid);
                         app.rail_worktree_spec_units.remove(&wid);
                         app.board_validate_reports.remove(&wid);
+                        app.board_req_dispatch_state.remove(&wid);
                         app.board_dispatch_state.remove(&wid);
                         app.board_apply_dispatch_state.remove(&wid);
+                        app.auto_chain_suppressed.retain(|(w, _)| *w != wid);
+                        app.auto_replan_in_flight.remove(&wid);
+                        app.auto_chain_retry_backoff
+                            .retain(|(w, _, _, _), _| *w != wid);
+                        app.aborted_plan_reconcile_guard
+                            .retain(|(w, _), _| *w != wid);
                         app.pending_paused_resume_workspaces.remove(&wid);
                         app.paused_planning_resume_in_flight.remove(&wid);
                         app.last_tasks_poll_hash.remove(&wid);
                         app.last_design_docs_sha256.remove(&wid);
+                        app.last_validate_docs_sha256.remove(&wid);
+                        app.last_change_dir_fingerprint.remove(&wid);
                         app.refresh_rail_spec_overview(cx);
                         let _ = fs::remove_file(workspace_overlay_cache_path(&arbiter_home(), wid));
                         app.terminal_focus_handles.retain(|(w, _), _| *w != wid);
@@ -7244,6 +7339,8 @@ impl ArbiterApp {
                         };
                         match app.hub.dispatch_human_message(ws_id, &target_agent, msg) {
                             Ok(()) => {
+                                let skey = overlay_storage_key(Some(&change_for_title));
+                                app.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
                                 app.board_dispatch_state.insert(
                                     ws_id,
                                     OpenSpecDispatchState {
@@ -7561,6 +7658,40 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.hub.close_terminal(ws_id, &agent_name);
+        if self
+            .board_req_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.target_agent.as_deref())
+            == Some(agent_name.as_str())
+            && let Some(prev) = self.board_req_dispatch_state.remove(&ws_id)
+            && prev.active_phase.as_deref() == Some("amend_explore")
+        {
+            self.amend_explore_session_choices.remove(&ws_id);
+        }
+        let mut aborted_plan_needs_refresh = false;
+        if self
+            .board_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.target_agent.as_deref())
+            == Some(agent_name.as_str())
+            && let Some(prev) = self.board_dispatch_state.remove(&ws_id)
+            && is_plan_write_phase(prev.active_phase.as_deref())
+        {
+            self.auto_replan_in_flight.remove(&ws_id);
+            let _ = self.hub.flow_set_design_sync_in_progress(ws_id, false);
+            let cfg = self.hub.workspace_flow_config(ws_id);
+            let skey = overlay_storage_key(cfg.active_change.as_deref());
+            self.aborted_plan_reconcile_guard.insert((ws_id, skey), None);
+            aborted_plan_needs_refresh = true;
+        }
+        if self
+            .board_apply_dispatch_state
+            .get(&ws_id)
+            .and_then(|ds| ds.target_agent.as_deref())
+            == Some(agent_name.as_str())
+        {
+            self.board_apply_dispatch_state.remove(&ws_id);
+        }
         self.terminal_focus_handles
             .remove(&(ws_id, agent_name.clone()));
         self.terminal_views.remove(&(ws_id, agent_name.clone()));
@@ -7586,6 +7717,9 @@ impl ArbiterApp {
                 let fh = self.ensure_terminal_focus_handle(ws_id, &next_name, cx);
                 fh.focus(window, cx);
             }
+        }
+        if aborted_plan_needs_refresh {
+            self.refresh_openspec_snapshot(cx);
         }
         cx.notify();
     }
@@ -9563,6 +9697,7 @@ impl ArbiterApp {
 
         match self.plugin_host.upsert_provider(provider) {
             Ok(()) => {
+                self.auto_chain_retry_backoff.clear();
                 self.sync_selected_provider();
                 if self
                     .plugin_host
@@ -9589,6 +9724,7 @@ impl ArbiterApp {
     ) {
         match self.plugin_host.toggle_provider_enabled(&id, enabled) {
             Ok(()) => {
+                self.auto_chain_retry_backoff.clear();
                 self.sync_selected_provider();
                 self.set_notice(
                     false,
@@ -9603,6 +9739,7 @@ impl ArbiterApp {
     pub fn delete_or_disable_cli_provider(&mut self, id: String, cx: &mut Context<Self>) {
         match self.plugin_host.delete_or_disable_provider(&id) {
             Ok(()) => {
+                self.auto_chain_retry_backoff.clear();
                 self.sync_selected_provider();
                 self.set_notice(false, format!("已移除/禁用 CLI: {id}"), cx);
             }
@@ -9613,6 +9750,7 @@ impl ArbiterApp {
     pub fn refresh_cli_detection(&mut self, cx: &mut Context<Self>) {
         match self.plugin_host.reload_providers() {
             Ok(()) => {
+                self.auto_chain_retry_backoff.clear();
                 set_extra_search_paths(collect_search_paths());
                 self.sync_selected_provider();
                 self.check_cli_updates_async(true, cx);
@@ -13272,7 +13410,16 @@ impl ArbiterApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (snap, stores, summaries, fp_opt, tasks_hash_opt, prop_meta_opt, design_sha_opt) = cx
+            let (
+                snap,
+                stores,
+                summaries,
+                fp_opt,
+                tasks_hash_opt,
+                prop_meta_opt,
+                design_sha_opt,
+                validate_sha_opt,
+            ) = cx
                 .background_executor()
                 .spawn(async move {
                     let stores = list_openspec_stores();
@@ -13305,65 +13452,71 @@ impl ArbiterApp {
                         .as_deref()
                         .map(list_openspec_change_summaries)
                         .unwrap_or_default();
-                    let (fp_opt, tasks_hash_opt, prop_meta_opt, design_sha_opt) = if let (Some(sr), Some(chg)) =
-                        (snap.spec_root.as_deref(), snap.selected_change.as_deref())
-                    {
-                        let extra_dirs = collect_subrepo_change_dirs(
-                            sr,
-                            chg,
-                            &biz_repo_paths,
-                            spec_change_id.as_deref(),
-                        );
-                        let mut repo_change_dirs: Vec<(String, PathBuf)> = Vec::new();
-                        for (rname, rpath) in &biz_repos {
-                            let sub_dir = resolve_subrepo_change_dir(
-                                rpath,
+                    let (fp_opt, tasks_hash_opt, prop_meta_opt, design_sha_opt, validate_sha_opt) =
+                        if let (Some(sr), Some(chg)) =
+                            (snap.spec_root.as_deref(), snap.selected_change.as_deref())
+                        {
+                            let extra_dirs = collect_subrepo_change_dirs(
+                                sr,
                                 chg,
+                                &biz_repo_paths,
                                 spec_change_id.as_deref(),
                             );
-                            if sub_dir.is_dir() {
-                                repo_change_dirs.push((rname.clone(), sub_dir));
+                            let mut repo_change_dirs: Vec<(String, PathBuf)> = Vec::new();
+                            for (rname, rpath) in &biz_repos {
+                                let sub_dir = resolve_subrepo_change_dir(
+                                    rpath,
+                                    chg,
+                                    spec_change_id.as_deref(),
+                                );
+                                if sub_dir.is_dir() {
+                                    repo_change_dirs.push((rname.clone(), sub_dir));
+                                }
                             }
-                        }
-                        let main_dir = sr.join("openspec").join("changes").join(chg);
-                        if main_dir.is_dir()
-                            && !repo_change_dirs
+                            let main_dir = sr.join("openspec").join("changes").join(chg);
+                            if main_dir.is_dir()
+                                && !repo_change_dirs
+                                    .iter()
+                                    .any(|(_, d)| same_normalized_path(d, &main_dir))
+                            {
+                                let root_name = sr
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("SpecHub")
+                                    .to_string();
+                                repo_change_dirs.push((root_name, main_dir));
+                            }
+                            let prop_path = snap
+                                .artifacts
                                 .iter()
-                                .any(|(_, d)| same_normalized_path(d, &main_dir))
-                        {
-                            let root_name = sr
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("SpecHub")
-                                .to_string();
-                            repo_change_dirs.push((root_name, main_dir));
-                        }
-                        let prop_path = snap
-                            .artifacts
-                            .iter()
-                            .find(|a| a.id == "proposal")
-                            .and_then(|a| a.resolved_path.clone())
-                            .unwrap_or_else(|| {
-                                sr.join("openspec")
-                                    .join("changes")
-                                    .join(chg)
-                                    .join("proposal.md")
+                                .find(|a| a.id == "proposal")
+                                .and_then(|a| a.resolved_path.clone())
+                                .unwrap_or_else(|| {
+                                    sr.join("openspec")
+                                        .join("changes")
+                                        .join(chg)
+                                        .join("proposal.md")
+                                });
+                            let prop_meta = fs::read_to_string(&prop_path).ok().map(|content| {
+                                (
+                                    parse_proposal_version_header(&content).version,
+                                    compute_sha256_hex(&content),
+                                )
                             });
-                        let prop_meta = fs::read_to_string(&prop_path).ok().map(|content| {
                             (
-                                parse_proposal_version_header(&content).version,
-                                compute_sha256_hex(&content),
+                                Some(arbiter_plugin::openspec_docs_fingerprint(
+                                    sr,
+                                    chg,
+                                    &extra_dirs,
+                                )),
+                                Some(hash_tasks_md_files(sr, chg, &extra_dirs)),
+                                prop_meta,
+                                compute_design_docs_sha256(&repo_change_dirs),
+                                compute_validate_docs_sha256(sr, chg, &extra_dirs),
                             )
-                        });
-                        (
-                            Some(arbiter_plugin::openspec_docs_fingerprint(sr, chg, &extra_dirs)),
-                            Some(hash_tasks_md_files(sr, chg, &extra_dirs)),
-                            prop_meta,
-                            compute_design_docs_sha256(&repo_change_dirs),
-                        )
-                    } else {
-                        (None, None, None, None)
-                    };
+                        } else {
+                            (None, None, None, None, None)
+                        };
                     (
                         snap,
                         stores,
@@ -13372,6 +13525,7 @@ impl ArbiterApp {
                         tasks_hash_opt,
                         prop_meta_opt,
                         design_sha_opt,
+                        validate_sha_opt,
                     )
                 })
                 .await;
@@ -13396,18 +13550,12 @@ impl ArbiterApp {
                         if let Some(th) = tasks_hash_opt {
                             app.last_tasks_poll_hash.insert(ws_id, th);
                         }
-                        let design_bumped = reconcile_design_docs_sha256_on_refresh(
-                            &app.hub,
-                            ws_id,
-                            design_sha_opt.as_deref(),
-                            &mut app.last_design_docs_sha256,
-                            &mut app.board_validate_reports,
-                        );
-                        let overlay = app.hub.flow_get_overlay(ws_id);
-                        let flow_tasks = app.hub.sync_and_get_flow_tasks(ws_id, Some(&snap.tasks));
+                        let overlay_before_reconcile = app.hub.flow_get_overlay(ws_id);
                         let terms = app.hub.workspace_terminals(ws_id);
                         let now = now_unix_i64();
-                        let clear_dispatch = if let Some(ds) = app.board_dispatch_state.get(&ws_id)
+                        let change_key = overlay_storage_key(cfg.active_change.as_deref());
+
+                        if let Some(ds) = app.board_dispatch_state.get(&ws_id)
                             && let Some(phase) = ds.active_phase.as_deref()
                         {
                             let term_opt = ds
@@ -13419,14 +13567,16 @@ impl ArbiterApp {
                                     .is_none_or(|t| matches!(t.agent_state(), AgentState::Exited));
                             let target_idle = term_opt
                                 .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
-                            match phase {
+                            let normal_done = match phase {
                                 "plan_bundle" => {
-                                    snap.is_planning_complete && !overlay.design_sync_in_progress
+                                    snap.is_planning_complete
+                                        && !overlay_before_reconcile.design_sync_in_progress
                                 }
-                                "incremental_recompute" => !overlay.design_sync_in_progress,
-                                "amend_explore" => false,
+                                "incremental_recompute" => {
+                                    !overlay_before_reconcile.design_sync_in_progress
+                                }
                                 "critic" => {
-                                    overlay
+                                    overlay_before_reconcile
                                         .design_critic_verdict
                                         .as_ref()
                                         .is_some_and(|v| v.at > ds.dispatched_at)
@@ -13435,25 +13585,11 @@ impl ArbiterApp {
                                             now,
                                             agent_exited,
                                             target_idle,
-                                            overlay.design_sync_in_progress,
+                                            overlay_before_reconcile.design_sync_in_progress,
                                         )
                                 }
-                                "proposal_finalize" => {
-                                    let (disk_ver, disk_sha) = prop_meta_opt
-                                        .as_ref()
-                                        .map_or((0, None), |(v, s)| (*v, Some(s.as_str())));
-                                    let cur_ver = overlay.proposal_version.max(disk_ver).max(1);
-                                    should_clear_proposal_finalize_dispatch(
-                                        ds,
-                                        now,
-                                        agent_exited,
-                                        target_idle,
-                                        cur_ver,
-                                        disk_sha,
-                                    )
-                                }
                                 "design" | "specs" | "tasks" | "test-plan" | "overall-design" => {
-                                    !overlay.design_sync_in_progress
+                                    !overlay_before_reconcile.design_sync_in_progress
                                         && snap.artifacts.iter().any(|a| {
                                             a.id == phase
                                                 && a.status
@@ -13464,21 +13600,94 @@ impl ArbiterApp {
                                     a.id == other
                                         && a.status == arbiter_plugin::OpenSpecArtifactStatus::Done
                                 }),
+                            };
+                            if normal_done {
+                                if let Some(removed) = app.board_dispatch_state.remove(&ws_id)
+                                    && matches!(
+                                        removed.active_phase.as_deref(),
+                                        Some("plan_bundle" | "incremental_recompute")
+                                    )
+                                {
+                                    just_closed_plan_dispatch = true;
+                                }
+                            } else if is_plan_write_phase(Some(phase)) && agent_exited {
+                                app.board_dispatch_state.remove(&ws_id);
+                                app.auto_replan_in_flight.remove(&ws_id);
+                                let _ = app.hub.flow_set_design_sync_in_progress(ws_id, false);
+                                just_closed_plan_dispatch = false;
+                                app.aborted_plan_reconcile_guard
+                                    .insert((ws_id, change_key.clone()), design_sha_opt.clone());
+                            } else if agent_exited {
+                                app.board_dispatch_state.remove(&ws_id);
                             }
-                        } else {
-                            false
-                        };
-                        let closed_phase = if clear_dispatch {
-                            app.board_dispatch_state
-                                .remove(&ws_id)
-                                .and_then(|ds| ds.active_phase)
-                        } else {
-                            None
-                        };
-                        just_closed_plan_dispatch = matches!(
-                            closed_phase.as_deref(),
-                            Some("plan_bundle" | "incremental_recompute")
+                        }
+
+                        if let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
+                            && let Some(phase) = ds.active_phase.as_deref()
+                        {
+                            let term_opt = ds
+                                .target_agent
+                                .as_deref()
+                                .and_then(|name| terms.iter().find(|t| t.agent_name == name));
+                            let agent_exited = ds.target_agent.is_some()
+                                && term_opt
+                                    .is_none_or(|t| matches!(t.agent_state(), AgentState::Exited));
+                            let target_idle = term_opt
+                                .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
+                            let clear_req = match phase {
+                                "amend_explore" => agent_exited,
+                                "proposal_finalize" => {
+                                    let (disk_ver, disk_sha) = prop_meta_opt
+                                        .as_ref()
+                                        .map_or((0, None), |(v, s)| (*v, Some(s.as_str())));
+                                    let cur_ver = overlay_before_reconcile
+                                        .proposal_version
+                                        .max(disk_ver)
+                                        .max(1);
+                                    should_clear_proposal_finalize_dispatch(
+                                        ds,
+                                        now,
+                                        agent_exited,
+                                        target_idle,
+                                        cur_ver,
+                                        disk_sha,
+                                    )
+                                }
+                                "proposal" => {
+                                    agent_exited
+                                        || snap.artifacts.iter().any(|a| {
+                                            a.id == "proposal"
+                                                && a.status
+                                                    == arbiter_plugin::OpenSpecArtifactStatus::Done
+                                        })
+                                }
+                                _ => agent_exited,
+                            };
+                            if clear_req
+                                && let Some(removed) = app.board_req_dispatch_state.remove(&ws_id)
+                                && removed.active_phase.as_deref() == Some("amend_explore")
+                            {
+                                app.amend_explore_session_choices.remove(&ws_id);
+                            }
+                        }
+
+                        let plan_dispatch_active = app.auto_replan_in_flight.contains(&ws_id)
+                            || is_plan_write_phase(
+                                app.board_dispatch_state
+                                    .get(&ws_id)
+                                    .and_then(|d| d.active_phase.as_deref()),
+                            );
+                        let _design_bumped = reconcile_design_docs_sha256_on_refresh(
+                            &app.hub,
+                            ws_id,
+                            &change_key,
+                            design_sha_opt.as_deref(),
+                            plan_dispatch_active,
+                            &mut app.last_design_docs_sha256,
+                            &mut app.aborted_plan_reconcile_guard,
                         );
+                        let overlay = app.hub.flow_get_overlay(ws_id);
+                        let flow_tasks = app.hub.sync_and_get_flow_tasks(ws_id, Some(&snap.tasks));
                         let clear_apply = if let Some(ds) = app.board_apply_dispatch_state.get(&ws_id)
                             && ds.active_phase.as_deref() == Some("apply")
                         {
@@ -13505,11 +13714,16 @@ impl ArbiterApp {
                         if clear_apply {
                             app.board_apply_dispatch_state.remove(&ws_id);
                         }
+                        app.last_validate_docs_sha256
+                            .insert(ws_id, validate_sha_opt.clone());
+                        if let Some(fp) = fp_opt {
+                            app.last_change_dir_fingerprint.insert(ws_id, fp);
+                        }
                         if let Some(snap_v) = overlay.validate_snapshot.as_ref()
-                            && app
-                                .board_validate_reports
-                                .get(&ws_id)
-                                .is_none_or(|r| snap_v.at > r.at)
+                            && should_prefer_validate_snapshot(
+                                snap_v,
+                                app.board_validate_reports.get(&ws_id),
+                            )
                         {
                             app.board_validate_reports.insert(
                                 ws_id,
@@ -13517,20 +13731,19 @@ impl ArbiterApp {
                                     ok: snap_v.ok,
                                     report: snap_v.report.clone(),
                                     fingerprint: snap_v.fingerprint,
+                                    docs_sha256: snap_v.docs_sha256.clone(),
                                     stale: false,
                                     at: snap_v.at,
                                 },
                             );
                         }
-                        if let (Some(fp), Some(rep)) =
-                            (fp_opt, app.board_validate_reports.get_mut(&ws_id))
-                            && (rep.fingerprint != fp || design_bumped)
-                        {
-                            rep.stale = true;
-                        } else if design_bumped
-                            && let Some(rep) = app.board_validate_reports.get_mut(&ws_id)
-                        {
-                            rep.stale = true;
+                        if let Some(rep) = app.board_validate_reports.get_mut(&ws_id) {
+                            rep.stale = is_validate_report_stale(
+                                rep.docs_sha256.as_deref(),
+                                rep.fingerprint,
+                                validate_sha_opt.as_deref(),
+                                fp_opt,
+                            );
                         }
                     } else {
                         snap.selected_change = None;
@@ -13553,11 +13766,35 @@ impl ArbiterApp {
                         let cfg_now = app.hub.workspace_flow_config(ws_id);
                         let skey = overlay_storage_key(cfg_now.active_change.as_deref());
                         let cur_ver = critic_version(&overlay_now);
+                        let key_now = (cur_ver, overlay_now.design_revision);
+                        let now_ts = now_unix_i64();
                         let has_plan_docs = snap_ref_has_plan_docs(app.openspec_snapshot.as_ref());
                         let design_drifted = is_proposal_design_drifted(&overlay_now);
                         let critic_ok = is_critic_ok(&overlay_now, cur_ver);
-                        let has_active_dispatch = app.board_dispatch_state.contains_key(&ws_id);
-                        let suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
+                        let has_active_dispatch = app
+                            .board_dispatch_state
+                            .get(&ws_id)
+                            .is_some_and(|ds| ds.active_phase.is_some())
+                            || app.auto_replan_in_flight.contains(&ws_id);
+                        let suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey.clone()));
+                        let critic_retry_blocked = is_auto_chain_retry_blocked(
+                            app.auto_chain_retry_backoff.get(&(
+                                ws_id,
+                                skey.clone(),
+                                AutoChainKind::Critic,
+                                key_now,
+                            )),
+                            now_ts,
+                        );
+                        let replan_retry_blocked = is_auto_chain_retry_blocked(
+                            app.auto_chain_retry_backoff.get(&(
+                                ws_id,
+                                skey,
+                                AutoChainKind::Replan,
+                                key_now,
+                            )),
+                            now_ts,
+                        );
                         if should_auto_dispatch_critic(
                             cfg_now.mode,
                             has_active_change,
@@ -13569,12 +13806,9 @@ impl ArbiterApp {
                             has_active_dispatch,
                             just_closed_plan_dispatch,
                             suppressed,
+                            critic_retry_blocked,
                         ) {
-                            app.board_dispatch_design_critic_background(
-                                ws_id,
-                                (cur_ver, overlay_now.design_revision),
-                                cx,
-                            );
+                            app.board_dispatch_design_critic_background(ws_id, key_now, cx);
                         } else if should_auto_replan_on_critic_block(
                             &cfg_now,
                             has_active_change,
@@ -13584,6 +13818,7 @@ impl ArbiterApp {
                             cur_ver,
                             has_active_dispatch,
                             suppressed,
+                            replan_retry_blocked,
                         ) {
                             app.dispatch_critic_block_revision(ws_id, true, None, cx);
                         }
@@ -13598,39 +13833,98 @@ impl ArbiterApp {
     }
 
     /// 获取当前工作区最近一次 OpenSpec 校验报告（含 stale 过期标志）
+    #[allow(dead_code)]
     pub fn active_validate_report(&self) -> Option<&ValidateReportState> {
         let ws_id = self.active_workspace_id?;
         self.board_validate_reports.get(&ws_id)
     }
 
-    /// 获取当前工作区的轻量阶段派发状态（规划/探索/挑刺等）
+    /// 统一解析指定工作区的最新规范校验报告（结合内存缓存与持久化快照，冷启动无缓存默认不标旧）
+    pub fn resolve_validate_report_for(
+        &self,
+        ws_id: WorkspaceId,
+        overlay: &FlowRuntimeOverlay,
+    ) -> Option<ValidateReportState> {
+        let mem = self.board_validate_reports.get(&ws_id);
+        if let Some(s) = overlay
+            .validate_snapshot
+            .as_ref()
+            .filter(|s| should_prefer_validate_snapshot(s, mem))
+        {
+            let cached_sha = self.last_validate_docs_sha256.get(&ws_id);
+            let cached_fp = self.last_change_dir_fingerprint.get(&ws_id).copied();
+            let stale = if cached_sha.is_some() || cached_fp.is_some() {
+                is_validate_report_stale(
+                    s.docs_sha256.as_deref(),
+                    s.fingerprint,
+                    cached_sha.and_then(|o| o.as_deref()),
+                    cached_fp,
+                )
+            } else {
+                false
+            };
+            return Some(ValidateReportState {
+                ok: s.ok,
+                report: s.report.clone(),
+                fingerprint: s.fingerprint,
+                docs_sha256: s.docs_sha256.clone(),
+                stale,
+                at: s.at,
+            });
+        }
+        mem.cloned()
+    }
+
+    /// 获取当前工作区的需求侧阶段派发状态（`proposal` / `proposal_finalize` / `amend_explore`）
+    pub fn active_board_req_dispatch_state(&self) -> Option<&OpenSpecDispatchState> {
+        let ws_id = self.active_workspace_id?;
+        self.board_req_dispatch_state.get(&ws_id)
+    }
+
+    /// 获取当前工作区的轻量阶段派发状态（规划/挑刺等）
     pub fn active_board_dispatch_state(&self) -> Option<&OpenSpecDispatchState> {
         let ws_id = self.active_workspace_id?;
         self.board_dispatch_state.get(&ws_id)
     }
 
-    /// 获取当前工作区的并行开发派发状态（与规划/探索槽位解耦）
+    /// 获取当前工作区的并行开发派发状态（与规划/需求槽位解耦）
     pub fn active_board_apply_dispatch_state(&self) -> Option<&OpenSpecDispatchState> {
         let ws_id = self.active_workspace_id?;
         self.board_apply_dispatch_state.get(&ws_id)
     }
 
-    /// 手动清除当前工作区的阶段派发状态（如提案定稿/规划/挑刺/影响探索）
+    /// 手动清除当前工作区的需求侧阶段派发状态（绝不触碰方案槽位与自动链抑制表）
+    pub fn clear_board_req_dispatch_state(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        if let Some(prev) = self.board_req_dispatch_state.remove(&ws_id) {
+            if prev.active_phase.as_deref() == Some("amend_explore") {
+                self.amend_explore_session_choices.remove(&ws_id);
+            }
+            cx.notify();
+        }
+    }
+
+    /// 手动清除当前工作区的阶段派发状态（规划/挑刺）
     pub fn clear_board_dispatch_state(&mut self, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
         };
         if let Some(prev) = self.board_dispatch_state.remove(&ws_id) {
-            if prev.active_phase.as_deref() == Some("amend_explore") {
-                self.amend_explore_session_choices.remove(&ws_id);
-            }
+            let cfg = self.hub.workspace_flow_config(ws_id);
+            let skey = overlay_storage_key(cfg.active_change.as_deref());
             if matches!(
                 prev.active_phase.as_deref(),
                 Some("plan_bundle" | "incremental_recompute" | "critic")
             ) {
-                let cfg = self.hub.workspace_flow_config(ws_id);
-                let skey = overlay_storage_key(cfg.active_change.as_deref());
-                self.auto_chain_suppressed.insert((ws_id, skey));
+                self.auto_chain_suppressed.insert((ws_id, skey.clone()));
+            }
+            if is_plan_write_phase(prev.active_phase.as_deref()) {
+                self.auto_replan_in_flight.remove(&ws_id);
+                let _ = self.hub.flow_set_design_sync_in_progress(ws_id, false);
+                self.aborted_plan_reconcile_guard.insert((ws_id, skey), None);
+                self.refresh_openspec_snapshot(cx);
             }
             cx.notify();
         }
@@ -13768,10 +14062,18 @@ impl ArbiterApp {
             snap.is_planning_complete = false;
         }
         self.board_validate_reports.remove(&ws_id);
+        self.board_req_dispatch_state.remove(&ws_id);
         self.board_dispatch_state.remove(&ws_id);
         self.board_apply_dispatch_state.remove(&ws_id);
+        self.auto_replan_in_flight.remove(&ws_id);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != ws_id);
+        self.aborted_plan_reconcile_guard
+            .retain(|(w, _), _| *w != ws_id);
         self.last_tasks_poll_hash.remove(&ws_id);
         self.last_design_docs_sha256.remove(&ws_id);
+        self.last_validate_docs_sha256.remove(&ws_id);
+        self.last_change_dir_fingerprint.remove(&ws_id);
         self.board_selected_task_key = None;
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
@@ -13833,12 +14135,20 @@ impl ArbiterApp {
         self.openspec_selected_root = Some(root);
         self.openspec_selected_change = Some(change.clone());
         self.board_validate_reports.remove(&ws_id);
+        self.board_req_dispatch_state.remove(&ws_id);
         self.board_dispatch_state.remove(&ws_id);
         self.board_apply_dispatch_state.remove(&ws_id);
+        self.auto_replan_in_flight.remove(&ws_id);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != ws_id);
+        self.aborted_plan_reconcile_guard
+            .retain(|(w, _), _| *w != ws_id);
         self.amend_explore_session_choices.remove(&ws_id);
         self.board_sub_views.remove(&ws_id);
         self.last_tasks_poll_hash.remove(&ws_id);
         self.last_design_docs_sha256.remove(&ws_id);
+        self.last_validate_docs_sha256.remove(&ws_id);
+        self.last_change_dir_fingerprint.remove(&ws_id);
         self.board_selected_task_key = None;
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
@@ -14390,10 +14700,18 @@ impl ArbiterApp {
         self.openspec_selected_root = Some(root.clone());
         self.openspec_selected_change = Some(created.clone());
         self.board_validate_reports.remove(&target_ws_id);
+        self.board_req_dispatch_state.remove(&target_ws_id);
         self.board_dispatch_state.remove(&target_ws_id);
         self.board_apply_dispatch_state.remove(&target_ws_id);
+        self.auto_replan_in_flight.remove(&target_ws_id);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != target_ws_id);
+        self.aborted_plan_reconcile_guard
+            .retain(|(w, _), _| *w != target_ws_id);
         self.last_tasks_poll_hash.remove(&target_ws_id);
         self.last_design_docs_sha256.remove(&target_ws_id);
+        self.last_validate_docs_sha256.remove(&target_ws_id);
+        self.last_change_dir_fingerprint.remove(&target_ws_id);
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
         self.show_new_req_modal = false;
@@ -14483,7 +14801,7 @@ impl ArbiterApp {
                                     cx,
                                 );
                             } else {
-                                app.board_dispatch_state.insert(
+                                app.board_req_dispatch_state.insert(
                                     target_ws_id,
                                     OpenSpecDispatchState {
                                         active_phase: Some("proposal_finalize".to_string()),
@@ -14791,10 +15109,18 @@ impl ArbiterApp {
         self.openspec_selected_root = Some(root.clone());
         self.openspec_selected_change = Some(slug.clone());
         self.board_validate_reports.remove(&target_ws_id);
+        self.board_req_dispatch_state.remove(&target_ws_id);
         self.board_dispatch_state.remove(&target_ws_id);
         self.board_apply_dispatch_state.remove(&target_ws_id);
+        self.auto_replan_in_flight.remove(&target_ws_id);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != target_ws_id);
+        self.aborted_plan_reconcile_guard
+            .retain(|(w, _), _| *w != target_ws_id);
         self.last_tasks_poll_hash.remove(&target_ws_id);
         self.last_design_docs_sha256.remove(&target_ws_id);
+        self.last_validate_docs_sha256.remove(&target_ws_id);
+        self.last_change_dir_fingerprint.remove(&target_ws_id);
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
         if self.show_new_req_modal {
@@ -14871,7 +15197,7 @@ impl ArbiterApp {
                             .dispatch_human_message(target_ws_id, &planner, short_msg)
                         {
                             Ok(()) => {
-                                app.board_dispatch_state.insert(
+                                app.board_req_dispatch_state.insert(
                                     target_ws_id,
                                     OpenSpecDispatchState {
                                         active_phase: Some("proposal_finalize".to_string()),
@@ -15164,8 +15490,19 @@ impl ArbiterApp {
             None
         };
 
-        let parallel_tasks =
-            build_parallel_apply_tasks(&all_tasks, single_repo_fallback.as_deref());
+        let alive_agents: HashSet<String> = self
+            .hub
+            .workspace_terminals(ws_id)
+            .into_iter()
+            .filter(|t| t.is_alive() && t.provider_id != "shell")
+            .map(|t| t.agent_name.clone())
+            .collect();
+
+        let parallel_tasks = build_parallel_apply_tasks(
+            &all_tasks,
+            single_repo_fallback.as_deref(),
+            &alive_agents,
+        );
 
         if parallel_tasks.is_empty() {
             if all_tasks
@@ -15187,6 +15524,16 @@ impl ArbiterApp {
             .iter()
             .filter(|t| t.ready)
             .map(|t| t.key.clone())
+            .collect();
+        let reclaim_orphan_keys: Vec<String> = wave1_keys
+            .iter()
+            .filter(|key| {
+                all_tasks
+                    .iter()
+                    .find(|t| &t.key == *key)
+                    .is_some_and(|t| is_orphan_doing_task(t, &alive_agents))
+            })
+            .cloned()
             .collect();
         let captured_override = self
             .stage_dispatch_override(ws_id, StageSlot::Implement)
@@ -15265,10 +15612,12 @@ impl ArbiterApp {
                             .dispatch_human_message(ws_id, &target_agent, short_msg)
                         {
                             Ok(()) => {
-                                let _ = app.hub.flow_mark_parallel_tasks_doing(
+                                let _ = app.hub.flow_mark_parallel_tasks_doing_ex(
                                     ws_id,
                                     &wave1_keys,
                                     &target_agent,
+                                    &reclaim_orphan_keys,
+                                    newly_spawned,
                                 );
                                 app.board_apply_dispatch_state.insert(
                                     ws_id,
@@ -15428,14 +15777,20 @@ impl ArbiterApp {
         let Some(ws_id) = self.active_workspace_id else {
             return;
         };
-        match self.hub.flow_submit_task(ws_id, &key, "user", None) {
-            Ok(t) => {
-                let msg = if t.review_delivered
-                    && let Some(rev) = t.reviewer.as_deref()
-                {
-                    format!("任务 #{} 已提交审查并投递（@{rev}）", t.key)
-                } else {
-                    format!("任务 #{} 已转入等待审查（未自动投递）", t.key)
+        match self.hub.flow_submit_task_with_outcome(ws_id, &key, "user", None) {
+            Ok((t, outcome)) => {
+                let msg = match outcome {
+                    ReviewDeliveryOutcome::Delivered => format!(
+                        "任务 #{} 已提交审查并投递（@{}）",
+                        t.key,
+                        t.reviewer.as_deref().unwrap_or("")
+                    ),
+                    ReviewDeliveryOutcome::QueuedBackgroundSpawn => {
+                        format!("任务 #{} 已转入等待审查（未自动投递，后台拉起独立审查会话中）", t.key)
+                    }
+                    ReviewDeliveryOutcome::NotAutoDelivered => {
+                        format!("任务 #{} 已转入等待审查（未自动投递）", t.key)
+                    }
                 };
                 self.set_notice(false, msg, cx);
             }
@@ -15451,6 +15806,8 @@ impl ArbiterApp {
         let next = !self.hub.workspace_flow_config(ws_id).auto_critic_replan;
         match self.hub.flow_set_auto_critic_replan(ws_id, next) {
             Ok(()) => {
+                self.auto_chain_retry_backoff
+                    .retain(|(w, _, k, _), _| !(*w == ws_id && *k == AutoChainKind::Replan));
                 self.set_notice(
                     false,
                     if next {
@@ -15497,28 +15854,36 @@ impl ArbiterApp {
         if pending.is_empty() {
             return;
         }
-        let mut failed_spawns: HashSet<(WorkspaceId, String)> = HashSet::new();
+        let mut failed_spawns: HashMap<(WorkspaceId, String), String> = HashMap::new();
         for req in pending {
             let existing_rev = self.hub.resolve_code_review_agent(
                 req.workspace_id,
                 &req.change_key,
                 Some(&req.actor),
             );
+            let mut spawn_err: Option<String> = None;
             let target_opt = if let Some(agent) = existing_rev {
                 Some((agent, false))
-            } else if failed_spawns.contains(&(req.workspace_id, req.change_key.clone())) {
+            } else if let Some(prev_err) =
+                failed_spawns.get(&(req.workspace_id, req.change_key.clone()))
+            {
+                spawn_err = Some(prev_err.clone());
                 None
             } else {
-                let spawned = self.resolve_stage_dispatch_terminal_silent(
+                match self.resolve_stage_dispatch_terminal_silent(
                     req.workspace_id,
                     StageSlot::Critic,
                     Some(code_review_phase_tag(&req.change_key)),
                     cx,
-                );
-                if spawned.is_none() {
-                    failed_spawns.insert((req.workspace_id, req.change_key.clone()));
+                ) {
+                    Ok(res) => Some(res),
+                    Err(err_msg) => {
+                        failed_spawns
+                            .insert((req.workspace_id, req.change_key.clone()), err_msg.clone());
+                        spawn_err = Some(err_msg);
+                        None
+                    }
                 }
-                spawned
             };
             match target_opt {
                 Some((agent, newly_spawned)) => {
@@ -15553,10 +15918,13 @@ impl ArbiterApp {
                     }
                 }
                 None => {
+                    let reason = spawn_err.unwrap_or_else(|| {
+                        "后台拉起专属代码审查会话失败，请检查模型配置或手动派发".to_string()
+                    });
                     self.hub.flow_mark_review_undelivered(
                         req.workspace_id,
                         &req.task_key,
-                        "后台拉起专属代码审查会话失败，请检查模型配置或手动派发",
+                        &reason,
                     );
                 }
             }
@@ -15581,21 +15949,24 @@ impl ArbiterApp {
             return;
         }
         let exclude = task.assignee.as_deref();
-        let target_opt = if let Some(existing) =
+        let (agent, newly_spawned) = if let Some(existing) =
             self.hub.resolve_code_review_agent(ws_id, &skey, exclude)
         {
-            Some((existing, false))
+            (existing, false)
         } else {
-            self.resolve_stage_dispatch_terminal_silent(
+            match self.resolve_stage_dispatch_terminal_silent(
                 ws_id,
                 StageSlot::Critic,
                 Some(code_review_phase_tag(&skey)),
                 cx,
-            )
-        };
-        let Some((agent, newly_spawned)) = target_opt else {
-            self.set_notice(true, "拉起专属代码审查会话失败，请检查 Critic 阶段路由配置", cx);
-            return;
+            ) {
+                Ok(res) => res,
+                Err(err_msg) => {
+                    self.set_notice(true, format!("拉起专属代码审查会话失败: {err_msg}"), cx);
+                    cx.notify();
+                    return;
+                }
+            }
         };
         if newly_spawned {
             let zh_title = self.resolve_change_display_title(
@@ -15813,7 +16184,7 @@ impl ArbiterApp {
 
     /// 检查工作区是否处于两段式需求变更探索态且拍板目标仍为在线的原探索会话
     pub fn is_amend_finalize_targeting_online_explore(&self, ws_id: WorkspaceId) -> bool {
-        let Some(ds) = self.board_dispatch_state.get(&ws_id) else {
+        let Some(ds) = self.board_req_dispatch_state.get(&ws_id) else {
             return false;
         };
         if ds.active_phase.as_deref() != Some("amend_explore") {
@@ -15840,12 +16211,12 @@ impl ArbiterApp {
         disk_sha256: Option<&str>,
         overlay: &arbiter_swarm::FlowRuntimeOverlay,
     ) {
-        let Some(ds) = self.board_dispatch_state.get(&ws_id) else {
+        let Some(ds) = self.board_req_dispatch_state.get(&ws_id) else {
             return;
         };
         let cur_ver = overlay.proposal_version.max(disk_version).max(1);
         if amend_explore_proposal_updated(ds, cur_ver, disk_sha256) {
-            self.board_dispatch_state.remove(&ws_id);
+            self.board_req_dispatch_state.remove(&ws_id);
             self.amend_explore_session_choices.remove(&ws_id);
         }
     }
@@ -15857,7 +16228,7 @@ impl ArbiterApp {
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
         self.amend_modal_target = self.capture_modal_target_context();
         if let Some(ws_id) = self.active_workspace_id
-            && let Some(ds) = self.board_dispatch_state.get(&ws_id).cloned()
+            && let Some(ds) = self.board_req_dispatch_state.get(&ws_id).cloned()
             && ds.active_phase.as_deref() == Some("amend_explore")
         {
             self.amend_modal_two_phase = true;
@@ -16053,7 +16424,7 @@ impl ArbiterApp {
         let source_bug_ids = if !self.amend_source_bug_ids.is_empty() {
             self.amend_source_bug_ids.clone()
         } else {
-            self.board_dispatch_state
+            self.board_req_dispatch_state
                 .get(&target_ws_id)
                 .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
                 .map(|ds| ds.amend_source_bug_ids.clone())
@@ -16122,7 +16493,7 @@ impl ArbiterApp {
                                     );
                                     fh.focus(window, cx);
                                 }
-                                app.board_dispatch_state.insert(
+                                app.board_req_dispatch_state.insert(
                                     target_ws_id,
                                     OpenSpecDispatchState {
                                         active_phase: Some("amend_explore".to_string()),
@@ -16213,7 +16584,7 @@ impl ArbiterApp {
         self.consume_pending_amend_input_clear(window, cx);
         let target_ws_id = ws_id;
         let active_explore = self
-            .board_dispatch_state
+            .board_req_dispatch_state
             .get(&target_ws_id)
             .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
             .cloned();
@@ -16377,7 +16748,7 @@ impl ArbiterApp {
         }
 
         if active_explore.is_some() {
-            self.board_dispatch_state.remove(&target_ws_id);
+            self.board_req_dispatch_state.remove(&target_ws_id);
         }
         self.amend_explore_session_choices.remove(&target_ws_id);
         self.show_amend_modal = false;
@@ -16449,7 +16820,7 @@ impl ArbiterApp {
                                 &target_agent,
                                 short_msg,
                             );
-                            app.board_dispatch_state.insert(
+                            app.board_req_dispatch_state.insert(
                                 target_ws_id,
                                 OpenSpecDispatchState {
                                     active_phase: Some("proposal_finalize".to_string()),
@@ -16973,22 +17344,16 @@ impl ArbiterApp {
             Ok(ver) => {
                 self.external_proposal_drift = None;
                 self.show_external_drift_diff_modal = false;
-                if let Some(ds) = self.board_dispatch_state.get_mut(&ws_id)
-                    && matches!(
-                        ds.active_phase.as_deref(),
-                        Some(
-                            "incremental_recompute"
-                                | "plan_bundle"
-                                | "design"
-                                | "specs"
-                                | "tasks"
-                                | "test-plan"
-                                | "overall-design"
-                        )
-                    )
+                if self
+                    .board_dispatch_state
+                    .get(&ws_id)
+                    .is_some_and(|ds| is_plan_write_phase(ds.active_phase.as_deref()))
                 {
-                    ds.active_phase = None;
+                    self.board_dispatch_state.remove(&ws_id);
                 }
+                let cfg = self.hub.workspace_flow_config(ws_id);
+                let skey = overlay_storage_key(cfg.active_change.as_deref());
+                self.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
                 self.refresh_openspec_snapshot(cx);
                 self.refresh_rail_spec_overview(cx);
                 self.set_notice(
@@ -17042,22 +17407,16 @@ impl ArbiterApp {
         match self.hub.flow_mark_design_dirty_rollback(ws_id, "user", None) {
             Ok(()) => {
                 self.stage_action_menu_open = false;
-                if let Some(ds) = self.board_dispatch_state.get_mut(&ws_id)
-                    && matches!(
-                        ds.active_phase.as_deref(),
-                        Some(
-                            "incremental_recompute"
-                                | "plan_bundle"
-                                | "design"
-                                | "specs"
-                                | "tasks"
-                                | "test-plan"
-                                | "overall-design"
-                        )
-                    )
+                if self
+                    .board_dispatch_state
+                    .get(&ws_id)
+                    .is_some_and(|ds| is_plan_write_phase(ds.active_phase.as_deref()))
                 {
-                    ds.active_phase = None;
+                    self.board_dispatch_state.remove(&ws_id);
                 }
+                let cfg = self.hub.workspace_flow_config(ws_id);
+                let skey = overlay_storage_key(cfg.active_change.as_deref());
+                self.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
                 self.refresh_openspec_snapshot(cx);
                 self.refresh_rail_spec_overview(cx);
                 self.set_notice(false, "已撤销方案同步状态并重新标脏，退回对齐需求基线", cx);
@@ -17172,12 +17531,12 @@ impl ArbiterApp {
                 self.show_external_drift_diff_modal = false;
                 self.stage_action_menu_open = false;
                 if self
-                    .board_dispatch_state
+                    .board_req_dispatch_state
                     .get(&ws_id)
                     .and_then(|ds| ds.active_phase.as_deref())
                     == Some("amend_explore")
                 {
-                    self.board_dispatch_state.remove(&ws_id);
+                    self.board_req_dispatch_state.remove(&ws_id);
                     self.amend_explore_session_choices.remove(&ws_id);
                 }
                 self.refresh_openspec_snapshot(cx);
@@ -18826,10 +19185,18 @@ impl ArbiterApp {
         self.openspec_selected_root = Some(root.clone());
         self.openspec_selected_change = Some(created.clone());
         self.board_validate_reports.remove(&target_ws_id);
+        self.board_req_dispatch_state.remove(&target_ws_id);
         self.board_dispatch_state.remove(&target_ws_id);
         self.board_apply_dispatch_state.remove(&target_ws_id);
+        self.auto_replan_in_flight.remove(&target_ws_id);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != target_ws_id);
+        self.aborted_plan_reconcile_guard
+            .retain(|(w, _), _| *w != target_ws_id);
         self.last_tasks_poll_hash.remove(&target_ws_id);
         self.last_design_docs_sha256.remove(&target_ws_id);
+        self.last_validate_docs_sha256.remove(&target_ws_id);
+        self.last_change_dir_fingerprint.remove(&target_ws_id);
         self.board_selected_artifact_id = None;
         self.board_selected_artifact_file = None;
         self.show_new_req_modal = false;
@@ -18913,7 +19280,7 @@ impl ArbiterApp {
     pub fn board_sub_view_for(&self, ws_id: WorkspaceId) -> BoardSubView {
         let remembered = self.board_sub_views.get(&ws_id).copied();
         let is_amend_explore = self
-            .board_dispatch_state
+            .board_req_dispatch_state
             .get(&ws_id)
             .and_then(|ds| ds.active_phase.as_deref())
             == Some("amend_explore");
@@ -19186,6 +19553,7 @@ impl ArbiterApp {
             let _ = self
                 .hub
                 .save_global_stage_agent_routes(&self.global_stage_routes);
+            self.auto_chain_retry_backoff.clear();
             self.sync_global_stage_model_inputs(window, cx);
             cx.notify();
         }
@@ -19204,6 +19572,7 @@ impl ArbiterApp {
         let _ = self
             .hub
             .save_global_stage_agent_routes(&self.global_stage_routes);
+        self.auto_chain_retry_backoff.clear();
         cx.notify();
     }
 
@@ -19216,6 +19585,8 @@ impl ArbiterApp {
         let mut cfg = self.hub.workspace_flow_config(ws_id);
         cfg.stage_agent_routes = None;
         self.hub.set_workspace_flow_config(ws_id, cfg);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != ws_id);
         self.sync_ws_stage_model_inputs(ws_id, window, cx);
         self.set_notice(false, "已恢复工作区阶段路由跟随全局默认", cx);
         cx.notify();
@@ -19311,6 +19682,7 @@ impl ArbiterApp {
             Some(window),
             cx,
         )
+        .ok()
     }
 
     pub fn resolve_stage_dispatch_terminal_silent(
@@ -19319,7 +19691,7 @@ impl ArbiterApp {
         slot: StageSlot,
         custom_phase_tag: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Result<(String, bool), String> {
         self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             slot,
@@ -19341,7 +19713,7 @@ impl ArbiterApp {
         custom_phase_tag: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Result<(String, bool), String> {
         let ai_providers: Vec<CliProvider> = self
             .plugin_host
             .available_providers()
@@ -19377,20 +19749,20 @@ impl ArbiterApp {
                     {
                         self.open_cli_settings(w, cx);
                     }
-                    self.set_notice(true, err_msg, cx);
+                    self.set_notice(true, err_msg.clone(), cx);
                 }
-                return None;
+                return Err(err_msg);
             }
         };
 
         match resolved.target {
-            StageDispatchTarget::ExistingSession { agent_name, .. } => Some((agent_name, false)),
+            StageDispatchTarget::ExistingSession { agent_name, .. } => Ok((agent_name, false)),
             StageDispatchTarget::ReusePhaseSession { agent_name, .. } => {
                 self.hub.set_terminal_phase_tag(
                     &agent_name,
                     Some(custom_phase_tag.unwrap_or_else(|| slot.as_tag().to_string())),
                 );
-                Some((agent_name, false))
+                Ok((agent_name, false))
             }
             StageDispatchTarget::SpawnNew {
                 provider,
@@ -19441,13 +19813,14 @@ impl ArbiterApp {
                             }
                         }
                         cx.notify();
-                        Some((term.agent_name.clone(), true))
+                        Ok((term.agent_name.clone(), true))
                     }
                     Err(e) => {
+                        let err_msg = format!("启动 CLI 终端失败: {e:#}");
                         if !silent_background {
-                            self.set_notice(true, format!("启动 CLI 终端失败: {e:#}"), cx);
+                            self.set_notice(true, err_msg.clone(), cx);
                         }
-                        None
+                        Err(err_msg)
                     }
                 }
             }
@@ -19691,7 +20064,9 @@ impl ArbiterApp {
         {
             Ok(critic) => {
                 let skey = overlay_storage_key(cfg.active_change.as_deref());
-                self.auto_chain_suppressed.remove(&(ws_id, skey));
+                self.auto_chain_suppressed.remove(&(ws_id, skey.clone()));
+                self.auto_chain_retry_backoff
+                    .retain(|(w, s, k, _), _| !(*w == ws_id && s == &skey && *k == AutoChainKind::Critic));
                 self.clear_stage_dispatch_override(ws_id, StageSlot::Critic, cx);
                 self.board_dispatch_state.insert(
                     ws_id,
@@ -19731,6 +20106,52 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 记录自动挑刺/自动回流失败并应用内存退避（第 1 次 30s，第 2 次暂停该版本自动重试并提示手动操作）
+    fn record_auto_chain_failure(
+        &mut self,
+        ws_id: WorkspaceId,
+        skey: &str,
+        kind: AutoChainKind,
+        key: (u32, u32),
+        err_msg: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = now_unix_i64();
+        let map_key = (ws_id, skey.to_string(), kind, key);
+        let prev_count = self
+            .auto_chain_retry_backoff
+            .get(&map_key)
+            .map(|(c, _)| *c)
+            .unwrap_or(0);
+        let next_count = prev_count.saturating_add(1);
+        let label = match kind {
+            AutoChainKind::Critic => "自动方案挑刺",
+            AutoChainKind::Replan => "自动回流修订",
+        };
+        if next_count >= 2 {
+            self.auto_chain_retry_backoff
+                .insert(map_key, (2, i64::MAX));
+            let action_hint = match kind {
+                AutoChainKind::Critic => "「重新挑刺」",
+                AutoChainKind::Replan => "「修订方案」",
+            };
+            self.set_notice(
+                true,
+                format!("{label}连续失败（{err_msg}），已暂停该版本自动重试，可手动点击{action_hint}恢复"),
+                cx,
+            );
+        } else {
+            self.auto_chain_retry_backoff
+                .insert(map_key, (1, now.saturating_add(30)));
+            self.set_notice(
+                true,
+                format!("{label}失败（{err_msg}），30 秒后将自动重试"),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     /// 方案生成/同步完成后后台静默自动派发方案挑刺（不切换标签页、不抢占焦点）
     pub fn board_dispatch_design_critic_background(
         &mut self,
@@ -19738,12 +20159,20 @@ impl ArbiterApp {
         key: (u32, u32),
         cx: &mut Context<Self>,
     ) {
-        self.hub.flow_mark_auto_critic_dispatched(ws_id, key);
         let cfg = self.hub.workspace_flow_config(ws_id);
         if cfg.mode == FlowMode::Scratch {
             return;
         }
+        let skey = overlay_storage_key(cfg.active_change.as_deref());
         let Some((root, change)) = self.resolve_active_spec_root_and_change(ws_id) else {
+            self.record_auto_chain_failure(
+                ws_id,
+                &skey,
+                AutoChainKind::Critic,
+                key,
+                "当前工作区尚未绑定 OpenSpec 变更",
+                cx,
+            );
             return;
         };
         let change_dir = root.join("openspec").join("changes").join(&change);
@@ -19764,6 +20193,14 @@ impl ArbiterApp {
             }
         }
         if !candidate_dirs.iter().any(|d| d.is_dir()) {
+            self.record_auto_chain_failure(
+                ws_id,
+                &skey,
+                AutoChainKind::Critic,
+                key,
+                &format!("未找到 OpenSpec 变更目录: {change}"),
+                cx,
+            );
             return;
         }
         let has_plan_doc = candidate_dirs.iter().any(|d| {
@@ -19772,39 +20209,77 @@ impl ArbiterApp {
                 || d.join("overall-design.md").is_file()
         });
         if !has_plan_doc {
+            self.record_auto_chain_failure(
+                ws_id,
+                &skey,
+                AutoChainKind::Critic,
+                key,
+                "缺少 proposal.md / design.md 方案文档",
+                cx,
+            );
             return;
         }
-        let Some((target_agent, _newly_spawned)) =
-            self.resolve_stage_dispatch_terminal_silent(ws_id, StageSlot::Critic, None, cx)
-        else {
-            return;
+        let target_agent = match self.resolve_stage_dispatch_terminal_silent(
+            ws_id,
+            StageSlot::Critic,
+            None,
+            cx,
+        ) {
+            Ok((agent, _newly_spawned)) => agent,
+            Err(err_msg) => {
+                self.record_auto_chain_failure(
+                    ws_id,
+                    &skey,
+                    AutoChainKind::Critic,
+                    key,
+                    &err_msg,
+                    cx,
+                );
+                return;
+            }
         };
-        if let Ok(critic) = self
+        match self
             .hub
             .flow_dispatch_design_critic(ws_id, "auto", Some(&target_agent))
         {
-            self.clear_stage_dispatch_override(ws_id, StageSlot::Critic, cx);
-            self.board_dispatch_state.insert(
-                ws_id,
-                OpenSpecDispatchState {
-                    active_phase: Some("critic".to_string()),
-                    target_agent: Some(critic.clone()),
-                    dispatched_at: now_unix_i64(),
-                    ..Default::default()
-                },
-            );
-            let zh_title = self.resolve_change_display_title(Some(&root), &change);
-            self.maybe_set_auto_chinese_session_title(
-                ws_id,
-                &critic,
-                format_auto_session_title(
-                    self.is_workspace_worktree(ws_id),
-                    "方案挑刺",
-                    &zh_title,
-                ),
-            );
-            self.set_notice(false, format!("已后台自动派发方案挑刺给 @{critic}"), cx);
-            cx.notify();
+            Ok(critic) => {
+                self.hub.flow_mark_auto_critic_dispatched(ws_id, key);
+                self.auto_chain_retry_backoff.retain(|(w, s, k, _), _| {
+                    !(*w == ws_id && s == &skey && *k == AutoChainKind::Critic)
+                });
+                self.clear_stage_dispatch_override(ws_id, StageSlot::Critic, cx);
+                self.board_dispatch_state.insert(
+                    ws_id,
+                    OpenSpecDispatchState {
+                        active_phase: Some("critic".to_string()),
+                        target_agent: Some(critic.clone()),
+                        dispatched_at: now_unix_i64(),
+                        ..Default::default()
+                    },
+                );
+                let zh_title = self.resolve_change_display_title(Some(&root), &change);
+                self.maybe_set_auto_chinese_session_title(
+                    ws_id,
+                    &critic,
+                    format_auto_session_title(
+                        self.is_workspace_worktree(ws_id),
+                        "方案挑刺",
+                        &zh_title,
+                    ),
+                );
+                self.set_notice(false, format!("已后台自动派发方案挑刺给 @{critic}"), cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.record_auto_chain_failure(
+                    ws_id,
+                    &skey,
+                    AutoChainKind::Critic,
+                    key,
+                    &format!("{e:#}"),
+                    cx,
+                );
+            }
         }
     }
 
@@ -19830,15 +20305,16 @@ impl ArbiterApp {
             }
             return;
         };
-        if silent_background {
-            self.hub.flow_mark_auto_replan_dispatched(
-                ws_id,
-                key,
-                overlay.auto_critic_replan_rounds.saturating_add(1),
-            );
-        } else {
+        if !self.auto_replan_in_flight.insert(ws_id) {
+            return;
+        }
+        cx.notify();
+        if !silent_background {
             let skey = overlay_storage_key(cfg.active_change.as_deref());
-            self.auto_chain_suppressed.remove(&(ws_id, skey));
+            self.auto_chain_suppressed.remove(&(ws_id, skey.clone()));
+            self.auto_chain_retry_backoff.retain(|(w, s, k, _), _| {
+                !(*w == ws_id && s == &skey && *k == AutoChainKind::Replan)
+            });
             self.hub.flow_reset_auto_replan_rounds(ws_id);
         }
 
@@ -19853,13 +20329,17 @@ impl ArbiterApp {
         );
         let tasks = self.active_flow_tasks(ws_id);
         let brief = build_plan_bundle_mode_brief(true, &tasks, Some(&extra));
+        let auto_replan_ctx = silent_background
+            .then_some((key, overlay.auto_critic_replan_rounds.saturating_add(1)));
         self.dispatch_openspec_plan_bundle_core(
             Some(ws_id),
             brief,
             true,
             None,
-            true,
+            false,
             silent_background,
+            true,
+            auto_replan_ctx,
             window.map(|w| w.window_handle()),
             cx,
         );
@@ -21073,21 +21553,26 @@ impl ArbiterApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (rep, fp) = cx
+            let (rep, fp, docs_sha256) = cx
                 .background_executor()
                 .spawn(async move {
                     let rep = validate_openspec_workspace(&roots);
                     let fp = arbiter_plugin::openspec_docs_fingerprint(&root, &change, &extra_dirs);
-                    (rep, fp)
+                    let docs_sha256 = compute_validate_docs_sha256(&root, &change, &extra_dirs);
+                    (rep, fp, docs_sha256)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_validate_ws.remove(&ws_id);
                 let ok = rep.all_ok;
-                if let Err(e) =
-                    app.hub
-                        .set_validate_snapshot(ws_id, ok, rep.merged_report.clone(), fp, "ui")
-                {
+                if let Err(e) = app.hub.set_validate_snapshot(
+                    ws_id,
+                    ok,
+                    rep.merged_report.clone(),
+                    fp,
+                    docs_sha256.clone(),
+                    "ui",
+                ) {
                     app.set_notice(true, format!("持久化校验结果失败: {e:#}"), cx);
                 }
                 app.board_validate_reports.insert(
@@ -21096,10 +21581,13 @@ impl ArbiterApp {
                         ok,
                         report: rep.merged_report,
                         fingerprint: fp,
+                        docs_sha256: docs_sha256.clone(),
                         stale: false,
                         at: now_unix_i64(),
                     },
                 );
+                app.last_validate_docs_sha256.insert(ws_id, docs_sha256);
+                app.last_change_dir_fingerprint.insert(ws_id, fp);
                 app.set_notice(
                     !ok,
                     if ok {
@@ -21268,10 +21756,18 @@ impl ArbiterApp {
                     if !main_change_dir_check.is_dir() {
                         app.openspec_selected_change = None;
                         app.board_validate_reports.remove(&ws_id);
+                        app.board_req_dispatch_state.remove(&ws_id);
                         app.board_dispatch_state.remove(&ws_id);
                         app.board_apply_dispatch_state.remove(&ws_id);
+                        app.auto_replan_in_flight.remove(&ws_id);
+                        app.auto_chain_retry_backoff
+                            .retain(|(w, _, _, _), _| *w != ws_id);
+                        app.aborted_plan_reconcile_guard
+                            .retain(|(w, _), _| *w != ws_id);
                         app.last_tasks_poll_hash.remove(&ws_id);
                         app.last_design_docs_sha256.remove(&ws_id);
+                        app.last_validate_docs_sha256.remove(&ws_id);
+                        app.last_change_dir_fingerprint.remove(&ws_id);
                         app.board_selected_artifact_id = None;
                         app.board_selected_artifact_file = None;
                         let mut cfg = app.hub.workspace_flow_config(ws_id);
@@ -21656,7 +22152,16 @@ impl ArbiterApp {
                                 };
                                 if phase_for_state == "apply" {
                                     app.board_apply_dispatch_state.insert(ws_id, state);
+                                } else if matches!(
+                                    phase_for_state.as_str(),
+                                    "proposal" | "proposal_finalize" | "amend_explore"
+                                ) {
+                                    app.board_req_dispatch_state.insert(ws_id, state);
                                 } else {
+                                    if is_plan_write_phase(Some(phase_for_state.as_str())) {
+                                        let skey = overlay_storage_key(Some(&change_for_title));
+                                        app.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
+                                    }
                                     app.board_dispatch_state.insert(ws_id, state);
                                 }
                                 let zh_title = app.resolve_change_display_title(
@@ -21743,6 +22248,8 @@ impl ArbiterApp {
             stage_override,
             false,
             false,
+            false,
+            None,
             Some(window.window_handle()),
             cx,
         );
@@ -21773,7 +22280,18 @@ impl ArbiterApp {
             &tasks,
             feedback_note.as_deref(),
         );
-        self.dispatch_openspec_plan_bundle_core(Some(ws_id), brief, false, None, true, false, None, cx);
+        self.dispatch_openspec_plan_bundle_core(
+            Some(ws_id),
+            brief,
+            false,
+            None,
+            true,
+            false,
+            false,
+            None,
+            None,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21786,10 +22304,13 @@ impl ArbiterApp {
         change_for_title: &str,
         bump_design_revision: bool,
         silent_background: bool,
+        track_replan_in_flight: bool,
+        auto_replan_ctx: Option<((u32, u32), u32)>,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some((target_agent, newly_spawned)) = self.resolve_stage_dispatch_terminal_inner(
+        let skey = overlay_storage_key(Some(change_for_title));
+        let (target_agent, newly_spawned) = match self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             StageSlot::Planning,
             effective_override,
@@ -21797,8 +22318,25 @@ impl ArbiterApp {
             None,
             window.as_deref_mut(),
             cx,
-        ) else {
-            return;
+        ) {
+            Ok(res) => res,
+            Err(err_msg) => {
+                if track_replan_in_flight {
+                    self.auto_replan_in_flight.remove(&ws_id);
+                }
+                if let Some((key, _)) = auto_replan_ctx {
+                    self.record_auto_chain_failure(
+                        ws_id,
+                        &skey,
+                        AutoChainKind::Replan,
+                        key,
+                        &err_msg,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
         };
         if newly_spawned && !silent_background {
             self.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
@@ -21814,10 +22352,20 @@ impl ArbiterApp {
         }
         match self.hub.dispatch_human_message(ws_id, &target_agent, short_msg) {
             Ok(()) => {
-                if !silent_background {
-                    let skey = overlay_storage_key(Some(change_for_title));
-                    self.auto_chain_suppressed.remove(&(ws_id, skey));
+                if track_replan_in_flight {
+                    self.auto_replan_in_flight.remove(&ws_id);
                 }
+                if let Some((key, next_rounds)) = auto_replan_ctx {
+                    self.hub
+                        .flow_mark_auto_replan_dispatched(ws_id, key, next_rounds);
+                    self.auto_chain_retry_backoff.retain(|(w, s, k, _), _| {
+                        !(*w == ws_id && s == &skey && *k == AutoChainKind::Replan)
+                    });
+                }
+                if !silent_background {
+                    self.auto_chain_suppressed.remove(&(ws_id, skey.clone()));
+                }
+                self.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
                 self.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
                 self.board_dispatch_state.insert(
                     ws_id,
@@ -21843,9 +22391,6 @@ impl ArbiterApp {
                     let _ = self.hub.flow_bump_design_revision(ws_id, None);
                 }
                 let _ = self.hub.flow_set_design_sync_in_progress(ws_id, true);
-                if let Some(rep) = self.board_validate_reports.get_mut(&ws_id) {
-                    rep.stale = true;
-                }
                 if silent_background {
                     self.set_notice(
                         false,
@@ -21869,8 +22414,21 @@ impl ArbiterApp {
                 }
             }
             Err(e) => {
-                if !silent_background {
-                    self.set_notice(true, format!("派发失败: {e:#}"), cx);
+                if track_replan_in_flight {
+                    self.auto_replan_in_flight.remove(&ws_id);
+                }
+                let err_msg = format!("派发失败: {e:#}");
+                if let Some((key, _)) = auto_replan_ctx {
+                    self.record_auto_chain_failure(
+                        ws_id,
+                        &skey,
+                        AutoChainKind::Replan,
+                        key,
+                        &err_msg,
+                        cx,
+                    );
+                } else if !silent_background {
+                    self.set_notice(true, err_msg, cx);
                 }
             }
         }
@@ -21886,6 +22444,8 @@ impl ArbiterApp {
         stage_override: Option<StageDispatchOverride>,
         bump_design_revision: bool,
         silent_background: bool,
+        track_replan_in_flight: bool,
+        auto_replan_ctx: Option<((u32, u32), u32)>,
         window_handle: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
@@ -21901,14 +22461,49 @@ impl ArbiterApp {
             .and_then(|s| Some((s.spec_root.clone()?, s.selected_change.clone()?)))
             .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
         else {
-            if !silent_background {
-                self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
+            if track_replan_in_flight {
+                self.auto_replan_in_flight.remove(&ws_id);
+                cx.notify();
+            }
+            let err_msg = "请先选择一个 OpenSpec 变更";
+            if let Some((key, _)) = auto_replan_ctx {
+                let skey = overlay_storage_key(
+                    self.hub
+                        .workspace_flow_config(ws_id)
+                        .active_change
+                        .as_deref(),
+                );
+                self.record_auto_chain_failure(
+                    ws_id,
+                    &skey,
+                    AutoChainKind::Replan,
+                    key,
+                    err_msg,
+                    cx,
+                );
+            } else if !silent_background {
+                self.set_notice(true, err_msg, cx);
             }
             return;
         };
         if !root.join("openspec").join("changes").join(&change).is_dir() {
-            if !silent_background {
-                self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
+            if track_replan_in_flight {
+                self.auto_replan_in_flight.remove(&ws_id);
+                cx.notify();
+            }
+            let err_msg = format!("未找到 OpenSpec 变更目录: {change}");
+            if let Some((key, _)) = auto_replan_ctx {
+                let skey = overlay_storage_key(Some(&change));
+                self.record_auto_chain_failure(
+                    ws_id,
+                    &skey,
+                    AutoChainKind::Replan,
+                    key,
+                    &err_msg,
+                    cx,
+                );
+            } else if !silent_background {
+                self.set_notice(true, err_msg, cx);
             }
             return;
         }
@@ -21981,6 +22576,9 @@ impl ArbiterApp {
                 &unmounted_non_ref,
             );
             if precheck.zero_business_repos {
+                if track_replan_in_flight {
+                    self.auto_replan_in_flight.remove(&ws_id);
+                }
                 self.set_board_sub_view_for(ws_id, BoardSubView::Design);
                 self.show_design_repo_adjust_popover = true;
                 self.set_notice(
@@ -21992,6 +22590,9 @@ impl ArbiterApp {
                 return;
             }
             if !precheck.mentioned_unmounted_repos.is_empty() {
+                if track_replan_in_flight {
+                    self.auto_replan_in_flight.remove(&ws_id);
+                }
                 let selected_repos = precheck
                     .mentioned_unmounted_repos
                     .iter()
@@ -22014,8 +22615,23 @@ impl ArbiterApp {
         }
 
         if let Err(e) = self.sync_proposal_to_business_repos_for(ws_id) {
-            if !silent_background {
-                self.set_notice(true, format!("同步 proposal.md 至目标业务仓失败: {e:#}"), cx);
+            if track_replan_in_flight {
+                self.auto_replan_in_flight.remove(&ws_id);
+                cx.notify();
+            }
+            let err_msg = format!("同步 proposal.md 至目标业务仓失败: {e:#}");
+            if let Some((key, _)) = auto_replan_ctx {
+                let skey = overlay_storage_key(Some(&change));
+                self.record_auto_chain_failure(
+                    ws_id,
+                    &skey,
+                    AutoChainKind::Replan,
+                    key,
+                    &err_msg,
+                    cx,
+                );
+            } else if !silent_background {
+                self.set_notice(true, err_msg, cx);
             }
             return;
         }
@@ -22043,28 +22659,68 @@ impl ArbiterApp {
                     )
                 })
                 .await;
+            let skey_for_cb = overlay_storage_key(Some(&change_for_title));
             if let Some(wh) = window_handle && !silent_background {
-                let _ = wh.update(cx, |_, window, cx| {
-                    let _ = this.update(cx, |app, cx| match res {
-                        Ok((_, short_msg)) => {
-                            app.finish_plan_bundle_dispatch(
+                if wh
+                    .update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| match res {
+                            Ok((_, short_msg)) => {
+                                app.finish_plan_bundle_dispatch(
+                                    ws_id,
+                                    short_msg,
+                                    effective_override.as_ref(),
+                                    &root_for_title,
+                                    &change_for_title,
+                                    bump_design_revision,
+                                    silent_background,
+                                    track_replan_in_flight,
+                                    auto_replan_ctx,
+                                    Some(window),
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                if track_replan_in_flight {
+                                    app.auto_replan_in_flight.remove(&ws_id);
+                                }
+                                let err_msg = format!("构造一体化规划指令失败: {e:#}");
+                                if let Some((key, _)) = auto_replan_ctx {
+                                    app.record_auto_chain_failure(
+                                        ws_id,
+                                        &skey_for_cb,
+                                        AutoChainKind::Replan,
+                                        key,
+                                        &err_msg,
+                                        cx,
+                                    );
+                                } else {
+                                    app.set_notice(true, err_msg, cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .is_err()
+                {
+                    let _ = this.update(cx, |app, cx| {
+                        if track_replan_in_flight {
+                            app.auto_replan_in_flight.remove(&ws_id);
+                        }
+                        if let Some((key, _)) = auto_replan_ctx {
+                            app.record_auto_chain_failure(
                                 ws_id,
-                                short_msg,
-                                effective_override.as_ref(),
-                                &root_for_title,
-                                &change_for_title,
-                                bump_design_revision,
-                                silent_background,
-                                Some(window),
+                                &skey_for_cb,
+                                AutoChainKind::Replan,
+                                key,
+                                "窗口句柄失效，派发中断",
                                 cx,
                             );
+                        } else if !silent_background {
+                            app.set_notice(true, "窗口已关闭或不可用，未能完成规划派发", cx);
                         }
-                        Err(e) => {
-                            app.set_notice(true, format!("构造一体化规划指令失败: {e:#}"), cx);
-                            cx.notify();
-                        }
+                        cx.notify();
                     });
-                });
+                }
             } else {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
@@ -22076,13 +22732,28 @@ impl ArbiterApp {
                             &change_for_title,
                             bump_design_revision,
                             silent_background,
+                            track_replan_in_flight,
+                            auto_replan_ctx,
                             None,
                             cx,
                         );
                     }
                     Err(e) => {
-                        if !silent_background {
-                            app.set_notice(true, format!("构造一体化规划指令失败: {e:#}"), cx);
+                        if track_replan_in_flight {
+                            app.auto_replan_in_flight.remove(&ws_id);
+                        }
+                        let err_msg = format!("构造一体化规划指令失败: {e:#}");
+                        if let Some((key, _)) = auto_replan_ctx {
+                            app.record_auto_chain_failure(
+                                ws_id,
+                                &skey_for_cb,
+                                AutoChainKind::Replan,
+                                key,
+                                &err_msg,
+                                cx,
+                            );
+                        } else if !silent_background {
+                            app.set_notice(true, err_msg, cx);
                         }
                         cx.notify();
                     }
@@ -22165,7 +22836,7 @@ impl ArbiterApp {
         let bound_bug_ids = collect_bound_amend_bug_ids(
             &flow_cfg.amendments,
             &overlay.bugs,
-            self.board_dispatch_state.get(&ws_id),
+            self.board_req_dispatch_state.get(&ws_id),
             old_version,
         );
         let (business_repos, change_id) = self.collect_active_business_repos_and_change_id(ws_id);
@@ -22227,7 +22898,8 @@ impl ArbiterApp {
                         {
                             Ok(()) => {
                                 let skey = overlay_storage_key(Some(&change_for_title));
-                                app.auto_chain_suppressed.remove(&(ws_id, skey));
+                                app.auto_chain_suppressed.remove(&(ws_id, skey.clone()));
+                                app.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
                                 app.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
                                 app.board_dispatch_state.insert(
                                     ws_id,
@@ -27423,107 +28095,116 @@ fn hash_tasks_md_files(spec_root: &Path, change: &str, extra_dirs: &[PathBuf]) -
     hasher.finish()
 }
 
-fn collect_sorted_spec_markdown_files(
-    change_root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    children.sort();
-    for path in children {
-        if path.is_dir() {
-            collect_sorted_spec_markdown_files(change_root, &path, out);
-        } else if path.is_file()
-            && path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            && let Ok(rel) = path.strip_prefix(change_root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str != "proposal.md" && rel_str != "bugs" && !rel_str.starts_with("bugs/") {
-                out.push((rel_str, path));
-            }
-        }
+fn is_plan_write_phase(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some(
+            "plan_bundle"
+                | "incremental_recompute"
+                | "design"
+                | "specs"
+                | "tasks"
+                | "test-plan"
+                | "overall-design"
+        )
+    )
+}
+
+pub(crate) fn is_validate_report_stale(
+    rep_docs_sha256: Option<&str>,
+    rep_fingerprint: u64,
+    disk_docs_sha256: Option<&str>,
+    disk_fingerprint: Option<u64>,
+) -> bool {
+    if let Some(rep_sha) = rep_docs_sha256 {
+        disk_docs_sha256.is_some_and(|disk_sha| rep_sha != disk_sha)
+    } else {
+        disk_fingerprint.is_some_and(|fp| rep_fingerprint != fp)
     }
 }
 
-/// 计算多仓方案文档指纹：覆盖主仓与 `extra_dirs` 下方案/任务/规格文件，显式排除 `proposal.md` 与 `bugs/`
-pub fn compute_design_docs_sha256(repo_change_dirs: &[(String, PathBuf)]) -> Option<String> {
-    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
-    for (repo_name, dir) in repo_change_dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        for fixed in ["overall-design.md", "design.md", "tasks.md", "test-plan.md"] {
-            let p = dir.join(fixed);
-            if p.is_file() {
-                entries.push((repo_name.clone(), fixed.to_string(), p));
-            }
-        }
-        let specs_dir = dir.join("specs");
-        if specs_dir.is_dir() {
-            let mut spec_files = Vec::new();
-            collect_sorted_spec_markdown_files(dir, &specs_dir, &mut spec_files);
-            for (rel, p) in spec_files {
-                entries.push((repo_name.clone(), rel, p));
-            }
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    if entries.is_empty() {
-        return None;
-    }
+pub(crate) fn should_prefer_validate_snapshot(
+    snap: &ValidateSnapshot,
+    mem: Option<&ValidateReportState>,
+) -> bool {
+    mem.is_none_or(|m| {
+        snap.at > m.at
+            || (snap.at == m.at
+                && (snap.ok != m.ok
+                    || snap.docs_sha256 != m.docs_sha256
+                    || snap.report != m.report
+                    || (snap.docs_sha256.is_none() && snap.fingerprint != m.fingerprint)))
+    })
+}
 
-    let mut payload = String::new();
-    for (repo_name, rel_path, full_path) in entries {
-        let Ok(bytes) = fs::read(&full_path) else {
-            continue;
-        };
-        let content = String::from_utf8_lossy(&bytes);
-        payload.push_str(&repo_name);
-        payload.push('\0');
-        payload.push_str(&rel_path);
-        payload.push('\0');
-        payload.push_str(&content);
-        payload.push('\0');
-    }
-    Some(compute_sha256_hex(&payload))
+pub(crate) fn is_auto_chain_retry_blocked(entry: Option<&(u32, i64)>, now: i64) -> bool {
+    let Some(&(fail_count, retry_after)) = entry else {
+        return false;
+    };
+    fail_count >= 2 || now < retry_after
 }
 
 fn reconcile_design_docs_sha256_on_refresh(
     hub: &SwarmHub,
     ws_id: WorkspaceId,
+    change_key: &str,
     disk_sha: Option<&str>,
+    plan_dispatch_active: bool,
     last_seen_sha: &mut HashMap<WorkspaceId, Option<String>>,
-    validate_reports: &mut HashMap<WorkspaceId, ValidateReportState>,
+    aborted_guard: &mut HashMap<(WorkspaceId, String), Option<String>>,
 ) -> bool {
     let overlay = hub.flow_get_overlay(ws_id);
+    // 1. disk_sha 为 None 或 baseline 为 None -> 更新 last_seen_sha 返回 false
     let Some(curr_sha) = disk_sha else {
         last_seen_sha.insert(ws_id, None);
         return false;
     };
     let Some(baseline_sha) = overlay.design_docs_sha256.as_deref() else {
-        // 首次空基线仅初始化本地观察指纹，不误递增 design_revision
         last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
         return false;
     };
-    if baseline_sha == curr_sha
-        || overlay.proposal_content_drifted
-        || overlay.design_sync_in_progress
-    {
+    let guard_key = (ws_id, change_key.to_string());
+    // 2. baseline_sha == curr_sha -> 清理 aborted_guard 并返回 false
+    if baseline_sha == curr_sha {
+        aborted_guard.remove(&guard_key);
         last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
         return false;
     }
+    // 3. 在途写盘早退守卫
+    if overlay.design_sync_in_progress || plan_dispatch_active {
+        last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
+        return false;
+    }
+    // 4. 中止半成品指纹定格（即使 proposal_content_drifted == true 也必须在此定格）
+    if let Some(slot) = aborted_guard.get_mut(&guard_key)
+        && slot.is_none()
+    {
+        *slot = Some(curr_sha.to_string());
+        last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
+        return false;
+    }
+    // 5. 提案漂移早退守卫
+    if overlay.proposal_content_drifted {
+        last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
+        return false;
+    }
+    // 6. 已定格半成品跨帧抑制检查
+    if let Some(Some(aborted_sha)) = aborted_guard.get(&guard_key) {
+        if aborted_sha == curr_sha {
+            last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
+            return false;
+        }
+        aborted_guard.remove(&guard_key);
+    }
+    // 7. 旧非 v2: 指纹静默升级（不递增 design_revision）
+    if is_legacy_design_docs_fingerprint(baseline_sha) {
+        let _ = hub.flow_upgrade_design_docs_sha256_baseline(ws_id, change_key, curr_sha);
+        last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
+        return false;
+    }
+    // 8. 真实方案变动 -> 升版
     if hub.flow_bump_design_revision(ws_id, Some(curr_sha)).is_ok() {
         last_seen_sha.insert(ws_id, Some(curr_sha.to_string()));
-        if let Some(rep) = validate_reports.get_mut(&ws_id) {
-            rep.stale = true;
-        }
         return true;
     }
     false
@@ -27859,10 +28540,30 @@ fn now_unix_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// 构建可并行派发实现的未完成任务列表（自动过滤 `[人工验收]` 任务）
+/// 判定非人工、非人类认领的 `Doing` 任务执行终端是否已离线/不存在（孤儿 `Doing`）
+pub(crate) fn is_orphan_doing_task(task: &FlowTask, alive_agents: &HashSet<String>) -> bool {
+    if task.status != SwarmTaskStatus::Doing
+        || is_manual_acceptance_task(task)
+        || task.assignee.as_deref().is_some_and(is_human_actor)
+    {
+        return false;
+    }
+    let Some(clean) = task
+        .assignee
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    !alive_agents.contains(clean)
+}
+
+/// 构建可并行派发实现的未完成任务列表（自动过滤 `[人工验收]` 任务，并纳入可回收孤儿 `Doing`）
 fn build_parallel_apply_tasks(
     all_tasks: &[FlowTask],
     single_repo_fallback: Option<&str>,
+    alive_agents: &HashSet<String>,
 ) -> Vec<ParallelApplyTask> {
     all_tasks
         .iter()
@@ -27881,7 +28582,9 @@ fn build_parallel_apply_tasks(
                         .filter(|s| !s.is_empty())
                 })
                 .or_else(|| single_repo_fallback.map(str::to_string));
-            let ready = t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, all_tasks);
+            let dispatchable =
+                t.status == SwarmTaskStatus::Todo || is_orphan_doing_task(t, alive_agents);
+            let ready = dispatchable && !is_task_blocked(t, all_tasks);
             ParallelApplyTask {
                 key: t.key.clone(),
                 group: t.group.clone(),
@@ -28666,6 +29369,7 @@ pub(crate) fn should_auto_dispatch_critic(
     has_active_dispatch: bool,
     just_closed_plan_dispatch: bool,
     suppressed: bool,
+    retry_blocked: bool,
 ) -> bool {
     if mode == FlowMode::Scratch
         || !has_active_change
@@ -28675,6 +29379,7 @@ pub(crate) fn should_auto_dispatch_critic(
         || overlay.design_sync_in_progress
         || has_active_dispatch
         || suppressed
+        || retry_blocked
     {
         return false;
     }
@@ -28706,6 +29411,7 @@ pub(crate) fn should_auto_replan_on_critic_block(
     cur_ver: u32,
     has_active_dispatch: bool,
     suppressed: bool,
+    retry_blocked: bool,
 ) -> bool {
     if cfg.mode == FlowMode::Scratch
         || !cfg.auto_critic_replan
@@ -28715,6 +29421,7 @@ pub(crate) fn should_auto_replan_on_critic_block(
         || overlay.design_sync_in_progress
         || has_active_dispatch
         || suppressed
+        || retry_blocked
     {
         return false;
     }
@@ -30697,7 +31404,7 @@ mod tests {
         let fp4 = compute_design_docs_sha256(&dirs).expect("non-empty sha");
         assert_ne!(fp3, fp4);
 
-        // 轮询刷新校验：首次空基线不误递增；已有基线且变更时触发递增与 stale 标脏
+        // 轮询刷新校验：首次空基线不误递增；已有基线且变更时触发递增
         let hub = SwarmHub::new(base.join("arbiter-home"), base.join("bin"));
         let ws_id = Uuid::new_v4();
         let mut cfg = arbiter_swarm::WorkspaceFlowConfig::default();
@@ -30707,27 +31414,18 @@ mod tests {
         hub.set_workspace_flow_config(ws_id, cfg);
 
         let mut last_seen = HashMap::new();
-        let mut reports = HashMap::new();
-        reports.insert(
-            ws_id,
-            ValidateReportState {
-                ok: true,
-                report: "ok".to_string(),
-                fingerprint: 1,
-                stale: false,
-                at: 10,
-            },
-        );
+        let mut aborted_guard = HashMap::new();
         // 空基线：仅初始化，不递增
         assert!(!reconcile_design_docs_sha256_on_refresh(
             &hub,
             ws_id,
+            "demo",
             Some(&fp4),
+            false,
             &mut last_seen,
-            &mut reports,
+            &mut aborted_guard,
         ));
         assert_eq!(hub.flow_get_overlay(ws_id).design_revision, 0);
-        assert!(!reports.get(&ws_id).unwrap().stale);
 
         // 建立基线后记录 critic 与 design_sync_in_progress 保护校验
         hub.flow_sync_design_from_disk(ws_id, "user").unwrap();
@@ -30746,30 +31444,32 @@ mod tests {
         assert!(!reconcile_design_docs_sha256_on_refresh(
             &hub,
             ws_id,
+            "demo",
             Some(&fp5),
+            false,
             &mut last_seen,
-            &mut reports,
+            &mut aborted_guard,
         ));
         let ov_syncing = hub.flow_get_overlay(ws_id);
         assert_eq!(ov_syncing.design_revision, 1);
         assert!(ov_syncing.design_sync_in_progress);
-        assert!(!reports.get(&ws_id).unwrap().stale);
 
         // AI 改盘完成后轮询递增 design_revision，但保留 tasks_synced_design_rev == 1 以触发待核对任务横幅
         hub.flow_set_design_sync_in_progress(ws_id, false).unwrap();
         assert!(reconcile_design_docs_sha256_on_refresh(
             &hub,
             ws_id,
+            "demo",
             Some(&fp5),
+            false,
             &mut last_seen,
-            &mut reports,
+            &mut aborted_guard,
         ));
         let ov_bumped = hub.flow_get_overlay(ws_id);
         assert_eq!(ov_bumped.design_revision, 2);
         assert_eq!(ov_bumped.tasks_synced_design_rev, 1);
         assert_eq!(ov_bumped.design_critic_reviewed_design_rev, None);
         assert!(ov_bumped.design_critic_verdict.is_some());
-        assert!(reports.get(&ws_id).unwrap().stale);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -30848,14 +31548,15 @@ mod tests {
         manual_by_group.group = "2. [人工验收] 收尾".to_string();
         let dev_todo = make_flow_task("1.2", "普通开发任务", SwarmTaskStatus::Todo);
 
+        let alive = HashSet::new();
         let only_manual = vec![done_dev.clone(), manual_todo.clone(), manual_by_group.clone()];
-        assert!(build_parallel_apply_tasks(&only_manual, Some("arbiter")).is_empty());
+        assert!(build_parallel_apply_tasks(&only_manual, Some("arbiter"), &alive).is_empty());
         assert!(only_manual
             .iter()
             .any(|t| t.status != SwarmTaskStatus::Done && is_manual_acceptance_task(t)));
 
         let mixed = vec![done_dev, manual_todo, manual_by_group, dev_todo];
-        let filtered = build_parallel_apply_tasks(&mixed, Some("arbiter"));
+        let filtered = build_parallel_apply_tasks(&mixed, Some("arbiter"), &alive);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].key, "1.2");
         assert!(filtered[0].ready);
@@ -30932,14 +31633,17 @@ mod tests {
 
         // 未有 pending/just_closed 事件时不触发自动挑刺
         assert!(should_auto_dispatch_critic(
-            cfg.mode, true, true, false, false, &ov, 2, false, false, false
+            cfg.mode, true, true, false, false, &ov, 2, false, false, false, false
         ));
         assert!(!should_auto_dispatch_critic(
-            cfg.mode, true, true, false, false, &ov, 2, false, false, true
+            cfg.mode, true, true, false, false, &ov, 2, false, false, true, false
+        ));
+        assert!(!should_auto_dispatch_critic(
+            cfg.mode, true, true, false, false, &ov, 2, false, false, false, true
         ));
         ov.auto_critic_last_key = Some((2, 3));
         assert!(!should_auto_dispatch_critic(
-            cfg.mode, true, true, false, false, &ov, 2, false, true, false
+            cfg.mode, true, true, false, false, &ov, 2, false, true, false, false
         ));
 
         // 存量未同步 pending_auto_critic_key 且无刚闭合派发时不误触发
@@ -30960,6 +31664,7 @@ mod tests {
             2,
             false,
             false,
+            false,
             false
         ));
 
@@ -30974,21 +31679,27 @@ mod tests {
         });
         ov.auto_critic_replan_rounds = 1;
         assert!(should_auto_replan_on_critic_block(
-            &cfg, true, false, false, &ov, 2, false, false
+            &cfg, true, false, false, &ov, 2, false, false, false
+        ));
+        assert!(!should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, true, false
+        ));
+        assert!(!should_auto_replan_on_critic_block(
+            &cfg, true, false, false, &ov, 2, false, false, true
         ));
         ov.auto_critic_replan_rounds = 2;
         assert!(!should_auto_replan_on_critic_block(
-            &cfg, true, false, false, &ov, 2, false, false
+            &cfg, true, false, false, &ov, 2, false, false, false
         ));
         ov.auto_critic_replan_rounds = 0;
         ov.auto_replan_last_key = Some((2, 3));
         assert!(!should_auto_replan_on_critic_block(
-            &cfg, true, false, false, &ov, 2, false, false
+            &cfg, true, false, false, &ov, 2, false, false, false
         ));
         ov.auto_replan_last_key = None;
         cfg.auto_critic_replan = false;
         assert!(!should_auto_replan_on_critic_block(
-            &cfg, true, false, false, &ov, 2, false, false
+            &cfg, true, false, false, &ov, 2, false, false, false
         ));
     }
 
@@ -31015,5 +31726,224 @@ mod tests {
             Some("# 影响探索摘要\n影响 module A")
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_validate_report_stale_and_snapshot_preference() {
+        assert!(!is_validate_report_stale(
+            Some("sha1"),
+            1,
+            Some("sha1"),
+            Some(999)
+        ));
+        assert!(is_validate_report_stale(
+            Some("sha1"),
+            1,
+            Some("sha2"),
+            Some(1)
+        ));
+        assert!(!is_validate_report_stale(
+            Some("sha1"),
+            1,
+            None,
+            Some(2)
+        ));
+        assert!(!is_validate_report_stale(None, 10, None, Some(10)));
+        assert!(is_validate_report_stale(None, 10, None, Some(20)));
+
+        let snap = ValidateSnapshot {
+            ok: true,
+            report: "ok".to_string(),
+            fingerprint: 10,
+            docs_sha256: Some("sha1".to_string()),
+            at: 100,
+            source: "ui".to_string(),
+        };
+        assert!(should_prefer_validate_snapshot(&snap, None));
+
+        let mem_same = ValidateReportState {
+            ok: true,
+            report: "ok".to_string(),
+            fingerprint: 99,
+            docs_sha256: Some("sha1".to_string()),
+            stale: false,
+            at: 100,
+        };
+        assert!(!should_prefer_validate_snapshot(&snap, Some(&mem_same)));
+
+        let mem_diff_sha = ValidateReportState {
+            docs_sha256: Some("sha0".to_string()),
+            ..mem_same.clone()
+        };
+        assert!(should_prefer_validate_snapshot(&snap, Some(&mem_diff_sha)));
+
+        let mem_newer = ValidateReportState {
+            at: 101,
+            ..mem_diff_sha
+        };
+        assert!(!should_prefer_validate_snapshot(&snap, Some(&mem_newer)));
+
+        let legacy_snap = ValidateSnapshot {
+            docs_sha256: None,
+            fingerprint: 22,
+            ..snap
+        };
+        let legacy_mem = ValidateReportState {
+            docs_sha256: None,
+            fingerprint: 11,
+            ..mem_same
+        };
+        assert!(should_prefer_validate_snapshot(&legacy_snap, Some(&legacy_mem)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_auto_chain_retry_blocked_and_plan_write_phase() {
+        assert!(!is_auto_chain_retry_blocked(None, 100));
+        assert!(is_auto_chain_retry_blocked(Some(&(1, 130)), 129));
+        assert!(!is_auto_chain_retry_blocked(Some(&(1, 130)), 130));
+        assert!(is_auto_chain_retry_blocked(Some(&(2, i64::MAX)), 999_999));
+
+        assert!(is_plan_write_phase(Some("plan_bundle")));
+        assert!(is_plan_write_phase(Some("incremental_recompute")));
+        assert!(is_plan_write_phase(Some("design")));
+        assert!(is_plan_write_phase(Some("overall-design")));
+        assert!(!is_plan_write_phase(Some("critic")));
+        assert!(!is_plan_write_phase(Some("proposal")));
+        assert!(!is_plan_write_phase(None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_reconcile_design_docs_sha256_on_refresh_guards() {
+        let base = std::env::temp_dir().join(format!("arbiter-reconcile-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let hub = SwarmHub::new(base.join("arbiter-home"), base.join("bin"));
+        let ws_id = Uuid::new_v4();
+        let spec_root = base.join("spec-hub");
+        let change_dir = spec_root.join("openspec/changes/demo");
+        fs::create_dir_all(&change_dir).unwrap();
+        fs::write(change_dir.join("proposal.md"), "# Proposal v1\n").unwrap();
+        fs::write(change_dir.join("design.md"), "# Design v1\n").unwrap();
+
+        let mut cfg = arbiter_swarm::WorkspaceFlowConfig::default();
+        cfg.mode = FlowMode::SpecDriven;
+        cfg.spec_root = Some(spec_root);
+        cfg.active_change = Some("demo".to_string());
+        hub.set_workspace_flow_config(ws_id, cfg);
+        hub.flow_sync_design_from_disk(ws_id, "user").unwrap();
+        let baseline_rev = hub.flow_get_overlay(ws_id).design_revision;
+
+        fs::write(change_dir.join("design.md"), "# Design v2 aborted\n").unwrap();
+        let aborted_sha =
+            compute_design_docs_sha256(&[("demo".to_string(), change_dir.clone())]).unwrap();
+        let mut last_seen = HashMap::new();
+        let mut aborted_guard = HashMap::new();
+
+        // 1. plan_dispatch_active=true 时直接跳过
+        assert!(!reconcile_design_docs_sha256_on_refresh(
+            &hub,
+            ws_id,
+            "demo",
+            Some(&aborted_sha),
+            true,
+            &mut last_seen,
+            &mut aborted_guard,
+        ));
+        assert_eq!(hub.flow_get_overlay(ws_id).design_revision, baseline_rev);
+
+        // 2. aborted_guard = Some(None) 冻结当前中断帧并记录 aborted_sha
+        aborted_guard.insert((ws_id, "demo".to_string()), None);
+        assert!(!reconcile_design_docs_sha256_on_refresh(
+            &hub,
+            ws_id,
+            "demo",
+            Some(&aborted_sha),
+            false,
+            &mut last_seen,
+            &mut aborted_guard,
+        ));
+        assert_eq!(
+            aborted_guard.get(&(ws_id, "demo".to_string())).cloned().flatten(),
+            Some(aborted_sha.clone())
+        );
+        assert_eq!(hub.flow_get_overlay(ws_id).design_revision, baseline_rev);
+
+        // 3. 同一 aborted_sha 在跨帧刷新期间继续抑制
+        assert!(!reconcile_design_docs_sha256_on_refresh(
+            &hub,
+            ws_id,
+            "demo",
+            Some(&aborted_sha),
+            false,
+            &mut last_seen,
+            &mut aborted_guard,
+        ));
+        assert_eq!(hub.flow_get_overlay(ws_id).design_revision, baseline_rev);
+
+        // 4. 出现新的编辑 sha 时解除抑制并递增 design_revision
+        fs::write(change_dir.join("design.md"), "# Design v3 user edit\n").unwrap();
+        let edited_sha =
+            compute_design_docs_sha256(&[("demo".to_string(), change_dir)]).unwrap();
+        assert!(reconcile_design_docs_sha256_on_refresh(
+            &hub,
+            ws_id,
+            "demo",
+            Some(&edited_sha),
+            false,
+            &mut last_seen,
+            &mut aborted_guard,
+        ));
+        assert!(!aborted_guard.contains_key(&(ws_id, "demo".to_string())));
+        assert_eq!(hub.flow_get_overlay(ws_id).design_revision, baseline_rev + 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[::core::prelude::v1::test]
+    fn test_orphan_doing_task_and_parallel_apply_reclaim() {
+        let mut alive = HashSet::new();
+        alive.insert("codex-live".to_string());
+
+        let mut orphan_offline = make_flow_task("1.1", "断线认领任务", SwarmTaskStatus::Doing);
+        orphan_offline.assignee = Some("codex-dead".to_string());
+        assert!(is_orphan_doing_task(&orphan_offline, &alive));
+
+        let mut orphan_unassigned = make_flow_task("1.2", "空认领任务", SwarmTaskStatus::Doing);
+        orphan_unassigned.assignee = Some("  ".to_string());
+        assert!(is_orphan_doing_task(&orphan_unassigned, &alive));
+
+        let mut live_doing = make_flow_task("1.3", "运行中任务", SwarmTaskStatus::Doing);
+        live_doing.assignee = Some("@codex-live".to_string());
+        assert!(!is_orphan_doing_task(&live_doing, &alive));
+
+        let mut human_doing = make_flow_task("1.4", "人工处理中", SwarmTaskStatus::Doing);
+        human_doing.assignee = Some("user".to_string());
+        assert!(!is_orphan_doing_task(&human_doing, &alive));
+
+        let mut manual_doing =
+            make_flow_task("1.5", "[人工验收] 进行中", SwarmTaskStatus::Doing);
+        manual_doing.assignee = Some("codex-dead".to_string());
+        assert!(!is_orphan_doing_task(&manual_doing, &alive));
+
+        let mut blocked_orphan = make_flow_task("1.6", "阻塞断线任务", SwarmTaskStatus::Doing);
+        blocked_orphan.assignee = Some("codex-dead".to_string());
+        blocked_orphan.depends_on = vec!["1.1".to_string()];
+        assert!(is_orphan_doing_task(&blocked_orphan, &alive));
+
+        let tasks = vec![
+            orphan_offline,
+            orphan_unassigned,
+            live_doing,
+            human_doing,
+            manual_doing,
+            blocked_orphan,
+        ];
+        let parallel = build_parallel_apply_tasks(&tasks, Some("arbiter"), &alive);
+        let ready_keys: Vec<&str> = parallel
+            .iter()
+            .filter(|t| t.ready)
+            .map(|t| t.key.as_str())
+            .collect();
+        assert_eq!(ready_keys, vec!["1.1", "1.2"]);
+        let all_keys: Vec<&str> = parallel.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(all_keys, vec!["1.1", "1.2", "1.3", "1.4", "1.6"]);
     }
 }

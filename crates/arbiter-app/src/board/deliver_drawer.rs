@@ -416,6 +416,7 @@ fn render_stage_deliver_tab(
         scroll = scroll.child(render_drawer_checks_fold(
             app,
             ws_id,
+            &overlay,
             &checks,
             &repo_names,
             tokens,
@@ -659,6 +660,7 @@ fn render_local_requirement_banner(
 fn render_drawer_checks_fold(
     app: &ArbiterApp,
     ws_id: WorkspaceId,
+    overlay: &FlowRuntimeOverlay,
     checks: &[FlowCheckItem],
     repo_names: &[String],
     tokens: &UiTokens,
@@ -668,7 +670,7 @@ fn render_drawer_checks_fold(
     let app_weak = cx.weak_entity();
     let expanded = app.deliver_modal_checks_expanded;
     let is_validating = app.busy_validate_ws.contains(&ws_id);
-    let val_state = app.board_validate_reports.get(&ws_id).cloned();
+    let val_state = app.resolve_validate_report_for(ws_id, overlay);
     let cur_kind = app.check_new_kind;
     let cur_repo = app.check_new_repo.clone();
 
@@ -1962,7 +1964,8 @@ fn render_archive_tab(
         .iter()
         .filter(|c| matches!(c.status, FlowCheckStatus::Pending | FlowCheckStatus::Running))
         .count();
-    let val_state = app.board_validate_reports.get(&ws_id).cloned();
+    let overlay = app.hub.flow_get_overlay(ws_id);
+    let val_state = app.resolve_validate_report_for(ws_id, &overlay);
 
     let open_bug_cnt = archive_bugs.iter().filter(|b| b.closed_at.is_none()).count();
     let unsynced_bug_ids: Vec<String> = archive_bugs

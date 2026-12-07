@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use arbiter_swarm::{
-    FlowCheckItem, FlowCheckStatus, FlowRuntimeOverlay, FlowTask, ManagedTerminal,
-    SwarmTaskStatus, is_task_blocked,
+    FlowCheckItem, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask, ManagedTerminal,
+    SwarmTaskStatus, is_code_review_phase_tag, is_task_blocked, overlay_storage_key,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -113,29 +112,144 @@ fn task_event_kind_label(kind: &str) -> &str {
         "claimed" => "认领",
         "submitted" => "提审",
         "review_pending_undelivered" => "待审未投递",
+        "review_delivered" => "已投递审查",
+        "md_checked_pending_review" => "勾选待审",
         "approved" => "通过",
         "rejected" => "打回",
+        "review_escalated" => "审查升级",
+        "parallel_dispatched" => "并行派发",
         "reopened" => "重开",
         "manual_complete" | "manual_completed" => "标记完成",
         "hot_swap" => "转交",
+        "session_released" => "会话释放",
         "escalated" => "升级裁决",
         "escalation_resolved" => "裁决完成",
         _ => kind,
     }
 }
 
-fn should_show_stop_hook_hint(task: &FlowTask) -> bool {
-    task.stop_hook_hint
-        && task.status == SwarmTaskStatus::Doing
+fn clean_assignee(assignee: Option<&str>) -> Option<&str> {
+    assignee
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+}
+
+fn is_task_assignee_alive_entries<'a>(
+    assignee: Option<&str>,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) -> bool {
+    let Some(clean) = clean_assignee(assignee) else {
+        return false;
+    };
+    entries
+        .into_iter()
+        .any(|(name, provider_id, is_alive)| is_alive && provider_id != "shell" && name == clean)
+}
+
+#[cfg(test)]
+pub(crate) fn is_task_assignee_alive_in(
+    assignee: Option<&str>,
+    terminals: &[(&str, &str, bool)],
+) -> bool {
+    is_task_assignee_alive_entries(assignee, terminals.iter().copied())
+}
+
+pub(crate) fn is_task_assignee_alive(
+    assignee: Option<&str>,
+    terminals: &[Arc<ManagedTerminal>],
+) -> bool {
+    is_task_assignee_alive_entries(
+        assignee,
+        terminals
+            .iter()
+            .map(|t| (t.agent_name.as_str(), t.provider_id.as_str(), t.is_alive())),
+    )
+}
+
+fn is_ai_doing_task(task: &FlowTask) -> bool {
+    task.status == SwarmTaskStatus::Doing
         && !is_manual_acceptance_task(task)
         && !task.assignee.as_deref().is_some_and(is_human_actor)
 }
 
-fn stop_hook_hint_message(agent_name: &str, target_alive: bool) -> String {
-    if target_alive {
-        format!("@{agent_name} 已空闲，任务仍在进行中")
-    } else {
-        format!("@{agent_name} 已离线")
+pub(crate) fn should_show_stop_hook_hint(task: &FlowTask, target_alive: bool) -> bool {
+    target_alive && task.stop_hook_hint && is_ai_doing_task(task)
+}
+
+pub(crate) fn should_show_offline_doing_banner(task: &FlowTask, target_alive: bool) -> bool {
+    !target_alive && is_ai_doing_task(task)
+}
+
+pub(crate) fn should_show_review_undelivered_banner(task: &FlowTask) -> bool {
+    task.status == SwarmTaskStatus::Review
+        && !is_manual_acceptance_task(task)
+        && !task.escalated
+        && !task.review_delivered
+}
+
+fn eligible_code_review_candidates_entries<'a>(
+    change_key: &str,
+    assignee: Option<&str>,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, bool, Option<String>)>,
+) -> Vec<String> {
+    let exclude = clean_assignee(assignee);
+    entries
+        .into_iter()
+        .filter(|(name, provider_id, is_alive, phase_tag)| {
+            *is_alive
+                && *provider_id != "shell"
+                && is_code_review_phase_tag(phase_tag.as_deref(), change_key)
+                && exclude.is_none_or(|ex| *name != ex)
+        })
+        .map(|(name, _, _, _)| name.to_string())
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn eligible_code_review_candidates_in(
+    change_key: &str,
+    assignee: Option<&str>,
+    terminals: &[(&str, &str, bool, Option<&str>)],
+) -> Vec<String> {
+    eligible_code_review_candidates_entries(
+        change_key,
+        assignee,
+        terminals
+            .iter()
+            .map(|(name, provider_id, is_alive, phase_tag)| {
+                (*name, *provider_id, *is_alive, phase_tag.map(str::to_string))
+            }),
+    )
+}
+
+pub(crate) fn eligible_code_review_candidates(
+    change_key: &str,
+    assignee: Option<&str>,
+    terminals: &[Arc<ManagedTerminal>],
+) -> Vec<String> {
+    eligible_code_review_candidates_entries(
+        change_key,
+        assignee,
+        terminals.iter().map(|t| {
+            (
+                t.agent_name.as_str(),
+                t.provider_id.as_str(),
+                t.is_alive(),
+                t.phase_tag(),
+            )
+        }),
+    )
+}
+
+fn stop_hook_hint_message(agent_name: &str) -> String {
+    let clean = clean_assignee(Some(agent_name)).unwrap_or(agent_name);
+    format!("@{clean} 已空闲，任务仍在进行中")
+}
+
+fn offline_doing_banner_message(assignee: Option<&str>) -> String {
+    match clean_assignee(assignee) {
+        Some(clean) => format!("执行会话 @{clean} 已离线或已删除，任务无法继续自动推进"),
+        None => "未绑定在线执行会话，任务无法继续自动推进".to_string(),
     }
 }
 
@@ -626,6 +740,7 @@ fn render_task_detail_header(
                             })),
                     );
             } else {
+                let key_reopen = key.clone();
                 right = right
                     .child(
                         Button::new("task-detail-advance")
@@ -635,6 +750,16 @@ fn render_task_detail_header(
                             .label("提交审查")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.board_submit_task(key_adv.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("task-detail-doing-reopen")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::RotateCcw)
+                            .label("退回待办")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.board_reopen_task(key_reopen.clone(), cx);
                             })),
                     )
                     .child(
@@ -721,19 +846,16 @@ fn render_task_detail_attrs(
     task: &FlowTask,
     all_tasks: &[FlowTask],
     ai_names: &[String],
+    external_code_review: bool,
+    review_candidates: &[String],
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let tokens = UiTokens::from_theme(theme);
-    let app_weak = cx.weak_entity();
     let key = task.key.clone();
     let is_manual = is_manual_acceptance_task(task);
 
     let cur_assign = task.assignee.clone();
-
-    let k_rev = key.clone();
-    let w_rev = app_weak;
-    let names_r = ai_names.to_vec();
     let cur_rev = task.reviewer.clone();
 
     let mut deps_row = h_flex().flex_1().min_w(px(0.)).gap_1p5().flex_wrap().items_center();
@@ -826,7 +948,11 @@ fn render_task_detail_attrs(
                     .text_color(tokens.text_muted)
                     .child("不计入自动开发完成率"),
             )
-    } else {
+    } else if external_code_review {
+        let k_rev = key.clone();
+        let w_rev = cx.weak_entity();
+        let names_r = review_candidates.to_vec();
+        let cur_rev_menu = cur_rev.clone();
         h_flex()
             .gap_2()
             .items_center()
@@ -848,18 +974,24 @@ fn render_task_detail_attrs(
                         let k0 = k_rev.clone();
                         menu = menu.item(
                             PopupMenuItem::new("无独立审查")
-                                .checked(cur_rev.is_none())
+                                .checked(cur_rev_menu.is_none())
                                 .on_click(move |_, _, cx| {
                                     if let Some(ent) = w0.upgrade() {
                                         ent.update(cx, |this, cx| {
                                             if let Some(ws_id) = this.active_workspace_id {
-                                                let _ = this.hub.flow_update_task_meta(
+                                                if let Err(e) = this.hub.flow_update_task_meta(
                                                     ws_id,
                                                     &k0,
                                                     None,
                                                     Some(String::new()),
                                                     None,
-                                                );
+                                                ) {
+                                                    this.set_notice(
+                                                        true,
+                                                        format!("更新审查人失败: {e:#}"),
+                                                        cx,
+                                                    );
+                                                }
                                                 cx.notify();
                                             }
                                         });
@@ -872,18 +1004,24 @@ fn render_task_detail_attrs(
                             let kc = k_rev.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("@{n}"))
-                                    .checked(cur_rev.as_deref() == Some(n.as_str()))
+                                    .checked(cur_rev_menu.as_deref() == Some(n.as_str()))
                                     .on_click(move |_, _, cx| {
                                         if let Some(ent) = w.upgrade() {
                                             ent.update(cx, |this, cx| {
                                                 if let Some(ws_id) = this.active_workspace_id {
-                                                    let _ = this.hub.flow_update_task_meta(
+                                                    if let Err(e) = this.hub.flow_update_task_meta(
                                                         ws_id,
                                                         &kc,
                                                         None,
                                                         Some(nc.clone()),
                                                         None,
-                                                    );
+                                                    ) {
+                                                        this.set_notice(
+                                                            true,
+                                                            format!("更新审查人失败: {e:#}"),
+                                                            cx,
+                                                        );
+                                                    }
                                                     cx.notify();
                                                 }
                                             });
@@ -893,6 +1031,23 @@ fn render_task_detail_attrs(
                         }
                         menu
                     }),
+            )
+    } else {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(ui_tokens::status_pill("自动检查 + 审查", &tokens.info))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(
+                        cur_rev
+                            .as_deref()
+                            .map(|r| format!("审查 @{r}"))
+                            .unwrap_or_else(|| "内部自审".to_string()),
+                    ),
             )
     };
 
@@ -1270,6 +1425,14 @@ fn render_task_detail_pane(
         .filter(|t| t.is_alive() && t.provider_id != "shell")
         .map(|t| t.agent_name.clone())
         .collect();
+    let cfg = app.hub.workspace_flow_config(ws_id);
+    let skey = if cfg.mode == FlowMode::Scratch {
+        "_scratch".to_string()
+    } else {
+        overlay_storage_key(cfg.active_change.as_deref())
+    };
+    let review_candidates =
+        eligible_code_review_candidates(&skey, task.assignee.as_deref(), terminals);
 
     let mut body = v_flex()
         .id("tasks-detail-scroll")
@@ -1329,18 +1492,14 @@ fn render_task_detail_pane(
         );
     }
 
-    if should_show_stop_hook_hint(task) {
-        let assign_name = task.assignee.clone().unwrap_or_else(|| "终端".to_string());
-        let target_alive = terminals
-            .iter()
-            .any(|t| t.agent_name == assign_name && t.is_alive());
-        let hint_msg = stop_hook_hint_message(&assign_name, target_alive);
+    let target_alive = is_task_assignee_alive(task.assignee.as_deref(), terminals);
+    if should_show_stop_hook_hint(task, target_alive) {
+        let assign_name = clean_assignee(task.assignee.as_deref())
+            .unwrap_or("终端")
+            .to_string();
+        let hint_msg = stop_hook_hint_message(&assign_name);
         let assign_focus = assign_name.clone();
-        let focus_tooltip = if target_alive {
-            format!("跳转并聚焦 @{assign_name} 终端")
-        } else {
-            "目标终端已离线".to_string()
-        };
+        let focus_tooltip = format!("跳转并聚焦 @{assign_name} 终端");
         let key_hint = key.clone();
         let key_dismiss = key.clone();
         body = body.child(
@@ -1370,7 +1529,6 @@ fn render_task_detail_pane(
                             Button::new("task-detail-stop-hint-focus")
                                 .secondary()
                                 .with_size(Size::XSmall)
-                                .disabled(!target_alive)
                                 .tooltip(focus_tooltip)
                                 .label("查看终端")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1402,9 +1560,73 @@ fn render_task_detail_pane(
                         ),
                 ),
         );
+    } else if should_show_offline_doing_banner(task, target_alive) {
+        let key_offline_reopen = key.clone();
+        let key_offline_redispatch = key.clone();
+        let offline_msg = offline_doing_banner_message(task.assignee.as_deref());
+        body = body.child(
+            h_flex()
+                .w_full()
+                .p_2p5()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .rounded(px(ui_tokens::RADIUS_MD))
+                .border_1()
+                .border_color(tokens.warning.border)
+                .bg(tokens.warning.bg)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(14.0))
+                                .text_color(tokens.warning.fg),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.warning.fg)
+                                .child(offline_msg),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("task-detail-offline-reopen")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .label("退回待办")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.board_reopen_task(key_offline_reopen.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("task-detail-offline-redispatch")
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .label("重新派发")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.board_dispatch_task(
+                                        key_offline_redispatch.clone(),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        );
     }
 
-    if task.status == SwarmTaskStatus::Review && !is_manual && !task.review_delivered {
+    if should_show_review_undelivered_banner(task) {
         body = body.child(
             h_flex()
                 .w_full()
@@ -1445,7 +1667,13 @@ fn render_task_detail_pane(
 
     // 2. 属性区（执行者 / 前置依赖 / 验收方式）
     body = body.child(render_task_detail_attrs(
-        task, all_tasks, &ai_names, theme, cx,
+        task,
+        all_tasks,
+        &ai_names,
+        cfg.external_code_review,
+        &review_candidates,
+        theme,
+        cx,
     ));
 
     // 3. 正文区（任务完整说明 + 背景分组元信息 + note）
@@ -1846,41 +2074,154 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn event_kind_label_maps_manual_complete_variants() {
+    fn event_kind_label_maps_manual_complete_and_session_released() {
         assert_eq!(task_event_kind_label("manual_complete"), "标记完成");
         assert_eq!(task_event_kind_label("manual_completed"), "标记完成");
+        assert_eq!(task_event_kind_label("session_released"), "会话释放");
+        assert_eq!(task_event_kind_label("review_delivered"), "已投递审查");
+        assert_eq!(task_event_kind_label("md_checked_pending_review"), "勾选待审");
+        assert_eq!(task_event_kind_label("review_escalated"), "审查升级");
+        assert_eq!(task_event_kind_label("parallel_dispatched"), "并行派发");
     }
 
     #[::core::prelude::v1::test]
-    fn stop_hook_hint_visibility_and_messages() {
+    fn review_undelivered_banner_respects_escalated_manual_and_delivered_guards() {
+        let mut review_undelivered = task("1.1", "实现功能", SwarmTaskStatus::Review);
+        assert!(should_show_review_undelivered_banner(&review_undelivered));
+
+        review_undelivered.escalated = true;
+        assert!(!should_show_review_undelivered_banner(&review_undelivered));
+
+        let mut review_delivered = task("1.2", "实现功能", SwarmTaskStatus::Review);
+        review_delivered.review_delivered = true;
+        assert!(!should_show_review_undelivered_banner(&review_delivered));
+
+        let manual_title = task("9.1", "[人工验收] 页面验收", SwarmTaskStatus::Review);
+        assert!(!should_show_review_undelivered_banner(&manual_title));
+
+        let mut manual_group = task("9.2", "页面验收", SwarmTaskStatus::Review);
+        manual_group.group = "[人工验收] 手工核验".to_string();
+        assert!(!should_show_review_undelivered_banner(&manual_group));
+
+        let doing = task("1.3", "实现功能", SwarmTaskStatus::Doing);
+        assert!(!should_show_review_undelivered_banner(&doing));
+    }
+
+    #[::core::prelude::v1::test]
+    fn eligible_code_review_candidates_filters_non_compliant_and_self_review() {
+        let terminals = [
+            ("agy-free", "claude", true, None),
+            ("agy-critic", "claude", true, Some("critic")),
+            ("agy-impl", "claude", true, Some("implement")),
+            ("shell", "shell", true, Some("code_review:chg-a")),
+            ("agy-dead", "codex", false, Some("code_review:chg-a")),
+            ("agy-other-chg", "codex", true, Some("code_review:chg-b")),
+            ("agy-self", "claude", true, Some("code_review:chg-a")),
+            ("agy-rev-1", "codex", true, Some("code_review:chg-a")),
+            ("agy-rev-2", "gemini", true, Some("code_review:chg-a")),
+        ];
+        assert_eq!(
+            eligible_code_review_candidates_in("chg-a", Some("@agy-self"), &terminals),
+            vec!["agy-rev-1".to_string(), "agy-rev-2".to_string()]
+        );
+        assert_eq!(
+            eligible_code_review_candidates_in("chg-a", Some(" agy-self "), &terminals),
+            vec!["agy-rev-1".to_string(), "agy-rev-2".to_string()]
+        );
+        assert_eq!(
+            eligible_code_review_candidates_in("chg-a", None, &terminals),
+            vec![
+                "agy-self".to_string(),
+                "agy-rev-1".to_string(),
+                "agy-rev-2".to_string(),
+            ]
+        );
+        assert!(eligible_code_review_candidates_in("", None, &terminals).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn task_assignee_alive_filters_shell_and_cleans_prefix() {
+        let terminals = [
+            ("agy-1", "claude", true),
+            ("shell", "shell", true),
+            ("agy-2", "codex", false),
+        ];
+        assert!(is_task_assignee_alive_in(Some("agy-1"), &terminals));
+        assert!(is_task_assignee_alive_in(Some(" @agy-1 "), &terminals));
+        assert!(!is_task_assignee_alive_in(Some("shell"), &terminals));
+        assert!(!is_task_assignee_alive_in(Some("agy-2"), &terminals));
+        assert!(!is_task_assignee_alive_in(Some(""), &terminals));
+        assert!(!is_task_assignee_alive_in(Some("  @  "), &terminals));
+        assert!(!is_task_assignee_alive_in(None, &terminals));
+    }
+
+    #[::core::prelude::v1::test]
+    fn stop_hook_hint_and_offline_banner_are_mutually_exclusive() {
         let mut normal_doing = task("1.1", "实现功能", SwarmTaskStatus::Doing);
         normal_doing.stop_hook_hint = true;
         normal_doing.assignee = Some("agy-1".to_string());
-        assert!(should_show_stop_hook_hint(&normal_doing));
+        assert!(should_show_stop_hook_hint(&normal_doing, true));
+        assert!(!should_show_offline_doing_banner(&normal_doing, true));
+        assert!(!should_show_stop_hook_hint(&normal_doing, false));
+        assert!(should_show_offline_doing_banner(&normal_doing, false));
+
+        let mut doing_no_hint = task("1.1b", "实现功能", SwarmTaskStatus::Doing);
+        doing_no_hint.assignee = Some("agy-1".to_string());
+        assert!(!should_show_stop_hook_hint(&doing_no_hint, true));
+        assert!(!should_show_offline_doing_banner(&doing_no_hint, true));
+        assert!(!should_show_stop_hook_hint(&doing_no_hint, false));
+        assert!(should_show_offline_doing_banner(&doing_no_hint, false));
 
         let mut manual_doing = task("9.1", "[人工验收] 验证页面", SwarmTaskStatus::Doing);
         manual_doing.stop_hook_hint = true;
-        assert!(!should_show_stop_hook_hint(&manual_doing));
+        assert!(!should_show_stop_hook_hint(&manual_doing, true));
+        assert!(!should_show_offline_doing_banner(&manual_doing, false));
 
         let mut human_doing = task("1.2", "普通任务", SwarmTaskStatus::Doing);
         human_doing.stop_hook_hint = true;
         human_doing.assignee = Some("user".to_string());
-        assert!(!should_show_stop_hook_hint(&human_doing));
+        assert!(!should_show_stop_hook_hint(&human_doing, true));
+        assert!(!should_show_offline_doing_banner(&human_doing, false));
 
         let mut human_at = task("1.3", "普通任务", SwarmTaskStatus::Doing);
         human_at.stop_hook_hint = true;
         human_at.assignee = Some("@user".to_string());
-        assert!(!should_show_stop_hook_hint(&human_at));
+        assert!(!should_show_stop_hook_hint(&human_at, true));
+        assert!(!should_show_offline_doing_banner(&human_at, false));
 
         let mut normal_review = task("1.4", "待审任务", SwarmTaskStatus::Review);
         normal_review.stop_hook_hint = true;
         normal_review.assignee = Some("agy-1".to_string());
-        assert!(!should_show_stop_hook_hint(&normal_review));
+        assert!(!should_show_stop_hook_hint(&normal_review, true));
+        assert!(!should_show_offline_doing_banner(&normal_review, false));
 
         assert_eq!(
-            stop_hook_hint_message("agy-1", true),
+            stop_hook_hint_message("agy-1"),
             "@agy-1 已空闲，任务仍在进行中"
         );
-        assert_eq!(stop_hook_hint_message("agy-1", false), "@agy-1 已离线");
+    }
+
+    #[::core::prelude::v1::test]
+    fn offline_doing_banner_message_handles_empty_and_named_assignees() {
+        assert_eq!(
+            offline_doing_banner_message(Some("@agy-1")),
+            "执行会话 @agy-1 已离线或已删除，任务无法继续自动推进"
+        );
+        assert_eq!(
+            offline_doing_banner_message(Some("agy-2")),
+            "执行会话 @agy-2 已离线或已删除，任务无法继续自动推进"
+        );
+        assert_eq!(
+            offline_doing_banner_message(None),
+            "未绑定在线执行会话，任务无法继续自动推进"
+        );
+        assert_eq!(
+            offline_doing_banner_message(Some("")),
+            "未绑定在线执行会话，任务无法继续自动推进"
+        );
+        assert_eq!(
+            offline_doing_banner_message(Some("@")),
+            "未绑定在线执行会话，任务无法继续自动推进"
+        );
     }
 }

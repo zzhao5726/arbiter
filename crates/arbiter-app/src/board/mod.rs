@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
 use arbiter_swarm::{
-    critic_version, overlay_storage_key, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay,
+    critic_version, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay,
     FlowTask, StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
 };
 use gpui_kit::assets::IconName as LucideIcon;
@@ -544,13 +544,15 @@ pub fn render_board_view(
 
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
+    let req_ds = app.active_board_req_dispatch_state();
+    let req_active_phase = req_ds.and_then(|d| d.active_phase.as_deref());
     let apply_ds = app.active_board_apply_dispatch_state();
     let apply_active = apply_ds.is_some_and(|d| d.active_phase.as_deref() == Some("apply"));
 
     let cur_design_ver = critic_version(&overlay);
     let critic_ok = is_critic_ok(&overlay, cur_design_ver);
     let critic_running = active_phase == Some("critic");
-    let finalizing_proposal = active_phase == Some("proposal_finalize");
+    let finalizing_proposal = req_active_phase == Some("proposal_finalize");
     let plan_generating = matches!(
         active_phase,
         Some(
@@ -576,7 +578,7 @@ pub fn render_board_view(
             BoardSubView::Requirement,
             "board-tab-req",
             "需求",
-            match active_phase {
+            match req_active_phase {
                 Some("amend_explore") => Some("探索中"),
                 Some("proposal_finalize" | "proposal") => Some("定稿中"),
                 _ => None,
@@ -721,17 +723,13 @@ pub fn render_board_view(
                         && (overlay.design_revision == 0
                             || v.design_revision == overlay.design_revision)
                 });
-                let skey = overlay_storage_key(cfg.active_change.as_deref());
-                let auto_suppressed = app.auto_chain_suppressed.contains(&(ws_id, skey));
-                let replan_exhausted = !cfg.auto_critic_replan
-                    || overlay.auto_critic_replan_rounds >= cfg.max_auto_review_rounds.max(1)
-                    || auto_suppressed;
-                if is_cur_block && replan_exhausted {
+                let replan_in_flight = app.auto_replan_in_flight.contains(&ws_id);
+                if is_cur_block {
                     Button::new("board-primary-design-revise")
                         .primary()
                         .with_size(Size::XSmall)
                         .label("修订方案")
-                        .disabled(!has_active_change || critic_running || plan_generating)
+                        .disabled(!has_active_change || critic_running || plan_generating || replan_in_flight)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dispatch_critic_block_revision(ws_id, false, Some(window), cx);
                         }))
@@ -741,7 +739,7 @@ pub fn render_board_view(
                         .primary()
                         .with_size(Size::XSmall)
                         .label("方案挑刺")
-                        .disabled(!has_active_change || critic_running || plan_generating)
+                        .disabled(!has_active_change || critic_running || plan_generating || replan_in_flight)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.board_dispatch_design_critic(window, cx);
                         }))

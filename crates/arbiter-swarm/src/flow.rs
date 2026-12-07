@@ -672,6 +672,8 @@ pub struct ValidateSnapshot {
     #[serde(default)]
     pub report: String,
     pub fingerprint: u64,
+    #[serde(default)]
+    pub docs_sha256: Option<String>,
     pub at: i64,
     pub source: String,
 }
@@ -931,6 +933,14 @@ pub fn overlay_storage_key(change: Option<&str>) -> String {
     }
 }
 
+/// 提交审查投递结果枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDeliveryOutcome {
+    Delivered,
+    QueuedBackgroundSpawn,
+    NotAutoDelivered,
+}
+
 /// 将 `tasks.md` 作为事实主干，与本地运行时 Overlay 双向同步
 pub fn merge_openspec_tasks(
     md_tasks: &[OpenSpecTaskItem],
@@ -947,9 +957,20 @@ pub fn merge_openspec_tasks_with_revision(
     default_reviewer: Option<&str>,
     current_revision: u32,
 ) -> bool {
+    merge_openspec_tasks_with_revision_ex(md_tasks, overlay, default_reviewer, current_revision).0
+}
+
+/// 将 `tasks.md` 作为事实主干双向同步，并返回是否变更及新拦截入 `Review` 的任务 key 列表
+pub fn merge_openspec_tasks_with_revision_ex(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+    current_revision: u32,
+) -> (bool, Vec<String>) {
     let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
     let mut old_by_norm: HashMap<String, String> = HashMap::new();
     let mut changed = false;
+    let mut newly_intercepted = Vec::new();
     for t in overlay.tasks.drain(..) {
         if t.key.starts_with("STAGE-") {
             changed = true;
@@ -990,29 +1011,46 @@ pub fn merge_openspec_tasks_with_revision(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 };
+                let clean_assignee = prev
+                    .assignee
+                    .as_deref()
+                    .map(|a| a.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty());
                 let has_independent_rev =
-                    effective_rev.is_some_and(|r| prev.assignee.as_deref() != Some(r));
-                if has_independent_rev
-                    && prev.review_rounds == 0
-                    && prev.status != SwarmTaskStatus::Review
-                {
+                    effective_rev.is_some_and(|r| clean_assignee != Some(r));
+                if has_independent_rev && prev.status == SwarmTaskStatus::Review {
+                    if prev.reviewer.is_none() {
+                        prev.reviewer = effective_rev.map(str::to_string);
+                        changed = true;
+                    }
+                    if prev.stop_hook_hint {
+                        prev.stop_hook_hint = false;
+                        changed = true;
+                    }
+                } else if has_independent_rev {
                     prev.status = SwarmTaskStatus::Review;
                     prev.reviewer = effective_rev.map(str::to_string);
                     prev.review_delivered = false;
+                    prev.stop_hook_hint = false;
+                    prev.updated_at = now;
                     prev.history.push(FlowTaskEvent {
                         timestamp: now,
                         actor: "tasks.md".to_string(),
                         kind: "md_checked_pending_review".to_string(),
                         note: "检测到 tasks.md 已勾选，等待独立审查确认".to_string(),
                     });
+                    newly_intercepted.push(prev.key.clone());
+                    changed = true;
                 } else {
                     prev.status = SwarmTaskStatus::Done;
+                    prev.review_delivered = false;
+                    prev.stop_hook_hint = false;
+                    prev.updated_at = now;
+                    changed = true;
                 }
-                prev.stop_hook_hint = false;
-                prev.updated_at = now;
-                changed = true;
             } else if !md.done && prev.status == SwarmTaskStatus::Done {
                 prev.status = SwarmTaskStatus::Todo;
+                prev.review_delivered = false;
                 prev.updated_at = now;
                 changed = true;
             }
@@ -1050,6 +1088,11 @@ pub fn merge_openspec_tasks_with_revision(
         if task.reviewer.is_none()
             && !is_manual_acceptance_task(&task)
             && let Some(rev) = default_reviewer
+            && task
+                .assignee
+                .as_deref()
+                .map(|a| a.trim().trim_start_matches('@'))
+                != Some(rev)
         {
             task.reviewer = Some(rev.to_string());
         }
@@ -1060,7 +1103,7 @@ pub fn merge_openspec_tasks_with_revision(
         changed = true;
     }
     overlay.tasks = next_tasks;
-    changed
+    (changed, newly_intercepted)
 }
 
 /// 判断任务是否被未完成的前置依赖阻塞
@@ -1914,5 +1957,84 @@ mod tests {
         assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Done);
         assert_eq!(overlay.tasks[0].reviewer, None);
         assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Review);
+    }
+
+    #[test]
+    fn validate_snapshot_deserializes_legacy_json_without_docs_sha256() {
+        let legacy_json = r#"{"ok":true,"report":"ok","fingerprint":12345,"at":1700000000,"source":"ui"}"#;
+        let snap: ValidateSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert!(snap.ok);
+        assert_eq!(snap.fingerprint, 12345);
+        assert_eq!(snap.docs_sha256, None);
+
+        let with_sha_json = r#"{"ok":false,"report":"err","fingerprint":99,"docs_sha256":"abc123","at":1700000001,"source":"ctl"}"#;
+        let snap2: ValidateSnapshot = serde_json::from_str(with_sha_json).unwrap();
+        assert!(!snap2.ok);
+        assert_eq!(snap2.docs_sha256.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn merge_openspec_tasks_ex_intercepts_rework_is_idempotent_and_resets_review_delivered() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md_init = vec![
+            mk_md("1.1", "1.1 返工任务", false),
+            mk_md("1.2", "1.2 自审冲突任务", false),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", false),
+        ];
+        assert_eq!(
+            merge_openspec_tasks_with_revision_ex(&md_init, &mut overlay, None, 2),
+            (true, vec![])
+        );
+        overlay.tasks[0].status = SwarmTaskStatus::Doing;
+        overlay.tasks[0].assignee = Some("@impl-1".to_string());
+        overlay.tasks[0].review_rounds = 2;
+        overlay.tasks[0].review_delivered = true;
+        overlay.tasks[1].status = SwarmTaskStatus::Doing;
+        overlay.tasks[1].assignee = Some("@rev-1".to_string());
+        overlay.tasks[1].review_delivered = true;
+
+        // 1. 返工轮 (review_rounds >= 1) 勾选 [x] 存在合规独立审查人 rev-1 时拦截进 Review；
+        //    与 assignee 冲突的 1.2 及人工验收 1.3 直达 Done 且清零 review_delivered
+        let md_checked = vec![
+            mk_md("1.1", "1.1 返工任务", true),
+            mk_md("1.2", "1.2 自审冲突任务", true),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", true),
+        ];
+        let (changed, intercepted) =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2);
+        assert!(changed);
+        assert_eq!(intercepted, vec!["1.1".to_string()]);
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
+        assert_eq!(overlay.tasks[0].reviewer.as_deref(), Some("rev-1"));
+        assert!(!overlay.tasks[0].review_delivered);
+        assert_eq!(overlay.tasks[0].history.len(), 1);
+        assert_eq!(overlay.tasks[0].history[0].kind, "md_checked_pending_review");
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Done);
+        assert!(!overlay.tasks[1].review_delivered);
+        assert_eq!(overlay.tasks[2].status, SwarmTaskStatus::Done);
+        assert_eq!(overlay.tasks[2].reviewer, None);
+
+        // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false
+        overlay.tasks[0].review_delivered = true;
+        let (changed_2, intercepted_2) =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2);
+        assert!(!changed_2);
+        assert!(intercepted_2.is_empty());
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
+        assert!(overlay.tasks[0].review_delivered);
+        assert_eq!(overlay.tasks[0].history.len(), 1);
+
+        // 3. Done -> Todo 回退分支同步清零 review_delivered
+        overlay.tasks[1].review_delivered = true;
+        let md_unchecked = vec![
+            mk_md("1.1", "1.1 返工任务", true),
+            mk_md("1.2", "1.2 自审冲突任务", false),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", true),
+        ];
+        let (changed_3, _) =
+            merge_openspec_tasks_with_revision_ex(&md_unchecked, &mut overlay, Some("rev-1"), 2);
+        assert!(changed_3);
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Todo);
+        assert!(!overlay.tasks[1].review_delivered);
     }
 }
