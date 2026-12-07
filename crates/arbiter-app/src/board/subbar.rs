@@ -3,9 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arbiter_swarm::AgentState;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, Size, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -606,7 +606,17 @@ fn format_session_menu_label(agent_name: &str, pid: &str, display_title: &str) -
     }
 }
 
-/// 看板 AI 派发目标会话选择器（支持复用已有在线会话或新建指定 CLI 会话）
+fn truncate_model_summary(model: &str, max_chars: usize) -> String {
+    let trimmed = model.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}...")
+    }
+}
+
+/// 看板 AI 派发目标会话选择器（支持复用已有在线会话或新建指定 CLI + 模型会话）
 #[allow(dead_code)]
 pub(crate) fn render_board_session_selector(
     id: &'static str,
@@ -629,12 +639,15 @@ pub(crate) fn render_board_session_selector_weak(
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     app_weak: WeakEntity<ArbiterApp>,
 ) -> AnyElement {
-    let ai_providers: Vec<(String, String)> = app
+    let ai_providers: Vec<(String, String, bool)> = app
         .plugin_host
         .available_providers()
         .into_iter()
         .filter(|p| p.id != "shell")
-        .map(|p| (p.id, p.name))
+        .map(|p| {
+            let supports_model = crate::state::provider_supports_model_flag(&p);
+            (p.id, p.name, supports_model)
+        })
         .collect();
     let live_ai_terms: Vec<(String, String, String)> = app
         .hub
@@ -652,28 +665,44 @@ pub(crate) fn render_board_session_selector_weak(
 
     let default_pid = ai_providers
         .iter()
-        .find(|(id, _)| *id == app.selected_provider_id)
+        .find(|(pid, _, _)| *pid == app.selected_provider_id)
         .or_else(|| ai_providers.first())
-        .map(|(id, _)| id.clone());
+        .map(|(pid, _, _)| pid.clone());
 
     let effective_choice = match choice {
-        BoardSessionChoice::FollowRole => BoardSessionChoice::NewSession(None),
+        BoardSessionChoice::FollowRole => BoardSessionChoice::NewSession {
+            provider_id: None,
+            model: None,
+        },
         other => other.clone(),
     };
-    let is_new_session = matches!(effective_choice, BoardSessionChoice::NewSession(_));
+    let is_new_session = matches!(effective_choice, BoardSessionChoice::NewSession { .. });
     let matched_existing = match &effective_choice {
         BoardSessionChoice::Existing(name) => live_ai_terms.iter().find(|(n, _, _)| n == name),
-        BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession(_) => None,
+        BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession { .. } => None,
     };
 
-    let (btn_icon, btn_label, btn_tip, active_new_pid, active_existing) = match &effective_choice {
+    let (
+        btn_icon,
+        btn_label,
+        btn_tip,
+        active_new_pid,
+        active_new_model,
+        active_new_supports_model,
+        active_existing,
+    ) = match &effective_choice {
         BoardSessionChoice::Existing(name) => {
             if let Some((agent_name, _, display_title)) = matched_existing {
                 (
                     LucideIcon::Terminal,
                     format_session_button_title(agent_name, display_title),
                     format!("发往已有会话：{display_title} (@{agent_name})"),
+                    default_pid.clone(),
                     None,
+                    default_pid
+                        .as_deref()
+                        .and_then(|pid| ai_providers.iter().find(|(p, _, _)| p == pid))
+                        .is_some_and(|(_, _, s)| *s),
                     Some(agent_name.clone()),
                 )
             } else {
@@ -681,86 +710,308 @@ pub(crate) fn render_board_session_selector_weak(
                     LucideIcon::Terminal,
                     format!("@{name} (离线) ▾"),
                     "指定会话已退出，请改选已有在线会话或新建会话".to_string(),
+                    default_pid.clone(),
                     None,
+                    default_pid
+                        .as_deref()
+                        .and_then(|pid| ai_providers.iter().find(|(p, _, _)| p == pid))
+                        .is_some_and(|(_, _, s)| *s),
                     None,
                 )
             }
         }
-        BoardSessionChoice::NewSession(_) | BoardSessionChoice::FollowRole => {
-            let pid_opt = match &effective_choice {
-                BoardSessionChoice::NewSession(p) => p.as_ref(),
-                _ => None,
+        BoardSessionChoice::NewSession { .. } | BoardSessionChoice::FollowRole => {
+            let (pid_opt, model_opt) = match &effective_choice {
+                BoardSessionChoice::NewSession { provider_id, model } => {
+                    (provider_id.as_ref(), model.as_deref())
+                }
+                _ => (None, None),
             };
             let resolved_pid = pid_opt
-                .filter(|pid| ai_providers.iter().any(|(id, _)| id == *pid))
+                .filter(|pid| ai_providers.iter().any(|(id, _, _)| id == *pid))
                 .cloned()
                 .or_else(|| default_pid.clone());
-            let pname = resolved_pid
+            let resolved_entry = resolved_pid
                 .as_deref()
-                .and_then(|pid| ai_providers.iter().find(|(id, _)| id == pid))
-                .map(|(_, name)| name.as_str());
-            let label = match pname {
-                Some(n) => format!("新建会话 ({n}) ▾"),
-                None => "新建会话 ▾".to_string(),
+                .and_then(|pid| ai_providers.iter().find(|(id, _, _)| id == pid));
+            let pname = resolved_entry.map(|(_, name, _)| name.as_str());
+            let supports_model = resolved_entry.is_some_and(|(_, _, s)| *s);
+            let resolved_model = if supports_model {
+                model_opt
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let label = match (pname, resolved_model.as_deref()) {
+                (Some(n), Some(m)) => {
+                    format!("新建会话 ({n} · {}) ▾", truncate_model_summary(m, 16))
+                }
+                (Some(n), None) => format!("新建会话 ({n}) ▾"),
+                (None, _) => "新建会话 ▾".to_string(),
+            };
+            let tip = match (pname, resolved_model.as_deref()) {
+                (Some(n), Some(m)) => format!("新建 {n} 会话（模型: {m}），不复用已有终端"),
+                _ => "新建会话接收本次指令，不复用已有终端".to_string(),
             };
             (
                 LucideIcon::Plus,
                 label,
-                "新建会话接收本次指令，不复用已有终端".to_string(),
+                tip,
                 resolved_pid,
+                resolved_model,
+                supports_model,
                 None,
             )
         }
     };
 
-    Button::new(id)
+    let trigger_btn = Button::new(id)
         .secondary()
         .with_size(size)
         .icon(btn_icon)
         .label(btn_label)
-        .tooltip(btn_tip)
-        .dropdown_menu(move |mut menu, _, _| {
-            for (agent_name, pid, display_title) in &live_ai_terms {
-                let checked = active_existing.as_deref() == Some(agent_name.as_str());
-                let label = format_session_menu_label(agent_name, pid, display_title);
-                let ag_c = agent_name.clone();
-                let w = app_weak.clone();
-                let cb = on_select.clone();
-                menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                    move |_, _, cx| {
-                        if let Some(ent) = w.upgrade() {
-                            ent.update(cx, |this, cx| {
-                                cb(this, BoardSessionChoice::Existing(ag_c.clone()), cx);
-                            });
+        .tooltip(btn_tip);
+
+    div()
+        .id(SharedString::from(format!("{id}-wrap")))
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            Popover::new(SharedString::from(format!("{id}-popover")))
+                .anchor(Anchor::TopLeft)
+                .p_2()
+                .w(px(300.))
+                .trigger(trigger_btn)
+                .content(move |_, window, cx| {
+                    let theme = cx.theme().clone();
+                    let tokens = UiTokens::from_theme(&theme);
+                    let mut col = v_flex().w_full().gap_1p5();
+
+                    if !live_ai_terms.is_empty() {
+                        col = col.child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("已有在线会话"),
+                        );
+                        let mut live_list = v_flex().w_full().gap(px(2.));
+                        for (idx, (agent_name, pid, display_title)) in
+                            live_ai_terms.iter().enumerate()
+                        {
+                            let checked = active_existing.as_deref() == Some(agent_name.as_str());
+                            let label = format_session_menu_label(agent_name, pid, display_title);
+                            let ag_c = agent_name.clone();
+                            let w = app_weak.clone();
+                            let cb = on_select.clone();
+                            live_list = live_list.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("{id}-existing-{idx}")))
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(ui_tokens::RADIUS_SM))
+                                    .cursor_pointer()
+                                    .bg(if checked {
+                                        tokens.row_active
+                                    } else {
+                                        theme.transparent
+                                    })
+                                    .hover(|s| {
+                                        if checked {
+                                            s.bg(tokens.row_active)
+                                        } else {
+                                            s.bg(tokens.row_hover)
+                                        }
+                                    })
+                                    .on_click(cx.listener(
+                                        move |state: &mut PopoverState, _, window, cx| {
+                                            state.dismiss(window, cx);
+                                            if let Some(ent) = w.upgrade() {
+                                                ent.update(cx, |this, app_cx| {
+                                                    cb(
+                                                        this,
+                                                        BoardSessionChoice::Existing(ag_c.clone()),
+                                                        app_cx,
+                                                    );
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(checked, |el| {
+                                                el.child(
+                                                    Icon::new(LucideIcon::Check)
+                                                        .size(px(11.))
+                                                        .text_color(theme.primary),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(label),
+                                    ),
+                            );
                         }
-                    },
-                ));
-            }
-            if !live_ai_terms.is_empty() && !ai_providers.is_empty() {
-                menu = menu.separator();
-            }
-            for (pid, pname) in &ai_providers {
-                let checked = is_new_session && active_new_pid.as_deref() == Some(pid.as_str());
-                let pid_c = pid.clone();
-                let w = app_weak.clone();
-                let cb = on_select.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!("新建 {pname} 会话"))
-                        .checked(checked)
-                        .on_click(move |_, _, cx| {
-                            if let Some(ent) = w.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    cb(
+                        col = col.child(live_list);
+                    }
+
+                    if !live_ai_terms.is_empty() && !ai_providers.is_empty() {
+                        col = col.child(div().h(px(1.)).bg(theme.border.opacity(0.6)));
+                    }
+
+                    if !ai_providers.is_empty() {
+                        col = col.child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .child("新建会话"),
+                        );
+                        let mut cli_list = v_flex().w_full().gap(px(2.));
+                        for (idx, (pid, pname, _)) in ai_providers.iter().enumerate() {
+                            let checked =
+                                is_new_session && active_new_pid.as_deref() == Some(pid.as_str());
+                            let pid_c = pid.clone();
+                            let next_model = if active_new_pid.as_deref() == Some(pid.as_str()) {
+                                active_new_model.clone()
+                            } else {
+                                None
+                            };
+                            let w = app_weak.clone();
+                            let cb = on_select.clone();
+                            cli_list = cli_list.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("{id}-new-cli-{idx}")))
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(ui_tokens::RADIUS_SM))
+                                    .cursor_pointer()
+                                    .bg(if checked {
+                                        tokens.row_active
+                                    } else {
+                                        theme.transparent
+                                    })
+                                    .hover(|s| {
+                                        if checked {
+                                            s.bg(tokens.row_active)
+                                        } else {
+                                            s.bg(tokens.row_hover)
+                                        }
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(ent) = w.upgrade() {
+                                            ent.update(cx, |this, app_cx| {
+                                                cb(
+                                                    this,
+                                                    BoardSessionChoice::NewSession {
+                                                        provider_id: Some(pid_c.clone()),
+                                                        model: next_model.clone(),
+                                                    },
+                                                    app_cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(checked, |el| {
+                                                el.child(
+                                                    Icon::new(LucideIcon::Check)
+                                                        .size(px(11.))
+                                                        .text_color(theme.primary),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(format!("新建 {pname} 会话")),
+                                    ),
+                            );
+                        }
+                        col = col.child(cli_list);
+
+                        if let Some(pid_sel) = active_new_pid.clone() {
+                            let pid_for_model = pid_sel.clone();
+                            let cur_model = active_new_model.clone();
+                            let cb_model = on_select.clone();
+                            let picker_opt = app_weak.upgrade().map(|ent| {
+                                ent.update(cx, |this, app_cx| {
+                                    crate::modals::render_searchable_model_picker(
+                                        format!("{id}-model"),
+                                        &pid_sel,
+                                        cur_model.as_deref(),
+                                        active_new_supports_model,
                                         this,
-                                        BoardSessionChoice::NewSession(Some(pid_c.clone())),
-                                        cx,
+                                        window,
+                                        app_cx,
+                                        move |app_mut, picked_model, cb_cx| {
+                                            cb_model(
+                                                app_mut,
+                                                BoardSessionChoice::NewSession {
+                                                    provider_id: Some(pid_for_model.clone()),
+                                                    model: picked_model,
+                                                },
+                                                cb_cx,
+                                            );
+                                        },
+                                    )
+                                })
+                            });
+                            if let Some(picker_el) = picker_opt {
+                                col = col
+                                    .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("模型"),
+                                            )
+                                            .child(div().flex_1().min_w(px(0.)).child(picker_el)),
                                     );
-                                });
                             }
-                        }),
-                );
-            }
-            menu
-        })
+                        }
+                    }
+
+                    col.into_any_element()
+                }),
+        )
         .into_any_element()
 }

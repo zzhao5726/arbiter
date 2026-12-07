@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 
 use arbiter_plugin::{
     OpenSpecArtifactFileMeta, OpenSpecArtifactItem, OpenSpecArtifactStatus,
-    OpenSpecWorkspaceSnapshot,
+    OpenSpecWorkspaceSnapshot, find_subrepo_change_dir,
 };
 use arbiter_swarm::{
     CriticOutcome, FlowMode, RepoScopeSuggestionKind, RepoScopeSuggestionStatus, StageFlowKind,
@@ -506,6 +506,47 @@ pub(crate) fn render_design_view(
         .into_any_element()
     });
 
+    let stale_overall_banner = if has_active_change {
+        cfg.active_change
+            .as_deref()
+            .and_then(|slug| {
+                let ws = app.workspace_by_id(ws_id)?;
+                let spec_opt = ws.worktree_spec();
+                let change_id = spec_opt
+                    .and_then(|s| s.change_id.as_deref())
+                    .or(cfg.change_id.as_deref());
+                let repo_path = if let Some(spec) = spec_opt {
+                    let biz = spec.business_repos();
+                    if biz.len() == 1 {
+                        Some(biz[0].worktree_path.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    let proj = app.project_by_id(ws.project_id)?;
+                    (proj.discovered_repos.len() <= 1)
+                        .then(|| ws.effective_dir(&proj).to_path_buf())
+                }?;
+                let change_dir = find_subrepo_change_dir(&repo_path, slug, change_id)?;
+                let old_path = change_dir.join("overall-design.md");
+                old_path.is_file().then_some(old_path)
+            })
+            .map(|old_path| {
+                subbar::render_drift_banner(
+                    "design-stale-overall-design-banner",
+                    &tokens.warning,
+                    "单仓模式遗留旧 overall-design.md（单仓以 design.md 为准）",
+                    "一键删除旧文件",
+                    move |this, _, cx| {
+                        this.delete_stale_single_repo_overall_design(ws_id, old_path.clone(), cx);
+                    },
+                    cx,
+                )
+            })
+    } else {
+        None
+    };
+
     let body: AnyElement = match cur_subtab {
         DesignSubTab::Docs => render_docs_subtab(
             app,
@@ -540,6 +581,7 @@ pub(crate) fn render_design_view(
         .overflow_hidden()
         .child(subbar_el)
         .when_some(drift_banner, |el, banner| el.child(banner))
+        .when_some(stale_overall_banner, |el, banner| el.child(banner))
         .when_some(feedback_bar, |el, bar| el.child(bar))
         .when_some(dispatch_bar, |el, bar| el.child(bar))
         .child(
@@ -2189,11 +2231,11 @@ fn render_worktree_repo_detail_pane(
                 .py(px(10.0))
                 .rounded(px(ui_tokens::RADIUS_MD))
                 .border_1()
-                .border_color(tokens.warning.border)
-                .bg(tokens.warning.bg)
+                .border_color(tokens.info.border)
+                .bg(tokens.info.bg)
                 .text_xs()
-                .text_color(tokens.warning.fg)
-                .child("当前未挂载任何业务子仓，请点击右上角「调整子仓」挂载后再规划"),
+                .text_color(tokens.info.fg)
+                .child("当前未挂载任何业务子仓：可直接点击「生成方案」由 AI 探索涉及仓库，也可点击右上角「调整子仓」手动预选"),
         );
     }
 
@@ -2323,13 +2365,14 @@ fn render_worktree_repo_detail_pane(
             RepoScopeSuggestionKind::Reference => "参考仓建议",
             RepoScopeSuggestionKind::Redundant => "冗余子仓",
         };
-        let status_label = match sug.status {
-            RepoScopeSuggestionStatus::Pending if paused => "待确认·已暂停",
-            RepoScopeSuggestionStatus::Pending => "待处理",
-            RepoScopeSuggestionStatus::Applied => "已挂载",
-            RepoScopeSuggestionStatus::ConvertedToRef => "已转为只读参考仓",
-            RepoScopeSuggestionStatus::Reverted => "已撤销",
-            RepoScopeSuggestionStatus::Dismissed => "保持不变",
+        let status_label = match (sug.kind, sug.status) {
+            (_, RepoScopeSuggestionStatus::Pending) if paused => "待确认·已暂停",
+            (_, RepoScopeSuggestionStatus::Pending) => "待处理",
+            (RepoScopeSuggestionKind::Redundant, RepoScopeSuggestionStatus::Applied) => "已移除",
+            (_, RepoScopeSuggestionStatus::Applied) => "已挂载",
+            (_, RepoScopeSuggestionStatus::ConvertedToRef) => "已转为只读参考仓",
+            (_, RepoScopeSuggestionStatus::Reverted) => "已撤销",
+            (_, RepoScopeSuggestionStatus::Dismissed) => "保持不变",
         };
 
         let mut sug_card = v_flex()
@@ -2627,6 +2670,7 @@ fn render_worktree_repo_detail_pane(
     if app.show_design_repo_adjust_popover
         && let Some(project) = project_opt
     {
+        let has_spec_hub = wt_spec.mounted_repos.iter().any(|r| r.is_spec_hub);
         let spec_hub_name = project
             .spec_hub
             .as_ref()
@@ -2698,6 +2742,7 @@ fn render_worktree_repo_detail_pane(
                                 this.convert_sub_repo_to_ref(
                                     ws_id,
                                     r_ref.clone(),
+                                    has_spec_hub,
                                     None,
                                     None,
                                     false,
@@ -2718,7 +2763,7 @@ fn render_worktree_repo_detail_pane(
                                     ws_id,
                                     r_un.clone(),
                                     false,
-                                    false,
+                                    has_spec_hub,
                                     None,
                                     None,
                                     false,

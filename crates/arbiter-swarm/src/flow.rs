@@ -604,7 +604,7 @@ pub struct FlowRuntimeOverlay {
     pub proposal_baseline: Option<ProposalBaseline>,
     #[serde(default)]
     pub proposal_content_drifted: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub design_sync_in_progress: bool,
     #[serde(default)]
     pub last_drift_alert_sha256: Option<String>,
@@ -941,6 +941,14 @@ pub enum ReviewDeliveryOutcome {
     NotAutoDelivered,
 }
 
+/// `merge_openspec_tasks_with_revision_ex` 合并同步结果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeTasksOutcome {
+    pub changed: bool,
+    pub newly_intercepted: Vec<String>,
+    pub revert_done_keys: Vec<String>,
+}
+
 /// 将 `tasks.md` 作为事实主干，与本地运行时 Overlay 双向同步
 pub fn merge_openspec_tasks(
     md_tasks: &[OpenSpecTaskItem],
@@ -957,20 +965,29 @@ pub fn merge_openspec_tasks_with_revision(
     default_reviewer: Option<&str>,
     current_revision: u32,
 ) -> bool {
-    merge_openspec_tasks_with_revision_ex(md_tasks, overlay, default_reviewer, current_revision).0
+    merge_openspec_tasks_with_revision_ex(
+        md_tasks,
+        overlay,
+        default_reviewer,
+        current_revision,
+        false,
+    )
+    .changed
 }
 
-/// 将 `tasks.md` 作为事实主干双向同步，并返回是否变更及新拦截入 `Review` 的任务 key 列表
+/// 将 `tasks.md` 作为事实主干双向同步，并返回变更标记、新拦截入 `Review` 及需还原 `[ ]` 的任务 key 列表
 pub fn merge_openspec_tasks_with_revision_ex(
     md_tasks: &[OpenSpecTaskItem],
     overlay: &mut FlowRuntimeOverlay,
     default_reviewer: Option<&str>,
     current_revision: u32,
-) -> (bool, Vec<String>) {
+    external_code_review: bool,
+) -> MergeTasksOutcome {
     let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
     let mut old_by_norm: HashMap<String, String> = HashMap::new();
     let mut changed = false;
     let mut newly_intercepted = Vec::new();
+    let mut revert_done_keys = Vec::new();
     for t in overlay.tasks.drain(..) {
         if t.key.starts_with("STAGE-") {
             changed = true;
@@ -999,37 +1016,74 @@ pub fn merge_openspec_tasks_with_revision_ex(
             let is_manual = is_manual_acceptance_task(&prev);
             if is_manual && prev.reviewer.is_some() {
                 prev.reviewer = None;
+                prev.review_delivered = false;
+                changed = true;
+            }
+            if is_manual
+                && prev.status == SwarmTaskStatus::Doing
+                && prev
+                    .assignee
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty() && !is_human_actor(a))
+            {
+                prev.status = SwarmTaskStatus::Todo;
+                prev.assignee = None;
+                prev.reviewer = None;
+                prev.review_delivered = false;
+                prev.stop_hook_hint = false;
+                prev.updated_at = now;
                 changed = true;
             }
             if md.done && prev.status != SwarmTaskStatus::Done {
+                let clean_assignee = prev
+                    .assignee
+                    .as_deref()
+                    .map(|a| a.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let clean_prev_reviewer = prev
+                    .reviewer
+                    .as_deref()
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if !is_manual
+                    && clean_assignee.is_some()
+                    && clean_prev_reviewer == clean_assignee
+                {
+                    prev.reviewer = None;
+                    prev.review_delivered = false;
+                    changed = true;
+                }
+                let clean_default_rev = default_reviewer
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty());
                 let effective_rev = if is_manual {
                     None
                 } else {
                     prev.reviewer
                         .as_deref()
-                        .or(default_reviewer)
-                        .map(str::trim)
+                        .map(|r| r.trim().trim_start_matches('@'))
                         .filter(|s| !s.is_empty())
+                        .or(clean_default_rev)
                 };
-                let clean_assignee = prev
-                    .assignee
-                    .as_deref()
-                    .map(|a| a.trim().trim_start_matches('@'))
-                    .filter(|s| !s.is_empty());
-                let has_independent_rev =
-                    effective_rev.is_some_and(|r| clean_assignee != Some(r));
-                if has_independent_rev && prev.status == SwarmTaskStatus::Review {
-                    if prev.reviewer.is_none() {
-                        prev.reviewer = effective_rev.map(str::to_string);
+                let independent_rev =
+                    effective_rev.filter(|r| clean_assignee.as_deref() != Some(*r));
+                let has_review_gate =
+                    !is_manual && (external_code_review || independent_rev.is_some());
+                if !is_manual && prev.status == SwarmTaskStatus::Review {
+                    if prev.reviewer.is_none() && independent_rev.is_some() {
+                        prev.reviewer = independent_rev.map(str::to_string);
                         changed = true;
                     }
                     if prev.stop_hook_hint {
                         prev.stop_hook_hint = false;
                         changed = true;
                     }
-                } else if has_independent_rev {
+                    revert_done_keys.push(prev.key.clone());
+                } else if has_review_gate {
                     prev.status = SwarmTaskStatus::Review;
-                    prev.reviewer = effective_rev.map(str::to_string);
+                    prev.reviewer = independent_rev.map(str::to_string);
                     prev.review_delivered = false;
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
@@ -1040,6 +1094,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
                         note: "检测到 tasks.md 已勾选，等待独立审查确认".to_string(),
                     });
                     newly_intercepted.push(prev.key.clone());
+                    revert_done_keys.push(prev.key.clone());
                     changed = true;
                 } else {
                     prev.status = SwarmTaskStatus::Done;
@@ -1080,14 +1135,20 @@ pub fn merge_openspec_tasks_with_revision_ex(
                 escalated: false,
                 review_delivered: false,
             };
-            if !is_manual_acceptance_task(&t) {
-                t.reviewer = default_reviewer.map(str::to_string);
+            if !is_manual_acceptance_task(&t)
+                && let Some(rev) = default_reviewer
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+            {
+                t.reviewer = Some(rev.to_string());
             }
             t
         };
         if task.reviewer.is_none()
             && !is_manual_acceptance_task(&task)
             && let Some(rev) = default_reviewer
+                .map(|r| r.trim().trim_start_matches('@'))
+                .filter(|s| !s.is_empty())
             && task
                 .assignee
                 .as_deref()
@@ -1103,7 +1164,11 @@ pub fn merge_openspec_tasks_with_revision_ex(
         changed = true;
     }
     overlay.tasks = next_tasks;
-    (changed, newly_intercepted)
+    MergeTasksOutcome {
+        changed,
+        newly_intercepted,
+        revert_done_keys,
+    }
 }
 
 /// 判断任务是否被未完成的前置依赖阻塞
@@ -1142,9 +1207,18 @@ pub fn has_stale_or_drifted_state(overlay: &FlowRuntimeOverlay) -> bool {
     overlay.tasks.iter().any(|t| t.stale) || is_proposal_design_drifted(overlay)
 }
 
-/// 判断任务是否为需人工验收的任务（标题或分组包含 `[人工验收]`）
+fn contains_manual_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("[人工")
+        || lower.contains("【人工")
+        || lower.contains("[手动")
+        || lower.contains("【手动")
+        || lower.contains("[manual")
+}
+
+/// 判断任务是否为需人工验收的任务（标题或分组包含 `[人工`/`【人工`/`[手动`/`【手动`/`[manual` 等标记，不区分大小写）
 pub fn is_manual_acceptance_task(task: &FlowTask) -> bool {
-    task.title.contains("[人工验收]") || task.group.contains("[人工验收]")
+    contains_manual_tag(&task.title) || contains_manual_tag(&task.group)
 }
 
 /// 判断操作者是否为人工角色（`user` / `human`，兼容空白与 `@` 前缀）
@@ -1982,8 +2056,12 @@ mod tests {
             mk_md("1.3", "1.3 [人工验收] 手动确认", false),
         ];
         assert_eq!(
-            merge_openspec_tasks_with_revision_ex(&md_init, &mut overlay, None, 2),
-            (true, vec![])
+            merge_openspec_tasks_with_revision_ex(&md_init, &mut overlay, None, 2, false),
+            MergeTasksOutcome {
+                changed: true,
+                newly_intercepted: vec![],
+                revert_done_keys: vec![],
+            }
         );
         overlay.tasks[0].status = SwarmTaskStatus::Doing;
         overlay.tasks[0].assignee = Some("@impl-1".to_string());
@@ -2000,10 +2078,11 @@ mod tests {
             mk_md("1.2", "1.2 自审冲突任务", true),
             mk_md("1.3", "1.3 [人工验收] 手动确认", true),
         ];
-        let (changed, intercepted) =
-            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2);
-        assert!(changed);
-        assert_eq!(intercepted, vec!["1.1".to_string()]);
+        let outcome =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(outcome.changed);
+        assert_eq!(outcome.newly_intercepted, vec!["1.1".to_string()]);
+        assert_eq!(outcome.revert_done_keys, vec!["1.1".to_string()]);
         assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
         assert_eq!(overlay.tasks[0].reviewer.as_deref(), Some("rev-1"));
         assert!(!overlay.tasks[0].review_delivered);
@@ -2014,12 +2093,13 @@ mod tests {
         assert_eq!(overlay.tasks[2].status, SwarmTaskStatus::Done);
         assert_eq!(overlay.tasks[2].reviewer, None);
 
-        // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false
+        // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false，但仍纳入 revert_done_keys
         overlay.tasks[0].review_delivered = true;
-        let (changed_2, intercepted_2) =
-            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2);
-        assert!(!changed_2);
-        assert!(intercepted_2.is_empty());
+        let outcome_2 =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(!outcome_2.changed);
+        assert!(outcome_2.newly_intercepted.is_empty());
+        assert_eq!(outcome_2.revert_done_keys, vec!["1.1".to_string()]);
         assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
         assert!(overlay.tasks[0].review_delivered);
         assert_eq!(overlay.tasks[0].history.len(), 1);
@@ -2031,9 +2111,9 @@ mod tests {
             mk_md("1.2", "1.2 自审冲突任务", false),
             mk_md("1.3", "1.3 [人工验收] 手动确认", true),
         ];
-        let (changed_3, _) =
-            merge_openspec_tasks_with_revision_ex(&md_unchecked, &mut overlay, Some("rev-1"), 2);
-        assert!(changed_3);
+        let outcome_3 =
+            merge_openspec_tasks_with_revision_ex(&md_unchecked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(outcome_3.changed);
         assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Todo);
         assert!(!overlay.tasks[1].review_delivered);
     }

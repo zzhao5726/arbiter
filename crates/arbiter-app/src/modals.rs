@@ -12,9 +12,9 @@ use arbiter_workspace::{BranchNamingConfig, SpecHubMode, normalize_user_path};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::text::{FrontmatterPlugin, TextView};
 use gpui_kit::component::tooltip::Tooltip;
@@ -26,8 +26,8 @@ use crate::board::subbar::render_board_session_selector;
 use crate::state::{
     ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, DiscoveryEditorViewMode,
     ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode, PendingDeleteBranchTarget,
-    RenameTarget, RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
-    provider_supports_model_flag, resolve_markdown_image_source,
+    PendingRepoRemoveConfirm, RenameTarget, RichBriefTarget, compose_brief_with_attachments,
+    is_image_preview_file, provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
@@ -128,6 +128,7 @@ pub fn render_modal_overlay(
         && !app.show_full_regenerate_confirm_modal
         && !app.show_baseline_restore_confirm
         && app.force_delete_ws_confirm.is_none()
+        && app.pending_repo_remove_confirm.is_none()
         && !app.show_project_spec_settings
         && app.pending_delete_fs_target.is_none()
         && app.rename_target.is_none()
@@ -151,6 +152,8 @@ pub fn render_modal_overlay(
         Some(render_unsaved_exit_modal(app, cx))
     } else if let Some(prompt) = app.force_delete_ws_confirm.clone() {
         Some(render_force_delete_ws_modal(app, &prompt, cx))
+    } else if let Some(confirm) = app.pending_repo_remove_confirm.clone() {
+        Some(render_pending_repo_remove_modal(app, &confirm, cx))
     } else if app.pending_delete_fs_target.is_some() {
         Some(render_delete_fs_target_modal(app, cx))
     } else if app.show_cli_edit_modal {
@@ -192,7 +195,7 @@ pub fn render_modal_overlay(
     } else if app.show_about_modal {
         Some(render_about_modal(app, cx))
     } else if app.show_cli_settings {
-        Some(render_cli_settings_modal(app, cx))
+        Some(render_cli_settings_modal(app, window, cx))
     } else if app.show_lsp_settings {
         Some(crate::lsp_ui::render_lsp_settings_modal(app, cx))
     } else if let Some(results) = app.batch_merge_summary.clone() {
@@ -229,6 +232,8 @@ pub fn render_modal_overlay(
                             this.attachment_image_preview = None;
                         } else if this.show_cli_edit_modal {
                             this.show_cli_edit_modal = false;
+                        } else if this.pending_repo_remove_confirm.is_some() {
+                            this.cancel_pending_repo_remove(cx);
                         } else {
                             this.close_all_modals();
                             this.batch_merge_summary = None;
@@ -242,6 +247,164 @@ pub fn render_modal_overlay(
         .with_priority(10)
         .into_any_element(),
     )
+}
+
+fn render_pending_repo_remove_modal(
+    app: &mut ArbiterApp,
+    confirm: &PendingRepoRemoveConfirm,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+    let warning = tokens.warning.fg;
+    let is_busy = app
+        .busy_repo_ops
+        .contains(&(confirm.ws_id, confirm.repo_name.clone()));
+
+    let title_text = if confirm.convert_to_ref {
+        "清理 OpenSpec 文档并转为只读参考仓"
+    } else {
+        "清理 OpenSpec 文档并移除子仓库"
+    };
+    let cta_label = if confirm.convert_to_ref {
+        "确认清理并转为只读参考仓"
+    } else {
+        "确认清理并移除"
+    };
+
+    let mut files_box = v_flex()
+        .id("modal-repo-remove-files-scroll")
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .p_2p5()
+        .gap_1()
+        .rounded_md()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(format!("目录：{}", confirm.change_rel_dir)),
+        );
+
+    if confirm.files.is_empty() {
+        files_box = files_box.child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(confirm.change_rel_dir.clone()),
+        );
+    } else {
+        for file in &confirm.files {
+            files_box = files_box.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(file.clone()),
+                    ),
+            );
+        }
+    }
+
+    v_flex()
+        .id("modal-repo-remove-confirm-card")
+        .occlude()
+        .w(px(480.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(warning.opacity(0.55))
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(16.))
+                                .text_color(warning),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title_text),
+                        ),
+                )
+                .child(
+                    Button::new("modal-repo-remove-close-x")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_repo_remove(cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(format!(
+                    "子仓库 {} 存在已生成的 OpenSpec 规划文档，继续前将先清理以下文件：",
+                    confirm.repo_name
+                )),
+        )
+        .child(files_box)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("仅清理上述自动生成的 OpenSpec 文档；若存在未提交源码改动或未推送提交仍会被安全拦截。"),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("modal-repo-remove-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_repo_remove(cx);
+                        })),
+                )
+                .child(
+                    Button::new("modal-repo-remove-confirm")
+                        .danger()
+                        .with_size(Size::Small)
+                        .disabled(is_busy)
+                        .label(cta_label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_pending_repo_remove(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_attachment_image_lightbox(
@@ -525,6 +688,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                                             this.new_ws_repo_base_overrides.clear();
                                                             this.new_ws_repo_branches_cache.clear();
                                                             this.new_ws_repo_branches_loading.clear();
+                                                            this.new_ws_spec_hub_branch_preset = None;
                                                             cx.notify();
                                                         });
                                                     }
@@ -542,6 +706,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                 .icon(LucideIcon::X)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_new_workspace = false;
+                                    this.new_ws_spec_hub_branch_preset = None;
                                     cx.notify();
                                 })),
                         ),
@@ -743,8 +908,32 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "spec-hub".to_string());
+                let inc_hub = app.new_ws_include_spec_hub;
+                let hub_repo_path = proj
+                    .find_repo(&hub_label)
+                    .map(|r| r.abs_path.clone())
+                    .unwrap_or_else(|| hub_cfg.path.clone());
+                let cached_remote_names: Vec<String> = app
+                    .new_ws_repo_branches_cache
+                    .get(&hub_repo_path)
+                    .map(|(_, remotes)| {
+                        remotes
+                            .iter()
+                            .filter_map(|r| r.split_once('/').map(|(rem, _)| rem.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let remote_refs: Vec<&str> =
+                    cached_remote_names.iter().map(String::as_str).collect();
                 let hub_branch = if !branch_override_val.is_empty() {
                     branch_override_val.clone()
+                } else if let Some(preset) = app
+                    .new_ws_spec_hub_branch_preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    crate::state::strip_remote_branch_prefix(preset, &remote_refs)
                 } else {
                     proj.branch_naming.resolve_branch_name(
                         &preview_slug,
@@ -753,11 +942,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                         true,
                     )
                 };
-                let inc_hub = app.new_ws_include_spec_hub;
-                let hub_repo_path = proj
-                    .find_repo(&hub_label)
-                    .map(|r| r.abs_path.clone())
-                    .unwrap_or_else(|| hub_cfg.path.clone());
                 let hub_default_base = proj
                     .find_repo(&hub_label)
                     .map(|r| proj.resolve_base_branch(r))
@@ -1056,6 +1240,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_new_workspace = false;
+                            this.new_ws_spec_hub_branch_preset = None;
                             cx.notify();
                         })),
                 )
@@ -1216,6 +1401,9 @@ fn render_new_ws_base_branch_picker(
                                     if let Some(ent) = weak_reset.upgrade() {
                                         ent.update(cx, |this, cx| {
                                             this.new_ws_repo_base_overrides.remove(&key_reset);
+                                            if is_spec_hub {
+                                                this.new_ws_spec_hub_branch_preset = None;
+                                            }
                                             cx.notify();
                                         });
                                     }
@@ -1349,6 +1537,7 @@ fn render_new_ws_base_branch_picker(
                                                             }
                                                             if is_spec_hub {
                                                                 this.new_ws_include_spec_hub = true;
+                                                                this.new_ws_spec_hub_branch_preset = None;
                                                             } else {
                                                                 this.new_ws_selected_repos
                                                                     .insert(key_pick.clone());
@@ -1372,8 +1561,511 @@ fn render_new_ws_base_branch_picker(
         .into_any_element()
 }
 
+type ModelSelectCallback =
+    std::rc::Rc<dyn Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>)>;
+
+struct SearchableModelPickerEntry {
+    search_input: Entity<InputState>,
+    on_select: std::rc::Rc<std::cell::RefCell<Option<ModelSelectCallback>>>,
+    active_popover: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>>,
+}
+
+thread_local! {
+    static SEARCHABLE_MODEL_PICKERS: std::cell::RefCell<
+        std::collections::HashMap<(WindowId, String), SearchableModelPickerEntry>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 可搜索模型选择 Popover（0ms 读取缓存并后台静默刷新，支持搜索过滤、手动刷新、跟随默认与自定义输入回车采用）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_model_picker(
+    id_prefix: impl Into<String>,
+    provider_id: &str,
+    current_model: Option<&str>,
+    model_flag_supported: bool,
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+    on_select: impl Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>) + Clone + 'static,
+) -> AnyElement {
+    let id_str: String = id_prefix.into();
+    let pid = provider_id.trim().to_string();
+    let cur_clean = current_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if !model_flag_supported || pid.is_empty() || pid == "shell" {
+        let tip = if pid == "shell" {
+            "终端 Shell 不支持指定模型".to_string()
+        } else {
+            "该 CLI 不支持指定模型（未声明 model_flag），将跟随 CLI 默认配置".to_string()
+        };
+        return div()
+            .id(SharedString::from(format!("{id_str}-disabled-wrap")))
+            .flex_shrink_0()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                Button::new(SharedString::from(format!("{id_str}-btn")))
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .disabled(true)
+                    .label("跟随 CLI 默认配置"),
+            )
+            .into_any_element();
+    }
+
+    let native_hint = detect_native_default_model(&pid);
+    let trigger_label = match (&cur_clean, &native_hint) {
+        (Some(m), _) => format!("{m} ▾"),
+        (None, Some(hint)) => format!("默认 ({hint}) ▾"),
+        (None, None) => "跟随 CLI 默认 ▾".to_string(),
+    };
+    let trigger_tip = match (&cur_clean, &native_hint) {
+        (Some(m), Some(hint)) => format!("当前模型：{m}（本机 CLI 默认：{hint}），点击切换"),
+        (Some(m), None) => format!("当前模型：{m}，点击切换"),
+        (None, Some(hint)) => format!("跟随 CLI 默认（本机默认：{hint}），点击选择模型"),
+        (None, None) => "跟随 CLI 默认，点击选择模型".to_string(),
+    };
+
+    let win_id = window.window_handle().window_id();
+    let key = (win_id, id_str.clone());
+    let cb_rc: ModelSelectCallback = std::rc::Rc::new(on_select.clone());
+    let (search_input, popover_slot) = SEARCHABLE_MODEL_PICKERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(existing) = map.get(&key) {
+            *existing.on_select.borrow_mut() = Some(cb_rc.clone());
+            return (existing.search_input.clone(), existing.active_popover.clone());
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索模型 ID/名称，或输入后回车...")
+        });
+        let on_select_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(cb_rc)));
+        let popover_slot: std::rc::Rc<
+            std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let on_select_cb = on_select_slot.clone();
+        let popover_cb = popover_slot.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input_ent, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let trimmed = input_ent.read(cx).value().trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Some(pop_weak) = popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                        {
+                            pop_weak.update(cx, |pop_state, cx| {
+                                pop_state.dismiss(window, cx);
+                            });
+                        }
+                        if let Some(cb) = on_select_cb.borrow().as_ref().cloned() {
+                            cb(this, Some(trimmed), cx);
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+        map.insert(
+            key,
+            SearchableModelPickerEntry {
+                search_input: input.clone(),
+                on_select: on_select_slot,
+                active_popover: popover_slot.clone(),
+            },
+        );
+        (input, popover_slot)
+    });
+
+    let search_focus_handle = search_input.read(cx).focus_handle(cx);
+    let input_for_open = search_input.clone();
+    let app_weak = cx.weak_entity();
+    let weak_for_open = app_weak.clone();
+    let pid_for_open = pid.clone();
+    let popover_for_open = popover_slot.clone();
+
+    let input_for_content = search_input.clone();
+    let weak_for_content = app_weak.clone();
+    let pid_for_content = pid.clone();
+    let id_for_content = id_str.clone();
+    let cur_for_content = cur_clean.clone();
+    let native_for_content = native_hint.clone();
+    let on_select_for_content = on_select.clone();
+    let popover_for_content = popover_slot;
+
+    // 预热缓存读取（确保触发器渲染前无副作用，真正打开时触发后台静默刷新）
+    let _ = app;
+
+    let trigger_btn = Button::new(SharedString::from(format!("{id_str}-btn")))
+        .secondary()
+        .with_size(Size::XSmall)
+        .label(trigger_label)
+        .tooltip(trigger_tip);
+
+    div()
+        .id(SharedString::from(format!("{id_str}-wrap")))
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            Popover::new(SharedString::from(format!("{id_str}-popover")))
+                .anchor(Anchor::TopLeft)
+                .p_2()
+                .w(px(340.))
+                .track_focus(&search_focus_handle)
+                .trigger(trigger_btn)
+                .on_open_change(move |open, window, cx| {
+                    if *open {
+                        input_for_open.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                            input.focus(window, cx);
+                        });
+                        if let Some(ent) = weak_for_open.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.trigger_model_discovery(&pid_for_open, false, cx);
+                            });
+                        }
+                    } else {
+                        *popover_for_open.borrow_mut() = None;
+                    }
+                })
+                .content(move |_, _, cx| {
+                    *popover_for_content.borrow_mut() = Some(cx.entity().downgrade());
+                    let theme = cx.theme().clone();
+                    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+                    let raw_query = input_for_content.read(cx).value().to_string();
+                    let trimmed_query = raw_query.trim().to_string();
+                    let query_terms: Vec<String> = trimmed_query
+                        .split_whitespace()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+
+                    let (models, is_inflight) = weak_for_content
+                        .upgrade()
+                        .map(|ent| {
+                            let app_ref = ent.read(cx);
+                            (
+                                app_ref.cached_models_for_provider(&pid_for_content),
+                                app_ref.is_model_discovery_inflight(&pid_for_content),
+                            )
+                        })
+                        .unwrap_or_default();
+
+                    let filtered_models: Vec<arbiter_plugin::DiscoveredModel> = models
+                        .into_iter()
+                        .filter(|m| {
+                            if query_terms.is_empty() {
+                                return true;
+                            }
+                            let id_lower = m.id.to_ascii_lowercase();
+                            let name_lower = m
+                                .name
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            query_terms.iter().all(|term| {
+                                id_lower.contains(term.as_str())
+                                    || name_lower.contains(term.as_str())
+                            })
+                        })
+                        .collect();
+
+                    let has_exact_match = !trimmed_query.is_empty()
+                        && filtered_models.iter().any(|m| m.id == trimmed_query);
+
+                    let input_clear = input_for_content.clone();
+                    let weak_refresh = weak_for_content.clone();
+                    let pid_refresh = pid_for_content.clone();
+                    let search_bar = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .pb_1p5()
+                        .child(div().flex_1().child(Input::new(&input_for_content).small()))
+                        .when(!trimmed_query.is_empty(), |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("{id_for_content}-clear")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::X)
+                                    .on_click(move |_, window, cx| {
+                                        input_clear.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("{id_for_content}-refresh")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::RefreshCw)
+                                .disabled(is_inflight)
+                                .label(if is_inflight { "刷新中" } else { "刷新" })
+                                .tooltip("重新探测可用模型列表")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(ent) = weak_refresh.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.trigger_model_discovery(&pid_refresh, true, cx);
+                                        });
+                                    }
+                                }),
+                        );
+
+                    let is_default_cur = cur_for_content.is_none();
+                    let weak_default = weak_for_content.clone();
+                    let cb_default = on_select_for_content.clone();
+                    let pinned_default_row = h_flex()
+                        .id(SharedString::from(format!("{id_for_content}-default")))
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(if is_default_cur {
+                            tokens.row_active
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(|s| {
+                            if is_default_cur {
+                                s.bg(tokens.row_active)
+                            } else {
+                                s.bg(tokens.row_hover)
+                            }
+                        })
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_default_cur, |el| {
+                                    el.child(
+                                        Icon::new(LucideIcon::Check)
+                                            .size(px(11.))
+                                            .text_color(theme.primary),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_default_cur {
+                                    theme.primary
+                                } else {
+                                    theme.foreground
+                                })
+                                .child("跟随 CLI 默认"),
+                        )
+                        .when_some(native_for_content.clone(), |el, hint| {
+                            el.child(
+                                div()
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(hint),
+                            )
+                        })
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.dismiss(window, cx);
+                            if let Some(ent) = weak_default.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    cb_default(this, None, cx);
+                                });
+                            }
+                        }));
+
+                    let mut list_col = v_flex()
+                        .id(SharedString::from(format!("{id_for_content}-scroll")))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .gap(px(2.));
+
+                    if !trimmed_query.is_empty() && !has_exact_match {
+                        let custom_id = trimmed_query.clone();
+                        let weak_custom = weak_for_content.clone();
+                        let cb_custom = on_select_for_content.clone();
+                        list_col = list_col.child(
+                            h_flex()
+                                .id(SharedString::from(format!("{id_for_content}-custom")))
+                                .h(px(26.))
+                                .flex_shrink_0()
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tokens.row_hover))
+                                .child(
+                                    Icon::new(LucideIcon::Plus)
+                                        .size(px(11.))
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .child(format!("使用自定义模型: {custom_id}")),
+                                )
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    if let Some(ent) = weak_custom.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            cb_custom(this, Some(custom_id.clone()), cx);
+                                        });
+                                    }
+                                })),
+                        );
+                    }
+
+                    if filtered_models.is_empty() {
+                        let empty_msg = if is_inflight && trimmed_query.is_empty() {
+                            "正在探测可用模型..."
+                        } else if trimmed_query.is_empty() {
+                            "暂无缓存模型，可点击「刷新」探测或输入模型 ID 回车"
+                        } else {
+                            "未匹配到模型，可直接回车使用自定义模型 ID"
+                        };
+                        list_col = list_col.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(empty_msg),
+                        );
+                    } else {
+                        for (idx, m) in filtered_models.into_iter().enumerate() {
+                            let is_cur = cur_for_content.as_deref() == Some(m.id.as_str());
+                            let model_id = m.id.clone();
+                            let display_name = m
+                                .name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != m.id.as_str())
+                                .map(str::to_string);
+                            let tip_text = match (&display_name, m.description.as_deref()) {
+                                (Some(name), Some(desc)) if !desc.trim().is_empty() => {
+                                    format!("{model_id} — {name}\n{desc}")
+                                }
+                                (Some(name), _) => format!("{model_id} — {name}"),
+                                (None, Some(desc)) if !desc.trim().is_empty() => {
+                                    format!("{model_id}\n{desc}")
+                                }
+                                _ => model_id.clone(),
+                            };
+                            let weak_item = weak_for_content.clone();
+                            let cb_item = on_select_for_content.clone();
+                            let pick_id = model_id.clone();
+                            list_col = list_col.child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "{id_for_content}-item-{idx}"
+                                    )))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        tokens.row_active
+                                    } else {
+                                        theme.transparent
+                                    })
+                                    .hover(|s| {
+                                        if is_cur {
+                                            s.bg(tokens.row_active)
+                                        } else {
+                                            s.bg(tokens.row_hover)
+                                        }
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip_text.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(is_cur, |el| {
+                                                el.child(
+                                                    Icon::new(LucideIcon::Check)
+                                                        .size(px(11.))
+                                                        .text_color(theme.primary),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(if is_cur {
+                                                theme.primary
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(model_id),
+                                    )
+                                    .when_some(display_name, |el, name| {
+                                        el.child(
+                                            div()
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(name),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                        state.dismiss(window, cx);
+                                        if let Some(ent) = weak_item.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                cb_item(this, Some(pick_id.clone()), cx);
+                                            });
+                                        }
+                                    })),
+                            );
+                        }
+                    }
+
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(search_bar)
+                        .child(pinned_default_row)
+                        .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.6)))
+                        .child(list_col)
+                }),
+        )
+        .into_any_element()
+}
+
 /// Agent 与 CLI 工具管理弹窗（内置 16 种工具 + 自定义扩展 + 新版本识别 + 原生安装/升级/卸载）
-fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+fn render_cli_settings_modal(
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
     let theme = cx.theme().clone();
     let (w, h) = app.box_size("cli-settings", 780.0, 600.0);
     let mut statuses = app.plugin_host.all_providers_status();
@@ -2208,7 +2900,7 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         .overflow_y_scroll()
         .gap_2p5()
         .child(render_openspec_engine_card(app, &theme, cx))
-        .child(render_global_stage_routes_card(app, &theme, cx))
+        .child(render_global_stage_routes_card(app, window, &theme, cx))
         .child(list_box);
 
     card.child(body_scroll)
@@ -2224,7 +2916,8 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
 
 /// 核心协同引擎 OpenSpec CLI 一键安装 / 升级 / 卸载卡片
 fn render_global_stage_routes_card(
-    app: &ArbiterApp,
+    app: &mut ArbiterApp,
+    window: &mut Window,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
@@ -2241,7 +2934,7 @@ fn render_global_stage_routes_card(
         .unwrap_or_else(|| app.selected_provider_id.clone());
 
     let mut rows_col = v_flex().w_full().gap_1p5();
-    for (idx, slot) in StageSlot::ALL.into_iter().enumerate() {
+    for slot in StageSlot::ALL {
         let slot_cfg = app.global_stage_routes.slot(slot).clone();
         let slot_label = match slot {
             StageSlot::Planning => "规划 (planning)",
@@ -2263,9 +2956,10 @@ fn render_global_stage_routes_card(
         let supports_model = effective_provider
             .as_ref()
             .is_some_and(provider_supports_model_flag);
-        let native_hint = effective_provider
+        let effective_pid = effective_provider
             .as_ref()
-            .and_then(|p| detect_native_default_model(&p.id));
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
         let policy_label = match slot_cfg.session_policy {
             StageSessionPolicy::NewSession => "新建干净会话",
             StageSessionPolicy::ReusePhase => "复用同阶段会话",
@@ -2280,61 +2974,35 @@ fn render_global_stage_routes_card(
         let preferred_for_menu = preferred_name.clone();
         let cur_pid = slot_cfg.provider_id.clone();
 
-        let model_cell = if supports_model {
-            let tip_text = native_hint
-                .as_deref()
-                .map(|m| format!("模型覆写（留空则使用本机 CLI 默认: {m}）"))
-                .unwrap_or_else(|| "模型覆写（留空则跟随本机 CLI 默认配置）".to_string());
-            h_flex()
-                .flex_1()
-                .min_w(px(150.))
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("global-stage-model-wrap-{}", slot.as_tag())))
-                        .flex_1()
-                        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-                        .child(Input::new(&app.global_stage_model_inputs[idx]).small()),
-                )
-                .when_some(
-                    native_hint.filter(|_| slot_cfg.model.as_deref().is_none_or(|s| s.trim().is_empty())),
-                    |this, hint| {
-                        this.child(
-                            div()
-                                .max_w(px(120.))
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("默认 {hint}")),
-                        )
-                    },
-                )
-                .into_any_element()
-        } else {
-            h_flex()
-                .id(SharedString::from(format!(
-                    "global-stage-model-disabled-{}",
-                    slot.as_tag()
-                )))
-                .flex_1()
-                .min_w(px(150.))
-                .h(px(24.))
-                .px_2()
-                .items_center()
-                .rounded_md()
-                .bg(theme.secondary.opacity(0.35))
-                .border_1()
-                .border_color(theme.border.opacity(0.6))
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .tooltip(|window, cx| {
-                    Tooltip::new("该 CLI 未声明 model_flag，已禁用模型覆写并跟随 CLI 默认配置")
-                        .build(window, cx)
-                })
-                .child("跟随 CLI 默认配置")
-                .into_any_element()
-        };
+        let model_cell = h_flex()
+            .flex_1()
+            .min_w(px(150.))
+            .items_center()
+            .child(render_searchable_model_picker(
+                format!("global-stage-model-{}", slot.as_tag()),
+                &effective_pid,
+                slot_cfg.model.as_deref(),
+                supports_model,
+                app,
+                window,
+                cx,
+                move |this, next_model, cx| {
+                    let clean = next_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if this.global_stage_routes.slot(slot).model != clean {
+                        this.global_stage_routes.slot_mut(slot).model = clean;
+                        let _ = this
+                            .hub
+                            .save_global_stage_agent_routes(&this.global_stage_routes);
+                        this.auto_chain_retry_backoff.clear();
+                        cx.notify();
+                    }
+                },
+            ))
+            .into_any_element();
 
         rows_col = rows_col.child(
             h_flex()

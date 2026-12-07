@@ -271,6 +271,9 @@ struct TermState {
     last_unsubmitted_keystroke_at: Option<Instant>,
     waiting_user_cooldown: bool,
     first_message_sent: bool,
+    has_stop_hook: bool,
+    ctrl_c_interrupt_at: Option<Instant>,
+    stop_idle_at: Option<Instant>,
 }
 
 fn default_term_config() -> TermConfig {
@@ -873,6 +876,7 @@ fn spawn_pty_writeback_thread(
     })
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct TerminalSpawnConfig {
     pub workspace_id: Uuid,
     pub agent_name: String,
@@ -893,6 +897,7 @@ pub struct TerminalSpawnConfig {
     pub use_first_message_hint: bool,
     pub first_message_hint: String,
     pub initial_first_message_sent: bool,
+    pub has_stop_hook: bool,
     pub cols: u16,
     pub rows: u16,
     /// 会话首次创建时间（秒）；`0` 表示未知，spawn 时填当前时间
@@ -1042,6 +1047,9 @@ impl ManagedTerminal {
             last_unsubmitted_keystroke_at: None,
             waiting_user_cooldown: false,
             first_message_sent: cfg.initial_first_message_sent,
+            has_stop_hook: cfg.has_stop_hook,
+            ctrl_c_interrupt_at: None,
+            stop_idle_at: None,
         }));
 
         let writer_arc = Arc::new(Mutex::new(writer));
@@ -1081,16 +1089,19 @@ impl ManagedTerminal {
                                         || chunk
                                             .iter()
                                             .any(|&b| matches!(b, b'?' | b']' | b':' | b'\n')));
+                                let has_stop_hook = guard.has_stop_hook;
                                 if should_check_approval {
                                     last_approval_check = Instant::now();
                                     if matches_screen_approval(&guard.term, &approval_regexes) {
                                         guard.state = AgentState::WaitingApproval;
-                                    } else if guard.state != AgentState::WaitingApproval
+                                    } else if !has_stop_hook
+                                        && guard.state != AgentState::WaitingApproval
                                         && visible_change
                                     {
                                         guard.state = AgentState::Busy;
                                     }
-                                } else if guard.state != AgentState::WaitingApproval
+                                } else if !has_stop_hook
+                                    && guard.state != AgentState::WaitingApproval
                                     && visible_change
                                 {
                                     guard.state = AgentState::Busy;
@@ -1329,11 +1340,66 @@ impl ManagedTerminal {
     pub fn set_explicit_state(&self, new_state: AgentState) {
         if let Ok(mut guard) = self.state.lock() {
             guard.state = new_state;
-            if new_state == AgentState::Idle {
-                guard.last_output_at = Instant::now();
+            match new_state {
+                AgentState::Busy => {
+                    guard.last_output_at = Instant::now();
+                    guard.ctrl_c_interrupt_at = None;
+                    guard.stop_idle_at = None;
+                }
+                AgentState::Idle => {
+                    guard.last_output_at = Instant::now();
+                    guard.ctrl_c_interrupt_at = None;
+                }
+                _ => {}
             }
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 泛化非 `NotifyState` IPC 活跃保活：Stop-Hook 终端仅在已为 `Busy` 时刷新时间戳，无 Hook 非 `shell` 终端保活并在 `Idle` 时切回 `Busy`
+    pub fn touch_ipc_activity(&self) {
+        if self.provider_id == "shell" {
+            return;
+        }
+        let mut state_changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if matches!(guard.state, AgentState::Exited | AgentState::WaitingApproval) {
+                return;
+            }
+            if guard.has_stop_hook {
+                if guard.state == AgentState::Busy {
+                    guard.last_output_at = Instant::now();
+                }
+            } else {
+                guard.last_output_at = Instant::now();
+                if guard.state == AgentState::Idle {
+                    guard.state = AgentState::Busy;
+                    guard.ctrl_c_interrupt_at = None;
+                    guard.stop_idle_at = None;
+                    state_changed = true;
+                }
+            }
+        }
+        if state_changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 记录 Stop Hook 上报 `Idle` 时间戳并清零 `Ctrl+C` 中断标记
+    pub fn mark_stop_idle(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stop_idle_at = Some(Instant::now());
+            guard.ctrl_c_interrupt_at = None;
+        }
+    }
+
+    /// 判定是否仍处于 Stop-Hook 上报 `Idle` 后的 1s 防抢跑缓冲期内
+    pub fn is_in_stop_idle_grace(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.stop_idle_at)
+            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(1))
     }
 
     pub fn set_focused(&self, focused: bool) {
@@ -1386,7 +1452,7 @@ impl ManagedTerminal {
         }
     }
 
-    /// 通用忙闲判断：shell 需无活跃子进程且输出静默；AI CLI 允许常驻 MCP 子进程存在，输出静默超 3.5s 即结算为空闲
+    /// 通用忙闲判断：shell 校验无子进程与静默；Stop-Hook CLI 仅在 `Starting` 或 `Ctrl+C` 中断后按无条件静默回退 `Idle`；无 Hook CLI 采用 15s/30s 有限静默上限兜底
     pub fn try_settle_idle(&self, sys: &System, silence_ms: u64) -> bool {
         if !self.is_alive() {
             return false;
@@ -1401,12 +1467,31 @@ impl ManagedTerminal {
         let elapsed = guard.last_output_at.elapsed();
         let settled = if self.provider_id == "shell" {
             !has_children && elapsed >= Duration::from_millis(silence_ms)
+        } else if guard.has_stop_hook {
+            match guard.state {
+                AgentState::Starting => elapsed >= Duration::from_millis(3500),
+                AgentState::Busy => guard.ctrl_c_interrupt_at.is_some_and(|ts| {
+                    ts.elapsed() >= Duration::from_millis(3000)
+                        && elapsed >= Duration::from_millis(3000)
+                }),
+                _ => false,
+            }
         } else {
-            (!has_children && elapsed >= Duration::from_millis(silence_ms))
-                || elapsed >= Duration::from_millis(3500)
+            match guard.state {
+                AgentState::Starting => {
+                    (!has_children && elapsed >= Duration::from_millis(silence_ms))
+                        || elapsed >= Duration::from_millis(3500)
+                }
+                AgentState::Busy => {
+                    (!has_children && elapsed >= Duration::from_secs(15))
+                        || elapsed >= Duration::from_secs(30)
+                }
+                _ => false,
+            }
         };
         if settled {
             guard.state = AgentState::Idle;
+            guard.ctrl_c_interrupt_at = None;
             self.revision.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -1433,11 +1518,16 @@ impl ManagedTerminal {
     pub fn write_user_input_ex(&self, bytes: &[u8], is_submit: bool) -> Result<bool> {
         if let Ok(mut guard) = self.state.lock() {
             guard.term.scroll_display(Scroll::Bottom);
+            if bytes.contains(&0x03) {
+                guard.ctrl_c_interrupt_at = Some(Instant::now());
+            }
             if is_submit {
                 guard.last_unsubmitted_keystroke_at = None;
                 guard.waiting_user_cooldown = false;
                 if guard.state == AgentState::WaitingApproval {
                     guard.state = AgentState::Busy;
+                    guard.ctrl_c_interrupt_at = None;
+                    guard.stop_idle_at = None;
                 }
             } else if !bytes.is_empty() {
                 guard.last_unsubmitted_keystroke_at = Some(Instant::now());
@@ -1610,6 +1700,8 @@ impl ManagedTerminal {
             guard.waiting_user_cooldown = false;
             guard.last_unsubmitted_keystroke_at = None;
             guard.last_output_at = Instant::now();
+            guard.ctrl_c_interrupt_at = None;
+            guard.stop_idle_at = None;
         }
 
         let payload = format!("\x1b[200~{message}\x1b[201~");
@@ -3054,6 +3146,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             last_unsubmitted_keystroke_at: None,
             waiting_user_cooldown: false,
             first_message_sent: false,
+            has_stop_hook: false,
+            ctrl_c_interrupt_at: None,
+            stop_idle_at: None,
         }
     }
 
@@ -3502,6 +3597,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
                 use_first_message_hint: false,
                 first_message_hint: String::new(),
                 initial_first_message_sent: true,
+                has_stop_hook: false,
                 cols: 40,
                 rows: 12,
                 created_at_unix: 0,

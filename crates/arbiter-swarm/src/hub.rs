@@ -9,15 +9,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arbiter_plugin::{
-    CliProvider, OpenSpecTaskItem, WorkspacePromptContext, append_openspec_task,
-    build_collab_prompt, build_launch_command_with_model, compute_change_dir_fingerprint_multi,
-    compute_design_docs_sha256, compute_legacy_design_docs_sha256, compute_sha256_hex,
+    CliProvider, OpenSpecTaskItem, RepoValidateTarget, WorkspacePromptContext,
+    append_openspec_task, build_collab_prompt, build_launch_command_with_model,
+    compute_change_dir_fingerprint_multi, compute_design_docs_sha256,
+    compute_matching_legacy_design_docs_sha256, compute_sha256_hex,
     compute_validate_docs_sha256, create_openspec_change_ex, delete_openspec_task_by_key,
     detect_live_process_session, detect_native_default_model, edit_openspec_task_by_key,
     find_subrepo_change_dir, is_legacy_design_docs_fingerprint, native_session_exists,
     parse_proposal_version_header, parse_tasks_markdown, prepare_openspec_task_dispatch,
-    query_session_title, render_workspace_custom_prompt, resolve_subrepo_change_dir,
-    set_openspec_task_done_by_key, sync_proposal_to_target_repos,
+    provider_has_stop_hook, query_session_title, render_workspace_custom_prompt,
+    resolve_subrepo_change_dir, set_openspec_task_done_by_key, sync_proposal_to_target_repos,
+    validate_openspec_workspace_ex,
 };
 use arbiter_workspace::{
     ProjectStore, RemoveSubRepoOptions, WorkspaceKind, add_sub_repos,
@@ -33,8 +35,8 @@ use crate::flow::{
     AdvanceMode, BugEvent, BugKind, BugReqChangeSource, BugReqChangeStatus, BugRecord,
     BugSeverity, BugTriage, CriticOutcome, CriticVerdict, DecisionEntry, DeliveryRecord,
     FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask,
-    FlowTaskEvent, ProposalBaseline, ReviewDeliveryOutcome, ReviewFinding, SpecAmendment,
-    StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSlot, ValidateSnapshot,
+    FlowTaskEvent, MergeTasksOutcome, ProposalBaseline, ReviewDeliveryOutcome, ReviewFinding,
+    SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSlot, ValidateSnapshot,
     WorkspaceFlowConfig, bug_stage, check_claim_conflict, has_stale_or_drifted_state,
     is_code_review_phase_tag, is_human_actor, is_manual_acceptance_task,
     is_proposal_design_drifted, is_task_blocked, load_global_stage_agent_routes,
@@ -437,7 +439,9 @@ impl SwarmHub {
 
                         // 出队唤醒 Idle 终端（熔断态仅跳过 is_auto_hop 消息，允许人工/系统直达消息出队防队头阻塞）
                         for term in &ws_state.terminals {
-                            if term.agent_state() != AgentState::Idle {
+                            if term.agent_state() != AgentState::Idle
+                                || term.is_in_stop_idle_grace()
+                            {
                                 continue;
                             }
                             let has_msg = ws_state.inboxes.get(&term.agent_name).is_some_and(|q| {
@@ -1072,6 +1076,7 @@ impl SwarmHub {
                 use_first_message_hint: launch.use_first_message_hint,
                 first_message_hint: first_hint,
                 initial_first_message_sent: is_resuming,
+                has_stop_hook: provider_has_stop_hook(&provider.id),
                 cols,
                 rows,
                 created_at_unix,
@@ -1632,6 +1637,64 @@ impl SwarmHub {
         Ok(count)
     }
 
+    /// 队列逃生阀：手动立即出队并投递目标终端队列中的下一条待发消息（单条串行防多条并发粘连）
+    pub fn force_deliver_next_queued(&self, workspace_id: Uuid, agent_name: &str) -> Result<bool> {
+        let clean = agent_name.trim().trim_start_matches('@');
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let Some(ws) = map.get_mut(&workspace_id) else {
+            return Ok(false);
+        };
+        let Some(term) = ws
+            .terminals
+            .iter()
+            .find(|t| t.agent_name == clean && t.is_alive())
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let Some(msg) = ws
+            .inboxes
+            .get_mut(clean)
+            .and_then(VecDeque::pop_front)
+        else {
+            return Ok(false);
+        };
+        let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
+        if let Err(e) = term.inject_bracketed_paste(text) {
+            ws.inboxes
+                .entry(clean.to_string())
+                .or_default()
+                .push_front(msg);
+            return Err(e);
+        }
+        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
+        let from_label = msg
+            .from_label
+            .clone()
+            .or_else(|| format_actor_label(&ws.terminals, &msg.from));
+        Self::append_timeline_disk(
+            &self.arbiter_home,
+            &mut ws.timeline,
+            TimelineEvent {
+                timestamp: now_unix(),
+                workspace_id,
+                from: msg.from,
+                to: term.agent_name.clone(),
+                from_label,
+                to_label,
+                kind: "delivered".to_string(),
+                summary: summarize(&msg.content),
+            },
+        );
+        term.set_waiting_cooldown(false);
+        drop(map);
+        self.notify_ui();
+        Ok(true)
+    }
+
     /// 共享内部投递逻辑（空闲即刻唤醒注入，忙或用户输入冷却则入队）
     fn deliver_or_enqueue_locked(
         arbiter_home: &PathBuf,
@@ -1675,11 +1738,12 @@ impl SwarmHub {
         }
 
         let human_sender = is_human_actor(from);
-        let can_inject_now = if human_sender {
-            term.agent_state() != AgentState::Starting
-        } else {
-            term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown()
-        };
+        let can_inject_now = !term.is_in_stop_idle_grace()
+            && if human_sender {
+                term.agent_state() != AgentState::Starting
+            } else {
+                term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown()
+            };
 
         if can_inject_now {
             if is_auto_hop {
@@ -1876,7 +1940,7 @@ impl SwarmHub {
                 format!("\n协同总目标: {}", goal_text.trim())
             };
             let msg = format!(
-                "[协同任务单 #{id}] {title}{goal_line}{rev_line}\n请实施后自测，并在完成后执行:\n`arbiter-ctl task update {id} review \"一句话改动与验证摘要\"`",
+                "[协同任务单 #{id}] {title}{goal_line}{rev_line}\n> **规则优先级声明**：用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板；未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试。\n请完成实现及编译与静态校验，并在完成后执行:\n`arbiter-ctl task update {id} review \"一句话改动与校验摘要\"`",
                 id = task.id,
                 title = task.title,
             );
@@ -1978,7 +2042,7 @@ impl SwarmHub {
                 kind = "rework_handoff";
                 target = Some(assignee);
                 msg = format!(
-                    "[协同自动流转 · 任务 #{id} 打回修改] {}\n反馈来自 @{actor_clean}: {}\n请修正并自测后重新执行: `arbiter-ctl task update {id} review \"修复说明\"`",
+                    "[协同自动流转 · 任务 #{id} 打回修改] {}\n> **规则优先级声明**：用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板；未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试。\n反馈来自 @{actor_clean}: {}\n请修正并完成编译与静态校验后重新执行: `arbiter-ctl task update {id} review \"修复说明\"`",
                     task.title,
                     if task.note.is_empty() {
                         "请重新检查改动"
@@ -2316,6 +2380,17 @@ impl SwarmHub {
             return IpcResponse::err("IPC 鉴权令牌无效");
         }
 
+        if !matches!(env.request, IpcRequest::NotifyState { .. }) {
+            let sender_clean = env.from_agent.trim().trim_start_matches('@');
+            if !sender_clean.is_empty()
+                && let Ok(map) = self.workspaces.lock()
+                && let Some(ws) = map.get(&env.workspace_id)
+                && let Some(term) = ws.terminals.iter().find(|t| t.agent_name == sender_clean)
+            {
+                term.touch_ipc_activity();
+            }
+        }
+
         match env.request {
             IpcRequest::Peers => {
                 let peers = self.list_peers(env.workspace_id);
@@ -2515,7 +2590,10 @@ impl SwarmHub {
                     ));
                 }
 
-                if term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown() {
+                if term.agent_state() == AgentState::Idle
+                    && !term.is_in_user_typing_cooldown()
+                    && !term.is_in_stop_idle_grace()
+                {
                     ws.auto_hop_count += 1;
                     let text = format_injected_message(&env.from_agent, &from_header, &message);
                     if let Err(e) = term.inject_bracketed_paste(text) {
@@ -2600,6 +2678,9 @@ impl SwarmHub {
                     if let Some(term) = ws.terminals.iter().find(|t| t.agent_name == env.from_agent)
                     {
                         term.set_explicit_state(state);
+                        if state == AgentState::Idle {
+                            term.mark_stop_idle();
+                        }
                     }
                     if state == AgentState::Idle {
                         Self::mark_stop_hook_hint_locked(
@@ -2935,33 +3016,72 @@ impl SwarmHub {
                     return IpcResponse::err("临时任务模式无需执行 OpenSpec 校验");
                 }
                 let (biz_repos, chg_id) = self.workspace_business_repos(env.workspace_id, &cfg);
-                let mut roots: Vec<(String, PathBuf, String)> = Vec::new();
-                for (rname, rpath) in biz_repos {
-                    if let Some(sub_dir) = find_subrepo_change_dir(&rpath, &chg, chg_id.as_deref())
+                let (ws_spec_opt, proj_spec_hub_opt) = (|| {
+                    let store_guard = self.store.lock().ok()?;
+                    let store_arc = store_guard.as_ref().cloned()?;
+                    drop(store_guard);
+                    let store = store_arc.lock().ok()?;
+                    let ws = store.get_workspace(env.workspace_id)?;
+                    let proj = store.get_project(ws.project_id);
+                    Some((
+                        ws.worktree_spec().cloned(),
+                        proj.and_then(|p| p.spec_hub.as_ref().map(|sh| sh.path.clone())),
+                    ))
+                })()
+                .unwrap_or((None, None));
+                let mut targets: Vec<RepoValidateTarget> = Vec::new();
+                for (rname, rpath) in &biz_repos {
+                    if let Some(sub_dir) = find_subrepo_change_dir(rpath, &chg, chg_id.as_deref())
                         && let Some(sub_name) =
                             sub_dir.file_name().and_then(|s| s.to_str()).map(str::to_string)
                     {
-                        roots.push((rname, rpath, sub_name));
+                        targets.push(RepoValidateTarget {
+                            repo_name: rname.clone(),
+                            repo_path: rpath.clone(),
+                            change_dir_name: sub_name,
+                            is_spec_hub: false,
+                        });
                     }
                 }
                 let main_dir = root.join("openspec").join("changes").join(&chg);
                 let mut extra_dirs: Vec<PathBuf> = Vec::new();
-                for (_, p, n) in &roots {
-                    let d = p.join("openspec").join("changes").join(n);
-                    if d != main_dir && !extra_dirs.contains(&d) {
+                for t in &targets {
+                    let d = t
+                        .repo_path
+                        .join("openspec")
+                        .join("changes")
+                        .join(&t.change_dir_name);
+                    if !paths_equal(&d, &main_dir)
+                        && !extra_dirs.iter().any(|ed| paths_equal(ed, &d))
+                    {
                         extra_dirs.push(d);
                     }
                 }
                 let spec_root_path = root.clone();
-                if !roots.iter().any(|(_, p, _)| *p == root) {
+                if !targets.iter().any(|t| paths_equal(&t.repo_path, &root)) {
+                    let root_is_spec_hub = ws_spec_opt.as_ref().is_some_and(|spec| {
+                        spec.mounted_repos.iter().any(|r| {
+                            r.is_spec_hub
+                                && (paths_equal(&root, &r.worktree_path)
+                                    || paths_equal(&root, &r.origin_repo_path))
+                        })
+                    }) || proj_spec_hub_opt
+                        .as_ref()
+                        .is_some_and(|sh_path| paths_equal(&root, sh_path))
+                        || biz_repos.iter().any(|(_, rpath)| !paths_equal(rpath, &root));
                     let root_name = root
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("SpecHub")
                         .to_string();
-                    roots.push((root_name, root, chg.clone()));
+                    targets.push(RepoValidateTarget {
+                        repo_name: root_name,
+                        repo_path: root,
+                        change_dir_name: chg.clone(),
+                        is_spec_hub: root_is_spec_hub,
+                    });
                 }
-                let ws_report = arbiter_plugin::validate_openspec_workspace(&roots);
+                let ws_report = validate_openspec_workspace_ex(&targets);
                 let fingerprint =
                     arbiter_plugin::openspec_docs_fingerprint(&spec_root_path, &chg, &extra_dirs);
                 let docs_sha256 =
@@ -3254,17 +3374,21 @@ impl SwarmHub {
                     continue;
                 }
                 if is_mount {
-                    if item.status == RepoScopeSuggestionStatus::Pending
-                        && matches!(
-                            item.kind,
+                    if item.status == RepoScopeSuggestionStatus::Pending {
+                        match item.kind {
                             RepoScopeSuggestionKind::Missing
-                                | RepoScopeSuggestionKind::Reference
-                                | RepoScopeSuggestionKind::Redundant
-                        )
-                    {
-                        item.status = RepoScopeSuggestionStatus::Applied;
-                        item.updated_at = now;
-                        touched = true;
+                            | RepoScopeSuggestionKind::Reference => {
+                                item.status = RepoScopeSuggestionStatus::Applied;
+                                item.updated_at = now;
+                                touched = true;
+                            }
+                            RepoScopeSuggestionKind::Redundant => {
+                                item.status = RepoScopeSuggestionStatus::Dismissed;
+                                item.updated_at = now;
+                                touched = true;
+                            }
+                            RepoScopeSuggestionKind::AutoMounted => {}
+                        }
                     }
                 } else if item.kind == RepoScopeSuggestionKind::AutoMounted
                     && matches!(
@@ -4357,9 +4481,28 @@ impl SwarmHub {
             .ok()
             .and_then(|raw| serde_json::from_str::<FlowRuntimeOverlay>(&raw).ok())
             .unwrap_or_default();
+        loaded.design_sync_in_progress = false;
         let before_len = loaded.tasks.len();
         loaded.tasks.retain(|t| !t.key.starts_with("STAGE-"));
-        if loaded.tasks.len() != before_len {
+        let mut dirty = loaded.tasks.len() != before_len;
+        let now = now_unix_ts();
+        for t in &mut loaded.tasks {
+            if is_manual_acceptance_task(t)
+                && t.status == SwarmTaskStatus::Doing
+                && t.assignee
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty() && !is_human_actor(a))
+            {
+                t.status = SwarmTaskStatus::Todo;
+                t.assignee = None;
+                t.reviewer = None;
+                t.review_delivered = false;
+                t.stop_hook_hint = false;
+                t.updated_at = now;
+                dirty = true;
+            }
+        }
+        if dirty {
             Self::save_overlay_disk(&arbiter_home.to_path_buf(), ws_id, storage_key, &loaded);
         }
         loaded
@@ -4669,7 +4812,7 @@ impl SwarmHub {
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let current_rev = cfg.revision.max(1);
-        let (intercepted_pairs, tasks_out) = {
+        let (intercepted_pairs, revert_pairs, tasks_out) = {
             let terminals = &ws.terminals;
             let default_rev = cfg
                 .external_code_review
@@ -4686,31 +4829,35 @@ impl SwarmHub {
                 &skey,
                 overlay,
             );
-            let (merged, intercepted_keys) = if let Some(items) = md_tasks {
+            let outcome = if let Some(items) = md_tasks {
                 merge_openspec_tasks_with_revision_ex(
                     items,
                     overlay,
                     default_rev.as_deref(),
                     current_rev,
+                    cfg.external_code_review,
                 )
             } else {
-                (false, Vec::new())
+                MergeTasksOutcome::default()
             };
-            let intercepted_pairs: Vec<(String, String)> = intercepted_keys
-                .iter()
-                .filter_map(|k| {
-                    overlay
-                        .tasks
-                        .iter()
-                        .find(|t| t.key == *k)
-                        .map(|t| (t.key.clone(), t.title.clone()))
-                })
-                .collect();
-            if cleaned || merged {
+            let lookup_pairs = |keys: &[String]| -> Vec<(String, String)> {
+                keys.iter()
+                    .filter_map(|k| {
+                        overlay
+                            .tasks
+                            .iter()
+                            .find(|t| t.key == *k)
+                            .map(|t| (t.key.clone(), t.title.clone()))
+                    })
+                    .collect()
+            };
+            let intercepted_pairs = lookup_pairs(&outcome.newly_intercepted);
+            let revert_pairs = lookup_pairs(&outcome.revert_done_keys);
+            if cleaned || outcome.changed || !outcome.revert_done_keys.is_empty() {
                 let snap = overlay.clone();
                 Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
             }
-            (intercepted_pairs, overlay.tasks.clone())
+            (intercepted_pairs, revert_pairs, overlay.tasks.clone())
         };
         if !intercepted_pairs.is_empty() {
             let now = now_unix_ts();
@@ -4732,9 +4879,9 @@ impl SwarmHub {
             }
         }
         drop(map);
-        if !intercepted_pairs.is_empty() {
+        if !revert_pairs.is_empty() {
             let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
-            for (k, title) in &intercepted_pairs {
+            for (k, title) in &revert_pairs {
                 update_workspace_task_done_state(&tasks_paths, k, title, false);
             }
         }
@@ -4835,7 +4982,7 @@ impl SwarmHub {
             overlay.next_scratch_id = num + 1;
             format!("S-{num}")
         };
-        let task = FlowTask {
+        let mut task = FlowTask {
             key,
             group: clean_group,
             title: clean_title,
@@ -4859,6 +5006,12 @@ impl SwarmHub {
             escalated: false,
             review_delivered: false,
         };
+        if is_manual_acceptance_task(&task) {
+            task.reviewer = None;
+            if task.assignee.as_deref().is_some_and(|a| !is_human_actor(a)) {
+                task.assignee = None;
+            }
+        }
         overlay.tasks.push(task.clone());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -5178,6 +5331,9 @@ impl SwarmHub {
                     .iter()
                     .find(|t| t.key == key)
                     .with_context(|| format!("未找到任务 #{key}"))?;
+                if is_manual_acceptance_task(task) {
+                    bail!("任务 #{key} 为人工验收任务，不能派发给 AI 终端");
+                }
                 if is_task_blocked(task, &snapshot_tasks) {
                     bail!("任务 #{key} 存在未完成的前置依赖，无法派发");
                 }
@@ -5365,7 +5521,7 @@ impl SwarmHub {
             _ => String::new(),
         };
         let msg = format!(
-            "[分组并行实施 · 分组: {group}]{spec_hint}\n请依次完成以下 {} 项任务：\n{}\n每完成一项请自测并执行 `arbiter-ctl spec submit <task-key> \"摘要\"` 提交审查。",
+            "[分组并行实施 · 分组: {group}]{spec_hint}\n> **规则优先级声明**：用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板；未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试。\n请依次完成以下 {} 项任务：\n{}\n每完成一项请执行编译与静态校验，并执行 `arbiter-ctl spec submit <task-key> \"摘要\"` 提交审查。",
             ready_keys.len(),
             lines.join("\n")
         );
@@ -5538,6 +5694,9 @@ impl SwarmHub {
             .iter_mut()
             .find(|t| t.key == key)
             .with_context(|| format!("未找到任务 #{key}"))?;
+        if is_manual_acceptance_task(task) && !is_human_actor(&clean) {
+            bail!("任务 #{key} 为人工验收任务，不允许 AI 终端认领");
+        }
         if let Some(conflict) = check_claim_conflict(task, &clean) {
             bail!("{conflict}");
         }
@@ -6361,7 +6520,7 @@ impl SwarmHub {
                 _ => String::new(),
             };
             let msg = format!(
-                "[Spec 任务打回修改 · #{key} · 第 {} 轮] {}\n审查意见（来自 @{actor_clean}）：\n{clean_reason}{spec_hint}{handoff_hint}\n请修正并自测后重新执行：`arbiter-ctl spec submit {key} \"修复说明\"`",
+                "[Spec 任务打回修改 · #{key} · 第 {} 轮] {}\n> **规则优先级声明**：用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板；未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试。\n审查意见（来自 @{actor_clean}）：\n{clean_reason}{spec_hint}{handoff_hint}\n请修正并完成编译与静态校验后重新执行：`arbiter-ctl spec submit {key} \"修复说明\"`",
                 task.review_rounds, task.title
             );
             let cloned = task.clone();
@@ -7059,11 +7218,13 @@ impl SwarmHub {
             return false;
         };
         let repo_change_dirs = self.collect_design_repo_change_dirs(workspace_id, &cfg, root, chg);
-        let legacy_sha = compute_legacy_design_docs_sha256(&repo_change_dirs);
+        let legacy_sha = prev_sha_opt
+            .as_deref()
+            .and_then(|prev| compute_matching_legacy_design_docs_sha256(&repo_change_dirs, prev));
         if legacy_sha != prev_sha_opt {
             return false;
         }
-        let Some(v2_sha) = compute_design_docs_sha256(&repo_change_dirs) else {
+        let Some(v3_sha) = compute_design_docs_sha256(&repo_change_dirs) else {
             return false;
         };
 
@@ -7079,7 +7240,7 @@ impl SwarmHub {
         if overlay.design_docs_sha256 != prev_sha_opt {
             return false;
         }
-        overlay.design_docs_sha256 = Some(v2_sha);
+        overlay.design_docs_sha256 = Some(v3_sha);
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
         true
@@ -7118,7 +7279,7 @@ impl SwarmHub {
 
         let repo_change_dirs = self.collect_design_repo_change_dirs(workspace_id, &cfg, &root, &chg);
         let next_design_sha256 = compute_design_docs_sha256(&repo_change_dirs);
-        let is_legacy_baseline = {
+        let legacy_prev_sha = {
             let mut map = self
                 .workspaces
                 .lock()
@@ -7130,14 +7291,12 @@ impl SwarmHub {
                 Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey_cur);
             overlay
                 .design_docs_sha256
-                .as_deref()
-                .is_some_and(is_legacy_design_docs_fingerprint)
+                .clone()
+                .filter(|s| is_legacy_design_docs_fingerprint(s))
         };
-        let legacy_design_sha256 = if is_legacy_baseline {
-            compute_legacy_design_docs_sha256(&repo_change_dirs)
-        } else {
-            None
-        };
+        let legacy_design_sha256 = legacy_prev_sha
+            .as_deref()
+            .and_then(|prev| compute_matching_legacy_design_docs_sha256(&repo_change_dirs, prev));
         let md_tasks = self.parse_all_workspace_tasks(workspace_id, &cfg);
 
         let mut map = self
@@ -7221,8 +7380,8 @@ impl SwarmHub {
 
         let design_changed = match next_design_sha256 {
             None => false,
-            Some(next_v2_sha) => {
-                if overlay.design_docs_sha256.as_deref() == Some(next_v2_sha.as_str()) {
+            Some(next_v3_sha) => {
+                if overlay.design_docs_sha256.as_deref() == Some(next_v3_sha.as_str()) {
                     false
                 } else if overlay
                     .design_docs_sha256
@@ -7231,10 +7390,10 @@ impl SwarmHub {
                 {
                     let unchanged_legacy =
                         legacy_design_sha256.as_deref() == overlay.design_docs_sha256.as_deref();
-                    overlay.design_docs_sha256 = Some(next_v2_sha);
+                    overlay.design_docs_sha256 = Some(next_v3_sha);
                     !unchanged_legacy
                 } else {
-                    overlay.design_docs_sha256 = Some(next_v2_sha);
+                    overlay.design_docs_sha256 = Some(next_v3_sha);
                     true
                 }
             }
@@ -7257,27 +7416,34 @@ impl SwarmHub {
             &skey,
             overlay,
         );
-        let intercepted_pairs: Vec<(String, String)> = if let Some(items) = md_tasks.as_deref() {
-            let (_, intercepted_keys) = merge_openspec_tasks_with_revision_ex(
-                items,
-                overlay,
-                default_rev.as_deref(),
-                cfg_rev,
-            );
-            overlay.tasks_synced_design_rev = overlay.design_revision;
-            intercepted_keys
-                .iter()
-                .filter_map(|k| {
-                    overlay
-                        .tasks
-                        .iter()
-                        .find(|t| t.key == *k)
-                        .map(|t| (t.key.clone(), t.title.clone()))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let (intercepted_pairs, revert_pairs): (Vec<(String, String)>, Vec<(String, String)>) =
+            if let Some(items) = md_tasks.as_deref() {
+                let outcome = merge_openspec_tasks_with_revision_ex(
+                    items,
+                    overlay,
+                    default_rev.as_deref(),
+                    cfg_rev,
+                    external_code_review,
+                );
+                overlay.tasks_synced_design_rev = overlay.design_revision;
+                let lookup_pairs = |keys: &[String]| -> Vec<(String, String)> {
+                    keys.iter()
+                        .filter_map(|k| {
+                            overlay
+                                .tasks
+                                .iter()
+                                .find(|t| t.key == *k)
+                                .map(|t| (t.key.clone(), t.title.clone()))
+                        })
+                        .collect()
+                };
+                (
+                    lookup_pairs(&outcome.newly_intercepted),
+                    lookup_pairs(&outcome.revert_done_keys),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
         for t in &mut overlay.tasks {
             t.stale = false;
         }
@@ -7368,9 +7534,9 @@ impl SwarmHub {
             }
         }
         drop(map);
-        if !intercepted_pairs.is_empty() {
+        if !revert_pairs.is_empty() {
             let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
-            for (k, title) in &intercepted_pairs {
+            for (k, title) in &revert_pairs {
                 update_workspace_task_done_state(&tasks_paths, k, title, false);
             }
         }
@@ -7954,6 +8120,27 @@ impl SwarmHub {
                 ),
                 _ => bail!("当前工作区尚未绑定 OpenSpec 变更"),
             };
+        let skey = active_overlay_key(&cfg);
+        let effective_biz_count = {
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            let redundant_repos: HashSet<&str> = overlay
+                .repo_scope_suggestions
+                .iter()
+                .filter(|s| {
+                    s.kind == RepoScopeSuggestionKind::Redundant
+                        && matches!(
+                            s.status,
+                            RepoScopeSuggestionStatus::Pending | RepoScopeSuggestionStatus::Applied
+                        )
+                })
+                .map(|s| s.repo_name.as_str())
+                .collect();
+            biz_repos
+                .iter()
+                .filter(|(rname, _)| !redundant_repos.contains(rname.as_str()))
+                .count()
+        };
+        let is_multi_effective = effective_biz_count >= 2;
         let sub_hints: Vec<String> = biz_repos
             .iter()
             .map(|(rname, rpath)| {
@@ -7963,17 +8150,35 @@ impl SwarmHub {
             .collect();
         let scope_block = if sub_hints.is_empty() {
             format!("规范目录: `{change_dir_hint}`")
-        } else {
+        } else if is_multi_effective {
             format!(
                 "需求总仓目录 (仅看 proposal.md): `{change_dir_hint}`\n\
                  各业务子仓变更目录 (看主仓 overall-design.md，以及各子仓 design.md / tasks.md / test-plan.md / specs/):\n{}",
                 sub_hints.join("\n")
             )
+        } else {
+            format!(
+                "需求总仓目录 (仅看 proposal.md): `{change_dir_hint}`\n\
+                 业务子仓变更目录 (看 design.md / tasks.md / test-plan.md / specs/):\n{}",
+                sub_hints.join("\n")
+            )
         };
-        let msg = format!(
-            "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md /（多仓时主仓）overall-design.md / 各子仓 design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查跨仓契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md/overall-design.md 误放到总仓也一并指出迁移）；\n2. 仅通过 `arbiter-ctl spec critic pass|block` 上报结论与阻塞项摘要（勿私聊其他终端或写入共享决策，系统将按配置自动决定是否回流修订）。{}",
-            arbiter_plugin::openspec_critic_report_clause()
-        );
+        let msg = if is_multi_effective {
+            format!(
+                "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md / 主仓 overall-design.md / 各子仓 design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查跨仓契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md/overall-design.md 误放到总仓也一并指出迁移）；\n2. 仅通过 `arbiter-ctl spec critic pass|block` 上报结论与阻塞项摘要（勿私聊其他终端或写入共享决策，系统将按配置自动决定是否回流修订）。{}",
+                arbiter_plugin::openspec_critic_report_clause()
+            )
+        } else if sub_hints.is_empty() {
+            format!(
+                "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md / design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查契约漏洞、存量兼容风险、公共包约束与边界遗漏；\n2. 仅通过 `arbiter-ctl spec critic pass|block` 上报结论与阻塞项摘要（勿私聊其他终端或写入共享决策，系统将按配置自动决定是否回流修订）。{}",
+                arbiter_plugin::openspec_critic_report_clause()
+            )
+        } else {
+            format!(
+                "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md / design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md 误放到总仓也一并指出迁移）；\n2. 仅通过 `arbiter-ctl spec critic pass|block` 上报结论与阻塞项摘要（勿私聊其他终端或写入共享决策，系统将按配置自动决定是否回流修订）。{}",
+                arbiter_plugin::openspec_critic_report_clause()
+            )
+        };
         let is_human = is_human_actor(&actor_clean);
         if is_human {
             ws.auto_hop_count = 0;
@@ -7990,7 +8195,6 @@ impl SwarmHub {
             "design_critic",
             is_auto_hop,
         )?;
-        let skey = active_overlay_key(&cfg);
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         overlay.design_critic_dispatched_version = Some(crate::flow::critic_version(overlay));
         overlay.design_critic_dispatched_design_rev = Some(overlay.design_revision);
@@ -10333,6 +10537,7 @@ fn summarize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arbiter_plugin::compute_legacy_design_docs_sha256;
 
     fn mk_flow_task(key: &str, title: &str) -> FlowTask {
         FlowTask {
@@ -10513,6 +10718,7 @@ mod tests {
                 use_first_message_hint: false,
                 first_message_hint: String::new(),
                 initial_first_message_sent: true,
+                has_stop_hook: false,
                 cols: 80,
                 rows: 24,
                 created_at_unix: 0,

@@ -10,7 +10,6 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, Size, Theme};
@@ -572,7 +571,19 @@ pub fn render_board_view(
     let all_tasks_including_manual_done =
         !tasks.is_empty() && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done);
 
-    // 左侧：4 个纯文字主 Tab（需求 | 方案 | 开发 | BUG），激活项 2px 底线，非激活项仅在活跃派发时渲染 6px 微点
+    let deliver_count = app.deliver_pending_repo_count();
+    let already_archived = app.has_executed_irreversible_archive_action()
+        || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed
+        || is_overlay_archived(&overlay);
+    let archive_ready_hint = is_archive_ready_hint(
+        &tasks,
+        &overlay.bugs,
+        deliver_count,
+        has_active_change,
+        already_archived,
+    );
+
+    // 左侧：5 个纯文字主 Tab（需求 | 方案 | 开发 | BUG | 交付），激活项 2px 底线，非激活项仅在活跃派发时渲染 6px 微点
     let tab_specs: [(BoardSubView, &'static str, &'static str, Option<&'static str>); 4] = [
         (
             BoardSubView::Requirement,
@@ -652,6 +663,77 @@ pub fn render_board_view(
         }
         tabs_row = tabs_row.child(tab);
     }
+
+    let deliver_active = cur_sub_view == BoardSubView::Deliver;
+    let deliver_label = if archive_ready_hint || deliver_count == 0 {
+        "交付".to_string()
+    } else {
+        format!("交付 ({deliver_count})")
+    };
+    let deliver_tip = if archive_ready_hint {
+        "全部任务已完成且无待交付变动，点击进入交付归档"
+    } else {
+        "切换至交付视图 (⌘D)"
+    };
+    let deliver_tab = h_flex()
+        .id("board-tab-deliver")
+        .h_full()
+        .px_3()
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(if deliver_active {
+            accent
+        } else {
+            theme.transparent
+        })
+        .hover(|s| s.bg(tokens.row_hover))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(if deliver_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if deliver_active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(deliver_label),
+        )
+        .when(archive_ready_hint, |el| {
+            el.child(
+                h_flex()
+                    .h(px(18.))
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(ui_tokens::RADIUS_SM))
+                    .border_1()
+                    .border_color(tokens.success.border)
+                    .bg(tokens.success.bg)
+                    .child(
+                        Icon::new(LucideIcon::Check)
+                            .size(px(11.))
+                            .text_color(tokens.success.fg),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.success.fg)
+                            .child("可归档"),
+                    ),
+            )
+        })
+        .tooltip(move |window, cx| Tooltip::new(deliver_tip).build(window, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_deliver_board_view(archive_ready_hint, cx);
+        }));
+    tabs_row = tabs_row.child(deliver_tab);
 
     // 右侧控件 1：[唯一主 CTA]
     let primary_cta: AnyElement = match cur_sub_view {
@@ -778,7 +860,7 @@ pub fn render_board_view(
                 .label("开始执行")
                 .disabled(all_auto_tasks_done)
                 .tooltip(if all_tasks_including_manual_done {
-                    "全部任务已完成，可通过右侧「交付」归档收尾"
+                    "全部任务已完成，可切至「交付」页归档收尾"
                 } else if all_auto_tasks_done {
                     "研发任务已全部完成，尚有人工验收任务待手动确认"
                 } else {
@@ -802,69 +884,20 @@ pub fn render_board_view(
                 this.open_bug_modal(window, cx);
             }))
             .into_any_element(),
-    };
-
-    // 右侧控件 2：[交付 (N)] / [交付 · 可归档]
-    let deliver_count = app.deliver_pending_repo_count();
-    let already_archived = app.has_executed_irreversible_archive_action()
-        || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed
-        || is_overlay_archived(&overlay);
-    let archive_ready_hint = is_archive_ready_hint(
-        &tasks,
-        &overlay.bugs,
-        deliver_count,
-        has_active_change,
-        already_archived,
-    );
-    let deliver_control: AnyElement = if archive_ready_hint {
-        h_flex()
-            .id("board-deliver-drawer-toggle")
-            .h(px(24.))
-            .px_2()
-            .gap_1()
-            .items_center()
-            .rounded(px(ui_tokens::RADIUS_SM))
-            .border_1()
-            .border_color(tokens.success.border)
-            .bg(tokens.success.bg)
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.9))
-            .child(
-                Icon::new(LucideIcon::Check)
-                    .size(px(12.))
-                    .text_color(tokens.success.fg),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.success.fg)
-                    .child("交付 · 可归档"),
-            )
-            .tooltip(|window, cx| {
-                Tooltip::new("全部任务已完成且无待交付变动，点击打开归档收尾").build(window, cx)
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_or_toggle_deliver_drawer_at_archive(cx);
-            }))
-            .into_any_element()
-    } else {
-        let deliver_btn = Button::new("board-deliver-drawer-toggle")
+        BoardSubView::Deliver => Button::new("board-primary-deliver-refresh")
+            .secondary()
             .with_size(Size::XSmall)
-            .label(format!("交付 ({deliver_count})"))
-            .tooltip("展开/收起交付抽屉 (⌘D)")
+            .icon(LucideIcon::RefreshCw)
+            .label("刷新状态")
+            .tooltip("刷新待交付变动与 OpenSpec 变更快照")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_deliver_drawer(cx);
-            }));
-        let deliver_btn = if app.deliver_drawer_open {
-            deliver_btn.outline()
-        } else {
-            deliver_btn.secondary()
-        };
-        deliver_btn.into_any_element()
+                this.refresh_diffs(cx);
+                this.refresh_openspec_snapshot(cx);
+            }))
+            .into_any_element(),
     };
 
-    // 右侧控件 3：[···] 收口菜单
+    // 右侧控件 2：[···] 收口菜单
     let w_menu_open = cx.weak_entity();
     let w_menu_act = cx.weak_entity();
     let tasks_any_started = tasks.iter().any(|t| t.status != SwarmTaskStatus::Todo);
@@ -1312,12 +1345,12 @@ pub fn render_board_view(
                 .items_center()
                 .gap_2()
                 .child(primary_cta)
-                .child(deliver_control)
                 .child(overflow_menu),
         );
 
     let main_body: AnyElement = if cfg.mode != FlowMode::Scratch
         && cfg.active_change.is_none()
+        && cur_sub_view != BoardSubView::Deliver
         && (cur_sub_view != BoardSubView::Requirement || !has_unpromoted_discovery)
     {
         let w_bind = cx.weak_entity();
@@ -1400,38 +1433,8 @@ pub fn render_board_view(
             BoardSubView::Design => design_view::render_design_view(app, window, cx),
             BoardSubView::Tasks => tasks_view::render_tasks_view(app, window, cx),
             BoardSubView::Bugs => bugs_view::render_bugs_view(app, window, cx),
+            BoardSubView::Deliver => deliver_drawer::render_deliver_view(app, window, cx),
         }
-    };
-
-    let workspace_area: AnyElement = if app.deliver_drawer_open {
-        h_resizable("board-main-deliver-split")
-            .child(
-                resizable_panel()
-                    .size_range(px(360.)..Pixels::MAX)
-                    .child(div().size_full().overflow_hidden().child(main_body)),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(ui_tokens::DELIVER_DRAWER_DEFAULT_W))
-                    .size_range(px(420.)..px(540.))
-                    .fixed()
-                    .child(
-                        div()
-                            .size_full()
-                            .overflow_hidden()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .bg(ui_tokens::surface_main(&theme))
-                            .child(deliver_drawer::render_deliver_drawer(app, window, cx)),
-                    ),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .size_full()
-            .overflow_hidden()
-            .child(main_body)
-            .into_any_element()
     };
 
     let precheck_banner: Option<AnyElement> = app
@@ -1567,7 +1570,7 @@ pub fn render_board_view(
         .bg(theme.background)
         .child(top_bar)
         .when_some(precheck_banner, |el, banner| el.child(banner))
-        .child(div().flex_1().overflow_hidden().child(workspace_area))
+        .child(div().flex_1().overflow_hidden().child(main_body))
         .into_any_element()
 }
 

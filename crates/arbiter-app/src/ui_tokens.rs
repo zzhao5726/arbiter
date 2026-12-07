@@ -25,8 +25,6 @@ pub const BANNER_H: f32 = 32.0;
 pub const BOARD_LIST_W: f32 = 320.0;
 #[allow(dead_code)]
 pub const BOARD_ROW_H: f32 = 40.0;
-#[allow(dead_code)]
-pub const DELIVER_DRAWER_DEFAULT_W: f32 = 460.0;
 
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 6.0;

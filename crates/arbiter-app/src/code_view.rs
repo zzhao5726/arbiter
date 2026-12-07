@@ -1440,66 +1440,6 @@ pub fn render_code_view(
                 }
             }
 
-            if let Some(confirm) = app
-                .pending_repo_remove_confirm
-                .as_ref()
-                .filter(|c| c.ws_id == ws.id)
-            {
-                let files_preview = if confirm.files.is_empty() {
-                    confirm.change_rel_dir.clone()
-                } else {
-                    confirm.files.join("、")
-                };
-                tree_pane = tree_pane.child(
-                    v_flex()
-                        .w_full()
-                        .p_2()
-                        .gap_1p5()
-                        .rounded_sm()
-                        .bg(theme.warning.opacity(0.12))
-                        .border_1()
-                        .border_color(theme.warning.opacity(0.45))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(format!(
-                                    "{} 含已生成 OpenSpec 文档，是否清理后卸载？",
-                                    confirm.repo_name
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(files_preview),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("code-confirm-repo-remove")
-                                        .danger()
-                                        .with_size(Size::XSmall)
-                                        .label("确认清理并移除")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.confirm_pending_repo_remove(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("code-cancel-repo-remove")
-                                        .outline()
-                                        .with_size(Size::XSmall)
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_pending_repo_remove(cx);
-                                        })),
-                                ),
-                        ),
-                );
-            }
-
             tree_pane = if let Some(mount_box) = mount_box_opt {
                 tree_pane.child(
                     v_resizable("code-mount-tree-split")

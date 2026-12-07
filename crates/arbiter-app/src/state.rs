@@ -76,7 +76,7 @@ use arbiter_plugin::{
     scan_pending_hub_changes_ex, scan_unmerged_branch_changes_for_root,
     scan_worktree_spec_units_ex, suggest_change_slug,
     sync_proposal_from_git_ref, sync_proposal_to_target_repos,
-    amend_explore_summary_file_path, validate_openspec_workspace,
+    amend_explore_summary_file_path, RepoValidateTarget, validate_openspec_workspace_ex,
     workspace_session_match_score,
 };
 use arbiter_swarm::{
@@ -207,7 +207,7 @@ pub enum TerminalLayout {
     Dual,
 }
 
-/// 看板主流程子视图（交付与归档解耦为右侧非阻塞交付抽屉）
+/// 看板主流程子视图（含一等公民「交付」主视图）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoardSubView {
     #[default]
@@ -215,6 +215,15 @@ pub enum BoardSubView {
     Design,      // 方案
     Tasks,       // 开发
     Bugs,        // BUG
+    Deliver,     // 交付
+}
+
+/// 异步推送前置捕获的发起上下文（防止切换 Tab 后丢失归档/阶段上下文或普通推送误记事件）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOrigin {
+    Archive,
+    StageDeliver(DeliverScope),
+    Other,
 }
 
 /// 阶段交付作用域（按阶段上下文自动预选变动仓库与默认提交模板）
@@ -236,6 +245,7 @@ impl DeliverScope {
             BoardSubView::Design => Self::Design,
             BoardSubView::Tasks => Self::Tasks,
             BoardSubView::Bugs => Self::Bugs,
+            BoardSubView::Deliver => Self::All,
         }
     }
 
@@ -1096,13 +1106,19 @@ pub enum BoardSessionChoice {
     FollowRole,
     /// 派发给当前工作区指定的存活 AI 终端（agent_name）
     Existing(String),
-    /// 新建干净会话（None 使用当前默认 AI CLI；Some(pid) 使用指定 CLI）
-    NewSession(Option<String>),
+    /// 新建干净会话（provider_id=None 使用当前默认 AI CLI；model=Some 指定模型参数）
+    NewSession {
+        provider_id: Option<String>,
+        model: Option<String>,
+    },
 }
 
 impl Default for BoardSessionChoice {
     fn default() -> Self {
-        Self::NewSession(None)
+        Self::NewSession {
+            provider_id: None,
+            model: None,
+        }
     }
 }
 
@@ -1562,6 +1578,7 @@ pub struct PendingRepoRemoveConfirm {
     pub ws_id: WorkspaceId,
     pub repo_name: String,
     pub convert_to_ref: bool,
+    pub allow_last_business_repo: bool,
     pub suggestion_id: Option<String>,
     pub files: Vec<String>,
     pub change_rel_dir: String,
@@ -1952,6 +1969,7 @@ pub struct ArbiterApp {
     pub board_change_filter_input: Entity<InputState>,
     pub rail_pending_filter_input: Entity<InputState>,
     pub new_ws_from_pending_slug: Option<String>,
+    pub new_ws_spec_hub_branch_preset: Option<String>,
     pub new_ws_include_spec_hub: bool,
     pub rename_target: Option<RenameTarget>,
     pub rename_input: Entity<InputState>,
@@ -2089,6 +2107,7 @@ pub struct ArbiterApp {
     last_tasks_poll_hash: HashMap<WorkspaceId, u64>,
     last_design_docs_sha256: HashMap<WorkspaceId, Option<String>>,
     pub board_sub_views: HashMap<WorkspaceId, BoardSubView>,
+    pub board_prev_sub_view_before_deliver: HashMap<WorkspaceId, BoardSubView>,
     #[allow(dead_code)]
     pub board_req_subtab: HashMap<WorkspaceId, ReqSubTab>,
     #[allow(dead_code)]
@@ -2106,8 +2125,6 @@ pub struct ArbiterApp {
     pub board_selected_bug_id: HashMap<WorkspaceId, u32>,
     #[allow(dead_code)]
     pub board_selected_repo_name: HashMap<WorkspaceId, String>,
-    #[allow(dead_code)]
-    pub deliver_drawer_open: bool,
     #[allow(dead_code)]
     pub deliver_drawer_tab: DeliverDrawerTab,
     pub deliver_selected_files: HashMap<String, HashSet<String>>,
@@ -2202,6 +2219,8 @@ pub struct ArbiterApp {
     pub global_stage_model_inputs: [Entity<InputState>; 3],
     pub ws_stage_model_inputs: [Entity<InputState>; 3],
     pub board_stage_routes_popover_open: bool,
+    pub model_cache: arbiter_plugin::ModelCache,
+    pub model_discovery_inflight: HashSet<String>,
     pub confirming_manual_complete_task: Option<(String, Vec<String>, Option<String>)>,
     pub mermaid_lightbox: Option<crate::mermaid_plugin::MermaidLightboxState>,
     pub check_new_name_input: Entity<InputState>,
@@ -3352,6 +3371,7 @@ impl ArbiterApp {
             board_change_filter_input,
             rail_pending_filter_input,
             new_ws_from_pending_slug: None,
+            new_ws_spec_hub_branch_preset: None,
             new_ws_include_spec_hub: true,
             rename_target: None,
             rename_input,
@@ -3474,6 +3494,7 @@ impl ArbiterApp {
             last_tasks_poll_hash: HashMap::new(),
             last_design_docs_sha256: HashMap::new(),
             board_sub_views: HashMap::new(),
+            board_prev_sub_view_before_deliver: HashMap::new(),
             board_req_subtab: HashMap::new(),
             board_design_subtab: HashMap::new(),
             board_task_filter: HashMap::new(),
@@ -3483,7 +3504,6 @@ impl ArbiterApp {
             board_bug_search: String::new(),
             board_selected_bug_id: HashMap::new(),
             board_selected_repo_name: HashMap::new(),
-            deliver_drawer_open: false,
             deliver_drawer_tab: DeliverDrawerTab::default(),
             deliver_selected_files: HashMap::new(),
             amend_source_bug_ids: Vec::new(),
@@ -3576,6 +3596,8 @@ impl ArbiterApp {
             global_stage_model_inputs,
             ws_stage_model_inputs,
             board_stage_routes_popover_open: false,
+            model_cache: arbiter_plugin::load_model_cache(),
+            model_discovery_inflight: HashSet::new(),
             confirming_manual_complete_task: None,
             mermaid_lightbox: None,
             check_new_name_input,
@@ -3804,7 +3826,10 @@ impl ArbiterApp {
             let mut last_seq: u64 = 0;
             let mut last_activity_at = Instant::now();
             let mut last_term_revs: Vec<(String, u64)> = Vec::new();
-            let mut last_ui_meta: Vec<(String, AgentState, String, Option<String>)> = Vec::new();
+            let mut last_ui_meta: HashMap<
+                WorkspaceId,
+                Vec<(String, AgentState, String, Option<String>)>,
+            > = HashMap::new();
             let mut last_ws_id: Option<WorkspaceId> = None;
             let mut last_lsp_digest: u64 = 0;
             let mut diff_elapsed = Duration::ZERO;
@@ -3863,287 +3888,361 @@ impl ArbiterApp {
                             cx.notify();
                         }
                         app.process_pending_code_reviews(cx);
-                        let Some(ws_id) = app.active_workspace_id else {
-                            return;
-                        };
-                        if last_ws_id != Some(ws_id) {
-                            last_ws_id = Some(ws_id);
+                        if last_ws_id != app.active_workspace_id {
+                            last_ws_id = app.active_workspace_id;
                             last_term_revs.clear();
-                            last_ui_meta.clear();
                         }
-                        let terms = hub.workspace_terminals(ws_id);
-                        let visible_names = app.active_ws_visible_terminal_names(ws_id);
-                        for t in &terms {
-                            if visible_names.iter().any(|n| n == &t.agent_name)
-                                && let Some(text) = t.take_pending_clipboard_store()
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+
+                        let mut poll_ws_ids: Vec<WorkspaceId> = Vec::new();
+                        if let Some(active_ws_id) = app.active_workspace_id {
+                            poll_ws_ids.push(active_ws_id);
+                        }
+                        for &id in app
+                            .board_dispatch_state
+                            .keys()
+                            .chain(app.board_req_dispatch_state.keys())
+                            .chain(app.board_apply_dispatch_state.keys())
+                        {
+                            if !poll_ws_ids.contains(&id) {
+                                poll_ws_ids.push(id);
                             }
                         }
-                        let cur_revs: Vec<(String, u64)> = terms
-                            .iter()
-                            .map(|t| (t.agent_name.clone(), t.revision()))
-                            .collect();
-                        if cur_revs != last_term_revs {
-                            last_activity_at = Instant::now();
-                            for (idx, (name, rev)) in cur_revs.iter().enumerate() {
-                                let changed =
-                                    last_term_revs.get(idx) != Some(&(name.clone(), *rev));
-                                if changed
-                                    && let Some(view) =
-                                        app.terminal_views.get(&(ws_id, name.clone())).cloned()
-                                {
-                                    view.update(cx, |_, cx| cx.notify());
+                        last_ui_meta.retain(|id, _| poll_ws_ids.contains(id));
+
+                        for ws_id in poll_ws_ids {
+                            let is_active_ws = app.active_workspace_id == Some(ws_id);
+                            let terms = hub.workspace_terminals(ws_id);
+                            if is_active_ws {
+                                let visible_names = app.active_ws_visible_terminal_names(ws_id);
+                                for t in &terms {
+                                    if visible_names.iter().any(|n| n == &t.agent_name)
+                                        && let Some(text) = t.take_pending_clipboard_store()
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                }
+                                let cur_revs: Vec<(String, u64)> = terms
+                                    .iter()
+                                    .map(|t| (t.agent_name.clone(), t.revision()))
+                                    .collect();
+                                if cur_revs != last_term_revs {
+                                    last_activity_at = Instant::now();
+                                    for (idx, (name, rev)) in cur_revs.iter().enumerate() {
+                                        let changed = last_term_revs.get(idx)
+                                            != Some(&(name.clone(), *rev));
+                                        if changed
+                                            && let Some(view) = app
+                                                .terminal_views
+                                                .get(&(ws_id, name.clone()))
+                                                .cloned()
+                                        {
+                                            view.update(cx, |_, cx| cx.notify());
+                                        }
+                                    }
+                                    last_term_revs = cur_revs;
                                 }
                             }
-                            last_term_revs = cur_revs;
-                        }
 
-                        let is_target_busy = |ds: &OpenSpecDispatchState| -> bool {
-                            ds.active_phase.is_some()
-                                && !ds.seen_busy
-                                && ds.target_agent.as_deref().is_some_and(|name| {
-                                    terms.iter().any(|t| {
-                                        t.agent_name == name
-                                            && matches!(
-                                                t.agent_state(),
-                                                AgentState::Busy | AgentState::WaitingApproval
-                                            )
+                            let is_target_busy = |ds: &OpenSpecDispatchState| -> bool {
+                                ds.active_phase.is_some()
+                                    && !ds.seen_busy
+                                    && ds.target_agent.as_deref().is_some_and(|name| {
+                                        terms.iter().any(|t| {
+                                            t.agent_name == name
+                                                && matches!(
+                                                    t.agent_state(),
+                                                    AgentState::Busy | AgentState::WaitingApproval
+                                                )
+                                        })
                                     })
-                                })
-                        };
-                        if let Some(ds) = app.board_dispatch_state.get_mut(&ws_id)
-                            && is_target_busy(ds)
-                        {
-                            ds.seen_busy = true;
-                        }
-                        if let Some(ds) = app.board_req_dispatch_state.get_mut(&ws_id)
-                            && is_target_busy(ds)
-                        {
-                            ds.seen_busy = true;
-                        }
-                        if let Some(ds) = app.board_apply_dispatch_state.get_mut(&ws_id)
-                            && is_target_busy(ds)
-                        {
-                            ds.seen_busy = true;
-                        }
+                            };
+                            if let Some(ds) = app.board_dispatch_state.get_mut(&ws_id)
+                                && is_target_busy(ds)
+                            {
+                                ds.seen_busy = true;
+                            }
+                            if let Some(ds) = app.board_req_dispatch_state.get_mut(&ws_id)
+                                && is_target_busy(ds)
+                            {
+                                ds.seen_busy = true;
+                            }
+                            if let Some(ds) = app.board_apply_dispatch_state.get_mut(&ws_id)
+                                && is_target_busy(ds)
+                            {
+                                ds.seen_busy = true;
+                            }
 
-                        let cur_meta: Vec<(String, AgentState, String, Option<String>)> = terms
-                            .iter()
-                            .map(|t| {
-                                (
-                                    t.agent_name.clone(),
-                                    t.agent_state(),
-                                    t.display_title(),
-                                    t.session_id(),
-                                )
-                            })
-                            .collect();
-                        if cur_meta != last_ui_meta {
-                            let mut finished_agents: Vec<String> = Vec::new();
-                            for (name, cur_state, _, _) in &cur_meta {
-                                let prev_opt = last_ui_meta.iter().find(|(n, _, _, _)| n == name);
-                                let became_idle_from_busy = matches!(cur_state, AgentState::Idle)
-                                    && prev_opt.is_some_and(|(_, prev_state, _, _)| {
+                            let cur_meta: Vec<(String, AgentState, String, Option<String>)> = terms
+                                .iter()
+                                .map(|t| {
+                                    (
+                                        t.agent_name.clone(),
+                                        t.agent_state(),
+                                        t.display_title(),
+                                        t.session_id(),
+                                    )
+                                })
+                                .collect();
+                            let prev_opt = last_ui_meta.get(&ws_id);
+                            if prev_opt.is_none_or(|prev| prev != &cur_meta) {
+                                if is_active_ws {
+                                    let prev_slice = prev_opt.map(Vec::as_slice).unwrap_or(&[]);
+                                    let mut finished_agents: Vec<String> = Vec::new();
+                                    for (name, cur_state, _, _) in &cur_meta {
+                                        let p_opt =
+                                            prev_slice.iter().find(|(n, _, _, _)| n == name);
+                                        let became_idle_from_busy =
+                                            matches!(cur_state, AgentState::Idle)
+                                                && p_opt.is_some_and(|(_, prev_state, _, _)| {
+                                                    matches!(
+                                                        prev_state,
+                                                        AgentState::Busy
+                                                            | AgentState::WaitingApproval
+                                                    )
+                                                });
+                                        let became_exited =
+                                            matches!(cur_state, AgentState::Exited)
+                                                && p_opt.is_some_and(|(_, prev_state, _, _)| {
+                                                    !matches!(prev_state, AgentState::Exited)
+                                                });
+                                        if became_idle_from_busy || became_exited {
+                                            finished_agents.push(name.clone());
+                                        }
+                                    }
+                                    for (prev_name, prev_state, _, _) in prev_slice {
+                                        if !matches!(prev_state, AgentState::Exited)
+                                            && !cur_meta.iter().any(|(n, _, _, _)| n == prev_name)
+                                            && !finished_agents.contains(prev_name)
+                                        {
+                                            finished_agents.push(prev_name.clone());
+                                        }
+                                    }
+                                    if !finished_agents.is_empty() && !app.openspec_loading {
+                                        let matches_finished = |ds: &OpenSpecDispatchState| {
+                                            ds.active_phase.is_some()
+                                                && ds.target_agent.as_deref().is_some_and(
+                                                    |target| {
+                                                        finished_agents.iter().any(|n| n == target)
+                                                    },
+                                                )
+                                        };
+                                        let need_snapshot_refresh = app
+                                            .board_dispatch_state
+                                            .get(&ws_id)
+                                            .is_some_and(matches_finished)
+                                            || app
+                                                .board_req_dispatch_state
+                                                .get(&ws_id)
+                                                .is_some_and(matches_finished)
+                                            || app
+                                                .board_apply_dispatch_state
+                                                .get(&ws_id)
+                                                .is_some_and(matches_finished);
+                                        if need_snapshot_refresh {
+                                            app.refresh_openspec_snapshot(cx);
+                                        }
+                                    }
+                                }
+                                last_ui_meta.insert(ws_id, cur_meta);
+                                cx.notify();
+                            }
+
+                            if check_dispatch_poll {
+                                let now = now_unix_i64();
+                                let mut triggered_dispatch_cleanup = false;
+                                let mut aborted_plan_needs_refresh = false;
+                                if let Some(ds) = app.board_dispatch_state.get(&ws_id)
+                                    && let Some(phase) = ds.active_phase.as_deref()
+                                {
+                                    let term_opt = ds.target_agent.as_deref().and_then(|name| {
+                                        terms.iter().find(|t| t.agent_name == name)
+                                    });
+                                    let agent_exited = ds.target_agent.is_some()
+                                        && term_opt.is_none_or(|t| {
+                                            matches!(t.agent_state(), AgentState::Exited)
+                                        });
+                                    let target_idle = term_opt
+                                        .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
+                                    if is_plan_write_phase(Some(phase)) {
+                                        if agent_exited {
+                                            app.board_dispatch_state.remove(&ws_id);
+                                            app.auto_replan_in_flight.remove(&ws_id);
+                                            let _ = app
+                                                .hub
+                                                .flow_set_design_sync_in_progress(ws_id, false);
+                                            let cfg = app.hub.workspace_flow_config(ws_id);
+                                            let skey =
+                                                overlay_storage_key(cfg.active_change.as_deref());
+                                            app.aborted_plan_reconcile_guard
+                                                .insert((ws_id, skey), None);
+                                            triggered_dispatch_cleanup = true;
+                                            aborted_plan_needs_refresh = true;
+                                        }
+                                    } else if phase == "critic" {
+                                        let design_sync = app
+                                            .hub
+                                            .flow_get_overlay(ws_id)
+                                            .design_sync_in_progress;
+                                        if should_clear_critic_dispatch(
+                                            ds,
+                                            now,
+                                            agent_exited,
+                                            target_idle,
+                                            design_sync,
+                                        ) {
+                                            app.board_dispatch_state.remove(&ws_id);
+                                            triggered_dispatch_cleanup = true;
+                                        }
+                                    } else if agent_exited {
+                                        app.board_dispatch_state.remove(&ws_id);
+                                        triggered_dispatch_cleanup = true;
+                                    }
+                                }
+                                if let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
+                                    && let Some(phase) = ds.active_phase.as_deref()
+                                {
+                                    let term_opt = ds.target_agent.as_deref().and_then(|name| {
+                                        terms.iter().find(|t| t.agent_name == name)
+                                    });
+                                    let agent_exited = ds.target_agent.is_some()
+                                        && term_opt.is_none_or(|t| {
+                                            matches!(t.agent_state(), AgentState::Exited)
+                                        });
+                                    let target_idle = term_opt
+                                        .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
+                                    let ready = match phase {
+                                        "proposal_finalize" => {
+                                            let overlay = app.hub.flow_get_overlay(ws_id);
+                                            let (disk_ver, disk_sha) = if let Some((spec_root, chg)) =
+                                                app.resolve_active_spec_root_and_change(ws_id)
+                                            {
+                                                let prop_path = spec_root
+                                                    .join("openspec")
+                                                    .join("changes")
+                                                    .join(&chg)
+                                                    .join("proposal.md");
+                                                if let Ok(content) = fs::read_to_string(&prop_path)
+                                                {
+                                                    let ver =
+                                                        parse_proposal_version_header(&content)
+                                                            .version;
+                                                    let sha = compute_sha256_hex(&content);
+                                                    (ver, Some(sha))
+                                                } else {
+                                                    (0, None)
+                                                }
+                                            } else {
+                                                (0, None)
+                                            };
+                                            let cur_ver =
+                                                overlay.proposal_version.max(disk_ver).max(1);
+                                            should_clear_proposal_finalize_dispatch(
+                                                ds,
+                                                now,
+                                                agent_exited,
+                                                target_idle,
+                                                cur_ver,
+                                                disk_sha.as_deref(),
+                                            )
+                                        }
+                                        "amend_explore" | "proposal" => agent_exited,
+                                        _ => agent_exited,
+                                    };
+                                    if ready {
+                                        if let Some(removed) =
+                                            app.board_req_dispatch_state.remove(&ws_id)
+                                            && removed.active_phase.as_deref()
+                                                == Some("amend_explore")
+                                        {
+                                            app.amend_explore_session_choices.remove(&ws_id);
+                                        }
+                                        triggered_dispatch_cleanup = true;
+                                    }
+                                }
+                                if let Some(ds) = app.board_apply_dispatch_state.get(&ws_id)
+                                    && ds.active_phase.as_deref() == Some("apply")
+                                {
+                                    let term_opt = ds.target_agent.as_deref().and_then(|name| {
+                                        terms.iter().find(|t| t.agent_name == name)
+                                    });
+                                    let agent_exited = ds.target_agent.is_some()
+                                        && term_opt.is_none_or(|t| {
+                                            matches!(t.agent_state(), AgentState::Exited)
+                                        });
+                                    let target_idle_or_exited = term_opt.is_none_or(|t| {
                                         matches!(
-                                            prev_state,
-                                            AgentState::Busy | AgentState::WaitingApproval
+                                            t.agent_state(),
+                                            AgentState::Idle | AgentState::Exited
                                         )
                                     });
-                                let became_exited = matches!(cur_state, AgentState::Exited)
-                                    && prev_opt.is_some_and(|(_, prev_state, _, _)| {
-                                        !matches!(prev_state, AgentState::Exited)
-                                    });
-                                if became_idle_from_busy || became_exited {
-                                    finished_agents.push(name.clone());
-                                }
-                            }
-                            for (prev_name, prev_state, _, _) in &last_ui_meta {
-                                if !matches!(prev_state, AgentState::Exited)
-                                    && !cur_meta.iter().any(|(n, _, _, _)| n == prev_name)
-                                    && !finished_agents.contains(prev_name)
-                                {
-                                    finished_agents.push(prev_name.clone());
-                                }
-                            }
-                            if !finished_agents.is_empty() && !app.openspec_loading {
-                                let matches_finished = |ds: &OpenSpecDispatchState| {
-                                    ds.active_phase.is_some()
-                                        && ds
-                                            .target_agent
-                                            .as_deref()
-                                            .is_some_and(|target| {
-                                                finished_agents.iter().any(|n| n == target)
-                                            })
-                                };
-                                let need_snapshot_refresh = app
-                                    .board_dispatch_state
-                                    .get(&ws_id)
-                                    .is_some_and(matches_finished)
-                                    || app
-                                        .board_req_dispatch_state
-                                        .get(&ws_id)
-                                        .is_some_and(matches_finished)
-                                    || app
-                                        .board_apply_dispatch_state
-                                        .get(&ws_id)
-                                        .is_some_and(matches_finished);
-                                if need_snapshot_refresh {
-                                    app.refresh_openspec_snapshot(cx);
-                                }
-                            }
-                            last_ui_meta = cur_meta;
-                            cx.notify();
-                        }
-
-                        if check_dispatch_poll {
-                            let now = now_unix_i64();
-                            let mut triggered_dispatch_cleanup = false;
-                            let mut aborted_plan_needs_refresh = false;
-                            if let Some(ds) = app.board_dispatch_state.get(&ws_id)
-                                && let Some(phase) = ds.active_phase.as_deref()
-                            {
-                                let term_opt = ds
-                                    .target_agent
-                                    .as_deref()
-                                    .and_then(|name| terms.iter().find(|t| t.agent_name == name));
-                                let agent_exited = ds.target_agent.is_some()
-                                    && term_opt.is_none_or(|t| {
-                                        matches!(t.agent_state(), AgentState::Exited)
-                                    });
-                                let target_idle = term_opt
-                                    .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
-                                if is_plan_write_phase(Some(phase)) {
-                                    if agent_exited {
-                                        app.board_dispatch_state.remove(&ws_id);
-                                        app.auto_replan_in_flight.remove(&ws_id);
-                                        let _ =
-                                            app.hub.flow_set_design_sync_in_progress(ws_id, false);
-                                        let cfg = app.hub.workspace_flow_config(ws_id);
-                                        let skey = overlay_storage_key(cfg.active_change.as_deref());
-                                        app.aborted_plan_reconcile_guard.insert((ws_id, skey), None);
-                                        triggered_dispatch_cleanup = true;
-                                        aborted_plan_needs_refresh = true;
-                                    }
-                                } else if phase == "critic" {
-                                    if should_clear_critic_dispatch(
+                                    let flow_tasks = app.active_flow_tasks(ws_id);
+                                    if should_clear_apply_dispatch(
                                         ds,
                                         now,
                                         agent_exited,
-                                        target_idle,
-                                        false,
+                                        target_idle_or_exited,
+                                        &flow_tasks,
                                     ) {
-                                        app.board_dispatch_state.remove(&ws_id);
+                                        app.board_apply_dispatch_state.remove(&ws_id);
                                         triggered_dispatch_cleanup = true;
                                     }
-                                } else if agent_exited {
-                                    app.board_dispatch_state.remove(&ws_id);
-                                    triggered_dispatch_cleanup = true;
                                 }
-                            }
-                            if let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
-                                && let Some(phase) = ds.active_phase.as_deref()
-                            {
-                                let term_opt = ds
-                                    .target_agent
-                                    .as_deref()
-                                    .and_then(|name| terms.iter().find(|t| t.agent_name == name));
-                                let agent_exited = ds.target_agent.is_some()
-                                    && term_opt.is_none_or(|t| {
-                                        matches!(t.agent_state(), AgentState::Exited)
-                                    });
-                                let target_idle = term_opt
-                                    .is_none_or(|t| matches!(t.agent_state(), AgentState::Idle));
-                                let ready = match phase {
-                                    "proposal_finalize" => {
-                                        agent_exited || dispatch_cooldown_ready(ds, now, target_idle)
+                                if is_active_ws {
+                                    if aborted_plan_needs_refresh {
+                                        app.refresh_openspec_snapshot(cx);
+                                        cx.notify();
+                                    } else if triggered_dispatch_cleanup {
+                                        if !app.openspec_loading {
+                                            app.refresh_openspec_snapshot(cx);
+                                        }
+                                        cx.notify();
                                     }
-                                    "amend_explore" | "proposal" => agent_exited,
-                                    _ => agent_exited,
-                                };
-                                if ready {
-                                    if let Some(removed) =
-                                        app.board_req_dispatch_state.remove(&ws_id)
-                                        && removed.active_phase.as_deref() == Some("amend_explore")
-                                    {
-                                        app.amend_explore_session_choices.remove(&ws_id);
-                                    }
-                                    triggered_dispatch_cleanup = true;
+                                } else if aborted_plan_needs_refresh || triggered_dispatch_cleanup {
+                                    cx.notify();
                                 }
                             }
-                            if let Some(ds) = app.board_apply_dispatch_state.get(&ws_id)
-                                && ds.active_phase.as_deref() == Some("apply")
+                        }
+
+                        if let Some(ws_id) = app.active_workspace_id {
+                            if check_tasks_poll
+                                && !app.openspec_loading
+                                && hub.workspace_flow_config(ws_id).mode != FlowMode::Scratch
+                                && app.has_active_parallel_dev(ws_id)
+                                && let Some((spec_root, chg)) =
+                                    app.resolve_active_spec_root_and_change(ws_id)
                             {
-                                let term_opt = ds
-                                    .target_agent
-                                    .as_deref()
-                                    .and_then(|name| terms.iter().find(|t| t.agent_name == name));
-                                let agent_exited = ds.target_agent.is_some()
-                                    && term_opt.is_none_or(|t| {
-                                        matches!(t.agent_state(), AgentState::Exited)
-                                    });
-                                let target_idle_or_exited = term_opt.is_none_or(|t| {
-                                    matches!(t.agent_state(), AgentState::Idle | AgentState::Exited)
-                                });
-                                let flow_tasks = app.active_flow_tasks(ws_id);
-                                if should_clear_apply_dispatch(
-                                    ds,
-                                    now,
-                                    agent_exited,
-                                    target_idle_or_exited,
-                                    &flow_tasks,
-                                ) {
-                                    app.board_apply_dispatch_state.remove(&ws_id);
-                                    triggered_dispatch_cleanup = true;
-                                }
-                            }
-                            if aborted_plan_needs_refresh {
-                                app.refresh_openspec_snapshot(cx);
-                                cx.notify();
-                            } else if triggered_dispatch_cleanup {
-                                if !app.openspec_loading {
+                                let new_hash =
+                                    app.compute_active_tasks_md_hash(ws_id, &spec_root, &chg);
+                                let prev_hash = app.last_tasks_poll_hash.insert(ws_id, new_hash);
+                                if prev_hash != Some(new_hash) {
                                     app.refresh_openspec_snapshot(cx);
                                 }
-                                cx.notify();
                             }
-                        }
 
-                        if check_tasks_poll
-                            && !app.openspec_loading
-                            && hub.workspace_flow_config(ws_id).mode != FlowMode::Scratch
-                            && app.has_active_parallel_dev(ws_id)
-                            && let Some((spec_root, chg)) =
-                                app.resolve_active_spec_root_and_change(ws_id)
-                        {
-                            let new_hash = app.compute_active_tasks_md_hash(ws_id, &spec_root, &chg);
-                            let prev_hash = app.last_tasks_poll_hash.insert(ws_id, new_hash);
-                            if prev_hash != Some(new_hash) {
-                                app.refresh_openspec_snapshot(cx);
+                            if check_drift
+                                && !app.external_drift_probing
+                                && hub.workspace_flow_config(ws_id).mode != FlowMode::Scratch
+                                && app.resolve_active_spec_root_and_change(ws_id).is_some()
+                            {
+                                app.check_external_proposal_drift(false, cx);
                             }
-                        }
 
-                        if check_drift
-                            && !app.external_drift_probing
-                            && hub.workspace_flow_config(ws_id).mode != FlowMode::Scratch
-                            && app.resolve_active_spec_root_and_change(ws_id).is_some()
-                        {
-                            app.check_external_proposal_drift(false, cx);
-                        }
-
-                        if check_merge
-                            && app.merge_resolver.as_ref().is_some_and(|r| {
-                                matches!(r.layer, MergeResolverLayer::FileList) || r.ai_dispatched
-                            })
-                        {
-                            app.poll_merge_resolver_ai_changes(cx);
-                        }
-                        if check_diff
-                            && matches!(app.active_tab, MainTab::Code | MainTab::Diff)
-                            && matches!(app.code_sub_mode, CodeSubMode::Changes)
-                            && app.git_busy_label.is_none()
-                            && !app.diff_scan_inflight
-                        {
-                            app.refresh_diffs(cx);
+                            if check_merge
+                                && app.merge_resolver.as_ref().is_some_and(|r| {
+                                    matches!(r.layer, MergeResolverLayer::FileList)
+                                        || r.ai_dispatched
+                                })
+                            {
+                                app.poll_merge_resolver_ai_changes(cx);
+                            }
+                            if check_diff
+                                && matches!(app.active_tab, MainTab::Code | MainTab::Diff)
+                                && matches!(app.code_sub_mode, CodeSubMode::Changes)
+                                && app.git_busy_label.is_none()
+                                && !app.diff_scan_inflight
+                            {
+                                app.refresh_diffs(cx);
+                            }
                         }
                         if check_upd {
                             let idle_secs = app.multi_lsp_config.global.idle_timeout_secs;
@@ -4587,7 +4686,9 @@ impl ArbiterApp {
             self.last_archive_report = None;
             self.tasks_checks_expanded = false;
             self.stage_history_expanded = false;
+            self.pending_repo_remove_confirm = None;
             self.stage_action_menu_open = false;
+            self.deliver_drawer_tab = DeliverDrawerTab::default();
             self.deliver_modal_scope = DeliverScope::default();
             self.deliver_modal_checks_expanded = false;
             self.deliver_pending_commit_prefill.clear();
@@ -5398,6 +5499,7 @@ impl ArbiterApp {
                         app.ws_open_files_cache.remove(&wid);
                         app.rail_worktree_spec_units.remove(&wid);
                         app.board_validate_reports.remove(&wid);
+                        app.board_prev_sub_view_before_deliver.remove(&wid);
                         app.board_req_dispatch_state.remove(&wid);
                         app.board_dispatch_state.remove(&wid);
                         app.board_apply_dispatch_state.remove(&wid);
@@ -5431,7 +5533,7 @@ impl ArbiterApp {
                                 app.pending_ws_file_restore = Some(None);
                                 app.diff_groups.clear();
                                 app.current_diff = None;
-                                app.deliver_drawer_open = false;
+                                app.deliver_drawer_tab = DeliverDrawerTab::default();
                                 app.archive_modal_confirm_step = ArchiveConfirmStep::default();
                                 app.archive_irreversible_executed = false;
                                 cx.notify();
@@ -5607,6 +5709,7 @@ impl ArbiterApp {
         self.new_ws_repo_base_overrides.clear();
         self.new_ws_repo_branches_cache.clear();
         self.new_ws_repo_branches_loading.clear();
+        self.new_ws_spec_hub_branch_preset = None;
         if let Some(src_branch) = pending_source_branch
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -5624,7 +5727,26 @@ impl ArbiterApp {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "spec-hub".to_string());
-            self.new_ws_repo_base_overrides.insert(hub_key, src_branch);
+            self.new_ws_repo_base_overrides
+                .insert(hub_key.clone(), src_branch.clone());
+
+            let remotes = arbiter_git::list_repo_remotes(&hub_cfg.path).unwrap_or_default();
+            let remote_refs: Vec<&str> = remotes.iter().map(String::as_str).collect();
+            let stripped = strip_remote_branch_prefix(&src_branch, &remote_refs);
+            let default_hub_base_raw = proj
+                .find_repo(&hub_key)
+                .map(|r| proj.resolve_base_branch(r))
+                .unwrap_or_else(|| {
+                    arbiter_workspace::scanner::detect_default_branch(&hub_cfg.path)
+                });
+            let default_hub_base = strip_remote_branch_prefix(&default_hub_base_raw, &remote_refs);
+            let is_protected = matches!(
+                stripped.as_str(),
+                "main" | "master" | "develop" | "dev"
+            );
+            if !stripped.is_empty() && stripped != default_hub_base && !is_protected {
+                self.new_ws_spec_hub_branch_preset = Some(stripped);
+            }
         }
         self.new_ws_from_pending_slug = pending_slug.clone();
         let slug_val = pending_slug.unwrap_or_default();
@@ -5725,7 +5847,9 @@ impl ArbiterApp {
                     plans.push(RepoMountPlan {
                         repo_query: hub_dir_name.clone(),
                         base_override: self.new_ws_repo_base_overrides.get(&hub_dir_name).cloned(),
-                        branch_override: branch_opt.clone(),
+                        branch_override: branch_opt
+                            .clone()
+                            .or_else(|| self.new_ws_spec_hub_branch_preset.clone()),
                         is_spec_hub: true,
                         origin_override: if hub_cfg.repo_name.is_none() {
                             Some(hub_cfg.path.clone())
@@ -5740,15 +5864,22 @@ impl ArbiterApp {
                 if hub_repo_name_added.as_deref() == Some(rname.as_str()) {
                     continue;
                 }
+                let is_spec_hub = project
+                    .spec_hub
+                    .as_ref()
+                    .and_then(|h| h.repo_name.as_deref())
+                    == Some(rname.as_str());
                 plans.push(RepoMountPlan {
                     repo_query: rname.clone(),
                     base_override: self.new_ws_repo_base_overrides.get(rname).cloned(),
-                    branch_override: branch_opt.clone(),
-                    is_spec_hub: project
-                        .spec_hub
-                        .as_ref()
-                        .and_then(|h| h.repo_name.as_deref())
-                        == Some(rname.as_str()),
+                    branch_override: if is_spec_hub {
+                        branch_opt
+                            .clone()
+                            .or_else(|| self.new_ws_spec_hub_branch_preset.clone())
+                    } else {
+                        branch_opt.clone()
+                    },
+                    is_spec_hub,
                     origin_override: None,
                 });
             }
@@ -5882,6 +6013,7 @@ impl ArbiterApp {
                 self.new_ws_repo_branches_cache.clear();
                 self.new_ws_repo_branches_loading.clear();
                 self.new_ws_from_pending_slug = None;
+                self.new_ws_spec_hub_branch_preset = None;
                 self.new_ws_name_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.new_ws_prompt_input
@@ -6346,15 +6478,22 @@ impl ArbiterApp {
         .detach();
     }
 
+    fn workspace_has_spec_hub(&self, ws_id: WorkspaceId) -> bool {
+        self.workspace_by_id(ws_id)
+            .and_then(|w| w.worktree_spec().cloned())
+            .is_some_and(|s| s.mounted_repos.iter().any(|r| r.is_spec_hub))
+    }
+
     pub fn unmount_sub_repo(&mut self, repo_name: String, force: bool, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
         };
+        let allow_last_business_repo = force || self.workspace_has_spec_hub(ws_id);
         self.unmount_or_convert_sub_repo_internal(
             ws_id,
             repo_name,
             force,
-            force,
+            allow_last_business_repo,
             false,
             None,
             None,
@@ -6399,6 +6538,7 @@ impl ArbiterApp {
         &mut self,
         ws_id: WorkspaceId,
         repo_name: String,
+        allow_last_business_repo: bool,
         suggestion_id: Option<String>,
         confirmed_clean_dir: Option<String>,
         resume_after_done: bool,
@@ -6410,7 +6550,7 @@ impl ArbiterApp {
             ws_id,
             repo_name,
             false,
-            false,
+            allow_last_business_repo,
             true,
             suggestion_id,
             confirmed_clean_dir,
@@ -6461,6 +6601,7 @@ impl ArbiterApp {
             NeedsConfirm {
                 files: Vec<String>,
                 change_rel_dir: String,
+                allow_last_business_repo: bool,
             },
             GuardBlocked(RemoveGuardError),
         }
@@ -6470,7 +6611,7 @@ impl ArbiterApp {
                 .background_executor()
                 .spawn(async move {
                     let op_lock = hub.repo_op_lock(ws_id);
-                    let (target_wt_path, clean_dir) = {
+                    let (target_wt_path, clean_dir, effective_allow_last) = {
                         let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let ws = {
                             let Ok(s) = store.lock() else {
@@ -6486,10 +6627,13 @@ impl ArbiterApp {
                             is_spec_hub,
                             business_repo_count,
                             active_change_rel_dir,
+                            spec_has_spec_hub,
                         ) = {
                             let spec = ws.worktree_spec().ok_or_else(|| {
                                 anyhow::anyhow!("工作区 {} 不是 Worktree 容器", ws.name)
                             })?;
+                            let spec_has_spec_hub =
+                                spec.mounted_repos.iter().any(|r| r.is_spec_hub);
                             let target = spec
                                 .mounted_repos
                                 .iter()
@@ -6524,13 +6668,21 @@ impl ArbiterApp {
                                     .ok()
                                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                             });
-                            (target.worktree_path.clone(), target.is_spec_hub, biz_count, rel_dir)
+                            (
+                                target.worktree_path.clone(),
+                                target.is_spec_hub,
+                                biz_count,
+                                rel_dir,
+                                spec_has_spec_hub,
+                            )
                         };
 
                         if is_spec_hub {
                             anyhow::bail!("需求总仓 {repo_bg} 禁止从 Worktree 中卸载");
                         }
-                        if !allow_last_business_repo && business_repo_count <= 1 {
+                        let effective_allow_last =
+                            allow_last_business_repo && (force || spec_has_spec_hub);
+                        if !effective_allow_last && business_repo_count <= 1 {
                             anyhow::bail!(
                                 "工作区 {} 至少需要保留一个业务子仓库，不能移除最后一个业务仓 {}",
                                 ws.name,
@@ -6553,6 +6705,7 @@ impl ArbiterApp {
                                     return Ok(UnmountOutcome::NeedsConfirm {
                                         files,
                                         change_rel_dir: active_change_rel_dir.unwrap_or_default(),
+                                        allow_last_business_repo: effective_allow_last,
                                     });
                                 }
                                 RepoRemoveReadiness::HasBusinessChanges(guard) => {
@@ -6563,7 +6716,7 @@ impl ArbiterApp {
                             None
                         };
 
-                        (target_wt_path, clean_dir)
+                        (target_wt_path, clean_dir, effective_allow_last)
                     };
 
                     if target_wt_path.exists() {
@@ -6586,6 +6739,11 @@ impl ArbiterApp {
                             removed_path: target_wt_path,
                         });
                     }
+                    let latest_has_spec_hub = ws
+                        .worktree_spec()
+                        .is_some_and(|s| s.mounted_repos.iter().any(|r| r.is_spec_hub));
+                    let final_allow_last =
+                        effective_allow_last && (force || latest_has_spec_hub);
 
                     let removed_path = match remove_sub_repo_with_options(
                         &mut ws,
@@ -6593,7 +6751,7 @@ impl ArbiterApp {
                         RemoveSubRepoOptions {
                             force,
                             allow_spec_hub: false,
-                            allow_last_business_repo,
+                            allow_last_business_repo: final_allow_last,
                             clean_untracked_change_dir: clean_dir,
                         },
                     ) {
@@ -6642,11 +6800,13 @@ impl ArbiterApp {
                     Ok(UnmountOutcome::NeedsConfirm {
                         files,
                         change_rel_dir,
+                        allow_last_business_repo,
                     }) => {
                         app.pending_repo_remove_confirm = Some(PendingRepoRemoveConfirm {
                             ws_id,
                             repo_name: repo_done.clone(),
                             convert_to_ref,
+                            allow_last_business_repo,
                             suggestion_id,
                             files,
                             change_rel_dir,
@@ -6747,6 +6907,7 @@ impl ArbiterApp {
             self.convert_sub_repo_to_ref(
                 confirm.ws_id,
                 confirm.repo_name,
+                confirm.allow_last_business_repo,
                 confirm.suggestion_id,
                 Some(confirm.change_rel_dir),
                 confirm.resume_after_done,
@@ -6759,7 +6920,7 @@ impl ArbiterApp {
                 confirm.ws_id,
                 confirm.repo_name,
                 false,
-                false,
+                confirm.allow_last_business_repo,
                 confirm.suggestion_id,
                 Some(confirm.change_rel_dir),
                 confirm.resume_after_done,
@@ -6911,11 +7072,12 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let allow_last = self.workspace_has_spec_hub(ws_id);
         self.unmount_sub_repo_ex(
             ws_id,
             repo_name,
             false,
-            false,
+            allow_last,
             Some(suggestion_id),
             None,
             false,
@@ -6937,10 +7099,12 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         let wh = Some(window.window_handle());
+        let allow_last = self.workspace_has_spec_hub(ws_id);
         if convert_to_ref {
             self.convert_sub_repo_to_ref(
                 ws_id,
                 repo_name,
+                allow_last,
                 Some(suggestion_id),
                 None,
                 paused_planning,
@@ -6953,7 +7117,7 @@ impl ArbiterApp {
                 ws_id,
                 repo_name,
                 false,
-                false,
+                allow_last,
                 Some(suggestion_id),
                 None,
                 paused_planning,
@@ -7165,17 +7329,20 @@ impl ArbiterApp {
             self.set_notice(true, format!("未找到 OpenSpec 变更目录: {change}"), cx);
             return;
         }
+        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
+        let has_unmounted_candidates =
+            scope_ctx.as_ref().is_some_and(|c| !c.candidate_repos.is_empty());
         let is_worktree = self
             .store
             .lock()
             .ok()
             .and_then(|s| s.get_workspace(ws_id).map(|w| w.is_worktree()))
             .unwrap_or(false);
-        if is_worktree && business_repos.is_empty() {
+        if is_worktree && business_repos.is_empty() && !has_unmounted_candidates {
             self.show_design_repo_adjust_popover = true;
             self.set_notice(
                 true,
-                "当前 Worktree 未挂载任何业务子仓，请先挂载至少 1 个业务子仓后再续跑规划",
+                "当前 Worktree 未挂载任何业务子仓且无未挂载候选仓，请先挂载至少 1 个业务子仓后再续跑规划",
                 cx,
             );
             cx.notify();
@@ -7235,10 +7402,12 @@ impl ArbiterApp {
             {
                 BoardSessionChoice::Existing(agent)
             }
-            _ => BoardSessionChoice::NewSession(None),
+            _ => BoardSessionChoice::NewSession {
+                provider_id: None,
+                model: None,
+            },
         };
 
-        let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
         let prompt_dir = arbiter_home()
             .join("workspaces")
             .join(ws_id.to_string())
@@ -7307,12 +7476,13 @@ impl ArbiterApp {
                                     BoardSessionChoice::Existing(name) => {
                                         Some(StageDispatchOverride::ExistingSession(name.clone()))
                                     }
-                                    BoardSessionChoice::NewSession(Some(pid)) => {
-                                        Some(StageDispatchOverride::TempProvider {
-                                            provider_id: pid.clone(),
-                                            model: None,
-                                        })
-                                    }
+                                    BoardSessionChoice::NewSession {
+                                        provider_id: Some(pid),
+                                        model,
+                                    } => Some(StageDispatchOverride::TempProvider {
+                                        provider_id: pid.clone(),
+                                        model: model.clone(),
+                                    }),
                                     _ => None,
                                 }
                                 .as_ref(),
@@ -7500,6 +7670,92 @@ impl ArbiterApp {
         }
     }
 
+    /// 后台按 Provider ID 探测可用模型列表并落盘缓存（TTL 600s 内除非 force 否则跳过；inflight 自动去重；失败保留旧缓存）
+    pub fn trigger_model_discovery(
+        &mut self,
+        provider_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pid = provider_id.trim().to_string();
+        if pid.is_empty() || pid == "shell" {
+            return;
+        }
+        if self.model_discovery_inflight.contains(&pid) {
+            return;
+        }
+        if !force
+            && !self
+                .model_cache
+                .is_stale(&pid, arbiter_plugin::models::DEFAULT_MODEL_CACHE_TTL_SECS)
+        {
+            return;
+        }
+        let Some(provider) = self.plugin_host.find_provider(&pid) else {
+            return;
+        };
+        self.model_discovery_inflight.insert(pid.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { arbiter_plugin::discover_provider_models(&provider) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.model_discovery_inflight.remove(&pid);
+                if let Ok(discovery) = res {
+                    app.model_cache.entries.insert(
+                        pid.clone(),
+                        arbiter_plugin::ModelCacheEntry {
+                            models: discovery.models,
+                            updated_at_unix: discovery.updated_at_unix,
+                        },
+                    );
+                    let cache_snapshot = app.model_cache.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = arbiter_plugin::save_model_cache(&cache_snapshot);
+                        })
+                        .detach();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 读取指定 Provider 的内存模型缓存（为空时回退 TOML 静态 `models` 列表）
+    pub fn cached_models_for_provider(
+        &self,
+        provider_id: &str,
+    ) -> Vec<arbiter_plugin::DiscoveredModel> {
+        let pid = provider_id.trim();
+        if let Some(entry) = self.model_cache.entries.get(pid)
+            && !entry.models.is_empty()
+        {
+            return entry.models.clone();
+        }
+        if let Some(prov) = self.plugin_host.find_provider(pid)
+            && !prov.models.is_empty()
+        {
+            return prov
+                .models
+                .into_iter()
+                .map(|id| arbiter_plugin::DiscoveredModel {
+                    id,
+                    name: None,
+                    description: None,
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    pub fn is_model_discovery_inflight(&self, provider_id: &str) -> bool {
+        self.model_discovery_inflight.contains(provider_id.trim())
+    }
+
     /// 自动分配终端标识与协作角色并启动 CLI 终端，立即聚焦键盘输入
     pub fn spawn_terminal_auto(
         &mut self,
@@ -7508,6 +7764,17 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.spawn_terminal_with_role(provider_override, "worker", None, window, cx);
+    }
+
+    /// 指定工作区与模型参数自动启动 CLI 终端
+    pub fn spawn_terminal_auto_with_model(
+        &mut self,
+        ws_id: WorkspaceId,
+        provider_id: &str,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_terminal_with_role_and_model(ws_id, "worker", provider_id, model, cx);
     }
 
     pub fn spawn_terminal_with_role(
@@ -7522,9 +7789,57 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择左侧工作区", cx);
             return;
         };
+        if self.plugin_host.available_providers().is_empty() {
+            self.open_cli_settings(window, cx);
+            self.set_notice(true, "未检测到可用 CLI", cx);
+            return;
+        }
+        self.spawn_terminal_with_role_inner(
+            ws_id,
+            provider_override,
+            role_id,
+            preferred_name,
+            None,
+            Some(window),
+            cx,
+        );
+    }
+
+    /// 指定工作区、角色与模型参数启动 CLI 终端并透传 `model_override`
+    pub fn spawn_terminal_with_role_and_model(
+        &mut self,
+        ws_id: WorkspaceId,
+        role: &str,
+        provider_id: &str,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_pid = provider_id.trim();
+        let provider_override = (!clean_pid.is_empty()).then(|| clean_pid.to_string());
+        self.spawn_terminal_with_role_inner(
+            ws_id,
+            provider_override,
+            role,
+            None,
+            model,
+            None,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_terminal_with_role_inner(
+        &mut self,
+        ws_id: WorkspaceId,
+        provider_override: Option<String>,
+        role_id: &str,
+        preferred_name: Option<String>,
+        model: Option<String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let available = self.plugin_host.available_providers();
         if available.is_empty() {
-            self.open_cli_settings(window, cx);
             self.set_notice(true, "未检测到可用 CLI", cx);
             return;
         }
@@ -7576,19 +7891,29 @@ impl ArbiterApp {
             }
         };
 
-        match self.hub.spawn_terminal_with_role(
+        let model_override = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        match self.hub.spawn_terminal_with_stage(
             ws_id,
             agent_name,
             role_slug.to_string(),
             &provider,
             false,
+            None,
             120,
             36,
+            model_override,
+            None,
         ) {
             Ok(term) => {
                 self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
-                let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
-                fh.focus(window, cx);
+                if let Some(w) = window {
+                    let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
+                    fh.focus(w, cx);
+                } else {
+                    self.pending_ws_terminal_focus = Some((ws_id, term.agent_name.clone()));
+                }
                 cx.notify();
             }
             Err(e) => self.set_notice(true, format!("启动 CLI 终端失败: {e:#}"), cx),
@@ -7749,6 +8074,8 @@ impl ArbiterApp {
         self.bug_pending_action = None;
         self.show_add_project = false;
         self.show_new_workspace = false;
+        self.new_ws_spec_hub_branch_preset = None;
+        self.pending_repo_remove_confirm = None;
         self.pending_specs_modal_project_id = None;
         self.show_new_req_modal = false;
         self.new_req_modal_target = None;
@@ -9665,6 +9992,9 @@ impl ArbiterApp {
                 approval_patterns: Vec::new(),
                 pre_launch_cmd: None,
                 model_flag: None,
+                models_cmd: None,
+                models_probe: None,
+                models: Vec::new(),
             });
         let install_cmd_raw = self
             .cli_install_cmd_input
@@ -14145,6 +14475,8 @@ impl ArbiterApp {
             .retain(|(w, _), _| *w != ws_id);
         self.amend_explore_session_choices.remove(&ws_id);
         self.board_sub_views.remove(&ws_id);
+        self.board_prev_sub_view_before_deliver.remove(&ws_id);
+        self.deliver_drawer_tab = DeliverDrawerTab::default();
         self.last_tasks_poll_hash.remove(&ws_id);
         self.last_design_docs_sha256.remove(&ws_id);
         self.last_validate_docs_sha256.remove(&ws_id);
@@ -16638,7 +16970,10 @@ impl ArbiterApp {
                 if alive {
                     BoardSessionChoice::Existing(agent_name.clone())
                 } else {
-                    BoardSessionChoice::NewSession(None)
+                    BoardSessionChoice::NewSession {
+                        provider_id: None,
+                        model: None,
+                    }
                 }
             }
             other => other,
@@ -17406,7 +17741,9 @@ impl ArbiterApp {
         };
         match self.hub.flow_mark_design_dirty_rollback(ws_id, "user", None) {
             Ok(()) => {
-                self.stage_action_menu_open = false;
+                self.pending_repo_remove_confirm = None;
+            self.stage_action_menu_open = false;
+            self.deliver_drawer_tab = DeliverDrawerTab::default();
                 if self
                     .board_dispatch_state
                     .get(&ws_id)
@@ -17439,7 +17776,9 @@ impl ArbiterApp {
             .flow_set_design_critic_reviewed(ws_id, version, "user", None)
         {
             Ok(()) => {
-                self.stage_action_menu_open = false;
+                self.pending_repo_remove_confirm = None;
+            self.stage_action_menu_open = false;
+            self.deliver_drawer_tab = DeliverDrawerTab::default();
                 if self
                     .board_dispatch_state
                     .get(&ws_id)
@@ -17529,7 +17868,9 @@ impl ArbiterApp {
                 self.baseline_restore_preview = None;
                 self.external_proposal_drift = None;
                 self.show_external_drift_diff_modal = false;
-                self.stage_action_menu_open = false;
+                self.pending_repo_remove_confirm = None;
+            self.stage_action_menu_open = false;
+            self.deliver_drawer_tab = DeliverDrawerTab::default();
                 if self
                     .board_req_dispatch_state
                     .get(&ws_id)
@@ -18862,7 +19203,10 @@ impl ArbiterApp {
         self.new_req_modal_target = self.capture_modal_target_context();
         self.new_req_mode = mode;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
-        self.board_discovery_session = BoardSessionChoice::NewSession(None);
+        self.board_discovery_session = BoardSessionChoice::NewSession {
+            provider_id: None,
+            model: None,
+        };
         self.confirming_delete_discovery_id = None;
         self.confirming_clear_discovery_history = false;
         self.show_new_req_modal = true;
@@ -19420,7 +19764,10 @@ impl ArbiterApp {
 
     pub fn board_dispatch_session_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
         match self.board_dispatch_session.get(&ws_id).cloned() {
-            Some(BoardSessionChoice::FollowRole) | None => BoardSessionChoice::NewSession(None),
+            Some(BoardSessionChoice::FollowRole) | None => BoardSessionChoice::NewSession {
+                provider_id: None,
+                model: None,
+            },
             Some(choice) => choice,
         }
     }
@@ -19438,7 +19785,12 @@ impl ArbiterApp {
     pub fn amend_explore_session_choice_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
         if let Some(choice) = self.amend_explore_session_choices.get(&ws_id) {
             match choice {
-                BoardSessionChoice::FollowRole => return BoardSessionChoice::NewSession(None),
+                BoardSessionChoice::FollowRole => {
+                    return BoardSessionChoice::NewSession {
+                        provider_id: None,
+                        model: None,
+                    };
+                }
                 BoardSessionChoice::Existing(agent) => {
                     let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
                         t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent
@@ -19447,7 +19799,7 @@ impl ArbiterApp {
                         return choice.clone();
                     }
                 }
-                BoardSessionChoice::NewSession(_) => return choice.clone(),
+                BoardSessionChoice::NewSession { .. } => return choice.clone(),
             }
         }
         self.board_dispatch_session_for(ws_id)
@@ -19840,13 +20192,17 @@ impl ArbiterApp {
             BoardSessionChoice::Existing(agent_name) => {
                 Some(StageDispatchOverride::ExistingSession(agent_name.clone()))
             }
-            BoardSessionChoice::NewSession(Some(pid)) => {
-                Some(StageDispatchOverride::TempProvider {
-                    provider_id: pid.clone(),
-                    model: None,
-                })
-            }
-            BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession(None) => None,
+            BoardSessionChoice::NewSession {
+                provider_id: Some(pid),
+                model,
+            } => Some(StageDispatchOverride::TempProvider {
+                provider_id: pid.clone(),
+                model: model.clone(),
+            }),
+            BoardSessionChoice::FollowRole
+            | BoardSessionChoice::NewSession {
+                provider_id: None, ..
+            } => None,
         };
         self.resolve_stage_dispatch_terminal(
             ws_id,
@@ -20318,17 +20674,26 @@ impl ArbiterApp {
             self.hub.flow_reset_auto_replan_rounds(ws_id);
         }
 
+        let (business_repos, _) = self.collect_active_business_repos_and_change_id(ws_id);
+        let is_multi_repo = business_repos.len() >= 2;
         let summary = if verdict.summary.trim().is_empty() {
             "方案挑刺未通过，请结合当前代码与需求修复阻塞项"
         } else {
             verdict.summary.trim()
         };
-        let extra = format!(
-            "【方案挑刺阻塞结论（v{cur_ver} · rev {}）】\n{summary}\n\n请基于以上阻塞问题原地增量修订 `overall-design.md` / `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`（保留 `[x]` 已完成任务），完成后依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`。",
-            overlay.design_revision
-        );
+        let extra = if is_multi_repo {
+            format!(
+                "【方案挑刺阻塞结论（v{cur_ver} · rev {}）】\n{summary}\n\n请基于以上阻塞问题原地增量修订 `overall-design.md`（仅有效需改仓数 >= 2 时保留，若经冗余排除后仅剩 1 仓请将有价值内容并入 `design.md` 并删除旧 `overall-design.md`）/ `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`（保留 `[x]` 已完成任务），完成后依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`。",
+                overlay.design_revision
+            )
+        } else {
+            format!(
+                "【方案挑刺阻塞结论（v{cur_ver} · rev {}）】\n{summary}\n\n请基于以上阻塞问题原地增量修订 `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`（保留 `[x]` 已完成任务；单仓严禁生成 `overall-design.md`，若变更目录遗留旧 `overall-design.md` 请将有价值内容并入 `design.md` 后删除旧文件），完成后依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`。",
+                overlay.design_revision
+            )
+        };
         let tasks = self.active_flow_tasks(ws_id);
-        let brief = build_plan_bundle_mode_brief(true, &tasks, Some(&extra));
+        let brief = build_plan_bundle_mode_brief_ex(true, is_multi_repo, &tasks, Some(&extra));
         let auto_replan_ctx = silent_background
             .then_some((key, overlay.auto_critic_replan_rounds.saturating_add(1)));
         self.dispatch_openspec_plan_bundle_core(
@@ -20343,6 +20708,35 @@ impl ArbiterApp {
             window.map(|w| w.window_handle()),
             cx,
         );
+    }
+
+    /// 安全删除单业务仓变更目录下遗留的旧 `overall-design.md`，刷新快照并给出提示反馈
+    pub fn delete_stale_single_repo_overall_design(
+        &mut self,
+        ws_id: WorkspaceId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if path.file_name().and_then(|s| s.to_str()) != Some("overall-design.md") {
+            self.set_notice(true, "无效的全局方案文件路径，仅支持清理 overall-design.md", cx);
+            return;
+        }
+        let (biz_repos, _) = self.collect_active_business_repos_and_change_id(ws_id);
+        if biz_repos.len() >= 2 {
+            self.set_notice(true, "当前仍包含多个业务子仓，保留 overall-design.md", cx);
+            return;
+        }
+        if path.is_file()
+            && let Err(e) = fs::remove_file(&path)
+        {
+            self.set_notice(true, format!("删除遗留 overall-design.md 失败: {e:#}"), cx);
+            return;
+        }
+        if self.active_workspace_id == Some(ws_id) {
+            self.refresh_openspec_snapshot(cx);
+        }
+        self.set_notice(false, "已清理单仓遗留的 overall-design.md", cx);
+        cx.notify();
     }
 
     pub fn board_hot_swap_task(
@@ -20873,34 +21267,27 @@ impl ArbiterApp {
         build_incremental_commit_msg(scope, &overlay, effective_slug)
     }
 
-    /// 展开/收起右侧交付抽屉：打开时（false -> true）同步当前阶段默认作用域、重置推荐勾选文件并刷新 Diff
-    pub fn toggle_deliver_drawer(&mut self, cx: &mut Context<Self>) {
-        let opening = !self.deliver_drawer_open;
-        self.deliver_drawer_open = opening;
-        if opening {
-            if let Some(ws_id) = self.active_workspace_id {
-                crate::board::deliver_drawer::clear_drawer_user_cleared_flag(ws_id);
-            }
-            let default_scope = DeliverScope::from_board_sub_view(self.active_board_sub_view());
+    /// 切入看板一等「交付」主视图（先记忆来源 Tab 推导默认 Scope 并锁定初始化；`focus_archive` 定位「归档收尾」）
+    pub fn open_deliver_board_view(&mut self, focus_archive: bool, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            self.set_notice(true, "请先选择工作区", cx);
+            return;
+        };
+        let cur_sub = self.board_sub_view_for(ws_id);
+        if cur_sub != BoardSubView::Deliver {
+            self.board_prev_sub_view_before_deliver
+                .insert(ws_id, cur_sub);
+            let default_scope = DeliverScope::from_board_sub_view(cur_sub);
             self.deliver_modal_scope = default_scope;
             self.reset_deliver_selected_files_for_scope(default_scope);
-            self.refresh_diffs(cx);
+            crate::board::deliver_drawer::mark_deliver_view_initialized(ws_id);
         }
-        cx.notify();
-    }
-
-    /// 打开或切换右侧交付抽屉至「归档与收尾」页签（已在该页签打开时再次点击则收起）
-    pub fn open_or_toggle_deliver_drawer_at_archive(&mut self, cx: &mut Context<Self>) {
-        if !self.deliver_drawer_open || self.deliver_drawer_tab != DeliverDrawerTab::Archive {
-            self.deliver_drawer_open = true;
-            if let Some(ws_id) = self.active_workspace_id {
-                crate::board::deliver_drawer::clear_drawer_user_cleared_flag(ws_id);
-            }
+        self.active_tab = MainTab::Board;
+        self.set_board_sub_view_for(ws_id, BoardSubView::Deliver);
+        if focus_archive {
             self.deliver_drawer_tab = DeliverDrawerTab::Archive;
             let already_archived = self.has_executed_irreversible_archive_action()
-                || self.active_workspace_id.is_some_and(|id| {
-                    crate::board::is_overlay_archived(&self.hub.flow_get_overlay(id))
-                });
+                || crate::board::is_overlay_archived(&self.hub.flow_get_overlay(ws_id));
             self.archive_modal_confirm_step = if already_archived {
                 ArchiveConfirmStep::ArchivedPushed
             } else {
@@ -20909,9 +21296,49 @@ impl ArbiterApp {
             self.refresh_diffs(cx);
             self.refresh_openspec_snapshot(cx);
         } else {
-            self.deliver_drawer_open = false;
+            if cur_sub != BoardSubView::Deliver {
+                self.deliver_drawer_tab = DeliverDrawerTab::StageDeliver;
+            }
+            self.refresh_diffs(cx);
         }
         cx.notify();
+    }
+
+    /// 响应 `⌘D` 在看板「交付」主视图与来源主 Tab 之间往返切换
+    pub fn toggle_deliver_board_view(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        if self.active_tab == MainTab::Board
+            && self.board_sub_view_for(ws_id) == BoardSubView::Deliver
+        {
+            let target = self
+                .board_prev_sub_view_before_deliver
+                .get(&ws_id)
+                .copied()
+                .filter(|v| *v != BoardSubView::Deliver)
+                .unwrap_or_else(|| {
+                    let is_amend_explore = self
+                        .board_req_dispatch_state
+                        .get(&ws_id)
+                        .and_then(|ds| ds.active_phase.as_deref())
+                        == Some("amend_explore");
+                    let is_scratch =
+                        self.hub.workspace_flow_config(ws_id).mode == FlowMode::Scratch;
+                    let has_nonempty_proposal =
+                        !is_amend_explore && !is_scratch && self.has_nonempty_proposal_for(ws_id);
+                    resolve_board_sub_view_pure(
+                        None,
+                        is_amend_explore,
+                        is_scratch,
+                        has_nonempty_proposal,
+                    )
+                });
+            self.set_board_sub_view_for(ws_id, target);
+            cx.notify();
+        } else {
+            self.open_deliver_board_view(false, cx);
+        }
     }
 
     /// 按指定作用域初始化或重选 `deliver_selected_files`（排除 `LocalDir` 下的本地 `spec_root`）
@@ -21292,6 +21719,7 @@ impl ArbiterApp {
             selected_files.clone()
         };
         let scope_key = scope.as_flow_key().to_string();
+        let push_origin = self.capture_push_origin();
 
         self.busy_git_repos.insert(repo_name.clone());
         let repo_name_for_err = repo_name.clone();
@@ -21435,10 +21863,7 @@ impl ArbiterApp {
                                 });
                             }
                         }
-                        if push_ok
-                            && app.deliver_drawer_open
-                            && app.deliver_drawer_tab == DeliverDrawerTab::Archive
-                        {
+                        if push_ok && matches!(push_origin, PushOrigin::Archive) {
                             app.archive_irreversible_executed = true;
                             app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
                         }
@@ -21485,49 +21910,107 @@ impl ArbiterApp {
         }
     }
 
-    /// 收集当前工作区的全部待校验根目录与多仓子变更目录
+    /// 收集当前工作区的全部待校验根目录与多仓子变更目录（精确标记 is_spec_hub）
     fn collect_workspace_openspec_roots(
         &self,
         ws_id: WorkspaceId,
         root: &Path,
         change: &str,
-    ) -> (Vec<(String, PathBuf, String)>, Vec<PathBuf>) {
+    ) -> (Vec<RepoValidateTarget>, Vec<PathBuf>) {
         let main_label = root
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("spec-root")
             .to_string();
         let main_change_dir = root.join("openspec").join("changes").join(change);
-        let mut roots = vec![(main_label, root.to_path_buf(), change.to_string())];
-        let mut extra_dirs = Vec::new();
+        let mut targets: Vec<RepoValidateTarget> = Vec::new();
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
 
         let flow_cfg = self.hub.workspace_flow_config(ws_id);
-        let ws_opt = self.active_workspace();
-        let change_id = ws_opt
-            .as_ref()
-            .and_then(|w| w.worktree_spec())
+        let ws_opt = self.workspace_by_id(ws_id);
+        let proj_opt = ws_opt.as_ref().and_then(|w| self.project_by_id(w.project_id));
+        let ws_spec_opt = ws_opt.as_ref().and_then(|w| w.worktree_spec());
+        let change_id = ws_spec_opt
             .and_then(|s| s.change_id.clone())
             .or(flow_cfg.change_id);
 
-        if let Some(spec) = ws_opt.as_ref().and_then(|w| w.worktree_spec()) {
+        if let Some(spec) = ws_spec_opt {
             for r in spec.business_repos() {
                 if let Some(sub_dir) =
                     find_subrepo_change_dir(&r.worktree_path, change, change_id.as_deref())
-                    && sub_dir != main_change_dir
+                    && !same_normalized_path(&sub_dir, &main_change_dir)
                     && let Some(sub_chg_name) = sub_dir.file_name().and_then(|s| s.to_str())
                 {
-                    roots.push((
-                        r.repo_name.clone(),
-                        r.worktree_path.clone(),
-                        sub_chg_name.to_string(),
-                    ));
-                    if !extra_dirs.contains(&sub_dir) {
+                    targets.push(RepoValidateTarget {
+                        repo_name: r.repo_name.clone(),
+                        repo_path: r.worktree_path.clone(),
+                        change_dir_name: sub_chg_name.to_string(),
+                        is_spec_hub: false,
+                    });
+                    if !extra_dirs.iter().any(|ed| same_normalized_path(ed, &sub_dir)) {
+                        extra_dirs.push(sub_dir);
+                    }
+                }
+            }
+        } else if let Some(proj) = proj_opt.as_ref() {
+            for r in &proj.discovered_repos {
+                if same_normalized_path(&r.abs_path, root) {
+                    continue;
+                }
+                if let Some(sub_dir) =
+                    find_subrepo_change_dir(&r.abs_path, change, change_id.as_deref())
+                    && !same_normalized_path(&sub_dir, &main_change_dir)
+                    && let Some(sub_chg_name) = sub_dir.file_name().and_then(|s| s.to_str())
+                {
+                    targets.push(RepoValidateTarget {
+                        repo_name: r.name.clone(),
+                        repo_path: r.abs_path.clone(),
+                        change_dir_name: sub_chg_name.to_string(),
+                        is_spec_hub: false,
+                    });
+                    if !extra_dirs.iter().any(|ed| same_normalized_path(ed, &sub_dir)) {
                         extra_dirs.push(sub_dir);
                     }
                 }
             }
         }
-        (roots, extra_dirs)
+
+        if !targets.iter().any(|t| same_normalized_path(&t.repo_path, root)) {
+            let root_is_spec_hub = ws_spec_opt.is_some_and(|spec| {
+                spec.mounted_repos.iter().any(|r| {
+                    r.is_spec_hub
+                        && (same_normalized_path(root, &r.worktree_path)
+                            || same_normalized_path(root, &r.origin_repo_path))
+                })
+            }) || proj_opt
+                .as_ref()
+                .and_then(|p| p.spec_hub.as_ref())
+                .is_some_and(|sh| same_normalized_path(root, &sh.path))
+                || targets
+                    .iter()
+                    .any(|t| !t.is_spec_hub && !same_normalized_path(&t.repo_path, root))
+                || ws_spec_opt.is_some_and(|spec| {
+                    spec.business_repos()
+                        .iter()
+                        .any(|r| !same_normalized_path(&r.worktree_path, root))
+                })
+                || (ws_spec_opt.is_none()
+                    && proj_opt.as_ref().is_some_and(|proj| {
+                        proj.discovered_repos
+                            .iter()
+                            .any(|r| !same_normalized_path(&r.abs_path, root))
+                    }));
+            targets.insert(
+                0,
+                RepoValidateTarget {
+                    repo_name: main_label,
+                    repo_path: root.to_path_buf(),
+                    change_dir_name: change.to_string(),
+                    is_spec_hub: root_is_spec_hub,
+                },
+            );
+        }
+        (targets, extra_dirs)
     }
 
     /// 后台异步多仓 OpenSpec 校验，写入工作区缓存报告与最新文件指纹
@@ -21548,7 +22031,7 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择一个 OpenSpec 变更", cx);
             return;
         };
-        let (roots, extra_dirs) = self.collect_workspace_openspec_roots(ws_id, &root, &change);
+        let (targets, extra_dirs) = self.collect_workspace_openspec_roots(ws_id, &root, &change);
         self.busy_validate_ws.insert(ws_id);
         cx.notify();
 
@@ -21556,7 +22039,7 @@ impl ArbiterApp {
             let (rep, fp, docs_sha256) = cx
                 .background_executor()
                 .spawn(async move {
-                    let rep = validate_openspec_workspace(&roots);
+                    let rep = validate_openspec_workspace_ex(&targets);
                     let fp = arbiter_plugin::openspec_docs_fingerprint(&root, &change, &extra_dirs);
                     let docs_sha256 = compute_validate_docs_sha256(&root, &change, &extra_dirs);
                     (rep, fp, docs_sha256)
@@ -22275,8 +22758,10 @@ impl ArbiterApp {
             };
             format!("关联任务回流：{} {}{}", ctx.task_key, ctx.title, detail)
         });
-        let brief = build_plan_bundle_mode_brief(
+        let is_multi_repo = self.collect_active_business_repos_and_change_id(ws_id).0.len() >= 2;
+        let brief = build_plan_bundle_mode_brief_ex(
             preserve_done_tasks,
+            is_multi_repo,
             &tasks,
             feedback_note.as_deref(),
         );
@@ -22575,7 +23060,10 @@ impl ArbiterApp {
                 &proposal_content,
                 &unmounted_non_ref,
             );
-            if precheck.zero_business_repos {
+            let has_unmounted_candidates = scope_ctx
+                .as_ref()
+                .is_some_and(|c| !c.candidate_repos.is_empty());
+            if precheck.zero_business_repos && !has_unmounted_candidates {
                 if track_replan_in_flight {
                     self.auto_replan_in_flight.remove(&ws_id);
                 }
@@ -22583,7 +23071,7 @@ impl ArbiterApp {
                 self.show_design_repo_adjust_popover = true;
                 self.set_notice(
                     true,
-                    "当前 Worktree 未挂载任何业务子仓，请先挂载至少 1 个业务子仓",
+                    "当前 Worktree 未挂载任何业务子仓，且项目下暂无未挂载候选仓库，请先在项目或调整子仓中配置业务仓库",
                     cx,
                 );
                 cx.notify();
@@ -25210,6 +25698,19 @@ impl ArbiterApp {
         );
     }
 
+    /// 同步前置捕获当前「交付」主视图推送来源（严格校验处于看板「交付」Tab，否则返回 Other）
+    fn capture_push_origin(&self) -> PushOrigin {
+        let in_deliver_view = self.active_tab == MainTab::Board
+            && self.active_board_sub_view() == BoardSubView::Deliver;
+        if !in_deliver_view {
+            PushOrigin::Other
+        } else if self.deliver_drawer_tab == DeliverDrawerTab::Archive {
+            PushOrigin::Archive
+        } else {
+            PushOrigin::StageDeliver(self.deliver_modal_scope)
+        }
+    }
+
     pub fn push_workspace_repos(&mut self, repo_filter: Option<String>, cx: &mut Context<Self>) {
         let Some((_proj, targets)) = self.collect_target_git_repos(repo_filter.as_deref()) else {
             self.set_notice(true, "当前工作区没有可推送的 Git 仓库", cx);
@@ -25220,6 +25721,7 @@ impl ArbiterApp {
             return;
         }
         let target_ws_id = self.active_workspace_id;
+        let push_origin = self.capture_push_origin();
         let label = match repo_filter.as_deref() {
             Some(r) => format!("正在推送 {r}..."),
             None => format!("正在推送 {} 个仓库...", targets.len()),
@@ -25257,49 +25759,50 @@ impl ArbiterApp {
                 let Some(ws_id) = target_ws_id else {
                     return;
                 };
-                if app.active_workspace_id != Some(ws_id) {
-                    return;
-                }
                 let target_label = repo_filter
                     .as_deref()
                     .map(|r| format!("[{r}] "))
                     .unwrap_or_default();
-                if app.deliver_drawer_open
-                    && app.deliver_drawer_tab == DeliverDrawerTab::Archive
-                {
-                    app.archive_irreversible_executed = true;
-                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
-                    let _ = app.hub.flow_record_stage_event(
-                        ws_id,
-                        StageFlowEvent {
-                            timestamp: 0,
-                            stage: "archive".to_string(),
-                            from_step: 3,
-                            to_step: 4,
-                            kind: StageFlowKind::StageDeliver,
-                            actor: "user".to_string(),
-                            note: format!("{target_label}推送 {ok_cnt} 个归档仓库至远端"),
-                        },
-                    );
-                } else if app.deliver_drawer_open {
-                    let stage = match app.deliver_modal_scope {
-                        DeliverScope::Requirement => "requirement",
-                        DeliverScope::Design => "design",
-                        DeliverScope::Bugs => "bugs",
-                        DeliverScope::Tasks | DeliverScope::All => "tasks",
-                    };
-                    let _ = app.hub.flow_record_stage_event(
-                        ws_id,
-                        StageFlowEvent {
-                            timestamp: 0,
-                            stage: stage.to_string(),
-                            from_step: 3,
-                            to_step: 4,
-                            kind: StageFlowKind::StageDeliver,
-                            actor: "user".to_string(),
-                            note: format!("{target_label}推送 {ok_cnt} 个仓库至远端"),
-                        },
-                    );
+                match push_origin {
+                    PushOrigin::Archive => {
+                        if app.active_workspace_id == Some(ws_id) {
+                            app.archive_irreversible_executed = true;
+                            app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                        }
+                        let _ = app.hub.flow_record_stage_event(
+                            ws_id,
+                            StageFlowEvent {
+                                timestamp: 0,
+                                stage: "archive".to_string(),
+                                from_step: 3,
+                                to_step: 4,
+                                kind: StageFlowKind::StageDeliver,
+                                actor: "user".to_string(),
+                                note: format!("{target_label}推送 {ok_cnt} 个归档仓库至远端"),
+                            },
+                        );
+                    }
+                    PushOrigin::StageDeliver(captured_scope) => {
+                        let stage = match captured_scope {
+                            DeliverScope::Requirement => "requirement",
+                            DeliverScope::Design => "design",
+                            DeliverScope::Bugs => "bugs",
+                            DeliverScope::Tasks | DeliverScope::All => "tasks",
+                        };
+                        let _ = app.hub.flow_record_stage_event(
+                            ws_id,
+                            StageFlowEvent {
+                                timestamp: 0,
+                                stage: stage.to_string(),
+                                from_step: 3,
+                                to_step: 4,
+                                kind: StageFlowKind::StageDeliver,
+                                actor: "user".to_string(),
+                                note: format!("{target_label}推送 {ok_cnt} 个仓库至远端"),
+                            },
+                        );
+                    }
+                    PushOrigin::Other => {}
                 }
             },
             cx,
@@ -28210,14 +28713,51 @@ fn reconcile_design_docs_sha256_on_refresh(
     false
 }
 
-/// 全量重写双策略 Prompt 构造器
-#[allow(dead_code)]
-pub fn build_plan_bundle_mode_brief(
+/// 剥离远端分支前缀（仅剥离 refs/remotes/<remote>/、refs/heads/ 与显式已知远端前缀，避免误伤 change/foo、feature/bar 等含斜杠分支名）
+pub fn strip_remote_branch_prefix(raw: &str, known_remotes: &[&str]) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("refs/remotes/") {
+        if let Some((_, branch)) = rest.split_once('/')
+            && !branch.is_empty()
+        {
+            return branch.to_string();
+        }
+        return rest.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("refs/heads/") {
+        return rest.to_string();
+    }
+    for remote in known_remotes
+        .iter()
+        .copied()
+        .chain(["origin", "upstream"].iter().copied())
+    {
+        let r = remote.trim().trim_end_matches('/');
+        if !r.is_empty()
+            && let Some(rest) = trimmed
+                .strip_prefix(r)
+                .and_then(|s| s.strip_prefix('/'))
+            && !rest.is_empty()
+        {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 全量重写双策略 Prompt 构造器（显式区分多仓 / 单仓设计文档清单）
+pub fn build_plan_bundle_mode_brief_ex(
     preserve_done_tasks: bool,
+    is_multi_repo: bool,
     tasks: &[FlowTask],
     extra_note: Option<&str>,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
+    let doc_list = if is_multi_repo {
+        "`overall-design.md` / `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`"
+    } else {
+        "`design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`"
+    };
     if preserve_done_tasks {
         let done_lines: Vec<String> = tasks
             .iter()
@@ -28241,15 +28781,24 @@ pub fn build_plan_bundle_mode_brief(
             ));
         }
     } else {
-        parts.push(
-            "【全部重规划模式】请忽略历史未落地的旧方案与旧拆分，按最新需求全量重新规划 `overall-design.md` / `design.md` / `specs/*.md` / `tasks.md` / `test-plan.md`。"
-                .to_string(),
-        );
+        parts.push(format!(
+            "【全部重规划模式】请忽略历史未落地的旧方案与旧拆分，按最新需求全量重新规划 {doc_list}。"
+        ));
     }
     if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("补充背景：\n{note}"));
     }
     Some(parts.join("\n\n"))
+}
+
+/// 全量重写双策略 Prompt 构造器
+#[allow(dead_code)]
+pub fn build_plan_bundle_mode_brief(
+    preserve_done_tasks: bool,
+    tasks: &[FlowTask],
+    extra_note: Option<&str>,
+) -> Option<String> {
+    build_plan_bundle_mode_brief_ex(preserve_done_tasks, false, tasks, extra_note)
 }
 
 fn collect_bound_amend_bug_ids(
@@ -30704,6 +31253,10 @@ mod tests {
         assert_eq!(
             DeliverScope::from_board_sub_view(BoardSubView::Bugs),
             DeliverScope::Bugs
+        );
+        assert_eq!(
+            DeliverScope::from_board_sub_view(BoardSubView::Deliver),
+            DeliverScope::All
         );
 
         assert_eq!(DeliverScope::Requirement.label(), "需求");

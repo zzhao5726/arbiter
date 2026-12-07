@@ -209,6 +209,7 @@ pub fn render_workspace_rail(
                                 .tooltip("新建工作区")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_all_modals();
+                                    this.new_ws_spec_hub_branch_preset = None;
                                     this.show_new_workspace = true;
                                     cx.notify();
                                 })),

@@ -76,16 +76,16 @@ impl AgentRole {
     pub fn duty_prompt(&self) -> &'static str {
         match self {
             AgentRole::Lead => {
-                "你担任【主控架构师 (lead)】：负责拆解需求与方案设计，使用 `arbiter-ctl spec add \"任务\" [--group \"分组\"] [--to @实现] [--reviewer @审查]` 派单，并用 `arbiter-ctl spec status` 协调验收与需求变更（`arbiter-ctl spec amend`）。"
+                "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【主控架构师 (lead)】：负责拆解需求与方案设计，使用 `arbiter-ctl spec add \"任务\" [--group \"分组\"] [--to @实现] [--reviewer @审查]` 派单，并用 `arbiter-ctl spec status` 协调验收与需求变更（`arbiter-ctl spec amend`）。"
             }
             AgentRole::Coder => {
-                "你担任【编码实现 (coder)】：负责认领并落实任务（`arbiter-ctl spec claim <task-key>`）；完成后自测并通过 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 提交审查，或根据打回/重开意见修改。"
+                "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【编码实现 (coder)】：负责认领并落实任务（`arbiter-ctl spec claim <task-key>`）；完成编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并通过 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"` 提交审查，或根据打回/重开意见修改。"
             }
             AgentRole::Reviewer => {
-                "你担任【独立审查员 (reviewer)】：负责严格审核队友提交的改动（重点查逻辑漏洞、边界异常与跨仓回归），通过执行 `arbiter-ctl spec approve <task-key> \"通过结论\"`，打回执行 `arbiter-ctl spec reject <task-key> \"具体修改意见\"`。"
+                "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【独立审查员 (reviewer)】：负责严格审核队友提交的改动（重点查逻辑漏洞、边界异常与跨仓回归），通过执行 `arbiter-ctl spec approve <task-key> \"通过结论\"`，打回执行 `arbiter-ctl spec reject <task-key> \"具体修改意见\"`。"
             }
             AgentRole::Worker => {
-                "你担任【通用协作 (worker)】：与工作区内队友协同完成分配任务，用 `arbiter-ctl spec status` 查看需求与任务状态，按分工认领/提交/审查或通过 `arbiter-ctl send` 沟通。"
+                "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【通用协作 (worker)】：与工作区内队友协同完成分配任务，用 `arbiter-ctl spec status` 查看需求与任务状态，按分工认领/提交/审查或通过 `arbiter-ctl send` 沟通。"
             }
         }
     }

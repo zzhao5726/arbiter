@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arbiter_swarm::{AgentState, ManagedTerminal};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
@@ -12,6 +13,44 @@ use gpui_kit::*;
 
 use crate::state::{ArbiterApp, MainTab, RenameTarget, TerminalLayout};
 use crate::ui_tokens;
+
+static SWARM_LAUNCH_MODELS: OnceLock<Mutex<HashMap<(uuid::Uuid, String), Option<String>>>> =
+    OnceLock::new();
+
+fn get_swarm_launch_model(ws_id: uuid::Uuid, provider_id: &str) -> Option<String> {
+    SWARM_LAUNCH_MODELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(ws_id, provider_id.to_string())).cloned())
+        .flatten()
+}
+
+fn set_swarm_launch_model(ws_id: uuid::Uuid, provider_id: &str, model: Option<String>) {
+    let normalized = model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut m) = SWARM_LAUNCH_MODELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if let Some(val) = normalized {
+            m.insert((ws_id, provider_id.to_string()), Some(val));
+        } else {
+            m.remove(&(ws_id, provider_id.to_string()));
+        }
+    }
+}
+
+fn truncate_model_badge(model: &str, max_chars: usize) -> String {
+    let trimmed = model.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}...")
+    }
+}
 
 /// 渲染 Multi-CLI 协同终端工作台（全宽单屏 / 双屏终端布局）
 pub fn render_swarm_view(
@@ -57,6 +96,13 @@ pub fn render_swarm_view(
         .iter()
         .filter(|t| t.is_waiting_cooldown())
         .map(|t| t.agent_name.clone())
+        .collect();
+    let queued_peers: Vec<(String, usize)> = app
+        .hub
+        .list_peers(ws_id)
+        .into_iter()
+        .filter(|p| p.queued_messages > 0 && !cooldown_agents.iter().any(|c| c == &p.agent_name))
+        .map(|p| (p.agent_name, p.queued_messages))
         .collect();
     let app_weak = cx.weak_entity();
 
@@ -247,12 +293,28 @@ pub fn render_swarm_view(
 
     top_bar = top_bar.child(active_status);
 
-    // 右侧分组 1：新建启动（合并 Agent 下拉 + 新建 + 导入会话为一体的 Split Button + 终端按钮）
+    // 右侧分组 1：新建启动（合并 Agent 下拉 + 选模型 + 新建 + 导入会话为一体的 Split Button + 终端按钮）
     let mut launch_group = h_flex().flex_shrink_0().gap_1p5().items_center();
     if let Some(cp) = cur_provider {
         let weak_cli = app_weak.clone();
         let (cp_icon, cp_color) = ui_tokens::provider_icon_and_color(&cp.id, &theme);
         let short_name = ui_tokens::provider_short_label(&cp.id, &cp.name).to_string();
+        let cp_id_quick = cp.id.clone();
+        let cp_name_quick = cp.name.clone();
+        let cp_supports_model = crate::state::provider_supports_model_flag(&cp);
+        let quick_model = if cp_supports_model {
+            get_swarm_launch_model(ws_id, &cp.id)
+        } else {
+            None
+        };
+        let quick_tip = match &quick_model {
+            Some(m) => format!("新建 {cp_name_quick} 会话（模型: {m}）"),
+            None => format!("新建 {cp_name_quick} 会话"),
+        };
+        let quick_model_badge = quick_model.as_deref().map(|m| truncate_model_badge(m, 14));
+        let quick_model_click = quick_model.clone();
+        let weak_open = weak_cli.clone();
+
         let split_btn = h_flex()
             .items_center()
             .rounded(px(6.))
@@ -270,11 +332,18 @@ pub fn render_swarm_view(
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.accent))
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(format!("新建 {} 会话", cp.name)).build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.spawn_terminal_auto(None, window, cx);
+                    .tooltip(move |window, cx| Tooltip::new(quick_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if quick_model_click.is_some() {
+                            this.spawn_terminal_auto_with_model(
+                                ws_id,
+                                &cp_id_quick,
+                                quick_model_click.clone(),
+                                cx,
+                            );
+                        } else {
+                            this.spawn_terminal_auto(None, window, cx);
+                        }
                     }))
                     .child(cp_icon.size(px(12.)).text_color(cp_color))
                     .child(
@@ -283,75 +352,312 @@ pub fn render_swarm_view(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child(format!("+ {short_name}")),
-                    ),
+                    )
+                    .when_some(quick_model_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .max_w(px(96.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("· {badge}")),
+                        )
+                    }),
             )
             .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
             .child(
-                Button::new("swarm-cli-dropdown")
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::ChevronDown)
-                    .tooltip("选择或启动其他 Agent / 导入历史会话")
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        let providers = weak_cli
-                            .upgrade()
-                            .map(|e| e.read(cx).plugin_host.available_providers())
-                            .unwrap_or_default();
-                        let cur_id = weak_cli
-                            .upgrade()
-                            .map(|e| e.read(cx).selected_provider_id.clone())
-                            .unwrap_or_default();
-                        if providers.is_empty() {
-                            menu = menu.item(
-                                PopupMenuItem::new("暂无已安装并启用的 Agent").disabled(true),
+                Popover::new("swarm-cli-launch-popover")
+                    .anchor(Anchor::TopRight)
+                    .p_2()
+                    .w(px(300.))
+                    .on_open_change(move |open, _, cx| {
+                        if *open
+                            && let Some(ent) = weak_open.upgrade()
+                        {
+                            ent.update(cx, |this, cx| {
+                                let pid = this.selected_provider_id.clone();
+                                if !pid.is_empty() && pid != "shell" {
+                                    this.trigger_model_discovery(&pid, false, cx);
+                                }
+                            });
+                        }
+                    })
+                    .trigger(
+                        Button::new("swarm-cli-dropdown")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::ChevronDown)
+                            .tooltip("选择 CLI 与模型启动 / 导入历史会话"),
+                    )
+                    .content(move |_, window, cx| {
+                        let theme = cx.theme().clone();
+                        let tokens = ui_tokens::UiTokens::from_theme(&theme);
+                        let popover_weak = cx.entity().downgrade();
+                        let Some(ent) = weak_cli.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        ent.update(cx, |this, app_cx| {
+                            let providers = this.plugin_host.available_providers();
+                            let active_provider = providers
+                                .iter()
+                                .find(|p| p.id == this.selected_provider_id)
+                                .or_else(|| providers.first())
+                                .cloned();
+                            let mut col = v_flex().w_full().gap_1p5();
+
+                            col = col.child(
+                                div()
+                                    .px_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child("选择 CLI"),
                             );
-                        } else {
-                            for p in providers {
-                                let pid = p.id.clone();
-                                let label = format!("新建 {} 会话", p.name);
-                                let checked = pid == cur_id;
-                                let w = weak_cli.clone();
-                                menu =
-                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                                        move |_, window, cx| {
-                                            if let Some(ent) = w.upgrade() {
-                                                ent.update(cx, |this, cx| {
-                                                    this.spawn_terminal_auto(
-                                                        Some(pid.clone()),
-                                                        window,
+
+                            if providers.is_empty() {
+                                col = col.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("暂无已安装并启用的 Agent"),
+                                );
+                            } else {
+                                let active_pid = active_provider
+                                    .as_ref()
+                                    .map(|p| p.id.as_str())
+                                    .unwrap_or("");
+                                let mut cli_list = v_flex().w_full().gap(px(2.));
+                                for p in &providers {
+                                    let is_cur = p.id == active_pid;
+                                    let pid_c = p.id.clone();
+                                    let (p_icon, p_color) =
+                                        ui_tokens::provider_icon_and_color(&p.id, &theme);
+                                    cli_list = cli_list.child(
+                                        h_flex()
+                                            .id(SharedString::from(format!(
+                                                "swarm-launch-cli-{}",
+                                                p.id
+                                            )))
+                                            .w_full()
+                                            .h(px(26.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .rounded(px(ui_tokens::RADIUS_SM))
+                                            .cursor_pointer()
+                                            .bg(if is_cur {
+                                                tokens.row_active
+                                            } else {
+                                                theme.transparent
+                                            })
+                                            .hover(|s| {
+                                                if is_cur {
+                                                    s.bg(tokens.row_active)
+                                                } else {
+                                                    s.bg(tokens.row_hover)
+                                                }
+                                            })
+                                            .on_click(app_cx.listener(move |this, _, _, cx| {
+                                                this.selected_provider_id = pid_c.clone();
+                                                this.trigger_model_discovery(&pid_c, false, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(12.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(is_cur, |el| {
+                                                        el.child(
+                                                            Icon::new(LucideIcon::Check)
+                                                                .size(px(11.))
+                                                                .text_color(theme.primary),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(p_icon.size(px(12.)).text_color(p_color))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(if is_cur {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(theme.foreground)
+                                                    .child(p.name.clone()),
+                                            ),
+                                    );
+                                }
+                                col = col.child(cli_list);
+                            }
+
+                            if let Some(ap) = active_provider {
+                                let supports_model =
+                                    crate::state::provider_supports_model_flag(&ap);
+                                let cur_model = if supports_model {
+                                    get_swarm_launch_model(ws_id, &ap.id)
+                                } else {
+                                    None
+                                };
+                                let pid_model = ap.id.clone();
+                                let model_picker = crate::modals::render_searchable_model_picker(
+                                    "swarm-launch-model-picker",
+                                    &ap.id,
+                                    cur_model.as_deref(),
+                                    supports_model,
+                                    this,
+                                    window,
+                                    app_cx,
+                                    move |_app, picked_model, cb_cx| {
+                                        set_swarm_launch_model(ws_id, &pid_model, picked_model);
+                                        cb_cx.notify();
+                                    },
+                                );
+                                let pid_launch = ap.id.clone();
+                                let model_launch = cur_model.clone();
+                                let pop_launch = popover_weak.clone();
+                                let launch_label = match &cur_model {
+                                    Some(m) => {
+                                        format!("新建 {} ({})", ap.name, truncate_model_badge(m, 16))
+                                    }
+                                    None => format!("新建 {} 会话", ap.name),
+                                };
+
+                                col = col
+                                    .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("模型"),
+                                            )
+                                            .child(
+                                                div().flex_1().min_w(px(0.)).child(model_picker),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("swarm-launch-confirm-btn")
+                                            .primary()
+                                            .with_size(Size::Small)
+                                            .w_full()
+                                            .icon(LucideIcon::Plus)
+                                            .label(launch_label)
+                                            .on_click(app_cx.listener(
+                                                move |this, _, window, cx| {
+                                                    if let Some(pop) = pop_launch.upgrade() {
+                                                        let _ = pop.update(cx, |state, pop_cx| {
+                                                            state.dismiss(window, pop_cx)
+                                                        });
+                                                    }
+                                                    this.spawn_terminal_auto_with_model(
+                                                        ws_id,
+                                                        &pid_launch,
+                                                        model_launch.clone(),
                                                         cx,
                                                     );
-                                                });
-                                            }
-                                        },
-                                    ));
+                                                },
+                                            )),
+                                    );
                             }
-                        }
-                        let w_sess = weak_cli.clone();
-                        let w_cfg = weak_cli.clone();
-                        menu.separator()
-                            .item(
-                                PopupMenuItem::new("导入历史会话...")
-                                    .icon(LucideIcon::Clock)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(ent) = w_sess.upgrade() {
-                                            ent.update(cx, |this, cx| {
-                                                this.open_sessions_modal(window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("管理与安装 Agent...")
-                                    .icon(LucideIcon::Settings)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(ent) = w_cfg.upgrade() {
-                                            ent.update(cx, |this, cx| {
-                                                this.open_cli_settings(window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
+
+                            let pop_sess = popover_weak.clone();
+                            let pop_cfg = popover_weak.clone();
+                            col = col
+                                .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap(px(2.))
+                                        .child(
+                                            h_flex()
+                                                .id("swarm-launch-import-sessions")
+                                                .w_full()
+                                                .h(px(26.))
+                                                .px_2()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .rounded(px(ui_tokens::RADIUS_SM))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(tokens.row_hover))
+                                                .on_click(app_cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(pop) = pop_sess.upgrade() {
+                                                            let _ = pop.update(
+                                                                cx,
+                                                                |state, pop_cx| {
+                                                                    state.dismiss(window, pop_cx)
+                                                                },
+                                                            );
+                                                        }
+                                                        this.open_sessions_modal(window, cx);
+                                                    },
+                                                ))
+                                                .child(
+                                                    Icon::new(LucideIcon::Clock)
+                                                        .size(px(12.))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child("导入历史会话..."),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("swarm-launch-cli-settings")
+                                                .w_full()
+                                                .h(px(26.))
+                                                .px_2()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .rounded(px(ui_tokens::RADIUS_SM))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(tokens.row_hover))
+                                                .on_click(app_cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(pop) = pop_cfg.upgrade() {
+                                                            let _ = pop.update(
+                                                                cx,
+                                                                |state, pop_cx| {
+                                                                    state.dismiss(window, pop_cx)
+                                                                },
+                                                            );
+                                                        }
+                                                        this.open_cli_settings(window, cx);
+                                                    },
+                                                ))
+                                                .child(
+                                                    Icon::new(LucideIcon::Settings)
+                                                        .size(px(12.))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child("管理与安装 Agent..."),
+                                                ),
+                                        ),
+                                );
+
+                            col.into_any_element()
+                        })
                     }),
             );
         launch_group = launch_group.child(split_btn);
@@ -494,6 +800,79 @@ pub fn render_swarm_view(
                                 }
                                 Err(e) => this.set_notice(true, format!("注入失败: {e:#}"), cx),
                             }
+                        })),
+                ),
+        );
+    }
+
+    // 排队消息「立即投递」人工逃生阀横条
+    if !queued_peers.is_empty() {
+        let active_name = app.active_terminal.as_deref();
+        let (target_agent, target_count) = active_name
+            .and_then(|name| queued_peers.iter().find(|(ag, _)| ag == name))
+            .cloned()
+            .unwrap_or_else(|| queued_peers[0].clone());
+        let summary_text = if queued_peers.len() == 1 {
+            format!("@{target_agent} 有 {target_count} 条排队消息等待投递")
+        } else {
+            let parts: Vec<String> = queued_peers
+                .iter()
+                .map(|(ag, cnt)| format!("@{ag}({cnt})"))
+                .collect();
+            format!("{} 有排队消息等待投递", parts.join(", "))
+        };
+        let target_btn = target_agent.clone();
+        let target_tip = target_agent.clone();
+        root = root.child(
+            h_flex()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(tokens.info.bg)
+                .border_b_1()
+                .border_color(tokens.info.border)
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::SendHorizontal)
+                                .size(px(13.))
+                                .text_color(tokens.info.fg),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(summary_text),
+                        ),
+                )
+                .child(
+                    Button::new("swarm-force-deliver-queued")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .label("立即投递")
+                        .tooltip(format!("立即出队并向 @{target_tip} 投递下一条排队消息"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.hub.force_deliver_next_queued(ws_id, &target_btn) {
+                                Ok(true) => this.set_notice(
+                                    false,
+                                    format!("已向 @{target_btn} 立即投递 1 条排队消息"),
+                                    cx,
+                                ),
+                                Ok(false) => this.set_notice(
+                                    false,
+                                    format!("@{target_btn} 当前无待投递队列消息或终端已离线"),
+                                    cx,
+                                ),
+                                Err(e) => {
+                                    this.set_notice(true, format!("立即投递失败: {e:#}"), cx)
+                                }
+                            }
+                            cx.notify();
                         })),
                 ),
         );

@@ -1109,7 +1109,11 @@ fn run_hook(kind: &str) {
                 println!("{{}}");
             }
         }
-        "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" => {
+        "agy-pre-invocation" | "cursor-before-submit" | "pre-invocation" | "busy" => {
+            send_hook_state(&ws_id, AgentState::Busy);
+            println!("{{}}");
+        }
+        "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" | "idle" => {
             send_hook_state(&ws_id, AgentState::Idle);
             println!("{{}}");
         }

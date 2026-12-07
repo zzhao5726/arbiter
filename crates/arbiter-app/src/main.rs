@@ -822,7 +822,7 @@ impl Render for ArbiterApp {
                     && this.active_tab == MainTab::Board
                     && !window.has_focused_input(cx)
                 {
-                    this.toggle_deliver_drawer(cx);
+                    this.toggle_deliver_board_view(cx);
                     cx.stop_propagation();
                 } else if primary_mod
                     && !ks.modifiers.shift
@@ -1014,6 +1014,7 @@ impl Render for ArbiterApp {
                             .as_ref()
                             .is_some_and(|_| !this.merge_resolver_minimized)
                         || this.force_delete_ws_confirm.is_some()
+                        || this.pending_repo_remove_confirm.is_some()
                         || this.show_cli_edit_modal
                         || this.show_unsaved_exit_modal
                         || !this.pending_rail_delete_sessions.is_empty()
@@ -1045,7 +1046,6 @@ impl Render for ArbiterApp {
                         || this.inline_create.is_some()
                         || this.file_find_open
                         || this.inline_peek.is_some()
-                        || this.deliver_drawer_open
                         || this.rail_multiselect_ws.is_some()
                         || this.has_active_ws_terminal_context_menu(cx)
                         || this.has_active_ws_terminal_search_open(cx))
@@ -1080,6 +1080,8 @@ impl Render for ArbiterApp {
                         this.pending_uninstall_lsp = None;
                     } else if this.show_baseline_restore_confirm {
                         this.close_baseline_restore_confirm(cx);
+                    } else if this.pending_repo_remove_confirm.is_some() {
+                        this.cancel_pending_repo_remove(cx);
                     } else if this.stage_action_menu_open {
                         this.stage_action_menu_open = false;
                     } else if this.board_stage_routes_popover_open {
@@ -1122,8 +1124,6 @@ impl Render for ArbiterApp {
                         if this.current_file.is_some() {
                             this.code_editor.update(cx, |ed, cx| ed.focus(window, cx));
                         }
-                    } else if this.deliver_drawer_open {
-                        this.deliver_drawer_open = false;
                     } else {
                         this.exit_rail_multiselect(cx);
                     }
@@ -2154,6 +2154,7 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &NewWorkspace, cx| {
             a.update(cx, |state, cx| {
                 state.close_all_modals();
+                state.new_ws_spec_hub_branch_preset = None;
                 state.show_new_workspace = true;
                 cx.notify();
             });

@@ -273,9 +273,10 @@ pub fn add_sub_repos_ex(
             .map(str::to_string)
             .unwrap_or(default_base);
 
+        let local_branch_ref = format!("refs/heads/{branch_name}");
         let local_exists = run_git_capture(
             &origin_path,
-            &["rev-parse", "--verify", "--quiet", &branch_name],
+            &["rev-parse", "--verify", "--quiet", &local_branch_ref],
         )
         .is_some();
 
@@ -661,15 +662,16 @@ fn remove_sub_repo_ex_with_options(
         _ => bail!("工作区 {} 不是 Worktree 容器", workspace.name),
     };
 
-    let (target, business_repo_count) = workspace
+    let (target, business_repo_count, spec_has_spec_hub) = workspace
         .worktree_spec()
         .and_then(|s| {
             let count = s.mounted_repos.iter().filter(|r| !r.is_spec_hub).count();
+            let has_spec_hub = s.mounted_repos.iter().any(|r| r.is_spec_hub);
             s.mounted_repos
                 .iter()
                 .find(|r| r.repo_name == repo_name)
                 .cloned()
-                .map(|t| (t, count))
+                .map(|t| (t, count, has_spec_hub))
         })
         .with_context(|| format!("Worktree {} 中未挂载子仓库: {}", workspace.name, repo_name))?;
 
@@ -712,8 +714,10 @@ fn remove_sub_repo_ex_with_options(
         }
     }
 
-    // 3. 最后一个业务子仓拦截
-    if !target.is_spec_hub && !opts.allow_last_business_repo && business_repo_count <= 1 {
+    // 3. 最后一个业务子仓拦截（无 SpecHub 且非强删/整仓删除时，即使传 allow_last_business_repo=true 也兜底拦截）
+    let effective_allow_last =
+        opts.allow_last_business_repo && (opts.force || opts.allow_spec_hub || spec_has_spec_hub);
+    if !target.is_spec_hub && !effective_allow_last && business_repo_count <= 1 {
         bail!(
             "工作区 {} 至少需要保留一个业务子仓库，不能移除最后一个业务仓 {}",
             workspace.name,

@@ -19,6 +19,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::board::subbar::{self, SubbarItem};
 use crate::modals::render_modern_checkbox;
 use crate::state::{
     ArbiterApp, ArchiveConfirmStep, CodeSubMode, DeliverDrawerTab, DeliverRepoSummary,
@@ -29,6 +30,7 @@ use crate::ui_tokens::{self, UiTokens};
 
 thread_local! {
     static LAST_DRAWER_WS_ID: Cell<Option<WorkspaceId>> = const { Cell::new(None) };
+    static INITIALIZED_DELIVER_DRAWER_WS: RefCell<HashSet<WorkspaceId>> = RefCell::new(HashSet::new());
     static USER_CLEARED_FILES_WS: RefCell<HashSet<WorkspaceId>> = RefCell::new(HashSet::new());
     static TIMELINE_EXPANDED: Cell<bool> = const { Cell::new(false) };
 }
@@ -122,7 +124,19 @@ fn repo_is_pending_for_deliver(
     repo.dirty_cnt > 0 || repo.ahead > 0 || repo.unpushed_fallback > 0
 }
 
+#[allow(dead_code)]
 pub(crate) fn clear_drawer_user_cleared_flag(ws_id: WorkspaceId) {
+    USER_CLEARED_FILES_WS.with(|set| {
+        set.borrow_mut().remove(&ws_id);
+    });
+}
+
+/// 标记当前工作区的「交付」视图首次默认作用域已由调用方锁定，防首次渲染被覆盖。
+pub(crate) fn mark_deliver_view_initialized(ws_id: WorkspaceId) {
+    LAST_DRAWER_WS_ID.with(|cell| cell.set(Some(ws_id)));
+    INITIALIZED_DELIVER_DRAWER_WS.with(|set| {
+        set.borrow_mut().insert(ws_id);
+    });
     USER_CLEARED_FILES_WS.with(|set| {
         set.borrow_mut().remove(&ws_id);
     });
@@ -137,9 +151,15 @@ fn ensure_drawer_initial_state(app: &mut ArbiterApp, ws_id: WorkspaceId) {
             false
         }
     });
-    if ws_changed {
+    let first_init = INITIALIZED_DELIVER_DRAWER_WS.with(|set| set.borrow_mut().insert(ws_id));
+    if ws_changed || first_init {
         USER_CLEARED_FILES_WS.with(|set| set.borrow_mut().remove(&ws_id));
-        let default_scope = DeliverScope::from_board_sub_view(app.active_board_sub_view());
+        let default_scope = app
+            .board_prev_sub_view_before_deliver
+            .get(&ws_id)
+            .copied()
+            .map(DeliverScope::from_board_sub_view)
+            .unwrap_or_else(|| DeliverScope::from_board_sub_view(app.active_board_sub_view()));
         app.deliver_modal_scope = default_scope;
         app.reset_deliver_selected_files_for_scope(default_scope);
         return;
@@ -150,8 +170,8 @@ fn ensure_drawer_initial_state(app: &mut ArbiterApp, ws_id: WorkspaceId) {
     }
 }
 
-/// 渲染右侧非阻塞「阶段交付 / 归档收尾」抽屉（420–540px）。
-pub(crate) fn render_deliver_drawer(
+/// 渲染全宽双栏「交付（阶段交付 / 归档收尾）」主工作区视图。
+pub(crate) fn render_deliver_view(
     app: &mut ArbiterApp,
     window: &mut Window,
     cx: &mut Context<ArbiterApp>,
@@ -159,123 +179,46 @@ pub(crate) fn render_deliver_drawer(
     let theme = cx.theme().clone();
     let tokens = UiTokens::from_theme(&theme);
     let active_tab = app.deliver_drawer_tab;
-    let title = match active_tab {
-        DeliverDrawerTab::StageDeliver => "阶段交付",
-        DeliverDrawerTab::Archive => "归档收尾",
-    };
 
-    let header = v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px_3()
-        .py_2p5()
-        .gap_2()
-        .border_b_1()
-        .border_color(tokens.border_default)
-        .bg(ui_tokens::surface_main(&theme))
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            Icon::new(match active_tab {
-                                DeliverDrawerTab::StageDeliver => LucideIcon::GitCommitHorizontal,
-                                DeliverDrawerTab::Archive => LucideIcon::Archive,
-                            })
-                            .size(px(15.))
-                            .text_color(ui_tokens::accent_primary(&theme)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
-                                .child(title),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("deliver-drawer-refresh")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::RefreshCw)
-                                .tooltip("刷新仓库与规范状态")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_diffs(cx);
-                                    if this.deliver_drawer_tab == DeliverDrawerTab::Archive {
-                                        this.refresh_openspec_snapshot(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("deliver-drawer-close")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::X)
-                                .tooltip("关闭抽屉 (Esc)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.deliver_drawer_open = false;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-        .child(
-            ui_tokens::segmented_bar(&theme)
-                .w_full()
-                .child(
-                    ui_tokens::segmented_item(
-                        "deliver-drawer-tab-stage",
-                        "阶段交付",
-                        active_tab == DeliverDrawerTab::StageDeliver,
-                        &theme,
-                    )
-                    .flex_1()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.deliver_drawer_tab = DeliverDrawerTab::StageDeliver;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    ui_tokens::segmented_item(
-                        "deliver-drawer-tab-archive",
-                        "归档收尾",
-                        active_tab == DeliverDrawerTab::Archive,
-                        &theme,
-                    )
-                    .flex_1()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.deliver_drawer_tab = DeliverDrawerTab::Archive;
-                        this.archive_modal_confirm_step =
-                            if this.has_executed_irreversible_archive_action() {
-                                ArchiveConfirmStep::ArchivedPushed
-                            } else {
-                                ArchiveConfirmStep::Overview
-                            };
-                        this.refresh_diffs(cx);
-                        this.refresh_openspec_snapshot(cx);
-                        cx.notify();
-                    })),
-                ),
-        );
+    let subbar_items = vec![
+        SubbarItem::new(
+            "deliver-subtab-stage",
+            "阶段交付",
+            active_tab == DeliverDrawerTab::StageDeliver,
+            |this, _, cx| {
+                this.deliver_drawer_tab = DeliverDrawerTab::StageDeliver;
+                cx.notify();
+            },
+        ),
+        SubbarItem::new(
+            "deliver-subtab-archive",
+            "归档收尾",
+            active_tab == DeliverDrawerTab::Archive,
+            |this, _, cx| {
+                this.deliver_drawer_tab = DeliverDrawerTab::Archive;
+                let already_archived = this.has_executed_irreversible_archive_action()
+                    || this.active_workspace_id.is_some_and(|id| {
+                        crate::board::is_overlay_archived(&this.hub.flow_get_overlay(id))
+                    });
+                this.archive_modal_confirm_step = if already_archived {
+                    ArchiveConfirmStep::ArchivedPushed
+                } else {
+                    ArchiveConfirmStep::Overview
+                };
+                this.refresh_diffs(cx);
+                this.refresh_openspec_snapshot(cx);
+                cx.notify();
+            },
+        ),
+    ];
 
     let Some(ws) = app.active_workspace() else {
+        let subbar = subbar::render_board_subbar(subbar_items, None, &theme, cx);
         return v_flex()
             .size_full()
             .overflow_hidden()
             .bg(ui_tokens::surface_main(&theme))
-            .child(header)
+            .child(subbar)
             .child(div().flex_1().flex().items_center().justify_center().child(
                 ui_tokens::empty_state_view(
                     LucideIcon::FolderGit2,
@@ -287,15 +230,104 @@ pub(crate) fn render_deliver_drawer(
             .into_any_element();
     };
     let Some(proj) = app.active_project() else {
+        let subbar = subbar::render_board_subbar(subbar_items, None, &theme, cx);
         return v_flex()
             .size_full()
             .overflow_hidden()
             .bg(ui_tokens::surface_main(&theme))
-            .child(header)
+            .child(subbar)
             .into_any_element();
     };
 
     ensure_drawer_initial_state(app, ws.id);
+
+    let ws_id = ws.id;
+    let collab_mode = app.current_spec_collab_mode();
+    let cfg = app.hub.workspace_flow_config(ws_id);
+    let overlay = app.hub.flow_get_overlay(ws_id);
+    let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+    let active_slug = has_active_change
+        .then(|| {
+            cfg.active_change
+                .clone()
+                .or_else(|| ws.worktree_spec().and_then(|s| s.change_slug.clone()))
+        })
+        .flatten();
+    let change_badge = if let Some(slug) = active_slug.as_ref() {
+        slug.clone()
+    } else if cfg.mode == FlowMode::Scratch {
+        "Scratch 模式".to_string()
+    } else {
+        "未绑定变更".to_string()
+    };
+
+    let summary_text = match active_tab {
+        DeliverDrawerTab::StageDeliver => {
+            let scope = app.deliver_modal_scope;
+            let spec_root = app.resolve_active_spec_root_and_change(ws_id).map(|(r, _)| r);
+            let repos = app.collect_deliver_repo_summaries(scope);
+            let pending_cnt = repos
+                .iter()
+                .filter(|r| {
+                    repo_is_pending_for_deliver(
+                        r,
+                        collab_mode,
+                        spec_root.as_deref(),
+                        active_slug.as_deref(),
+                    )
+                })
+                .count();
+            if pending_cnt > 0 {
+                format!("待交付 {pending_cnt} 仓 · 交付记录 {}", overlay.deliveries.len())
+            } else {
+                format!("全部已同步 · 交付记录 {}", overlay.deliveries.len())
+            }
+        }
+        DeliverDrawerTab::Archive => {
+            let tasks = app.active_flow_tasks(ws_id);
+            let auto_total = tasks.iter().filter(|t| !is_manual_acceptance_task(t)).count();
+            let auto_done = tasks
+                .iter()
+                .filter(|t| !is_manual_acceptance_task(t) && t.status == SwarmTaskStatus::Done)
+                .count();
+            let archived = app.has_executed_irreversible_archive_action()
+                || crate::board::is_overlay_archived(&overlay);
+            if archived {
+                "已归档".to_string()
+            } else if !has_active_change {
+                "未绑定变更 · 仅支持仓库检查与清理".to_string()
+            } else {
+                format!("任务 {auto_done}/{auto_total}")
+            }
+        }
+    };
+
+    let right_slot = Some(
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(ui_tokens::status_pill(collab_mode.label(), &tokens.info))
+            .child(
+                div()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(ui_tokens::RADIUS_SM))
+                    .bg(theme.secondary)
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(change_badge),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(summary_text),
+            )
+            .into_any_element(),
+    );
+
+    let subbar = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
 
     let body = match active_tab {
         DeliverDrawerTab::StageDeliver => {
@@ -310,7 +342,7 @@ pub(crate) fn render_deliver_drawer(
         .size_full()
         .overflow_hidden()
         .bg(ui_tokens::surface_main(&theme))
-        .child(header)
+        .child(subbar)
         .child(body)
         .into_any_element()
 }
@@ -350,7 +382,21 @@ fn render_stage_deliver_tab(
     });
     let repo_names: Vec<String> = repos.iter().map(|r| r.repo_name.clone()).collect();
 
-    // 1. 作用域切换条（5 档）
+    let pending_repos_cnt = repos
+        .iter()
+        .filter(|r| {
+            repo_is_pending_for_deliver(
+                r,
+                collab_mode,
+                spec_root.as_deref(),
+                active_slug.as_deref(),
+            )
+        })
+        .count();
+    let total_dirty_files: usize = repos.iter().map(|r| r.dirty_cnt).sum();
+    let total_selected_files: usize = app.deliver_selected_files.values().map(|s| s.len()).sum();
+
+    // 1. 顶部 5 档作用域过滤条与紧凑状态摘要
     let scope_tabs = [
         DeliverScope::Requirement,
         DeliverScope::Design,
@@ -358,40 +404,70 @@ fn render_stage_deliver_tab(
         DeliverScope::Bugs,
         DeliverScope::All,
     ];
-    let mut scope_bar = h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .px_3()
-        .py_2()
-        .gap_1()
-        .items_center()
-        .flex_wrap()
-        .border_b_1()
-        .border_color(tokens.border_subtle)
-        .bg(ui_tokens::surface_sidebar(theme));
+    let mut scope_buttons = h_flex().gap_1().items_center().flex_wrap();
     for (idx, sc) in scope_tabs.into_iter().enumerate() {
         let active = scope == sc;
         let btn = Button::new(SharedString::from(format!("drawer-scope-{idx}")))
             .with_size(Size::XSmall)
             .label(sc.label());
         let btn = if active { btn.primary() } else { btn.ghost() };
-        scope_bar = scope_bar.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+        scope_buttons = scope_buttons.child(btn.on_click(cx.listener(move |this, _, _, cx| {
             USER_CLEARED_FILES_WS.with(|set| set.borrow_mut().remove(&ws_id));
             this.set_deliver_modal_scope(sc, cx);
         })));
     }
 
-    // 2. 主滚动区
-    let mut scroll = v_flex()
-        .id("deliver-drawer-stage-scroll")
-        .flex_1()
-        .min_h(px(0.))
+    let scope_summary = h_flex()
+        .gap_2()
+        .items_center()
+        .flex_wrap()
+        .child(if pending_repos_cnt > 0 {
+            ui_tokens::status_pill(
+                format!("待交付 {pending_repos_cnt}/{} 仓", repos.len()),
+                &tokens.warning,
+            )
+        } else {
+            ui_tokens::status_pill("全部仓库已同步", &tokens.success)
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(tokens.text_secondary)
+                .child(format!(
+                    "作用域：{} · 已选 {total_selected_files}/{total_dirty_files} 文件",
+                    scope.label()
+                )),
+        );
+
+    let scope_bar = h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .px_4()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .bg(ui_tokens::surface_sidebar(theme))
+        .child(scope_buttons)
+        .child(scope_summary);
+
+    // 2. 左栏（360px，独立滚动）：一致性雷达 + 本地需求横幅 + 唯一收口本地自检 + 交付记录时间轴
+    let mut left_col = v_flex()
+        .id("deliver-drawer-stage-left-scroll")
+        .w(px(360.))
+        .h_full()
+        .flex_shrink_0()
         .overflow_y_scroll()
+        .border_r_1()
+        .border_color(tokens.border_default)
+        .bg(ui_tokens::surface_sidebar(theme))
         .p_3()
         .gap_2p5();
 
-    // 一致性雷达 + 中文协同模式标签
-    scroll = scroll.child(render_consistency_radar(
+    left_col = left_col.child(render_consistency_radar(
         collab_mode,
         has_active_change,
         &overlay,
@@ -401,19 +477,17 @@ fn render_stage_deliver_tab(
         theme,
     ));
 
-    // 本地模式 + 需求作用域提示（含多仓 Worktree 同步提案按钮，不调用 Git）
     if collab_mode == SpecCollabMode::LocalDir && scope == DeliverScope::Requirement {
-        scroll = scroll.child(render_local_requirement_banner(
+        left_col = left_col.child(render_local_requirement_banner(
             app, proj, ws, &cfg, tokens, theme, cx,
         ));
     }
 
-    // 唯一收口的「本地自检」折叠区（仅 开发 / BUG / 全部 作用域展示）
     if matches!(
         scope,
         DeliverScope::Tasks | DeliverScope::Bugs | DeliverScope::All
     ) {
-        scroll = scroll.child(render_drawer_checks_fold(
+        left_col = left_col.child(render_drawer_checks_fold(
             app,
             ws_id,
             &overlay,
@@ -425,18 +499,37 @@ fn render_stage_deliver_tab(
         ));
     }
 
-    // 仓库与单文件精确复选清单
+    left_col = left_col.child(render_delivery_timeline_fold(
+        &overlay.deliveries,
+        tokens,
+        theme,
+        cx,
+    ));
+
+    // 3. 右主工作区（flex_1，独立滚动）：全宽仓库与单文件精确复选卡片
+    let mut right_col = v_flex()
+        .id("deliver-drawer-stage-scroll")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_y_scroll()
+        .bg(ui_tokens::surface_main(theme))
+        .p_4()
+        .gap_3();
+
     if repos.is_empty() {
-        scroll = scroll.child(ui_tokens::empty_state_view(
-            LucideIcon::GitCommitHorizontal,
-            "暂无可交付仓库",
-            "当工作区存在代码或文档变更时，可在此按文件精确提交并推送。",
-            theme,
+        right_col = right_col.child(div().flex_1().flex().items_center().justify_center().child(
+            ui_tokens::empty_state_view(
+                LucideIcon::GitCommitHorizontal,
+                "暂无可交付仓库",
+                "当工作区存在代码或文档变更时，可在此按文件精确提交并推送。",
+                theme,
+            ),
         ));
     } else {
         let fallback_slug = active_slug.as_deref().unwrap_or("");
         for repo in &repos {
-            scroll = scroll.child(render_deliver_repo_card(
+            right_col = right_col.child(render_deliver_repo_card(
                 app,
                 ws_id,
                 ws.is_worktree(),
@@ -453,20 +546,20 @@ fn render_stage_deliver_tab(
         }
     }
 
-    // 底部可折叠「交付记录 (M)」时间轴
-    scroll = scroll.child(render_delivery_timeline_fold(
-        &overlay.deliveries,
-        tokens,
-        theme,
-        cx,
-    ));
-
     v_flex()
         .flex_1()
         .min_h(px(0.))
         .overflow_hidden()
         .child(scope_bar)
-        .child(scroll)
+        .child(
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(left_col)
+                .child(right_col),
+        )
         .into_any_element()
 }
 
@@ -1418,7 +1511,7 @@ fn render_deliver_repo_card(
 
         let mut files_col = v_flex()
             .id(SharedString::from(format!("drawer-files-{}", repo.repo_name)))
-            .max_h(px(190.))
+            .max_h(px(240.))
             .overflow_y_scroll()
             .gap_0p5()
             .p_1()
@@ -1488,7 +1581,6 @@ fn render_deliver_repo_card(
                     this.code_sub_mode = CodeSubMode::Changes;
                     this.switch_main_tab(MainTab::Diff, false, cx);
                     this.open_diff_file(rn_diff.clone(), rp_diff.clone(), rel_diff.clone(), cx);
-                    this.deliver_drawer_open = true;
                     cx.notify();
                 }))
                 .child(
@@ -1663,7 +1755,6 @@ fn render_deliver_repo_card(
                                 rel_diff.clone(),
                                 cx,
                             );
-                            this.deliver_drawer_open = true;
                             cx.notify();
                         }))
                         .child(
@@ -1996,22 +2087,16 @@ fn render_archive_tab(
     let irreversible = app.has_executed_irreversible_archive_action()
         || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed;
 
-    let mut scroll = v_flex()
-        .id("deliver-drawer-archive-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .p_3()
-        .gap_2p5();
-
-    if irreversible {
-        scroll = scroll.child(
+    let irreversible_banner = if irreversible {
+        Some(
             h_flex()
-                .p_2p5()
+                .w_full()
+                .flex_shrink_0()
+                .px_4()
+                .py_2p5()
                 .gap_2()
-                .items_start()
-                .rounded(px(ui_tokens::RADIUS_MD))
-                .border_1()
+                .items_center()
+                .border_b_1()
                 .border_color(tokens.danger.border)
                 .bg(tokens.danger.bg)
                 .child(
@@ -2020,10 +2105,12 @@ fn render_archive_tab(
                         .text_color(tokens.danger.fg),
                 )
                 .child(
-                    v_flex()
+                    h_flex()
                         .flex_1()
                         .min_w(px(0.))
-                        .gap_0p5()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
                         .child(
                             div()
                                 .text_xs()
@@ -2037,14 +2124,17 @@ fn render_archive_tab(
                                 .text_color(theme.foreground)
                                 .child("已执行 OpenSpec 归档、归档分支推送或 MR 创建，不支持界面一键回退；如需继续修正请在归档分支或新变更处理。"),
                         ),
-                ),
-        );
-    }
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
-    // 第 1 步：结项核对清单
+    // 第 1 步：结项核对清单（左栏独立滚动）
     let mut step1 = v_flex()
-        .p_2p5()
-        .gap_2()
+        .p_3()
+        .gap_2p5()
         .rounded(px(ui_tokens::RADIUS_LG))
         .border_1()
         .border_color(tokens.border_default)
@@ -2097,22 +2187,63 @@ fn render_archive_tab(
                 }),
         );
 
+    if let Some(vs) = val_state.as_ref()
+        && !vs.ok
+        && !vs.report.trim().is_empty()
+    {
+        step1 = step1.child(
+            v_flex()
+                .p_2()
+                .gap_1()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .border_1()
+                .border_color(tokens.danger.border)
+                .bg(tokens.danger.bg)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.danger.fg)
+                        .child("规范校验详情"),
+                )
+                .child(
+                    div()
+                        .id("deliver-archive-validate-err-scroll")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(vs.report.clone()),
+                ),
+        );
+    }
+
+    if !has_active_change {
+        step1 = step1.child(
+            div()
+                .p_2()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .border_1()
+                .border_color(tokens.info.border)
+                .bg(tokens.info.bg)
+                .text_xs()
+                .text_color(tokens.info.fg)
+                .child("当前工作区未绑定活跃变更（或处于 Scratch 模式），不支持 OpenSpec 归档；可在阶段交付提交代码，或直接检查归档分支与清理 Worktree。"),
+        );
+    }
+
     if pending_repos_cnt > 0 {
         step1 = step1.child(
-            h_flex()
+            v_flex()
                 .p_2()
-                .justify_between()
-                .items_center()
                 .gap_2()
-                .flex_wrap()
                 .rounded(px(ui_tokens::RADIUS_SM))
                 .border_1()
                 .border_color(tokens.warning.border)
                 .bg(tokens.warning.bg)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
                         .text_xs()
                         .text_color(tokens.warning.fg)
                         .child(format!(
@@ -2120,15 +2251,17 @@ fn render_archive_tab(
                         )),
                 )
                 .child(
-                    Button::new("drawer-archive-back-deliver")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::GitCommitHorizontal)
-                        .label("切回阶段交付")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.deliver_drawer_tab = DeliverDrawerTab::StageDeliver;
-                            cx.notify();
-                        })),
+                    h_flex().justify_end().child(
+                        Button::new("drawer-archive-back-deliver")
+                            .secondary()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::GitCommitHorizontal)
+                            .label("切回阶段交付")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.deliver_drawer_tab = DeliverDrawerTab::StageDeliver;
+                                cx.notify();
+                            })),
+                    ),
                 ),
         );
     }
@@ -2156,7 +2289,29 @@ fn render_archive_tab(
                 .child(format!("软提示（不阻断）：{}", hints.join("；"))),
         );
     }
-    scroll = scroll.child(step1);
+
+    let left_col = v_flex()
+        .id("deliver-drawer-archive-left-scroll")
+        .w(px(380.))
+        .h_full()
+        .flex_shrink_0()
+        .overflow_y_scroll()
+        .border_r_1()
+        .border_color(tokens.border_default)
+        .bg(ui_tokens::surface_sidebar(theme))
+        .p_3()
+        .gap_2p5()
+        .child(step1);
+
+    let mut right_col = v_flex()
+        .id("deliver-drawer-archive-scroll")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_y_scroll()
+        .bg(ui_tokens::surface_main(theme))
+        .p_4()
+        .gap_3();
 
     // 第 2 步：OpenSpec 归档 & 知识沉淀
     let archive_targets: Vec<(String, PathBuf, String, bool)> = rows
@@ -2173,8 +2328,9 @@ fn render_archive_tab(
         })
         .collect();
 
+    let archive_btn_disabled = !has_active_change || busy_arch;
     let mut step2 = v_flex()
-        .p_2p5()
+        .p_3()
         .gap_2()
         .rounded(px(ui_tokens::RADIUS_LG))
         .border_1()
@@ -2200,36 +2356,44 @@ fn render_archive_tab(
                         )
                         .when_some(slug.clone(), |el, chg| {
                             el.child(ui_tokens::status_pill(chg, &tokens.info))
+                        })
+                        .when(!has_active_change, |el| {
+                            el.child(ui_tokens::status_pill("未绑定活跃变更", &tokens.warning))
                         }),
                 )
-                .when(has_active_change, |el| {
-                    el.child(
-                        Button::new("drawer-archive-run-all")
-                            .primary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Archive)
-                            .label(if busy_arch {
-                                "归档中..."
-                            } else if is_multi_spec_archive {
-                                "顺序归档"
-                            } else {
-                                "执行归档"
-                            })
-                            .disabled(busy_arch)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !busy_arch {
-                                    this.ship_archive_workspace_specs(cx);
-                                }
-                            })),
-                    )
-                }),
+                .child(
+                    Button::new("drawer-archive-run-all")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Archive)
+                        .label(if busy_arch {
+                            "归档中..."
+                        } else if is_multi_spec_archive {
+                            "顺序归档"
+                        } else {
+                            "执行归档"
+                        })
+                        .tooltip(if !has_active_change {
+                            "当前工作区未绑定活跃变更或处于 Scratch 模式，不可执行归档"
+                        } else if is_multi_spec_archive {
+                            "按「业务子仓 → 总仓」顺序归档并沉淀知识文档"
+                        } else {
+                            "执行 OpenSpec 归档并沉淀知识文档"
+                        })
+                        .disabled(archive_btn_disabled)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if has_active_change && !busy_arch {
+                                this.ship_archive_workspace_specs(cx);
+                            }
+                        })),
+                ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(if !has_active_change && last_archive_report.is_none() {
-                    "当前工作区未绑定活跃变更，可直接检查归档分支或清理 Worktree。"
+                .child(if !has_active_change {
+                    "当前工作区未绑定活跃变更（或处于 Scratch 模式），已禁点归档；可直接检查归档分支或清理 Worktree。"
                 } else if is_multi_spec_archive {
                     "按「业务子仓 → 需求总仓 (SpecHub)」顺序归档、沉淀 openspec/knowledge/ 并生成 openspec-archive/ 分支。"
                 } else {
@@ -2475,11 +2639,11 @@ fn render_archive_tab(
         }
         step2 = step2.child(rep_box);
     }
-    scroll = scroll.child(step2);
+    right_col = right_col.child(step2);
 
     // 第 3 步：归档分支与 MR 确认（仅聚焦 openspec-archive/<branch>，禁止重复普通开发分支提交/推送控件）
     let mut step3 = v_flex()
-        .p_2p5()
+        .p_3()
         .gap_2()
         .rounded(px(ui_tokens::RADIUS_LG))
         .border_1()
@@ -2577,7 +2741,7 @@ fn render_archive_tab(
                                     Button::new(SharedString::from(format!(
                                         "drawer-archive-push-{rname}"
                                     )))
-                                    .primary()
+                                    .secondary()
                                     .with_size(Size::XSmall)
                                     .icon(LucideIcon::ArrowUpFromLine)
                                     .label(if repo_busy {
@@ -2614,7 +2778,7 @@ fn render_archive_tab(
             );
         }
     }
-    scroll = scroll.child(step3);
+    right_col = right_col.child(step3);
 
     // 第 4 步：Worktree 与分支清理（仅 Worktree 工作区显示）
     if ws_is_wt {
@@ -2633,9 +2797,9 @@ fn render_archive_tab(
             })
             .collect();
 
-        scroll = scroll.child(
+        right_col = right_col.child(
             v_flex()
-                .p_2p5()
+                .p_3()
                 .gap_2()
                 .rounded(px(ui_tokens::RADIUS_LG))
                 .border_1()
@@ -2711,5 +2875,19 @@ fn render_archive_tab(
         );
     }
 
-    scroll.into_any_element()
+    v_flex()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .when_some(irreversible_banner, |el, banner| el.child(banner))
+        .child(
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(left_col)
+                .child(right_col),
+        )
+        .into_any_element()
 }
