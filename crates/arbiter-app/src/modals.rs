@@ -11109,19 +11109,18 @@ fn render_rich_brief_editor(
                 .child("暂无可预览内容，请先输入 Markdown 内容或添加参考附件")
                 .into_any_element()
         } else {
-            TextView::markdown(
-                SharedString::from(format!("{prefix}-md-preview")),
-                preview_md,
-            )
-            .plugin(FrontmatterPlugin)
-            .plugin(crate::mermaid_plugin::MermaidPlugin::new(
-                theme.mode.is_dark(),
-            ))
-            .scrollable(true)
-            .selectable(true)
-            .image_source(|uri| resolve_markdown_image_source(uri.as_ref(), None))
-            .size_full()
-            .into_any_element()
+            let md_id = SharedString::from(format!("{prefix}-md-preview"));
+            TextView::markdown(md_id.clone(), preview_md)
+                .plugin(FrontmatterPlugin)
+                .plugin(crate::mermaid_plugin::MermaidPlugin::new_for_host(
+                    theme.mode.is_dark(),
+                    md_id,
+                ))
+                .scrollable(true)
+                .selectable(true)
+                .image_source(|uri| resolve_markdown_image_source(uri.as_ref(), None))
+                .size_full()
+                .into_any_element()
         });
 
     let editor_box = div()

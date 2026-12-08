@@ -1867,12 +1867,13 @@ fn render_bug_detail_pane(
             div().w_full().p_4().child(
                 if let Some(content) = doc_content.filter(|s| !s.trim().is_empty()) {
                     let img_dir = doc_base_dir.clone();
-                    TextView::markdown(
-                        SharedString::from(format!("bug-doc-md-{ws_id}-{bug_id}")),
-                        content,
-                    )
+                    let md_id = SharedString::from(format!("bug-doc-md-{ws_id}-{bug_id}"));
+                    TextView::markdown(md_id.clone(), content)
                     .plugin(FrontmatterPlugin)
-                    .plugin(crate::mermaid_plugin::MermaidPlugin::new(theme.is_dark()))
+                    .plugin(crate::mermaid_plugin::MermaidPlugin::new_for_host(
+                        theme.is_dark(),
+                        md_id,
+                    ))
                     .selectable(true)
                     .scrollable(false)
                     .image_source(move |uri| {

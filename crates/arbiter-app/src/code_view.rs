@@ -3496,11 +3496,15 @@ pub(crate) fn render_rich_doc_preview(
         .unwrap_or_default();
 
     let tv = match ext.as_str() {
-        "md" | "markdown" | "mdx" => TextView::markdown(elem_id, source)
-            .plugin(FrontmatterPlugin)
-            .plugin(crate::mermaid_plugin::MermaidPlugin::new(
-                theme.mode.is_dark(),
-            )),
+        "md" | "markdown" | "mdx" => {
+            let host_id = elem_id.clone();
+            TextView::markdown(elem_id, source)
+                .plugin(FrontmatterPlugin)
+                .plugin(crate::mermaid_plugin::MermaidPlugin::new_for_host(
+                    theme.mode.is_dark(),
+                    host_id,
+                ))
+        }
         "html" | "htm" => TextView::html(elem_id, source),
         _ => {
             let lang = match ext.as_str() {

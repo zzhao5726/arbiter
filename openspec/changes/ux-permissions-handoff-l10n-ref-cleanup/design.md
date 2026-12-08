@@ -1,4 +1,4 @@
-# 体验综合治理技术方案（权限签名、自动流转、模型配置、审核边界与会话隔离）
+# 体验综合治理技术方案（权限签名、自动流转、模型配置、审核边界、会话隔离与图表预览）
 
 > **规划范围声明**：本次改造仅涉及唯一业务子仓 `arbiter`（`is_multi_repo = false`，不生成 `overall-design.md`）；需求总仓仅保留 `proposal.md`。
 
@@ -27,6 +27,7 @@
 | 修订 4B | 挑刺阻塞自动回流次数独立配置 | 全局默认 `2` 次（`1..=10`，`~/.arbiter/flow_defaults.json`）+ 工作区 `Option<u32>` 覆写，与 `max_auto_review_rounds` 彻底解耦 | 增量更新 `board-stage-workflow-and-delivery` 与 `workspace-session-ui-simplification` |
 | 修订 4 | 方案审核与代码审核严格范围红线 | 方案审核严守 `proposal.md`/`Non-Goals`（多轮复审聚焦上轮阻塞与增量）；代码审核仅审本次改动（未暂存/已暂存/未跟踪新文件），范围外隐患仅可在 `approve` 备注 | 增量更新 `board-stage-workflow-and-delivery` 与 `agent-collab-transparency-and-naming` |
 | 修订 5A | 需求窗口与技术方案窗口硬隔离及标题去撞名 | 引入 `REQUIREMENT_PHASE_TAG = "requirement"` 与 `"planning"` 硬隔离（沿用 3 槽位模型路由零迁移）；窗口名明确区分 `需求孵化`/`需求提案`/`需求探索`/`需求修订` 与 `技术方案`（停用 `方案规划`），侧栏 Tooltip 区分 `需求`/`技术方案` | 增量更新 `agent-collab-transparency-and-naming` 与 `workspace-session-ui-simplification` |
+| 修订 6（1A+2A+3A） | Mermaid 图表缩放防畸变与拖拽平移修复 | 统一深浅主题字号 `14.0` + 校正双倍栅格上限（含 `<25%` 分档） + 全屏 `Fit` 上限 `100%` 并解耦手动 `25%` 下限 + 内联 `Fit` `60%..=100%` 且按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离实例态/ElementId（共享内容缓存） + 修全屏/内联拖拽与指针锚点缩放 | 新增规范 `mermaid-preview-interaction` |
 
 ---
 
@@ -60,6 +61,10 @@
    - 抽取统一方案审核与代码审核范围红线条款并注入全部审查、挑刺、回流与交接包生成入口，方案审核严守 `proposal.md`/`Non-Goals`（多轮复审聚焦上轮阻塞项与增量改动），代码审核仅审本次修改，`write_handoff_packet` 完整汇总未暂存/已暂存/未跟踪新文件并在顶部声明审查边界。
 9. **需求窗口与技术方案窗口硬隔离及标题去撞名（修订 5A）**：
    - 新增 `REQUIREMENT_PHASE_TAG = "requirement"` 与技术方案侧 `"planning"` 硬隔离，沿用现有 3 槽位模型路由配置（零配置迁移）；需求侧 6 处入口新建打标与 `ReusePhase` 复用严格隔离在 `"requirement"`，技术方案侧复用与后台回流/规划唤醒严格仅匹配 `"planning"`；统一明确窗口标题（`需求孵化` / `需求提案` / `需求探索` / `需求修订` vs `技术方案`，彻底停用 `"方案规划"`）与侧栏 Tooltip 阶段标签（`阶段: 需求` / `阶段: 技术方案`）。
+10. **Mermaid 图表缩放防畸变与全屏/内联拖拽平移修复（修订 6：1A + 2A + 3A）**：
+    - 统一 `Theme::dark()` 与 `Theme::modern()` 基准字号为 `14.0`，剥离根 `<svg>` `style="max-width: ..."` 并校正 `render_mermaid_raster` 相对 `gpui-pre` 内置 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 的双倍放大（含 `< 25%` 栅格分档）；重构浮点平滑滚轮缩放移除微小事件强制 `±1%` 步进；
+    - 全屏 Lightbox `Fit` 上限锁定 `100%`（1A）、下限（`LIGHTBOX_FIT_MIN_SCALE = 0.01`）与手动缩放 `25%` 解耦并基于实测画布 `canvas_bounds` 计算，超长/超宽大图可缩小至 `< 25%` 完整展示不裁切；移除中间层 `card.occlude()`（仅保留 `backdrop.occlude()`）并在 `backdrop` 常驻 `on_mouse_move`/`on_mouse_up`/`on_mouse_up_out` 彻底修复画布拖不动与松手粘手、补齐 `clamp_pan` 边界钳位、`⌘/Ctrl + 滚轮` 鼠标指针锚点缩放与无修饰键双指/滚轮平滑平移（3A）；
+    - Markdown 内联卡片保留内容级 SVG/栅格共享缓存，而实例级容器宽度/缩放态/`thread_local!` `ScrollHandle`/拖拽态与 GPUI `ElementId` 严格按 `(window_id, host_id, doc_byte_offset, source_hash)` 隔离，将极宽图压缩下限由 `25%` 提至 `60%`（上限 `100%`）并补齐左键拖拽平移与窗口级松手兜底（2A）。
 
 ### 2.2 非目标（Non-Goals）
 1. 不调整「归档后合并主干触发构建」或任何 CI/CD 构建触发条件。
@@ -70,6 +75,7 @@
 6. 不改动看板 5 主 Tab 双栏主体架构，不删除既有 Spec 规定的核心状态与单测锁死横幅/操作确认。
 7. 不将阶段模型路由配置拆分为 4 个独立路由槽位（保持 `planning`/`critic`/`implement` 3 槽位零配置迁移，仅在会话阶段标签与标题层隔离需求与技术方案）。
 8. 不为本次或新增功能拆出或新增单元测试类，不以执行单元测试作为默认编译门禁（编译统一 `cargo check --workspace`）。
+9. 不更换现有离线 `mermaid-rs-renderer` 渲染引擎或引入浏览器/远程渲染依赖，仅修复桌面端预览的缩放、清晰度与拖拽交互体验。
 
 ---
 
@@ -109,6 +115,8 @@ flowchart TD
 
     B -->|"需求与技术方案窗口隔离 (5A)"| I1["需求侧 phase_tag=requirement vs 方案侧 phase_tag=planning"]
     I1 --> I2["同阶段复用与后台回流互不串台; 窗口名区分 需求* / 技术方案"]
+    B -->|"Mermaid 图表预览与交互 (修订 6)"| J1["统一字号 14.0 + 校正双倍栅格上限 + 浮点平滑滚轮"]
+    J1 --> J2["全屏 Fit<=100%/修拖拽/钳位/指针锚点/滚轮平移; 内联 Fit 60%~100% + 左键拖拽"]
 ```
 
 ### 3.2 后台自动流转、派发防丢与 AI 提交说明时序图
@@ -609,6 +617,62 @@ stateDiagram-v2
 
 ---
 
+### 4.10 Mermaid 图表缩放防畸变、高清栅格校正与全屏/内联拖拽平移（修订 6：1A + 2A + 3A）
+
+1. **基准字号统一、根 `<svg>` 清理与栅格倍率校正（`crates/arbiter-app/src/mermaid_plugin.rs`）**：
+   - 新增常量 `MERMAID_BASE_FONT_SIZE: f32 = 14.0`，在 `render_mermaid_to_svg` 中对 `Theme::dark()`（原默认 `16.0`）与 `Theme::modern()`（原默认 `14.0`）统一显式设置 `theme.font_size = MERMAID_BASE_FONT_SIZE`，消除切换深浅主题导致的字号与图表逻辑宽高跳变。
+   - 升级 `scale_root_svg_dimensions`：改写根 `<svg ...>` 开标签 `width`/`height` 时同步清理 `mermaid-rs-renderer` 为 `C4`/`GitGraph`/`Mindmap`/`Pie` 注入的 `style="max-width: ..."` 约束（剥离 `max-width` 或移除空 `style` 属性），防止与目标缩放尺寸冲突。
+   - 校正 `render_mermaid_raster` 与 `gpui-pre` 的重复倍率并支持 `< 25%` 缩小档：`gpui-pre 0.3.14` 内部 `SvgRenderer::render_single_frame` 会固定乘以 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 并以 `8192.0` 钳位。扩展 `RASTER_BUCKETS` 低档为 `&[5, 10, 15, 20, 25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 800]`，`quantize_raster_bucket` 按 `effective_raster_factor = (display_scale * hidpi_scale / 2.0).max(0.05)` 并在 `(5.0..=800.0)` 查表分档，叠加 `MAX_RASTER_PIXEL_SIDE = 4096.0` 乘以内部 `2.0` 恰好安全贴合 `8192.0` 上限，既避免高倍放大提前降质模糊，也让 `< 25%` `Fit` 超大图按需生成轻量高清栅格。
+
+2. **浮点平滑滚轮缩放与二维滚动增量提取（`crates/arbiter-app/src/mermaid_plugin.rs`）**：
+   - 移除 `compute_zoom_pct_from_scroll` 对单次微小 `ScrollEvent` 强行 `raw.ceil().max(current + 1.0)` / `raw.floor().min(current - 1.0)` 的强制 `±1%` 步进逻辑。
+   - 新增常量 `ZOOM_MIN_SCALE: f32 = 0.25`、`ZOOM_MAX_SCALE: f32 = 4.0`、`LIGHTBOX_FIT_MIN_SCALE: f32 = 0.01`，新增 `scroll_delta_xy(event: &ScrollEvent) -> (f32, f32)`（`ScrollDelta::Lines(p)` 乘 `24.0`，`ScrollDelta::Pixels(p)` 直接取 `(f32::from(p.x), f32::from(p.y))`）与指数平滑缩放函数 `compute_zoom_scale_from_scroll(current_scale: f32, delta_y: f32, min_scale: f32) -> f32`：`(current_scale * (delta_y * 0.0025).clamp(-0.25, 0.25).exp()).clamp(min_scale, ZOOM_MAX_SCALE)`。
+   - 内联卡片传入 `min_scale = ZOOM_MIN_SCALE`，全屏 Lightbox 传入一次性锁定的 `manual_min`（严禁传入随帧变化的 `current_scale.min(ZOOM_MIN_SCALE)`）；在 `MermaidLightboxState`（新增 `scale: f32` 与 `manual_min_scale: f32`，默认分别为 `1.0` 与 `ZOOM_MIN_SCALE`，替代整型 `scale_pct: u16`）与内联卡片状态 `MermaidViewMode::Scale(f32)` 中保存连续倍率（展示百分比取 `(scale * 100.0).round().clamp(1.0, ZOOM_MAX_PCT as f32) as u16`），使 macOS 触控板高频微小滚动事件按真实累计位移丝滑缩放，既不会轻滑直冲 `400%`/`25%`，也不会在 `< 25%` 区间随帧上移下限而导致只能放大不能回缩。
+
+3. **全屏 Lightbox 解耦 `Fit`（1A）、拖拽链路修复、尺寸变化自动重钳位与指针锚点缩放/滚轮平移（3A）（`crates/arbiter-app/src/mermaid_plugin.rs`）**：
+   - **全屏 `Fit` 上限锁 `100%`、低倍率下限基准锁定及与按钮统一限位（1A）**：
+     - 定义纯计算 helper `compute_lightbox_fit_scale(vp_w, vp_h, logical_w, logical_h) -> f32`（返回 `sx.min(sy).clamp(LIGHTBOX_FIT_MIN_SCALE, 1.0)`）与 `effective_manual_min_scale(&self, current_fit_scale: f32) -> f32`：
+       - `self.fit_mode == true` 时返回 `current_fit_scale.min(ZOOM_MIN_SCALE)`；
+       - `self.fit_mode == false` 时返回 `self.manual_min_scale.min(current_fit_scale).min(ZOOM_MIN_SCALE)`（**绝不随当前 `self.scale` 上移**）；
+     - `MermaidLightboxState::effective_scale` 在 `fit_mode == true` 时直接返回 `current_fit_scale`（中小图表锁定 `100%` 不自动放大字号；超长/超宽大图即使所需倍率低于 `25%` 也能完整缩小展示，例如 `960×540` 画布打开 `2000×3000` 图表时精准缩至 `18%`，零裁切）；在 `fit_mode == false` 时返回 `self.scale.clamp(self.effective_manual_min_scale(current_fit_scale), ZOOM_MAX_SCALE)`；
+     - 画布视口尺寸优先使用 `canvas` prepaint 实测的真实 `canvas_bounds`（首帧未测前回退估算 `(card_w - 32.0).max(200.0)` × `(card_h - 80.0).max(200.0)`）；当 `canvas` prepaint 观测到 `canvas_bounds` 尺寸变化 `> 1.0px` 时，同步重算新 `(vp_w, vp_h)` 与 `(disp_w, disp_h)` 并就地执行 `clamp_pan` 回写持久化 `lb.pan_x`/`lb.pan_y`，再触发 `window.refresh()`；
+     - 顶栏百分比读数改按 `eff_pct = (eff_scale * 100.0).round().clamp(1.0, ZOOM_MAX_PCT as f32) as u16`（如实显示 `Fit · 18%`），不再向上夹紧至 `25%`；
+     - **进入手动缩放与按钮/滚轮统一限位**：
+       - 由 `Fit` 首次进入手动缩放（`fit_mode: true -> false`，无论 `⌘/Ctrl + 滚轮` 还是 `+` 按钮触发）或点击 `1:1`（置 `scale = 1.0, pan_x = 0.0, pan_y = 0.0`）时，一次性锁定 `self.manual_min_scale = current_fit_scale.min(ZOOM_MIN_SCALE)`（例如在 `18% Fit` 下锁定为 `0.18`）；点击 `Fit` 重置 `fit_mode = true; manual_min_scale = ZOOM_MIN_SCALE; pan_x = 0.0; pan_y = 0.0`；
+       - `⌘/Ctrl + 滚轮` 传入 `min_scale = manual_min`（`eff_min = lightbox.effective_manual_min_scale(current_fit_scale)`），使 `18%` 基础上向上滚至 `19%`/`22%` 后，向下反向滚轮可平滑回缩至 `18%` 且指针锚点保持稳定；
+       - `-` 按钮在 `eff_scale <= manual_min + 0.001` 时禁用；启用时按 `step_zoom_out_scale(eff_scale, manual_min)` 选取 `ZOOM_STEPS`（`25..=400`）中最大且严格小于 `eff_scale - 0.005` 的档位，无匹配时精准回落到 `manual_min`（例如在 `manual_min = 0.18` 下从 `22%`/`25%` 点击 `-` 回到 `18%` 后禁用；常规图 `fit_scale >= 25%` 时 `manual_min = 0.25`，在 `25%` 禁用）；
+       - `+` 按钮按 `step_zoom_in_scale(eff_scale)` 选取 `ZOOM_STEPS` 中最小且严格大于 `eff_scale + 0.005` 的档位（如 `18%`/`22% -> 25%`），并保持当前 `manual_min` 不变。
+   - **修复 `card.occlude()` 截断父级命中导致的拖拽失效与松手粘手**：
+     - 移除内层 `card` 上的 `.occlude()`（仅保留全屏外层 `backdrop` 的 `.occlude()` 阻断底层页面事件穿透，同时保留 `card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())` 防止点击卡片内部关闭弹层）；
+     - 在 `backdrop` 上**常驻挂载**（不依赖条件 `.when(dragging, ...)` 避免首帧漏接）`.on_mouse_move(...)`、`.on_mouse_up(MouseButton::Left, ...)` 与 `.on_mouse_up_out(MouseButton::Left, ...)`：当 `lb.dragging == true` 时，`on_mouse_move` 先检 `!event.dragging()` 兜底结束拖拽，否则累加位移动量并调用 `clamp_pan`；`on_mouse_up` 与 `on_mouse_up_out` 无条件结束拖拽清空 `drag_last_pos`，确保光标在画布、工具栏、遮罩区甚至移出窗口松手时均可靠复位不粘手。
+   - **平移边界钳位（`clamp_pan`）与窗口/尺寸变化自动重钳位**：
+     - 以 `margin_x = 80.0_f32.min(disp_w * 0.5).min(vp_w * 0.5)`、`limit_x = ((disp_w + vp_w) * 0.5 - margin_x).max(0.0)`（Y 轴对称）将 `(pan_x, pan_y)` 钳位在 `[-limit_x, limit_x] × [-limit_y, limit_y]`，保证任意缩放下均保留图表可拾取区域不拖飞；
+     - **渲染期强制钳位与 `canvas_bounds` 变更回写双保险**：`render_mermaid_lightbox_overlay` 算得 `(vp_w, vp_h)` 与 `(disp_w, disp_h)` 后，**严禁直接将未钳位 `lightbox.pan_x`/`lightbox.pan_y` 传入 `img(image).left/top`**，必须先计算 `(clamped_pan_x, clamped_pan_y) = clamp_pan(lightbox.pan_x, lightbox.pan_y, disp_w, disp_h, vp_w, vp_h)` 用于渲染定位及拖拽/缩放 `old_pan` 基准；同时 `canvas` prepaint 在实测视口变化时同步按新 `(vp_w, vp_h)`/`(disp_w, disp_h)` 将 `lb.pan_x`/`lb.pan_y` 原地 `clamp_pan` 写回状态后再刷新（确保将 `200px` 宽图在 `1200px` 视口平移至 `620px` 边缘后缩窗至 `600px`，无需拖动或滚轮即可自动收敛至 `320px` 合法范围并保留可拾取区域）。
+   - **鼠标指针锚点缩放与无修饰键滚轮平移（3A）**：
+     - 借助 `canvas` prepaint 记录的 `canvas_bounds` 计算画布中心 `(cx_vp, cy_vp)` 与视口尺寸 `(vp_w, vp_h)`；
+     - 当 `event.modifiers.platform || event.modifiers.control` 时，以 `(clamped_pan_x, clamped_pan_y)` 为 `(old_pan_x, old_pan_y)` 计算指针相对中心 `(rel_x, rel_y) = (event.position.x - cx_vp, event.position.y - cy_vp)` 与 `ratio = new_scale / old_scale`，同步更新 `pan_x = rel_x - (rel_x - old_pan_x) * ratio`、`pan_y = rel_y - (rel_y - old_pan_y) * ratio` 后调用 `clamp_pan`（工具栏 `+`/`-` 按钮按 `rel = (0, 0)` 视口中心同步缩放并钳位）；
+     - 当未按 `⌘/Ctrl` 修饰键直接双指/滚轮滑动时，读取 `(dx, dy) = scroll_delta_xy(event)` 在 `(clamped_pan_x, clamped_pan_y)` 基础上叠加并调用 `clamp_pan`，同时更新顶栏操作提示为 `"左键拖拽/滚轮平移 · ⌘/Ctrl + 滚轮缩放 · Esc 关闭"`。
+
+4. **Markdown 内联卡片实例级隔离、`60%..=100%` 有界 `Fit` 与左键拖拽平移（2A）（`mermaid_plugin.rs`、`main.rs`、`code_view.rs`、`modals.rs`、`plugin_view.rs`、`board/bugs_view.rs`）**：
+   - **共享内容缓存与隔离实例态分离**：
+     - `MERMAID_SVG_CACHE`（`(source_hash, is_dark)`）与 `MERMAID_RASTER_CACHE`（`(source_hash, is_dark, scale_bucket_pct)`）继续全局共享，保证同源码图表零重复解析和栅格化；
+     - 为彻底区分（a）同一 Markdown 文档中的多份源码完全相同的 Mermaid 块、（b）同一宿主类别下不同宽度并发面板（如 `plugin_view.rs` 多 `UiNode::Markdown` 节点）、（c）多窗口打开同一文档，严格按四元组 `(window_id, host_id, doc_byte_offset, source_hash)` 生成 64 位唯一实例键 `instance_key`：
+       1. `MermaidDiagramData` 新增 `doc_byte_offset: usize`，在 `MermaidPlugin::parse` 中按 `cx.offset() + code.position.as_ref().map(|p| p.start.offset).unwrap_or(0)` 纯函数确定性计算；
+       2. `MermaidPlugin` 新增实例级宿主标识 `host_id: SharedString`（提供 `MermaidPlugin::new_for_host(is_dark: bool, host_id: impl Into<SharedString>)`，原 `MermaidPlugin::new(is_dark)` 默认 `"default"`），在 4 处宿主调用点复用各自已有实例级 `TextView` ID：
+          - `code_view.rs:3499-3503`（`render_rich_doc_preview` 覆盖 `doc-preview-*`/`board-req-proposal-md-*`/`board-req-disc-md-*`/`design-doc-preview-*`）：传入 `elem_id.clone()`；
+          - `plugin_view.rs:260-266`：传入 `SharedString::from(format!("plugin-md-{panel_id}-{cur_id}"))`；
+          - `board/bugs_view.rs:1870-1875`：传入 `SharedString::from(format!("bug-doc-md-{ws_id}-{bug_id}"))`；
+          - `modals.rs:11112-11119`：传入 `SharedString::from(format!("{prefix}-md-preview"))`；
+       3. `MermaidPlugin::render` 读取 `window_id = window.window_handle().window_id()`，构造 `instance_key = hash_instance_key(window_id, self.host_id.as_ref(), data.doc_byte_offset, source_hash)`；
+       4. `MERMAID_VIEW_STATES`、`MERMAID_CONTAINER_WIDTHS`、`MERMAID_INLINE_SCROLL_HANDLES`、`InlineMermaidDrag.instance_key` 与 6 处 GPUI `ElementId`（`mermaid-zoom-out-{instance_key:x}` / `mermaid-zoom-in-{instance_key:x}` / `mermaid-fit-{instance_key:x}` / `mermaid-one-to-one-{instance_key:x}` / `mermaid-fullscreen-{instance_key:x}` / `mermaid-view-{instance_key:x}`）全部改用 `instance_key`。
+   - 将内联卡片 `Fit` 下限由 `0.25` 提升为 `INLINE_FIT_MIN_SCALE: f32 = 0.60`（区间 `0.60..=1.0`）；首次渲染若当前 `instance_key` 尚无实测宽度，仅按 `host_width_key = hash((window_id, self.host_id.as_ref()))` 复用同窗口同一宿主实例的最近一次实测容器宽（再回退视口估算宽度），消除首帧先 `100%` 后突缩且绝不跨不同插件面板或跨窗口互相覆写触发 `window.refresh()` 抖动。
+   - **内联卡片左键拖拽平移**：由于 `gpui_pre::ScrollHandle` 内部为 `Rc<RefCell<...>>`（`!Send`），在 UI 线程通过 `thread_local!` 维护 `MERMAID_INLINE_SCROLL_HANDLES: RefCell<HashMap<u64, ScrollHandle>>`（按 `instance_key` 存储、按上限淘汰防泄漏）与 `MERMAID_INLINE_DRAG_STATE: RefCell<Option<InlineMermaidDrag>>`；在 `.overflow_scroll()` 容器绑定 `.track_scroll(&scroll_handle)`：
+     - 仅当内容溢出可滚（`max_offset.x > px(0.5) || max_offset.y > px(0.5)`）时展示 `OpenHand`/`ClosedHand` 光标，左键 `on_mouse_down` 记录起点、`instance_key` 并 `stop_propagation`；
+     - 拖拽移动按 GPUI 滚轴符号约定（`offset <= 0`，范围 `[-max_offset, 0]`）更新 `new_x = (cur.x + dx).clamp(-max.x, px(0.0))`、`new_y = (cur.y + dy).clamp(-max.y, px(0.0))` 并调用 `scroll_handle.set_offset(...)` + `window.refresh()`；
+     - 在容器挂 `on_mouse_move` / `on_mouse_up(MouseButton::Left)` / `on_mouse_up_out(MouseButton::Left)`，并在 `main.rs:610-644` 窗口级 `on_mouse_move` / `on_mouse_up` 同步调用 `mermaid_plugin::handle_inline_mermaid_mouse_move(ev, window)` 与 `mermaid_plugin::end_inline_mermaid_drag(window)` 作为移出卡片后持续拖拽与松手复位兜底；原滚动条与双指滚动浏览完全保留。
+
+---
+
 ## 5. 边界条件与风险降级
 
 | 场景 / 风险点 | 边界处理与降级策略 |
@@ -624,4 +688,5 @@ stateDiagram-v2
 | 模型配置存量兼容与探测失真降级（修订 1A+2A） | 旧版纯字符串 `models` 数组无损反序列化为 `ProviderModelEntry`（`label = None`）；单 Provider 可切为 `UserOnly` 完全阻断不靠谱探测；展示名未映射到合法真实模型 ID 时严禁注入 `--model`，搜索框回车仅选匹配项 |
 | 无 Stop-Hook CLI 冷启动、出队失败与顶部强制重发保护（修订 3A） | `Starting` 态严禁因首帧横幅翻 `Busy`；`human_sender` 遵守冷启动就绪门禁；普通包出队报错自动 `push_front` 回滚重试至上限（不伪造 `"delivered"`），失效审查/挑刺包取消或报错条件回滚不留脏；25s 超时/熔断仅清理自动审查包，看板直发/`IpcRequest::Send`/`flush_pending_cooldown`/「一键立即发送」与底层 `inject_bracketed_paste*` 共用 `draft_dirty_needs_manual_check` 硬拦截（锁定时安全入队或保留队列不丢消息），就绪且解锁后走三阶段 `\r` 提交 |
 | 挑刺自动回流次数解耦、并行交接包边界与工作区级会话隔离（修订 4B+4+5A） | `auto_critic_replan_max_rounds` 默认 `2` 次（`1..=10`）独立落盘；`write_handoff_packet` 区分已确认任务改动范围（`--files`/`--commits`）与共享工作区候选参考快照；`restore_saved_terminal` 仅对 `auto_titled` 按受信任前缀迁移或清 `None`，首次绑定与 `ReusePhase` 严格使用按 `WorkspaceId` 作用域 API 防跨工作区同名串台且保持 3 槽模型配置 |
-| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json` |
+| Mermaid 预览字号/栅格上限与全屏/内联拖拽防粘手（修订 6） | 深浅主题统一 `font_size = 14.0`；`render_mermaid_raster` 计入 `gpui-pre` 内置 `2.0` 倍率与 `< 25%` 栅格分档防撞 `8192px` 上限，且剥离根 `<svg>` `style="max-width: ..."`；全屏 `Fit` 基于实测 `canvas_bounds` 与 `LIGHTBOX_FIT_MIN_SCALE = 0.01` 完整展示超大图，进入手动模式锁定 `manual_min_scale` 不随帧上移并与按钮限位统一；移除 `card.occlude()` 保留 `backdrop.occlude()` + `on_mouse_up_out` 与 `!event.dragging()` 绝不粘手，渲染期及 `canvas_bounds` 尺寸变化均即时执行 `clamp_pan`（缩窗零操作仍保留可拾取区域）；内联卡片共享 SVG/栅格缓存并按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离 `ScrollHandle`/宽度/缩放态/`ElementId`，经 `main.rs` 窗口级松手兜底 |
+| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更 |

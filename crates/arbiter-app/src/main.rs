@@ -608,6 +608,7 @@ impl Render for ArbiterApp {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                crate::mermaid_plugin::handle_inline_mermaid_mouse_move(ev, window);
                 this.update_box_resize(ev.position, window, cx);
                 let selecting_views: Vec<_> = this
                     .terminal_views
@@ -627,7 +628,8 @@ impl Render for ArbiterApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    crate::mermaid_plugin::end_inline_mermaid_drag(window);
                     this.end_box_resize();
                     let selecting_views: Vec<_> = this
                         .terminal_views
