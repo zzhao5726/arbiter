@@ -37,15 +37,15 @@
 - **THEN** AI 通过 `arbiter-ctl repo suggest <repo> --kind reference` 上报建议而不为其创建 Worktree 分支，用户在看板可一键将其加入 `WorktreeSpec.ref_repos`；保留仓文档仅允许说明只读接口/上下游契约依赖，严禁提及卸载/移除 Worktree
 
 ### Requirement: 多勾选仓库人工决策提示与「② 方案」涉及仓库工作台
-`design_view.rs` 中 `(RepoScopeSuggestionKind::Redundant, RepoScopeSuggestionStatus::Applied)` 徽章文案 MUST 展示为「已移除」（重新挂载同仓时收敛为 `Dismissed`）；0 业务仓时展示信息态引导文案说明可直接生成方案或手动调整子仓；卸载冗余仓降为单仓且剩余仓仍存在旧 `overall-design.md` 时 MUST 明确提示并提供一键删除入口。
+当 AI 上报仓库范围建议时，MUST 持久化至 `FlowRuntimeOverlay.repo_scope_suggestions` 并由用户人工三选一决策；在 Worktree 工作区中，「涉及仓库」管理台 MUST 收口至「方案 → 涉及仓库」二级子视图并采用 `320px` 左仓库清单 + 右侧原地详情同构双栏（管理主仓切换、`调整子仓`、`自动补充漏选仓`开关与建议决策卡），非 Worktree 工作区展示简洁说明；`design_view.rs` 中 `(RepoScopeSuggestionKind::Redundant, RepoScopeSuggestionStatus::Applied)` 徽章文案 MUST 展示为「已移除」（重新挂载同仓时收敛为 `Dismissed`）；0 业务仓时展示信息态引导文案说明可直接生成方案或手动调整子仓；卸载冗余仓降为单仓且剩余仓仍存在旧 `overall-design.md` 时 MUST 明确提示并提供一键删除入口。
 
 #### Scenario: 多勾选业务仓严禁自动移除并由用户三选一决策
-- **WHEN** AI 发现某已挂载业务仓无需改动并执行 `arbiter-ctl repo suggest <repo> --kind redundant --reason "..."`，以及用户操作「移除 Worktree」「转为只读参考仓」「保持不变」或重新挂载该仓
-- **THEN** 原 Worktree 不被自动删除，看板渲染建议卡片提供三选一选项；点击移除后 `(Redundant, Applied)` 徽章准确展示「已移除」（不再误显「已挂载」），重新挂载同仓时 `Pending` 冗余建议收敛为 `Dismissed`；卸载冗余仓降为单业务仓时若剩余仓仍存在旧 `overall-design.md`，不静默删除而是在界面明确提示并提供一键删除入口（且后续单仓增量修订提示词指示合并有价值内容后删除旧文件）
+- **WHEN** AI 发现某已挂载业务仓在本次需求中完全无需代码改动并执行 `arbiter-ctl repo suggest <repo> --kind redundant --reason "..."`，以及用户操作「移除 Worktree」「转为只读参考仓」「保持不变」或重新挂载该仓
+- **THEN** 原 Worktree 不被自动删除，用户在「方案 → 涉及仓库」选中该仓库即可在右侧详情查看原因并执行三选一操作；点击移除后 `(Redundant, Applied)` 徽章准确展示「已移除」（不再误显「已挂载」），重新挂载同仓时 `Pending` 冗余建议收敛为 `Dismissed`；卸载冗余仓降为单业务仓时若剩余仓仍存在旧 `overall-design.md`，不静默删除而是在界面明确提示并提供一键删除入口（且后续单仓增量修订提示词指示合并有价值内容后删除旧文件）
 
 #### Scenario: 「② 方案」常驻涉及仓库紧凑卡片与自动补充策略开关
-- **WHEN** 用户进入任意已绑定变更的 Worktree 工作区「② 方案」工作台（含 0 业务仓、单业务仓与多业务仓）
-- **THEN** 左侧栏顶部区域展示「涉及仓库」紧凑卡片（含已挂载业务仓、业务仓 `>= 2` 时的主仓选择器、只读参考仓列表、快捷「调整子仓」面板及可持久化切换的「自动补充漏选仓」开关）；0 业务仓时展示信息态引导文案，说明可直接点击「生成方案」由 AI 探索涉及仓库，也可点击「调整子仓」手动预选
+- **WHEN** 用户进入任意已绑定变更的 Worktree 工作区「方案 → 涉及仓库」子视图（含 0 业务仓、单业务仓与多业务仓）
+- **THEN** 方案文档左侧不再堆叠常驻卡片；「涉及仓库」子视图左侧 `320px` 清单展示全部关联仓库（需求总仓 / 业务主仓 / 业务子仓 / 只读参考仓），右侧原地详情提供主仓选择器、快捷「调整子仓」面板及可持久化切换的「自动补充漏选仓」开关；0 业务仓时展示信息态引导文案，说明可直接点击「生成方案」由 AI 探索涉及仓库，也可点击「调整子仓」手动预选
 
 ### Requirement: 动态增删子仓底层安全守卫与全链路异步联动
 `pending_repo_remove_confirm` MUST 提升至 `modals::render_modal_overlay` 全局模态弹窗（移除 `code_view.rs` 隐藏内联框，补齐 `main.rs` 按 `Esc` 关闭与切工作区/取消时清理），展示待清理文件并按 `convert_to_ref` 区分「确认清理并移除」与「确认清理并转为只读参考仓」；`convert_sub_repo_to_ref` 与 `confirm_pending_repo_remove` 双分支 MUST 透传 `allow_last_business_repo`；存在 `is_spec_hub` 总仓的 Worktree MUST 在看板及代码页 `unmount_sub_repo` 等 UI 入口允许移除或转只读参考最后一个业务仓退回 0 仓待探索态（`arbiter-ctl repo remove` CLI 保持禁止移除最后业务仓），业务脏改动与未推送提交仍由 `RemoveGuardError` 拦截。

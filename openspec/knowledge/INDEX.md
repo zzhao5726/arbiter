@@ -5,4 +5,5 @@
 | 归档日期 | 变更标识 | 需求摘要 | 归档分支 | 知识文档 |
 |---|---|---|---|---|
 | 2026-12-08 | `board-manual-task-and-delivery-hints` | 看板人工验收闭环、方案自动挑刺回流、跨会话隔离、修订指纹与交付收口治理 | `openspec-archive/board-lifecycle-ux-overhaul` | [查看](./board-manual-task-and-delivery-hints.md) |
+| 2026-12-08 | `board-lifecycle-ux-overhaul` | 看板全生命周期流程、极简统一 UI 与多轮交付重构 | `openspec-archive/board-lifecycle-ux-overhaul` | [查看](./board-lifecycle-ux-overhaul.md) |
 | 2026-12-06 | `async-multi-lsp-and-ide-navigation` | 多语言异步 LSP 重构、独立 LSP 服务管理与 IDE 级代码导航升级 | `openspec-archive/async-multi-lsp-and-ide-navigation` | [查看](./async-multi-lsp-and-ide-navigation.md) |
