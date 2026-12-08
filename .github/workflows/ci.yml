@@ -102,4 +102,4 @@ jobs:
         run: |
           rm -rf "$ARBITER_HOME"
           ./target/debug/arbiter${{ matrix.ext }} --self-check .
-          rm -rf "$ARBITER_HOME"
+          rm -rf "$ARBITER_HOME" || true

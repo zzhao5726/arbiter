@@ -1332,13 +1332,17 @@ fn kill_and_cleanup_slot(slot: &HostedPtySlot) {
     if let Ok(mut writer_guard) = slot.writer.lock() {
         let _ = writer_guard.take();
     }
-    drop(master);
 
+    // 先终止子进程再释放 PTY master，避免 Windows ConPTY ClosePseudoConsole 阻塞死锁，最后回收进程句柄
     if let Some(mut child) = child {
         let _ = child.kill();
+        drop(master);
         let _ = child.wait();
     } else if let Some(mut killer) = killer {
         let _ = killer.kill();
+        drop(master);
+    } else {
+        drop(master);
     }
 }
 

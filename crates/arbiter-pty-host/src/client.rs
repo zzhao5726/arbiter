@@ -26,7 +26,7 @@ use crate::protocol::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const START_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const START_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// 托管终端流式事件
@@ -394,7 +394,10 @@ impl PtyHostClient {
                     TcpStream::connect(&record.endpoint)
                 };
                 match connected {
-                    Ok(stream) => TransportStream::Tcp(stream),
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        TransportStream::Tcp(stream)
+                    }
                     Err(_) => return Ok(None),
                 }
             }
