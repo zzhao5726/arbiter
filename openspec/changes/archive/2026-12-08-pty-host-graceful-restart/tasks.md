@@ -28,5 +28,5 @@
 ## 5. 全量校验与实机跨平台验收
 
 - [x] 5.1 执行工作区全量跳过测试构建与静态检查（`cargo build --workspace --locked`、`cargo clippy --workspace --no-deps`、`cargo tree -p arbiter-pty-host`、`bash -n scripts/package-app.sh`）以及不预设 `ARBITER_HOME` 的端到端自检 `./target/debug/arbiter --self-check .`（关联 `design.md` §4.7, `test-plan.md`；完成验证：全部构建/Clippy/自检退出码 0 且零错误）
-- [ ] 5.2 [人工验收] macOS 实机端到端验收：验证带运行中 CLI/长命令 Shell 与后台未切入工作区的更新无损保活重启（存量 `--resume` 记录与 `is_active` 焦点不丢、`first_message_sent`/自动中文标题不漂移）、60s 保留期关闭与重连不幽灵复活/双开、跨工作区迁移终端与队列持久化、存在未保存文件点击「立即重启」或「不保存直接继续」进二选一弹窗无死循环、Esc/遮罩取消清意图、空窗期旧终端 `arbiter-ctl` 与 `auth_invalid` 重试送达、超 64 KiB 大粘贴与重绑补发 Resize 重绘（关联 `test-plan.md` TC-01~TC-10, TC-15~TC-20, TC-22~TC-23）
-- [ ] 5.3 [人工验收] Windows 实机端到端验收：验证版本化 `arbiter-pty-host-v*.exe` 在 `~/.arbiter/runtime/` 无黑窗脱离运行、洁净 `ARBITER_HOME` 生成 `run/ipc-active.json`、含空格安装路径 NSIS `/S /D=` 与 `.zip` 更新覆盖无文件锁冲突（含失败回退拉起与 `relaunch.log`）、并发读锁原子写盘及重连续接全部存活终端（关联 `test-plan.md` TC-01, TC-13, TC-21）
+- [x] 5.2 [人工验收] macOS 实机端到端验收：验证带运行中 CLI/长命令 Shell 与后台未切入工作区的更新无损保活重启（存量 `--resume` 记录与 `is_active` 焦点不丢、`first_message_sent`/自动中文标题不漂移）、60s 保留期关闭与重连不幽灵复活/双开、跨工作区迁移终端与队列持久化、存在未保存文件点击「立即重启」或「不保存直接继续」进二选一弹窗无死循环、Esc/遮罩取消清意图、空窗期旧终端 `arbiter-ctl` 与 `auth_invalid` 重试送达、超 64 KiB 大粘贴与重绑补发 Resize 重绘（关联 `test-plan.md` TC-01~TC-10, TC-15~TC-20, TC-22~TC-23）
+- [x] 5.3 [人工验收] Windows 实机端到端验收：验证版本化 `arbiter-pty-host-v*.exe` 在 `~/.arbiter/runtime/` 无黑窗脱离运行、洁净 `ARBITER_HOME` 生成 `run/ipc-active.json`、含空格安装路径 NSIS `/S /D=` 与 `.zip` 更新覆盖无文件锁冲突（含失败回退拉起与 `relaunch.log`）、并发读锁原子写盘及重连续接全部存活终端（关联 `test-plan.md` TC-01, TC-13, TC-21）
