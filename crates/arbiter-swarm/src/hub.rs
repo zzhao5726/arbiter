@@ -3,11 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use arbiter_pty_host::{HostTerminalInfo, PtyHostClient};
 use arbiter_plugin::{
     CliProvider, OpenSpecTaskItem, WorkspacePromptContext, append_openspec_task,
     build_collab_prompt, build_launch_command_with_model, compute_change_dir_fingerprint_multi,
@@ -42,19 +43,37 @@ use crate::protocol::{
     SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 use crate::terminal::{
-    ManagedTerminal, TerminalSpawnConfig, collect_descendant_pids, empty_process_tree,
-    refresh_process_tree,
+    HostedAttachConfig, ManagedTerminal, TerminalSpawnConfig, collect_descendant_pids,
+    empty_process_tree, refresh_process_tree,
 };
 
 const MAX_AUTO_HOPS: u32 = 6;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMessage {
+    #[serde(default)]
     pub from: String,
+    #[serde(default)]
     pub from_header: String,
+    #[serde(default)]
     pub from_label: Option<String>,
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
     pub is_auto_hop: bool,
+}
+
+/// 持久化在 ~/.arbiter/workspaces/<id>/inboxes.json 的待投递队列快照
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedWorkspaceInbox {
+    #[serde(default)]
+    pub inboxes: HashMap<String, VecDeque<PendingMessage>>,
+    #[serde(default)]
+    pub auto_hop_count: u32,
+    #[serde(default)]
+    pub circuit_broken: bool,
+    #[serde(default)]
+    pub updated_at_unix: u64,
 }
 
 /// 持久化在 ~/.arbiter/workspaces/<id>/terminals.json 的终端会话记录
@@ -81,6 +100,9 @@ pub struct SavedTerminalEntry {
     /// 会话首次创建时间（秒），`0` 表示未知（存量记录）
     #[serde(default)]
     pub created_at_unix: u64,
+    /// 关联的 `arbiter-pty-host` 托管终端 UUID（存量记录缺省为 `None`）
+    #[serde(default)]
+    pub host_terminal_id: Option<Uuid>,
 }
 
 /// 持久化在 ~/.arbiter/workspaces/<id>/sessions.json 的工作空间级会话归属记录
@@ -138,6 +160,16 @@ pub enum RepoTopologyEvent {
     },
 }
 
+/// 运行中或待审批终端摘要（供退出确认弹窗展示跨工作区活跃任务）
+#[derive(Debug, Clone)]
+pub struct BusyTerminalSummary {
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub agent_name: String,
+    pub display_title: String,
+    pub state: AgentState,
+}
+
 /// 全局多 Agent 协同编排中心
 pub struct SwarmHub {
     arbiter_home: PathBuf,
@@ -147,6 +179,14 @@ pub struct SwarmHub {
     store: Mutex<Option<Arc<Mutex<ProjectStore>>>>,
     workspaces: Mutex<HashMap<Uuid, WorkspaceSwarmState>>,
     running: Arc<AtomicBool>,
+    scheduler_active: AtomicBool,
+    detached_on_shutdown: AtomicBool,
+    pty_host: Mutex<Option<Arc<PtyHostClient>>>,
+    pty_host_bin: RwLock<Option<PathBuf>>,
+    pty_host_degraded: AtomicBool,
+    provider_approval_patterns: RwLock<HashMap<String, Vec<String>>>,
+    restored_workspaces: Mutex<HashSet<Uuid>>,
+    self_weak: OnceLock<Weak<Self>>,
     ui_wakeup: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     pty_activity_seq: Arc<AtomicU64>,
     spec_change_seq: Arc<AtomicU64>,
@@ -167,6 +207,14 @@ impl SwarmHub {
             store: Mutex::new(None),
             workspaces: Mutex::new(HashMap::new()),
             running: Arc::new(AtomicBool::new(true)),
+            scheduler_active: AtomicBool::new(false),
+            detached_on_shutdown: AtomicBool::new(false),
+            pty_host: Mutex::new(None),
+            pty_host_bin: RwLock::new(None),
+            pty_host_degraded: AtomicBool::new(false),
+            provider_approval_patterns: RwLock::new(HashMap::new()),
+            restored_workspaces: Mutex::new(HashSet::new()),
+            self_weak: OnceLock::new(),
             ui_wakeup: RwLock::new(None),
             pty_activity_seq: Arc::new(AtomicU64::new(1)),
             spec_change_seq: Arc::new(AtomicU64::new(1)),
@@ -175,9 +223,182 @@ impl SwarmHub {
             repo_change_seq: AtomicU64::new(1),
             repo_topology_events: Mutex::new(Vec::new()),
         });
+        let _ = hub.self_weak.set(Arc::downgrade(&hub));
 
         Self::start_scheduler_loop(hub.clone());
         hub
+    }
+
+    pub fn set_pty_host_binary(&self, path: PathBuf) {
+        if let Ok(mut g) = self.pty_host_bin.write() {
+            *g = Some(path);
+        }
+        self.pty_host_degraded.store(false, Ordering::Release);
+    }
+
+    pub fn set_provider_approval_patterns(&self, patterns: HashMap<String, Vec<String>>) {
+        if let Ok(mut g) = self.provider_approval_patterns.write() {
+            *g = patterns;
+        }
+    }
+
+    pub fn is_workspace_restored(&self, ws_id: Uuid) -> bool {
+        self.restored_workspaces
+            .lock()
+            .map(|g| g.contains(&ws_id))
+            .unwrap_or(false)
+    }
+
+    pub fn mark_workspace_restored(&self, ws_id: Uuid) {
+        if let Ok(mut g) = self.restored_workspaces.lock() {
+            g.insert(ws_id);
+        }
+    }
+
+    pub fn is_pty_host_active(&self) -> bool {
+        let client_connected = self
+            .pty_host
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.is_connected()))
+            .unwrap_or(false);
+        if !client_connected {
+            if self.pty_host_degraded.load(Ordering::Acquire) {
+                return false;
+            }
+            let has_any_terminal = self
+                .workspaces
+                .lock()
+                .ok()
+                .is_some_and(|m| m.values().any(|ws| !ws.terminals.is_empty()));
+            if has_any_terminal {
+                return false;
+            }
+            return self
+                .pty_host_bin
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|p| !p.as_os_str().is_empty() && p.is_file())
+                })
+                .unwrap_or(false);
+        }
+        if let Ok(map) = self.workspaces.lock() {
+            let mut has_any = false;
+            let mut has_hosted = false;
+            for ws in map.values() {
+                for t in &ws.terminals {
+                    has_any = true;
+                    if t.is_hosted() {
+                        has_hosted = true;
+                    }
+                }
+            }
+            if has_any && !has_hosted {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn connect_or_start_pty_host(&self) -> Option<Arc<PtyHostClient>> {
+        let mut guard = self.pty_host.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = guard.as_ref()
+            && client.is_connected()
+        {
+            self.pty_host_degraded.store(false, Ordering::Release);
+            return Some(client.clone());
+        }
+
+        match PtyHostClient::connect_existing(&self.arbiter_home) {
+            Ok(Some(client)) => {
+                self.pty_host_degraded.store(false, Ordering::Release);
+                *guard = Some(client.clone());
+                return Some(client);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[arbiter-swarm] 探测已有 PTY Host 失败: {err:#}");
+            }
+        }
+
+        let bin_opt = self.pty_host_bin.read().ok().and_then(|g| g.clone());
+        let Some(bin) = bin_opt.filter(|p| !p.as_os_str().is_empty() && p.is_file()) else {
+            self.pty_host_degraded.store(true, Ordering::Release);
+            *guard = None;
+            return None;
+        };
+
+        match PtyHostClient::connect_or_start(&self.arbiter_home, &bin) {
+            Ok(client) => {
+                self.pty_host_degraded.store(false, Ordering::Release);
+                *guard = Some(client.clone());
+                Some(client)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[arbiter-swarm] 启动并连接 PTY Host ({}) 失败，将平滑降级本地直连 PTY: {err:#}",
+                    bin.display()
+                );
+                self.pty_host_degraded.store(true, Ordering::Release);
+                *guard = None;
+                None
+            }
+        }
+    }
+
+    pub fn busy_terminals_summary(&self) -> Vec<BusyTerminalSummary> {
+        let collected: Vec<(Uuid, String, String, AgentState)> = {
+            let Ok(map) = self.workspaces.lock() else {
+                return Vec::new();
+            };
+            let mut items = Vec::new();
+            for (&ws_id, ws_state) in map.iter() {
+                for t in &ws_state.terminals {
+                    let st = t.agent_state();
+                    if matches!(st, AgentState::Busy | AgentState::WaitingApproval) {
+                        items.push((ws_id, t.agent_name.clone(), t.display_title(), st));
+                    }
+                }
+            }
+            items
+        };
+        if collected.is_empty() {
+            return Vec::new();
+        }
+        let ws_names: HashMap<Uuid, String> = {
+            let mut names = HashMap::new();
+            if let Ok(store_guard) = self.store.lock()
+                && let Some(store_arc) = store_guard.as_ref()
+                && let Ok(store) = store_arc.lock()
+            {
+                for (ws_id, _, _, _) in &collected {
+                    names.entry(*ws_id).or_insert_with(|| {
+                        store
+                            .get_workspace(*ws_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| ws_id.to_string())
+                    });
+                }
+            }
+            names
+        };
+        collected
+            .into_iter()
+            .map(
+                |(workspace_id, agent_name, display_title, state)| BusyTerminalSummary {
+                    workspace_name: ws_names
+                        .get(&workspace_id)
+                        .cloned()
+                        .unwrap_or_else(|| workspace_id.to_string()),
+                    workspace_id,
+                    agent_name,
+                    display_title,
+                    state,
+                },
+            )
+            .collect()
     }
 
     pub fn pty_activity_seq(&self) -> u64 {
@@ -256,11 +477,19 @@ impl SwarmHub {
 
     /// 后台巡检线程：300ms 检查 PTY 静默转 Idle（进程树遍历按需 1500ms 节流），自动出队唤醒并同步真实会话 ID/标题
     fn start_scheduler_loop(hub: Arc<Self>) {
+        if hub
+            .scheduler_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         thread::spawn(move || {
             let mut sys = empty_process_tree();
             let mut last_proc_refresh: Option<Instant> = None;
             let mut ticks: u64 = 0;
-            while hub.running.load(Ordering::SeqCst) {
+            loop {
+                while hub.running.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(300));
                 ticks = ticks.wrapping_add(1);
                 let periodic_probe = ticks % 15 == 0;
@@ -393,6 +622,7 @@ impl SwarmHub {
                         }
 
                         // 出队唤醒 Idle 终端
+                        let mut inbox_dirty = false;
                         for term in &ws_state.terminals {
                             if term.agent_state() != AgentState::Idle {
                                 continue;
@@ -425,10 +655,12 @@ impl SwarmHub {
                                             .entry(term.agent_name.clone())
                                             .or_default()
                                             .push_front(msg);
+                                        inbox_dirty = true;
                                         changed = true;
                                         break;
                                     }
                                 }
+                                inbox_dirty = true;
                                 let text = format_injected_message(
                                     &msg.from,
                                     &msg.from_header,
@@ -456,6 +688,9 @@ impl SwarmHub {
                                 );
                                 changed = true;
                             }
+                        }
+                        if inbox_dirty {
+                            Self::save_inboxes_disk_locked(&hub.arbiter_home, *ws_id, ws_state);
                         }
                     }
                 }
@@ -617,6 +852,17 @@ impl SwarmHub {
                 if changed {
                     hub.notify_ui();
                 }
+                }
+                hub.scheduler_active.store(false, Ordering::SeqCst);
+                if hub.running.load(Ordering::SeqCst)
+                    && hub
+                        .scheduler_active
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
             }
         });
     }
@@ -963,6 +1209,10 @@ impl SwarmHub {
             "ARBITER_ROOT_PROJECT_DIR".to_string(),
             root_dir.to_string_lossy().to_string(),
         );
+        launch.env.insert(
+            "ARBITER_HOME".to_string(),
+            self.arbiter_home.to_string_lossy().to_string(),
+        );
         if let Some(sr) = &ws_ctx.spec_root {
             launch
                 .env
@@ -1004,34 +1254,128 @@ impl SwarmHub {
             .as_deref()
             .and_then(|sid| query_session_title(&provider.id, sid, Some(&cwd)));
         let effective_session_id = clean_session_id.clone().or(preassigned_sid);
-        let term = ManagedTerminal::spawn(
-            TerminalSpawnConfig {
+        let pre_existing_old: Vec<Arc<ManagedTerminal>> = {
+            let map = self
+                .workspaces
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+            if let Some(ws_state) = map.get(&workspace_id) {
+                if ws_state
+                    .terminals
+                    .iter()
+                    .any(|t| t.agent_name == clean_name && t.is_alive())
+                {
+                    bail!("工作区内已存在活跃终端 @{clean_name}");
+                }
+                ws_state
+                    .terminals
+                    .iter()
+                    .filter(|t| t.agent_name == clean_name)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let mut killed_ptrs: Vec<*const ManagedTerminal> = Vec::with_capacity(pre_existing_old.len());
+        for old in &pre_existing_old {
+            old.kill();
+            killed_ptrs.push(Arc::as_ptr(old));
+        }
+
+        let term = if let Some(client) = self.connect_or_start_pty_host() {
+            let hosted_cfg = TerminalSpawnConfig {
                 workspace_id,
                 agent_name: clean_name.clone(),
-                role: role_str,
+                role: role_str.clone(),
                 provider_id: provider.id.clone(),
                 provider_name: provider.name.clone(),
-                model: effective_display_model,
-                phase_tag: clean_phase_tag,
-                session_id: effective_session_id,
-                session_title: initial_session_title,
+                model: effective_display_model.clone(),
+                phase_tag: clean_phase_tag.clone(),
+                session_id: effective_session_id.clone(),
+                session_title: initial_session_title.clone(),
                 custom_title: None,
                 auto_titled: false,
-                bin: launch.bin,
-                args: launch.args,
-                cwd,
-                env: launch.env,
-                approval_patterns: launch.approval_patterns,
+                bin: launch.bin.clone(),
+                args: launch.args.clone(),
+                cwd: cwd.clone(),
+                env: launch.env.clone(),
+                approval_patterns: launch.approval_patterns.clone(),
                 use_first_message_hint: launch.use_first_message_hint,
-                first_message_hint: first_hint,
+                first_message_hint: first_hint.clone(),
                 initial_first_message_sent: is_resuming,
                 cols,
                 rows,
                 created_at_unix,
-            },
-            wakeup_cb,
-        )?;
+            };
+            match ManagedTerminal::spawn_hosted(hosted_cfg, client, wakeup_cb.clone()) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!(
+                        "[arbiter-swarm] 通过 PTY Host 启动终端 @{clean_name} 失败，将降级本地直连 PTY: {err:#}"
+                    );
+                    self.pty_host_degraded.store(true, Ordering::Release);
+                    ManagedTerminal::spawn(
+                        TerminalSpawnConfig {
+                            workspace_id,
+                            agent_name: clean_name.clone(),
+                            role: role_str,
+                            provider_id: provider.id.clone(),
+                            provider_name: provider.name.clone(),
+                            model: effective_display_model,
+                            phase_tag: clean_phase_tag,
+                            session_id: effective_session_id,
+                            session_title: initial_session_title,
+                            custom_title: None,
+                            auto_titled: false,
+                            bin: launch.bin,
+                            args: launch.args,
+                            cwd,
+                            env: launch.env,
+                            approval_patterns: launch.approval_patterns,
+                            use_first_message_hint: launch.use_first_message_hint,
+                            first_message_hint: first_hint,
+                            initial_first_message_sent: is_resuming,
+                            cols,
+                            rows,
+                            created_at_unix,
+                        },
+                        wakeup_cb,
+                    )?
+                }
+            }
+        } else {
+            ManagedTerminal::spawn(
+                TerminalSpawnConfig {
+                    workspace_id,
+                    agent_name: clean_name.clone(),
+                    role: role_str,
+                    provider_id: provider.id.clone(),
+                    provider_name: provider.name.clone(),
+                    model: effective_display_model,
+                    phase_tag: clean_phase_tag,
+                    session_id: effective_session_id,
+                    session_title: initial_session_title,
+                    custom_title: None,
+                    auto_titled: false,
+                    bin: launch.bin,
+                    args: launch.args,
+                    cwd,
+                    env: launch.env,
+                    approval_patterns: launch.approval_patterns,
+                    use_first_message_hint: launch.use_first_message_hint,
+                    first_message_hint: first_hint,
+                    initial_first_message_sent: is_resuming,
+                    cols,
+                    rows,
+                    created_at_unix,
+                },
+                wakeup_cb,
+            )?
+        };
 
+        let mut conflict = false;
+        let mut extra_old: Vec<Arc<ManagedTerminal>> = Vec::new();
         {
             let mut map = self
                 .workspaces
@@ -1043,26 +1387,44 @@ impl SwarmHub {
                 .iter()
                 .any(|t| t.agent_name == clean_name && t.is_alive())
             {
-                term.kill();
-                bail!("工作区内已存在活跃终端 @{clean_name}");
+                conflict = true;
+            } else {
+                ws_state.terminals.retain(|t| {
+                    if t.agent_name == clean_name {
+                        extra_old.push(t.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                ws_state.terminals.push(term.clone());
+                self.save_terminals_disk(workspace_id, ws_state);
+                if provider.id != "shell"
+                    && let Some(sid) = term.session_id()
+                    && (clean_session_id.is_some()
+                        || native_session_exists(&term.provider_id, &sid))
+                {
+                    let rec = WorkspaceSessionRecord {
+                        provider_id: term.provider_id.clone(),
+                        session_id: sid,
+                        title: term.session_title().unwrap_or_default(),
+                        custom_title: term.custom_title(),
+                        auto_titled: term.auto_titled(),
+                        cwd: Some(term.cwd.clone()),
+                        updated_at: now_unix().max(0) as u64,
+                    };
+                    self.upsert_session_record_in_state(workspace_id, ws_state, rec);
+                }
             }
-            ws_state.terminals.retain(|t| t.agent_name != clean_name);
-            ws_state.terminals.push(term.clone());
-            self.save_terminals_disk(workspace_id, ws_state);
-            if provider.id != "shell"
-                && let Some(sid) = term.session_id()
-                && (clean_session_id.is_some() || native_session_exists(&term.provider_id, &sid))
-            {
-                let rec = WorkspaceSessionRecord {
-                    provider_id: term.provider_id.clone(),
-                    session_id: sid,
-                    title: term.session_title().unwrap_or_default(),
-                    custom_title: term.custom_title(),
-                    auto_titled: term.auto_titled(),
-                    cwd: Some(term.cwd.clone()),
-                    updated_at: now_unix().max(0) as u64,
-                };
-                self.upsert_session_record_in_state(workspace_id, ws_state, rec);
+        }
+        if conflict {
+            term.kill();
+            bail!("工作区内已存在活跃终端 @{clean_name}");
+        }
+        for old in extra_old {
+            let ptr = Arc::as_ptr(&old);
+            if !killed_ptrs.contains(&ptr) {
+                old.kill();
             }
         }
 
@@ -1073,22 +1435,46 @@ impl SwarmHub {
     /// 终止并从工作区移除指定终端（释放标签与队列，刷新持久化记录）
     pub fn close_terminal(&self, workspace_id: Uuid, agent_name: &str) -> bool {
         let mut removed = false;
+        let mut inbox_removed = false;
+        let mut to_kill: Vec<Arc<ManagedTerminal>> = Vec::new();
         if let Ok(mut map) = self.workspaces.lock()
             && let Some(ws_state) = map.get_mut(&workspace_id)
         {
-            for t in &ws_state.terminals {
+            ws_state.terminals.retain(|t| {
                 if t.agent_name == agent_name {
-                    t.kill();
+                    to_kill.push(t.clone());
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if ws_state.inboxes.remove(agent_name).is_some() {
+                inbox_removed = true;
+            }
+            if !self.is_workspace_restored(workspace_id) {
+                let prev_len = ws_state.saved_terminals.as_ref().map(Vec::len);
+                Self::remove_agent_from_saved_cache(
+                    &self.arbiter_home,
+                    workspace_id,
+                    ws_state,
+                    agent_name,
+                );
+                if ws_state.saved_terminals.as_ref().map(Vec::len) != prev_len {
                     removed = true;
                 }
             }
-            ws_state.terminals.retain(|t| t.agent_name != agent_name);
-            ws_state.inboxes.remove(agent_name);
             if removed {
                 self.save_terminals_disk(workspace_id, ws_state);
             }
+            if removed || inbox_removed {
+                Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws_state);
+            }
         }
-        if removed {
+        for t in to_kill {
+            t.kill();
+        }
+        if removed || inbox_removed {
             self.notify_ui();
         }
         removed
@@ -1433,8 +1819,7 @@ impl SwarmHub {
         if let Ok(mut map) = self.workspaces.lock()
             && let Some(ws) = map.get_mut(&workspace_id)
         {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
     }
 
@@ -1468,7 +1853,10 @@ impl SwarmHub {
             .and_then(VecDeque::pop_front)
         {
             let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
-            term.inject_bracketed_paste(text)?;
+            if let Err(err) = term.inject_bracketed_paste(text) {
+                Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
+                return Err(err);
+            }
             let from_label = msg
                 .from_label
                 .clone()
@@ -1488,6 +1876,9 @@ impl SwarmHub {
                 },
             );
             count += 1;
+        }
+        if count > 0 {
+            Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
         }
         term.set_waiting_cooldown(false);
         self.notify_ui();
@@ -1529,6 +1920,7 @@ impl SwarmHub {
                     content: payload,
                     is_auto_hop: true,
                 });
+            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
             return Ok(false);
         }
 
@@ -1540,11 +1932,12 @@ impl SwarmHub {
         };
 
         if can_inject_now {
-            if is_auto_hop {
-                ws.auto_hop_count += 1;
-            }
             let injected = format_injected_message(from, &from_header, &payload);
             term.inject_bracketed_paste(injected)?;
+            if is_auto_hop {
+                ws.auto_hop_count += 1;
+                Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
+            }
             Self::append_timeline_disk(
                 arbiter_home,
                 &mut ws.timeline,
@@ -1574,6 +1967,7 @@ impl SwarmHub {
                     content: payload.clone(),
                     is_auto_hop,
                 });
+            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
             Self::append_timeline_disk(
                 arbiter_home,
                 &mut ws.timeline,
@@ -1721,8 +2115,7 @@ impl SwarmHub {
         if auto_dispatch && let Some(target) = &resolved_assignee {
             let is_human = is_human_actor(creator);
             if is_human {
-                ws.auto_hop_count = 0;
-                ws.circuit_broken = false;
+                Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
             }
             let rev_line = resolved_reviewer
                 .as_ref()
@@ -1869,8 +2262,7 @@ impl SwarmHub {
         if let Some(t) = handoff_target {
             let is_human = is_human_actor(&actor_clean);
             if is_human {
-                ws.auto_hop_count = 0;
-                ws.circuit_broken = false;
+                Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
             }
             let _ = Self::deliver_or_enqueue_locked(
                 &self.arbiter_home,
@@ -2010,8 +2402,7 @@ impl SwarmHub {
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
         self.ensure_board_loaded(workspace_id, ws);
-        ws.auto_hop_count = 0;
-        ws.circuit_broken = false;
+        Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
 
         let alive_peers: Vec<(String, String, String, String, Option<String>)> = ws
             .terminals
@@ -2150,8 +2541,7 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
-        ws.auto_hop_count = 0;
-        ws.circuit_broken = false;
+        Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
 
         Self::deliver_or_enqueue_locked(
             &self.arbiter_home,
@@ -2171,7 +2561,10 @@ impl SwarmHub {
     /// 处理来自 arbiter-ctl 的本地 IPC 请求
     pub fn handle_ipc(&self, env: IpcRequestEnvelope) -> IpcResponse {
         if env.auth_token != self.ipc_token && !env.auth_token.is_empty() {
-            return IpcResponse::err("IPC 鉴权令牌无效");
+            return IpcResponse::err_code(
+                crate::protocol::IPC_ERR_AUTH_INVALID,
+                "IPC 鉴权令牌无效",
+            );
         }
 
         match env.request {
@@ -2329,6 +2722,7 @@ impl SwarmHub {
                             content: message,
                             is_auto_hop: true,
                         });
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
                     self.notify_ui();
                     return IpcResponse::ok_msg(format!(
                         "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），发往 {target_desc} 的消息已暂存队列等待人类确认"
@@ -2336,11 +2730,12 @@ impl SwarmHub {
                 }
 
                 if term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown() {
-                    ws.auto_hop_count += 1;
                     let text = format_injected_message(&env.from_agent, &from_header, &message);
                     if let Err(e) = term.inject_bracketed_paste(text) {
                         return IpcResponse::err(format!("粘贴注入终端失败: {e}"));
                     }
+                    ws.auto_hop_count += 1;
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
                     Self::append_timeline_disk(
                         &self.arbiter_home,
                         &mut ws.timeline,
@@ -2371,6 +2766,7 @@ impl SwarmHub {
                             content: message.clone(),
                             is_auto_hop: true,
                         });
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
                     Self::append_timeline_disk(
                         &self.arbiter_home,
                         &mut ws.timeline,
@@ -2761,6 +3157,7 @@ impl SwarmHub {
                         ok: false,
                         message: ws_report.merged_report,
                         data: Some(data),
+                        error_code: None,
                     }
                 }
             }
@@ -3600,13 +3997,13 @@ impl SwarmHub {
         let before = entries.len();
         entries.retain(|e| e.agent_name != agent_name);
         if entries.len() != before {
-            let dir = self
+            let path = self
                 .arbiter_home
                 .join("workspaces")
-                .join(workspace_id.to_string());
-            let _ = fs::create_dir_all(&dir);
-            if let Ok(raw) = serde_json::to_string_pretty(&entries) {
-                let _ = fs::write(dir.join("terminals.json"), raw);
+                .join(workspace_id.to_string())
+                .join("terminals.json");
+            if let Ok(raw) = serde_json::to_vec_pretty(&entries) {
+                let _ = arbiter_workspace::atomic_write_bytes(&path, &raw, false);
             }
             if let Ok(mut map) = self.workspaces.lock() {
                 map.entry(workspace_id).or_default().saved_terminals = Some(entries);
@@ -3674,13 +4071,41 @@ impl SwarmHub {
         }
     }
 
+    fn load_saved_terminals_disk_only(arbiter_home: &Path, workspace_id: Uuid) -> Vec<SavedTerminalEntry> {
+        let path = arbiter_home
+            .join("workspaces")
+            .join(workspace_id.to_string())
+            .join("terminals.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn remove_agent_from_saved_cache(
+        arbiter_home: &Path,
+        workspace_id: Uuid,
+        ws_state: &mut WorkspaceSwarmState,
+        agent_name: &str,
+    ) {
+        if ws_state.saved_terminals.is_none() {
+            ws_state.saved_terminals = Some(Self::load_saved_terminals_disk_only(
+                arbiter_home,
+                workspace_id,
+            ));
+        }
+        if let Some(saved) = ws_state.saved_terminals.as_mut() {
+            saved.retain(|e| e.agent_name != agent_name);
+        }
+    }
+
     fn save_terminals_disk(&self, workspace_id: Uuid, ws_state: &mut WorkspaceSwarmState) {
-        let dir = self
+        let path = self
             .arbiter_home
             .join("workspaces")
-            .join(workspace_id.to_string());
-        let _ = fs::create_dir_all(&dir);
-        let entries: Vec<SavedTerminalEntry> = ws_state
+            .join(workspace_id.to_string())
+            .join("terminals.json");
+        let live_entries: Vec<SavedTerminalEntry> = ws_state
             .terminals
             .iter()
             .map(|t| SavedTerminalEntry {
@@ -3695,10 +4120,43 @@ impl SwarmHub {
                 auto_titled: t.auto_titled(),
                 is_active: t.is_focused(),
                 created_at_unix: t.created_at_unix,
+                host_terminal_id: t.host_terminal_id(),
             })
             .collect();
-        if let Ok(raw) = serde_json::to_string_pretty(&entries) {
-            let _ = fs::write(dir.join("terminals.json"), raw);
+
+        let entries = if self.is_workspace_restored(workspace_id) {
+            live_entries
+        } else {
+            let mut merged = ws_state
+                .saved_terminals
+                .clone()
+                .unwrap_or_else(|| Self::load_saved_terminals_disk_only(&self.arbiter_home, workspace_id));
+            let live_has_active = live_entries.iter().any(|e| e.is_active);
+            if live_has_active {
+                for item in &mut merged {
+                    item.is_active = false;
+                }
+            }
+            for live in live_entries {
+                let matched_idx = live
+                    .host_terminal_id
+                    .and_then(|hid| merged.iter().position(|e| e.host_terminal_id == Some(hid)))
+                    .or_else(|| merged.iter().position(|e| e.agent_name == live.agent_name));
+                if let Some(idx) = matched_idx {
+                    let prev_active = merged[idx].is_active;
+                    merged[idx] = live;
+                    if !live_has_active {
+                        merged[idx].is_active = prev_active;
+                    }
+                } else {
+                    merged.push(live);
+                }
+            }
+            merged
+        };
+
+        if let Ok(bytes) = serde_json::to_vec_pretty(&entries) {
+            let _ = arbiter_workspace::atomic_write_bytes(&path, &bytes, false);
         }
         ws_state.saved_terminals = Some(entries);
     }
@@ -3819,12 +4277,13 @@ impl SwarmHub {
                 }
             }
             if touched {
-                let dir = self
+                let path = self
                     .arbiter_home
                     .join("workspaces")
-                    .join(workspace_id.to_string());
-                if let Ok(raw) = serde_json::to_string_pretty(saved) {
-                    let _ = fs::write(dir.join("terminals.json"), raw);
+                    .join(workspace_id.to_string())
+                    .join("terminals.json");
+                if let Ok(raw) = serde_json::to_vec_pretty(saved) {
+                    let _ = arbiter_workspace::atomic_write_bytes(&path, &raw, false);
                 }
             }
         }
@@ -3875,9 +4334,9 @@ impl SwarmHub {
                 !(e.provider_id == provider_id && e.session_id.as_deref() == Some(session_id))
             });
             if saved.len() != prev_len
-                && let Ok(raw) = serde_json::to_string_pretty(saved)
+                && let Ok(raw) = serde_json::to_vec_pretty(saved)
             {
-                let _ = fs::write(&term_path, raw);
+                let _ = arbiter_workspace::atomic_write_bytes(&term_path, &raw, false);
             }
         }
     }
@@ -4004,6 +4463,14 @@ impl SwarmHub {
             };
             let term = from_state.terminals.remove(pos);
             let inbox = from_state.inboxes.remove(agent_name);
+            if !self.is_workspace_restored(from_ws) {
+                Self::remove_agent_from_saved_cache(
+                    &self.arbiter_home,
+                    from_ws,
+                    from_state,
+                    agent_name,
+                );
+            }
             if term.provider_id != "shell"
                 && let Some(sid) = term.session_id()
             {
@@ -4015,9 +4482,11 @@ impl SwarmHub {
                 }
             }
             self.save_terminals_disk(from_ws, from_state);
+            Self::save_inboxes_disk_locked(&self.arbiter_home, from_ws, from_state);
             (term, inbox)
         };
 
+        moved_term.set_workspace_id(to_ws);
         let provider_id = moved_term.provider_id.clone();
         let sid_opt = moved_term.session_id();
         {
@@ -4041,6 +4510,7 @@ impl SwarmHub {
             }
             to_state.terminals.push(moved_term);
             self.save_terminals_disk(to_ws, to_state);
+            Self::save_inboxes_disk_locked(&self.arbiter_home, to_ws, to_state);
         }
         drop(map);
         self.notify_ui();
@@ -4769,8 +5239,7 @@ impl SwarmHub {
 
         let is_human = is_human_actor(actor);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(arbiter_home, workspace_id, ws);
         }
         Self::deliver_or_enqueue_locked(
             arbiter_home,
@@ -4880,8 +5349,7 @@ impl SwarmHub {
         );
         let is_human = is_human_actor(actor);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
         Self::deliver_or_enqueue_locked(
             &self.arbiter_home,
@@ -5134,8 +5602,7 @@ impl SwarmHub {
         if let Some(rev) = rev_target_opt {
             let is_human = is_human_actor(&actor_clean);
             if is_human {
-                ws.auto_hop_count = 0;
-                ws.circuit_broken = false;
+                Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
             }
             let _ = Self::deliver_or_enqueue_locked(
                 &self.arbiter_home,
@@ -5536,8 +6003,7 @@ impl SwarmHub {
         } else if let Some(target) = rework_target {
             let is_human = is_human_actor(&actor_clean);
             if is_human {
-                ws.auto_hop_count = 0;
-                ws.circuit_broken = false;
+                Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
             }
             let _ = Self::deliver_or_enqueue_locked(
                 &self.arbiter_home,
@@ -5702,8 +6168,7 @@ impl SwarmHub {
 
         let is_human = is_human_actor(&actor_clean);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
 
         if !only_proposal {
@@ -6680,8 +7145,7 @@ impl SwarmHub {
 
         let is_human = is_human_actor(&actor_clean);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
         Self::deliver_or_enqueue_locked(
             &self.arbiter_home,
@@ -6795,8 +7259,7 @@ impl SwarmHub {
         );
         let is_human = is_human_actor(&actor_clean);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
         Self::deliver_or_enqueue_locked(
             &self.arbiter_home,
@@ -6970,8 +7433,7 @@ impl SwarmHub {
         );
         let is_human = is_human_actor(&actor_clean);
         if is_human {
-            ws.auto_hop_count = 0;
-            ws.circuit_broken = false;
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
         Self::deliver_or_enqueue_locked(
             &self.arbiter_home,
@@ -7415,21 +7877,536 @@ impl SwarmHub {
         timeline.push(ev);
     }
 
-    pub fn shutdown_all(&self) {
-        self.running.store(false, Ordering::SeqCst);
+    fn inbox_file_path(arbiter_home: &Path, workspace_id: Uuid) -> PathBuf {
+        arbiter_home
+            .join("workspaces")
+            .join(workspace_id.to_string())
+            .join("inboxes.json")
+    }
+
+    fn save_inboxes_disk_locked(
+        arbiter_home: &Path,
+        workspace_id: Uuid,
+        ws_state: &WorkspaceSwarmState,
+    ) {
+        let path = Self::inbox_file_path(arbiter_home, workspace_id);
+        let all_empty = ws_state.inboxes.values().all(VecDeque::is_empty);
+        if all_empty && ws_state.auto_hop_count == 0 && !ws_state.circuit_broken {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    eprintln!(
+                        "[arbiter-swarm] 清理空 inboxes.json ({}) 失败: {err}",
+                        path.display()
+                    );
+                }
+            }
+            return;
+        }
+        let non_empty_inboxes: HashMap<String, VecDeque<PendingMessage>> = ws_state
+            .inboxes
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let snapshot = PersistedWorkspaceInbox {
+            inboxes: non_empty_inboxes,
+            auto_hop_count: ws_state.auto_hop_count,
+            circuit_broken: ws_state.circuit_broken,
+            updated_at_unix: now_unix().max(0) as u64,
+        };
+        match serde_json::to_vec_pretty(&snapshot) {
+            Ok(bytes) => {
+                if let Err(err) = arbiter_workspace::atomic_write_bytes(&path, &bytes, false) {
+                    eprintln!(
+                        "[arbiter-swarm] 写入 inboxes.json ({}) 失败: {err:#}",
+                        path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("[arbiter-swarm] 序列化 inboxes.json 失败: {err}");
+            }
+        }
+    }
+
+    fn reset_auto_hop_locked(
+        arbiter_home: &Path,
+        workspace_id: Uuid,
+        ws_state: &mut WorkspaceSwarmState,
+    ) {
+        if ws_state.auto_hop_count != 0 || ws_state.circuit_broken {
+            ws_state.auto_hop_count = 0;
+            ws_state.circuit_broken = false;
+            Self::save_inboxes_disk_locked(arbiter_home, workspace_id, ws_state);
+        }
+    }
+
+    fn collect_all_known_workspace_ids(&self, extra: &HashSet<Uuid>) -> HashSet<Uuid> {
+        let mut ids: HashSet<Uuid> = extra.iter().copied().collect();
+        if let Ok(store_guard) = self.store.lock()
+            && let Some(store_arc) = store_guard.as_ref()
+            && let Ok(store) = store_arc.lock()
+        {
+            for ws in &store.registry.workspaces {
+                ids.insert(ws.id);
+            }
+        }
         if let Ok(map) = self.workspaces.lock() {
-            for ws in map.values() {
-                for t in &ws.terminals {
-                    t.kill();
+            ids.extend(map.keys().copied());
+        }
+        let ws_root = self.arbiter_home.join("workspaces");
+        if let Ok(entries) = fs::read_dir(&ws_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.join("inboxes.json").is_file()
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && let Ok(ws_id) = Uuid::parse_str(name)
+                {
+                    ids.insert(ws_id);
                 }
             }
         }
+        ids
+    }
+
+    fn restore_all_workspace_inboxes(&self, attached_workspaces: &HashSet<Uuid>) {
+        let all_ws_ids = self.collect_all_known_workspace_ids(attached_workspaces);
+        let mut restored_any = false;
+        if let Ok(mut map) = self.workspaces.lock() {
+            for ws_id in all_ws_ids {
+                let inbox_path = Self::inbox_file_path(&self.arbiter_home, ws_id);
+                if !inbox_path.is_file() {
+                    continue;
+                }
+                let raw = match fs::read_to_string(&inbox_path) {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        eprintln!(
+                            "[arbiter-swarm] 读取 inboxes.json ({}) 失败: {err}",
+                            inbox_path.display()
+                        );
+                        continue;
+                    }
+                };
+                let persisted = match serde_json::from_str::<PersistedWorkspaceInbox>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        eprintln!(
+                            "[arbiter-swarm] 解析 inboxes.json ({}) 失败，将降级为空队列: {err}",
+                            inbox_path.display()
+                        );
+                        continue;
+                    }
+                };
+
+                let ws_state = map.entry(ws_id).or_default();
+                let disk_saved = if ws_state.saved_terminals.is_none() {
+                    Some(Self::load_saved_terminals_disk_only(
+                        &self.arbiter_home,
+                        ws_id,
+                    ))
+                } else {
+                    None
+                };
+                let saved_slice: &[SavedTerminalEntry] = ws_state
+                    .saved_terminals
+                    .as_deref()
+                    .or(disk_saved.as_deref())
+                    .unwrap_or(&[]);
+
+                let mut valid_agents: HashSet<String> = ws_state
+                    .terminals
+                    .iter()
+                    .map(|t| t.agent_name.clone())
+                    .collect();
+                for entry in saved_slice {
+                    valid_agents.insert(entry.agent_name.clone());
+                }
+
+                let raw_count = persisted.inboxes.len();
+                let mut dropped = false;
+                let mut filtered = HashMap::new();
+                for (agent, queue) in persisted.inboxes {
+                    if queue.is_empty() || !valid_agents.contains(&agent) {
+                        dropped = true;
+                        continue;
+                    }
+                    filtered.insert(agent, queue);
+                }
+                if filtered.len() != raw_count {
+                    dropped = true;
+                }
+
+                ws_state.inboxes = filtered;
+                ws_state.auto_hop_count = persisted.auto_hop_count;
+                ws_state.circuit_broken = persisted.circuit_broken;
+                if dropped {
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws_state);
+                }
+                if !ws_state.inboxes.is_empty() || ws_state.circuit_broken {
+                    restored_any = true;
+                }
+            }
+        }
+        if restored_any {
+            self.notify_ui();
+        }
+    }
+
+    fn make_wakeup_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let seq_ref = self.pty_activity_seq.clone();
+        let user_cb = self.ui_wakeup.read().ok().and_then(|g| g.clone());
+        Some(Arc::new(move || {
+            seq_ref.fetch_add(1, Ordering::Relaxed);
+            if let Some(cb) = &user_cb {
+                cb();
+            }
+        }))
+    }
+
+    /// 启动或恢复期：连接已存活 PTY Host，跨工作区幂等续接托管终端、回收残留孤儿并恢复 inboxes.json
+    pub fn attach_all_live_host_terminals(&self) {
+        let client = match PtyHostClient::connect_existing(&self.arbiter_home) {
+            Ok(Some(c)) => {
+                self.pty_host_degraded.store(false, Ordering::Release);
+                if let Ok(mut guard) = self.pty_host.lock() {
+                    *guard = Some(c.clone());
+                }
+                c
+            }
+            Ok(None) => {
+                self.restore_all_workspace_inboxes(&HashSet::new());
+                return;
+            }
+            Err(err) => {
+                eprintln!("[arbiter-swarm] 探测已有 PTY Host 失败: {err:#}");
+                self.restore_all_workspace_inboxes(&HashSet::new());
+                return;
+            }
+        };
+
+        let mut host_terms: Vec<HostTerminalInfo> = match client.list_terminals() {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("[arbiter-swarm] 枚举 PTY Host 终端失败: {err:#}");
+                self.restore_all_workspace_inboxes(&HashSet::new());
+                return;
+            }
+        };
+
+        host_terms.sort_by(|a, b| {
+            b.alive
+                .cmp(&a.alive)
+                .then_with(|| a.meta.created_at_unix.cmp(&b.meta.created_at_unix))
+        });
+
+        let ws_cwds: HashMap<Uuid, PathBuf> = {
+            let mut cwds = HashMap::new();
+            if let Ok(store_guard) = self.store.lock()
+                && let Some(store_arc) = store_guard.as_ref()
+                && let Ok(store) = store_arc.lock()
+            {
+                for ws in &store.registry.workspaces {
+                    if let Some(proj) = store.get_project(ws.project_id) {
+                        let mounted: Vec<PathBuf> = ws
+                            .worktree_spec()
+                            .map(|s| {
+                                s.mounted_repos
+                                    .iter()
+                                    .map(|r| r.worktree_path.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let dir = arbiter_workspace::strip_windows_verbatim_prefix(
+                            match mounted.as_slice() {
+                                [repo] => repo.clone(),
+                                _ => ws.effective_dir(proj).to_path_buf(),
+                            },
+                        );
+                        cwds.insert(ws.id, dir);
+                    }
+                }
+            }
+            cwds
+        };
+
+        let mut saved_by_ws: HashMap<Uuid, Vec<SavedTerminalEntry>> = HashMap::new();
+        for info in &host_terms {
+            let ws_id = info.meta.workspace_id;
+            saved_by_ws
+                .entry(ws_id)
+                .or_insert_with(|| self.load_saved_terminals(ws_id));
+        }
+
+        let provider_patterns = self
+            .provider_approval_patterns
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let wakeup_cb = self.make_wakeup_cb();
+        let mut attached_workspaces: HashSet<Uuid> = HashSet::new();
+        let mut attached_any = false;
+
+        for mut info in host_terms {
+            let ws_id = info.meta.workspace_id;
+            let tid = info.meta.terminal_id;
+            let agent_name = info.meta.agent_name.clone();
+
+            let already_exists = self.workspaces.lock().ok().is_some_and(|map| {
+                map.get(&ws_id)
+                    .is_some_and(|ws| ws.terminals.iter().any(|t| t.agent_name == agent_name))
+            });
+            if already_exists {
+                let _ = client.kill_terminal(tid, Duration::from_millis(500));
+                continue;
+            }
+
+            let matched_saved = saved_by_ws.get(&ws_id).and_then(|list| {
+                list.iter()
+                    .find(|e| e.host_terminal_id == Some(tid))
+                    .or_else(|| list.iter().find(|e| e.agent_name == agent_name))
+            });
+
+            if matched_saved.is_none() && !info.alive {
+                let _ = client.kill_terminal(tid, Duration::from_millis(500));
+                continue;
+            }
+
+            let approval_patterns = if !info.meta.approval_patterns.is_empty() {
+                info.meta.approval_patterns.clone()
+            } else {
+                provider_patterns
+                    .get(&info.meta.provider_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+
+            if let Some(saved) = matched_saved {
+                if info.meta.custom_title.is_none() && saved.custom_title.is_some() {
+                    info.meta.custom_title = saved.custom_title.clone();
+                }
+                if saved.auto_titled && !info.meta.auto_titled && saved.session_title.is_some() {
+                    info.meta.session_title = saved.session_title.clone();
+                    info.meta.auto_titled = true;
+                } else if info.meta.session_title.is_none() && saved.session_title.is_some() {
+                    info.meta.session_title = saved.session_title.clone();
+                }
+                if info.meta.created_at_unix == 0 && saved.created_at_unix != 0 {
+                    info.meta.created_at_unix = saved.created_at_unix;
+                }
+                if info.meta.phase_tag.is_none() && saved.phase_tag.is_some() {
+                    info.meta.phase_tag = saved.phase_tag.clone();
+                }
+                if info.meta.session_id.is_none() && saved.session_id.is_some() {
+                    info.meta.session_id = saved.session_id.clone();
+                }
+                if info.meta.model.is_none() && saved.model.is_some() {
+                    info.meta.model = saved.model.clone();
+                }
+            }
+
+            let fallback_cwd = ws_cwds.get(&ws_id).cloned().unwrap_or_else(|| {
+                let raw = info.meta.cwd.trim();
+                if raw.is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    arbiter_workspace::strip_windows_verbatim_prefix(PathBuf::from(raw))
+                }
+            });
+
+            match ManagedTerminal::attach_hosted(HostedAttachConfig {
+                info,
+                client: client.clone(),
+                fallback_cwd,
+                approval_patterns,
+                scrollback_lines: crate::terminal::DEFAULT_SCROLLBACK_LINES,
+                on_wakeup: wakeup_cb.clone(),
+            }) {
+                Ok(term) => {
+                    let mut duplicate_raced = false;
+                    if let Ok(mut map) = self.workspaces.lock() {
+                        let ws_state = map.entry(ws_id).or_default();
+                        if ws_state.terminals.iter().any(|t| t.agent_name == agent_name) {
+                            duplicate_raced = true;
+                        } else {
+                            ws_state.terminals.push(term);
+                            attached_workspaces.insert(ws_id);
+                            attached_any = true;
+                        }
+                    }
+                    if duplicate_raced {
+                        let _ = client.kill_terminal(tid, Duration::from_millis(500));
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[arbiter-swarm] 附着托管终端 {tid} (@{agent_name}) 失败: {err:#}"
+                    );
+                }
+            }
+        }
+
+        if !attached_workspaces.is_empty()
+            && let Ok(mut map) = self.workspaces.lock()
+        {
+            for &ws_id in &attached_workspaces {
+                if let Some(ws_state) = map.get_mut(&ws_id) {
+                    self.save_terminals_disk(ws_id, ws_state);
+                }
+            }
+        }
+
+        self.restore_all_workspace_inboxes(&attached_workspaces);
+        if attached_any {
+            self.notify_ui();
+        }
+    }
+
+    /// 退出前无损脱离全部托管终端：同步终态元数据、落盘全工作区状态、通知 Host DetachAll 并释放写回线程
+    pub fn detach_all(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.detached_on_shutdown.store(true, Ordering::SeqCst);
+
+        let all_terms: Vec<Arc<ManagedTerminal>> = self
+            .workspaces
+            .lock()
+            .map(|map| {
+                map.values()
+                    .flat_map(|ws| ws.terminals.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for t in &all_terms {
+            if t.is_hosted() {
+                t.sync_host_meta();
+            }
+        }
+
+        if let Ok(mut map) = self.workspaces.lock() {
+            let ws_ids: Vec<Uuid> = map.keys().copied().collect();
+            for ws_id in ws_ids {
+                if let Some(ws_state) = map.get_mut(&ws_id) {
+                    if !ws_state.terminals.is_empty() || self.is_workspace_restored(ws_id) {
+                        self.save_terminals_disk(ws_id, ws_state);
+                    }
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws_state);
+                }
+            }
+        }
+
+        let client_opt = self.pty_host.lock().ok().and_then(|g| g.clone());
+        if let Some(client) = client_opt
+            && client.is_connected()
+            && let Err(err) = client.detach_all(Duration::from_millis(1500))
+        {
+            eprintln!("[arbiter-swarm] PTY Host detach_all 失败: {err:#}");
+        }
+
+        for t in all_terms {
+            t.detach();
+        }
+    }
+
+    /// 重启拉起失败后回退：恢复巡检线程并重新附着全工作区托管终端
+    pub fn recover_after_failed_detach(&self) {
+        if !self.detached_on_shutdown.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.running.store(true, Ordering::SeqCst);
+
+        let mut focused_by_ws: HashMap<Uuid, String> = HashMap::new();
+        if let Ok(mut map) = self.workspaces.lock() {
+            for (&ws_id, ws_state) in map.iter_mut() {
+                if let Some(focused) = ws_state
+                    .terminals
+                    .iter()
+                    .find(|t| t.is_hosted() && t.is_focused())
+                {
+                    focused_by_ws.insert(ws_id, focused.agent_name.clone());
+                }
+                ws_state.terminals.retain(|t| !t.is_hosted());
+            }
+        }
+        if let Ok(mut guard) = self.pty_host.lock() {
+            *guard = None;
+        }
+
+        if let Some(hub_arc) = self.self_weak.get().and_then(Weak::upgrade) {
+            Self::start_scheduler_loop(hub_arc);
+        }
+
+        self.attach_all_live_host_terminals();
+
+        if !focused_by_ws.is_empty()
+            && let Ok(map) = self.workspaces.lock()
+        {
+            for (ws_id, agent_name) in focused_by_ws {
+                if let Some(ws_state) = map.get(&ws_id)
+                    && let Some(term) = ws_state
+                        .terminals
+                        .iter()
+                        .find(|t| t.agent_name == agent_name)
+                {
+                    term.set_focused(true);
+                }
+            }
+        }
+        self.notify_ui();
+    }
+
+    /// 彻底终止全部终端、清理持久化排队队列并通知空闲 Host 退出
+    pub fn kill_all(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.detached_on_shutdown.store(false, Ordering::SeqCst);
+
+        let all_terms: Vec<Arc<ManagedTerminal>> = if let Ok(mut map) = self.workspaces.lock() {
+            let mut terms = Vec::new();
+            for (&ws_id, ws_state) in map.iter_mut() {
+                terms.extend(ws_state.terminals.iter().cloned());
+                ws_state.inboxes.clear();
+                ws_state.auto_hop_count = 0;
+                ws_state.circuit_broken = false;
+                Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws_state);
+            }
+            terms
+        } else {
+            Vec::new()
+        };
+
+        for t in all_terms {
+            t.kill();
+        }
+
+        let client_opt = self.pty_host.lock().ok().and_then(|mut g| g.take());
+        if let Some(client) = client_opt
+            && client.is_connected()
+        {
+            if let Err(err) = client.kill_all(Duration::from_millis(1500)) {
+                eprintln!("[arbiter-swarm] PTY Host kill_all 失败: {err:#}");
+            }
+            if let Err(err) = client.shutdown_if_empty() {
+                eprintln!("[arbiter-swarm] 请求 PTY Host 空闲退出失败: {err:#}");
+            }
+        }
+    }
+
+    pub fn shutdown_all(&self) {
+        self.kill_all();
     }
 }
 
 impl Drop for SwarmHub {
     fn drop(&mut self) {
-        self.shutdown_all();
+        if !self.detached_on_shutdown.load(Ordering::SeqCst) {
+            self.kill_all();
+        } else {
+            self.running.store(false, Ordering::SeqCst);
+        }
     }
 }
 

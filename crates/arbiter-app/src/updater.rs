@@ -733,6 +733,18 @@ pub fn resolve_macos_install_target() -> PathBuf {
     PathBuf::from("/Applications/Arbiter.app")
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_install_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("获取当前可执行文件路径失败")?;
+    let exe = arbiter_workspace::strip_windows_verbatim_prefix(exe);
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow!("无法确定当前 Arbiter 安装目录: {}", exe.display()))?;
+    Ok(arbiter_workspace::strip_windows_verbatim_prefix(
+        dir.to_path_buf(),
+    ))
+}
+
 /// 下载并自动安装更新；返回 `(实际安装位置或包路径, 是否已完成覆盖替换可立即重启)`
 pub fn download_and_install_release<F>(
     rel: &ReleaseCheckResult,
@@ -849,6 +861,16 @@ where
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let low = asset.name.to_ascii_lowercase();
+        if low.ends_with("-setup.exe") || low.ends_with(".zip") {
+            let _install_dir = resolve_windows_install_dir()?;
+            let normalized_pkg = arbiter_workspace::strip_windows_verbatim_prefix(pkg_path);
+            return Ok((normalized_pkg, true));
+        }
+    }
+
     Ok((pkg_path, false))
 }
 
@@ -882,6 +904,156 @@ fn install_macos_app_bundle(src_app: &Path, target_app: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_RELAUNCH_SCRIPT: &str = r#"param(
+    [Parameter(Mandatory = $true)][int]$OldPid,
+    [Parameter(Mandatory = $true)][string]$PkgPath,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$LogPath
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Log([string]$Message) {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss.fff")
+    $line = "[$ts] $Message"
+    try {
+        $parent = Split-Path -Parent $LogPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    } catch {}
+}
+
+function Test-PidAlive([int]$TargetPid) {
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::GetProcessById($TargetPid)
+        return (-not $proc.HasExited)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $proc) {
+            $proc.Dispose()
+        }
+    }
+}
+
+$cleanDir = $InstallDir.Trim().Trim('"').TrimEnd('\', '/')
+Write-Log "开始执行 Arbiter Windows 更新重启: OldPid=$OldPid, PkgPath=$PkgPath, InstallDir=$cleanDir"
+
+# 1. 循环等待旧 Arbiter.exe 退出（最多 150 次 x 200ms = 30s）
+$waitExited = $false
+for ($i = 0; $i -lt 150; $i++) {
+    if (-not (Test-PidAlive -TargetPid $OldPid)) {
+        $waitExited = $true
+        Write-Log "旧进程 (PID=$OldPid) 已退出 (等待约 $($i * 200)ms)"
+        break
+    }
+    Start-Sleep -Milliseconds 200
+}
+
+$installed = $false
+$lastErr = ""
+
+if (-not $waitExited) {
+    $lastErr = "等待旧 Arbiter 进程 (PID=$OldPid) 退出超时 (30s)"
+    Write-Log "错误: $lastErr"
+} else {
+    $pkgLower = $PkgPath.ToLowerInvariant()
+    $pkgDir = Split-Path -Parent $PkgPath
+
+    # 2. 最多 5 次覆写重试（间隔 500ms）
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $stagingDir = $null
+        $installerProc = $null
+        try {
+            if ($pkgLower.EndsWith("-setup.exe")) {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $PkgPath
+                # NSIS 规范: /D= 必须为最后一个参数，严禁加双引号且必须去除尾部反斜杠
+                $psi.Arguments = "/S /D=$cleanDir"
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                Write-Log "第 $attempt 次执行 NSIS 静默安装: $PkgPath $($psi.Arguments)"
+                $installerProc = [System.Diagnostics.Process]::Start($psi)
+                if ($null -eq $installerProc) {
+                    throw "无法启动安装进程: $PkgPath"
+                }
+                $installerProc.WaitForExit()
+                $exitCode = $installerProc.ExitCode
+                if ($exitCode -ne 0) {
+                    throw "NSIS 安装进程退出码非 0: $exitCode"
+                }
+            } elseif ($pkgLower.EndsWith(".zip")) {
+                $stagingDir = Join-Path $pkgDir ("staging-" + [Guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+                Write-Log "第 $attempt 次解压更新包到临时目录: $stagingDir"
+                Expand-Archive -LiteralPath $PkgPath -DestinationPath $stagingDir -Force
+
+                $rootExe = Join-Path $stagingDir "Arbiter.exe"
+                if (Test-Path -LiteralPath $rootExe) {
+                    $payloadRoot = $stagingDir
+                } else {
+                    $foundExe = Get-ChildItem -Path $stagingDir -Filter "Arbiter.exe" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($null -eq $foundExe) {
+                        throw "压缩包中未包含 Arbiter.exe"
+                    }
+                    $payloadRoot = $foundExe.DirectoryName
+                }
+
+                $destDir = if ($cleanDir -match '^[A-Za-z]:$') { "$cleanDir\" } else { $cleanDir }
+                if (-not (Test-Path -LiteralPath $destDir)) {
+                    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+                }
+                Write-Log "正在覆写安装目录: $payloadRoot -> $destDir"
+                Copy-Item -Path (Join-Path $payloadRoot "*") -Destination $destDir -Recurse -Force
+            } else {
+                throw "不支持的更新包类型: $PkgPath"
+            }
+
+            $installed = $true
+            Write-Log "第 $attempt 次更新安装成功"
+            break
+        } catch {
+            $lastErr = $_.Exception.Message
+            Write-Log "第 $attempt 次更新安装失败: $lastErr"
+            if ($attempt -lt 5) {
+                Start-Sleep -Milliseconds 500
+            }
+        } finally {
+            if ($null -ne $installerProc) {
+                $installerProc.Dispose()
+            }
+            if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# 3. 拉起新版或失败回退原 Arbiter.exe
+$launchWorkDir = if ($cleanDir -match '^[A-Za-z]:$') { "$cleanDir\" } else { $cleanDir }
+$targetExe = Join-Path $launchWorkDir "Arbiter.exe"
+if (-not $installed) {
+    Write-Log "更新安装未完成（$lastErr），执行回退拉起原程序: $targetExe"
+} else {
+    Write-Log "更新安装已完成，准备拉起新版程序: $targetExe"
+}
+
+if (Test-Path -LiteralPath $targetExe) {
+    try {
+        Start-Process -FilePath $targetExe -WorkingDirectory $launchWorkDir
+        Write-Log "已拉起程序: $targetExe"
+    } catch {
+        Write-Log "错误: 拉起程序失败 ($targetExe): $($_.Exception.Message)"
+    }
+} else {
+    Write-Log "错误: 目标可执行文件不存在: $targetExe"
+}
+"#;
+
 pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -892,7 +1064,71 @@ pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
             .context("拉起新版 Arbiter 失败")?;
         return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let pkg_path = arbiter_workspace::strip_windows_verbatim_prefix(app_or_pkg.to_path_buf());
+        if !pkg_path.exists() {
+            bail!("更新安装包不存在: {}", pkg_path.display());
+        }
+        let pkg_name_low = pkg_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !pkg_name_low.ends_with("-setup.exe") && !pkg_name_low.ends_with(".zip") {
+            bail!("不支持的 Windows 安装包格式: {}", pkg_path.display());
+        }
+
+        let install_dir = resolve_windows_install_dir()?;
+        let install_dir_clean = install_dir
+            .to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        if install_dir_clean.is_empty() {
+            bail!("无法确定有效的 Windows 安装目录");
+        }
+
+        let updates_dir =
+            arbiter_workspace::strip_windows_verbatim_prefix(arbiter_home().join("updates"));
+        fs::create_dir_all(&updates_dir)
+            .with_context(|| format!("创建更新脚本目录失败: {}", updates_dir.display()))?;
+        let script_path = updates_dir.join("relaunch-update.ps1");
+        let log_path = updates_dir.join("relaunch.log");
+
+        // 写入 UTF-8 BOM 以兼容 Windows PowerShell 5.1 默认编码解析中文日志与注释
+        let mut script_bytes = Vec::with_capacity(3 + WINDOWS_RELAUNCH_SCRIPT.len());
+        script_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        script_bytes.extend_from_slice(WINDOWS_RELAUNCH_SCRIPT.as_bytes());
+        fs::write(&script_path, script_bytes)
+            .with_context(|| format!("写入更新重启脚本失败: {}", script_path.display()))?;
+
+        let old_pid = std::process::id().to_string();
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .arg(&old_pid)
+            .arg(&pkg_path)
+            .arg(&install_dir_clean)
+            .arg(&log_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("启动 Windows 静默更新重启脚本失败")?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = app_or_pkg;
         Ok(())

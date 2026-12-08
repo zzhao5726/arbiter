@@ -1,9 +1,10 @@
 use std::io::Read;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arbiter_swarm::{
     AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, RepoScopeSuggestionKind, ReviewFinding,
-    SwarmTaskStatus, send_ipc_request,
+    SwarmTaskStatus, send_ipc_request_with_discovery,
 };
 use uuid::Uuid;
 
@@ -28,13 +29,19 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let endpoint = std::env::var("ARBITER_IPC_ENDPOINT")
-        .context("未检测到 ARBITER_IPC_ENDPOINT，请在 Arbiter 托管终端内执行")?;
+    let arbiter_home = arbiter_workspace::arbiter_home();
+    let fallback_ep = std::env::var("ARBITER_IPC_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let ws_str = std::env::var("ARBITER_WORKSPACE_ID").context("未检测到 ARBITER_WORKSPACE_ID")?;
     let workspace_id = Uuid::parse_str(&ws_str)
         .with_context(|| format!("ARBITER_WORKSPACE_ID 格式无效: {ws_str}"))?;
     let from_agent = std::env::var("ARBITER_AGENT_NAME").unwrap_or_else(|_| "unknown".to_string());
-    let auth_token = std::env::var("ARBITER_IPC_TOKEN").unwrap_or_default();
+    let fallback_tok = std::env::var("ARBITER_IPC_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let request = match args[0].as_str() {
         "peers" => IpcRequest::Peers,
@@ -68,15 +75,28 @@ fn run() -> Result<()> {
     let is_spec_status = matches!(request, IpcRequest::SpecStatus);
     let is_bug_list = matches!(request, IpcRequest::SpecBugList);
 
-    let resp = send_ipc_request(
-        &endpoint,
-        &IpcRequestEnvelope {
+    let resp = send_ipc_request_with_discovery(
+        &arbiter_home,
+        fallback_ep.as_deref(),
+        fallback_tok.as_deref(),
+        |token| IpcRequestEnvelope {
             workspace_id,
-            from_agent,
-            auth_token,
-            request,
+            from_agent: from_agent.clone(),
+            auth_token: token,
+            request: request.clone(),
         },
-    )?;
+        Duration::from_secs(5),
+    )
+    .with_context(|| {
+        if fallback_ep.is_none() {
+            format!(
+                "无法连接 Arbiter IPC（未检测到有效 {} 且未设置 ARBITER_IPC_ENDPOINT），请确认 Arbiter 已启动",
+                arbiter_home.join("run").join("ipc-active.json").display()
+            )
+        } else {
+            "连接 Arbiter IPC 失败，请确认 Arbiter 正在运行".to_string()
+        }
+    })?;
 
     if !resp.ok {
         bail!("{}", resp.message);
@@ -1065,22 +1085,27 @@ fn send_hook_state(ws_id_raw: &str, state: AgentState) {
     let Ok(workspace_id) = Uuid::parse_str(ws_id_raw.trim()) else {
         return;
     };
-    let Ok(endpoint) = std::env::var("ARBITER_IPC_ENDPOINT") else {
-        return;
-    };
-    if endpoint.trim().is_empty() {
-        return;
-    }
+    let arbiter_home = arbiter_workspace::arbiter_home();
+    let fallback_ep = std::env::var("ARBITER_IPC_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let from_agent = std::env::var("ARBITER_AGENT_NAME").unwrap_or_else(|_| "unknown".to_string());
-    let auth_token = std::env::var("ARBITER_IPC_TOKEN").unwrap_or_default();
-    let _ = send_ipc_request(
-        &endpoint,
-        &IpcRequestEnvelope {
+    let fallback_tok = std::env::var("ARBITER_IPC_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let _ = send_ipc_request_with_discovery(
+        &arbiter_home,
+        fallback_ep.as_deref(),
+        fallback_tok.as_deref(),
+        |token| IpcRequestEnvelope {
             workspace_id,
-            from_agent,
-            auth_token,
+            from_agent: from_agent.clone(),
+            auth_token: token,
             request: IpcRequest::NotifyState { state },
         },
+        Duration::from_secs(3),
     );
 }
 

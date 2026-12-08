@@ -12,6 +12,7 @@ anyhow.workspace = true
 arbiter-git.workspace = true
 arbiter-index.workspace = true
 arbiter-plugin.workspace = true
+arbiter-pty-host.workspace = true
 arbiter-swarm.workspace = true
 arbiter-workspace.workspace = true
 gpui-kit.workspace = true

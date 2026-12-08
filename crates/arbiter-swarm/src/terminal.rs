@@ -34,6 +34,10 @@ pub struct TerminalSearchMatch {
     pub end_col: usize,
 }
 use anyhow::{Context, Result};
+use arbiter_pty_host::{
+    CreateTerminalRequest, HostTerminalInfo, HostTerminalMeta, PtyHostClient, TerminalStreamEvent,
+    clamp_pty_size,
+};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use regex::Regex;
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -129,6 +133,7 @@ struct PtyEventListener {
     revision: Arc<AtomicU64>,
     pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
+    replaying: Arc<AtomicBool>,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -144,6 +149,7 @@ impl PtyEventListener {
 
 impl EventListener for PtyEventListener {
     fn send_event(&self, event: TermEvent) {
+        let is_replaying = self.replaying.load(Ordering::Acquire);
         match event {
             TermEvent::Title(raw) => {
                 let clean = normalize_osc_title(&raw);
@@ -163,9 +169,15 @@ impl EventListener for PtyEventListener {
                 }
             }
             TermEvent::PtyWrite(text) => {
+                if is_replaying {
+                    return;
+                }
                 self.try_send_pty(text.into_bytes());
             }
             TermEvent::ColorRequest(idx, fmt) => {
+                if is_replaying {
+                    return;
+                }
                 let rgb_u32 = match idx {
                     256 => 0xe6edf3,
                     257 => 0x14171f,
@@ -181,6 +193,9 @@ impl EventListener for PtyEventListener {
                 self.try_send_pty(fmt(rgb).into_bytes());
             }
             TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
+                if is_replaying {
+                    return;
+                }
                 if !text.is_empty() && text.len() <= OSC52_MAX_CLIPBOARD_BYTES {
                     if let Ok(mut g) = self.pending_clipboard.lock() {
                         *g = Some(text);
@@ -273,12 +288,17 @@ struct TermState {
     first_message_sent: bool,
 }
 
-fn default_term_config() -> TermConfig {
+fn term_config_with_scrollback(max_scrollback: usize) -> TermConfig {
     TermConfig {
-        scrolling_history: DEFAULT_SCROLLBACK_LINES,
+        scrolling_history: max_scrollback,
         osc52: Osc52::OnlyCopy,
         ..Default::default()
     }
+}
+
+#[cfg(test)]
+fn default_term_config() -> TermConfig {
+    term_config_with_scrollback(DEFAULT_SCROLLBACK_LINES)
 }
 
 struct EvictionTrackingHandler<'a> {
@@ -857,20 +877,258 @@ fn feed_bytes(
     processor.advance(&mut handler, chunk);
 }
 
+#[derive(Clone)]
+enum TerminalWriter {
+    Local(Arc<Mutex<Box<dyn Write + Send>>>),
+    Hosted {
+        terminal_id: Uuid,
+        client: Arc<PtyHostClient>,
+    },
+}
+
+impl TerminalWriter {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Local(writer) => {
+                let mut w = writer
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("PTY writer 锁异常: {e}"))?;
+                w.write_all(bytes)?;
+                w.flush()?;
+                Ok(())
+            }
+            Self::Hosted {
+                terminal_id,
+                client,
+            } => client.write_pty_data(*terminal_id, bytes),
+        }
+    }
+}
+
+enum TerminalBackend {
+    Local {
+        master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+        child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    },
+    Hosted {
+        host_terminal_id: Uuid,
+        client: Arc<PtyHostClient>,
+    },
+}
+
+struct ResolvedLaunch {
+    bin: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    env: HashMap<String, String>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn resolve_launch_params(cfg: &TerminalSpawnConfig) -> ResolvedLaunch {
+    let clean_cwd = arbiter_workspace::strip_windows_verbatim_prefix(cfg.cwd.clone());
+    #[cfg(target_os = "windows")]
+    let (resolved_bin, resolved_args) = resolve_windows_launch(&cfg.bin, &cfg.args, &cfg.env);
+    #[cfg(not(target_os = "windows"))]
+    let (resolved_bin, resolved_args) = (resolve_shell_or_bin(&cfg.bin), cfg.args.clone());
+
+    let mut env = HashMap::new();
+    env.insert("TERM".to_string(), "xterm-256color".to_string());
+    env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    env.insert("TERM_PROGRAM".to_string(), "Arbiter".to_string());
+
+    let has_utf8_lang = cfg
+        .env
+        .get("LANG")
+        .cloned()
+        .or_else(|| std::env::var("LANG").ok())
+        .is_some_and(|v| {
+            let up = v.to_ascii_uppercase();
+            up.contains("UTF-8") || up.contains("UTF8")
+        });
+    if !has_utf8_lang {
+        env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        let has_utf8_ctype = cfg
+            .env
+            .get("LC_CTYPE")
+            .cloned()
+            .or_else(|| std::env::var("LC_CTYPE").ok())
+            .is_some_and(|v| {
+                let up = v.to_ascii_uppercase();
+                up.contains("UTF-8") || up.contains("UTF8")
+            });
+        if !has_utf8_ctype {
+            env.insert("LC_CTYPE".to_string(), "UTF-8".to_string());
+        }
+    }
+
+    for (k, v) in &cfg.env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    ResolvedLaunch {
+        bin: resolved_bin,
+        args: resolved_args,
+        cwd: clean_cwd,
+        env,
+    }
+}
+
+fn clean_optional_text(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn clean_provider_display_name(provider_id: &str, provider_name: &str) -> String {
+    let trimmed = provider_name.trim();
+    if trimmed.is_empty() {
+        provider_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn spawn_pty_writeback_thread(
-    writer_arc: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: TerminalWriter,
     rx: mpsc::Receiver<Vec<u8>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while let Ok(bytes) = rx.recv() {
-            if let Ok(mut w) = writer_arc.lock() {
-                if w.write_all(&bytes).is_err() {
-                    break;
-                }
-                let _ = w.flush();
+            if writer.write_bytes(&bytes).is_err() {
+                break;
             }
         }
     })
+}
+
+fn process_live_pty_chunk(
+    state_ref: &Arc<Mutex<TermState>>,
+    processor: &mut ansi::Processor<ansi::StdSyncHandler>,
+    chunk: &[u8],
+    approval_regexes: &[Regex],
+    last_approval_check: &mut Instant,
+    rev_ref: &Arc<AtomicU64>,
+    on_wakeup: Option<&Arc<dyn Fn() + Send + Sync>>,
+) {
+    if let Ok(mut guard) = state_ref.lock() {
+        feed_bytes(&mut guard, processor, chunk);
+        let visible_change = has_visible_text_change(chunk);
+        if visible_change {
+            guard.last_output_at = Instant::now();
+        }
+        let should_check_approval = !approval_regexes.is_empty()
+            && (last_approval_check.elapsed() >= Duration::from_millis(120)
+                || chunk
+                    .iter()
+                    .any(|&b| matches!(b, b'?' | b']' | b':' | b'\n')));
+        if should_check_approval {
+            *last_approval_check = Instant::now();
+            if matches_screen_approval(&guard.term, approval_regexes) {
+                guard.state = AgentState::WaitingApproval;
+            } else if guard.state != AgentState::WaitingApproval && visible_change {
+                guard.state = AgentState::Busy;
+            }
+        } else if guard.state != AgentState::WaitingApproval && visible_change {
+            guard.state = AgentState::Busy;
+        }
+    }
+    rev_ref.fetch_add(1, Ordering::Relaxed);
+    if let Some(cb) = on_wakeup {
+        cb();
+    }
+}
+
+fn finalize_terminal_exit(
+    alive_ref: &Arc<AtomicBool>,
+    pty_write_tx_ref: &Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    state_ref: &Arc<Mutex<TermState>>,
+    rev_ref: &Arc<AtomicU64>,
+    on_wakeup: Option<&Arc<dyn Fn() + Send + Sync>>,
+) {
+    alive_ref.store(false, Ordering::SeqCst);
+    if let Ok(mut tx) = pty_write_tx_ref.lock() {
+        let _ = tx.take();
+    }
+    if let Ok(mut guard) = state_ref.lock() {
+        guard.state = AgentState::Exited;
+    }
+    rev_ref.fetch_add(1, Ordering::Relaxed);
+    if let Some(cb) = on_wakeup {
+        cb();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_hosted_event_loop(
+    events: mpsc::Receiver<TerminalStreamEvent>,
+    mut processor: ansi::Processor<ansi::StdSyncHandler>,
+    state_ref: Arc<Mutex<TermState>>,
+    alive_ref: Arc<AtomicBool>,
+    detached_ref: Arc<AtomicBool>,
+    rev_ref: Arc<AtomicU64>,
+    pty_write_tx_ref: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    approval_regexes: Vec<Regex>,
+    on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    thread::spawn(move || {
+        let mut last_approval_check = Instant::now() - Duration::from_secs(1);
+        loop {
+            match events.recv() {
+                Ok(TerminalStreamEvent::LiveData(bytes)) => {
+                    if detached_ref.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    process_live_pty_chunk(
+                        &state_ref,
+                        &mut processor,
+                        &bytes,
+                        &approval_regexes,
+                        &mut last_approval_check,
+                        &rev_ref,
+                        on_wakeup.as_ref(),
+                    );
+                }
+                Ok(TerminalStreamEvent::Exited { .. })
+                | Ok(TerminalStreamEvent::Disconnected { .. })
+                | Err(_) => {
+                    if !detached_ref.load(Ordering::SeqCst) {
+                        finalize_terminal_exit(
+                            &alive_ref,
+                            &pty_write_tx_ref,
+                            &state_ref,
+                            &rev_ref,
+                            on_wakeup.as_ref(),
+                        );
+                    }
+                    break;
+                }
+                Ok(TerminalStreamEvent::AttachBegin { .. })
+                | Ok(TerminalStreamEvent::ReplayData { .. })
+                | Ok(TerminalStreamEvent::AttachReady { .. }) => {}
+            }
+        }
+    });
+}
+
+/// 附着已托管终端的参数配置
+pub struct HostedAttachConfig {
+    pub info: HostTerminalInfo,
+    pub client: Arc<PtyHostClient>,
+    pub fallback_cwd: PathBuf,
+    pub approval_patterns: Vec<String>,
+    pub scrollback_lines: usize,
+    pub on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct TerminalSpawnConfig {
@@ -899,9 +1157,78 @@ pub struct TerminalSpawnConfig {
     pub created_at_unix: u64,
 }
 
-/// 托管原生交互式 CLI 终端实例（portable-pty + alacritty_terminal）
+struct TermRuntimeInit {
+    title_state: Arc<Mutex<TerminalTitleState>>,
+    pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
+    pty_write_rx: mpsc::Receiver<Vec<u8>>,
+    pending_clipboard: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<TermState>>,
+    revision: Arc<AtomicU64>,
+}
+
+fn build_term_runtime(
+    cols: u16,
+    rows: u16,
+    max_scrollback: usize,
+    session_title: Option<String>,
+    custom_title: Option<String>,
+    auto_titled: bool,
+    first_message_sent: bool,
+    replaying: Arc<AtomicBool>,
+    on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> TermRuntimeInit {
+    let dims = PtyDimensions {
+        cols: cols as usize,
+        rows: rows as usize,
+    };
+    let revision = Arc::new(AtomicU64::new(1));
+    let title_state = Arc::new(Mutex::new(TerminalTitleState {
+        osc_title: None,
+        session_title: clean_optional_text(session_title),
+        custom_title: clean_optional_text(custom_title),
+        auto_titled,
+    }));
+    let (pty_write_tx_raw, pty_write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+    let pty_write_tx = Arc::new(Mutex::new(Some(pty_write_tx_raw)));
+    let pending_clipboard = Arc::new(Mutex::new(None));
+    let listener = PtyEventListener {
+        title_state: title_state.clone(),
+        revision: revision.clone(),
+        pty_write_tx: pty_write_tx.clone(),
+        pending_clipboard: pending_clipboard.clone(),
+        replaying,
+        on_wakeup,
+    };
+    let term = Term::new(term_config_with_scrollback(max_scrollback), &dims, listener);
+    let state = Arc::new(Mutex::new(TermState {
+        term,
+        cols: cols as usize,
+        rows: rows as usize,
+        max_scrollback,
+        evicted_lines: 0,
+        scroll_region: 0..rows as usize,
+        primary_history_before_alt: 0,
+        layout_epoch: 0,
+        state: AgentState::Starting,
+        last_output_at: Instant::now(),
+        is_focused: false,
+        last_unsubmitted_keystroke_at: None,
+        waiting_user_cooldown: false,
+        first_message_sent,
+    }));
+    TermRuntimeInit {
+        title_state,
+        pty_write_tx,
+        pty_write_rx,
+        pending_clipboard,
+        state,
+        revision,
+    }
+}
+
+/// 托管原生交互式 CLI 终端实例（Local portable-pty 或 Hosted arbiter-pty-host + alacritty_terminal）
 pub struct ManagedTerminal {
-    pub workspace_id: Uuid,
+    workspace_id: Mutex<Uuid>,
     pub agent_name: String,
     pub role: String,
     pub provider_id: String,
@@ -916,15 +1243,16 @@ pub struct ManagedTerminal {
     first_message_hint: Mutex<String>,
     session_id: Mutex<Option<String>>,
     title_state: Arc<Mutex<TerminalTitleState>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    approval_patterns: Vec<String>,
+    backend: TerminalBackend,
+    writer: TerminalWriter,
     child_pid: Option<u32>,
     state: Arc<Mutex<TermState>>,
     pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
     cached_snapshot: Mutex<Option<Arc<TerminalSnapshot>>>,
     alive: Arc<AtomicBool>,
+    detached: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
 }
 
@@ -945,55 +1273,21 @@ impl ManagedTerminal {
             })
             .context("打开本地 PTY 失败")?;
 
-        let clean_cwd = arbiter_workspace::strip_windows_verbatim_prefix(cfg.cwd.clone());
-        #[cfg(target_os = "windows")]
-        let (resolved_bin, resolved_args) = resolve_windows_launch(&cfg.bin, &cfg.args, &cfg.env);
-        #[cfg(not(target_os = "windows"))]
-        let (resolved_bin, resolved_args) = (resolve_shell_or_bin(&cfg.bin), cfg.args.clone());
+        let launch = resolve_launch_params(&cfg);
 
-        let mut cmd = CommandBuilder::new(&resolved_bin);
-        cmd.cwd(&clean_cwd);
-        for arg in &resolved_args {
+        let mut cmd = CommandBuilder::new(&launch.bin);
+        cmd.cwd(&launch.cwd);
+        for arg in &launch.args {
             cmd.arg(arg);
         }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Arbiter");
-        let has_utf8_lang = cfg
-            .env
-            .get("LANG")
-            .cloned()
-            .or_else(|| std::env::var("LANG").ok())
-            .is_some_and(|v| {
-                let up = v.to_ascii_uppercase();
-                up.contains("UTF-8") || up.contains("UTF8")
-            });
-        if !has_utf8_lang {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
-        #[cfg(unix)]
-        {
-            let has_utf8_ctype = cfg
-                .env
-                .get("LC_CTYPE")
-                .cloned()
-                .or_else(|| std::env::var("LC_CTYPE").ok())
-                .is_some_and(|v| {
-                    let up = v.to_ascii_uppercase();
-                    up.contains("UTF-8") || up.contains("UTF8")
-                });
-            if !has_utf8_ctype {
-                cmd.env("LC_CTYPE", "UTF-8");
-            }
-        }
-        for (k, v) in &cfg.env {
+        for (k, v) in &launch.env {
             cmd.env(k, v);
         }
 
         let child = pair
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("启动原生 CLI 进程失败: {}", resolved_bin))?;
+            .with_context(|| format!("启动原生 CLI 进程失败: {}", launch.bin))?;
         let child_pid = child.process_id();
         drop(pair.slave);
 
@@ -1003,62 +1297,35 @@ impl ManagedTerminal {
             .context("克隆 PTY Reader 失败")?;
         let writer = pair.master.take_writer().context("获取 PTY Writer 失败")?;
 
-        let dims = PtyDimensions {
-            cols: cols as usize,
-            rows: rows as usize,
-        };
         let alive = Arc::new(AtomicBool::new(true));
-        let revision = Arc::new(AtomicU64::new(1));
-        let title_state = Arc::new(Mutex::new(TerminalTitleState {
-            osc_title: None,
-            session_title: cfg.session_title.filter(|s| !s.trim().is_empty()),
-            custom_title: cfg.custom_title.filter(|s| !s.trim().is_empty()),
-            auto_titled: cfg.auto_titled,
-        }));
-        let (pty_write_tx_raw, pty_write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
-        let pty_write_tx = Arc::new(Mutex::new(Some(pty_write_tx_raw)));
-        let pending_clipboard = Arc::new(Mutex::new(None));
-        let listener = PtyEventListener {
-            title_state: title_state.clone(),
-            revision: revision.clone(),
-            pty_write_tx: pty_write_tx.clone(),
-            pending_clipboard: pending_clipboard.clone(),
-            on_wakeup: on_wakeup.clone(),
-        };
-        let term = Term::new(default_term_config(), &dims, listener);
-
-        let state = Arc::new(Mutex::new(TermState {
-            term,
-            cols: cols as usize,
-            rows: rows as usize,
-            max_scrollback: DEFAULT_SCROLLBACK_LINES,
-            evicted_lines: 0,
-            scroll_region: 0..rows as usize,
-            primary_history_before_alt: 0,
-            layout_epoch: 0,
-            state: AgentState::Starting,
-            last_output_at: Instant::now(),
-            is_focused: false,
-            last_unsubmitted_keystroke_at: None,
-            waiting_user_cooldown: false,
-            first_message_sent: cfg.initial_first_message_sent,
-        }));
+        let replaying = Arc::new(AtomicBool::new(false));
+        let detached = Arc::new(AtomicBool::new(false));
+        let rt = build_term_runtime(
+            cols,
+            rows,
+            DEFAULT_SCROLLBACK_LINES,
+            cfg.session_title,
+            cfg.custom_title,
+            cfg.auto_titled,
+            cfg.initial_first_message_sent,
+            replaying,
+            on_wakeup.clone(),
+        );
 
         let writer_arc = Arc::new(Mutex::new(writer));
-        let _writeback_thread = spawn_pty_writeback_thread(writer_arc.clone(), pty_write_rx);
-        let spawned_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let terminal_writer = TerminalWriter::Local(writer_arc);
+        let _writeback_thread =
+            spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
+        let spawned_unix = unix_now_secs();
 
         let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
 
         // 后台读线程：消费 PTY 输出并驱动 alacritty_terminal 网格 + 审批提示检测
         {
-            let state_ref = state.clone();
+            let state_ref = rt.state.clone();
             let alive_ref = alive.clone();
-            let rev_ref = revision.clone();
-            let pty_write_tx_ref = pty_write_tx.clone();
+            let rev_ref = rt.revision.clone();
+            let pty_write_tx_ref = rt.pty_write_tx.clone();
             thread::spawn(move || {
                 let mut reader = reader;
                 let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
@@ -1068,82 +1335,43 @@ impl ManagedTerminal {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let chunk = &buf[..n];
-                            if let Ok(mut guard) = state_ref.lock() {
-                                feed_bytes(&mut guard, &mut processor, chunk);
-                                let visible_change = has_visible_text_change(chunk);
-                                if visible_change {
-                                    guard.last_output_at = Instant::now();
-                                }
-                                let should_check_approval = !approval_regexes.is_empty()
-                                    && (last_approval_check.elapsed()
-                                        >= Duration::from_millis(120)
-                                        || chunk
-                                            .iter()
-                                            .any(|&b| matches!(b, b'?' | b']' | b':' | b'\n')));
-                                if should_check_approval {
-                                    last_approval_check = Instant::now();
-                                    if matches_screen_approval(&guard.term, &approval_regexes) {
-                                        guard.state = AgentState::WaitingApproval;
-                                    } else if guard.state != AgentState::WaitingApproval
-                                        && visible_change
-                                    {
-                                        guard.state = AgentState::Busy;
-                                    }
-                                } else if guard.state != AgentState::WaitingApproval
-                                    && visible_change
-                                {
-                                    guard.state = AgentState::Busy;
-                                }
-                            }
-                            rev_ref.fetch_add(1, Ordering::Relaxed);
-                            if let Some(cb) = &on_wakeup {
-                                cb();
-                            }
+                            process_live_pty_chunk(
+                                &state_ref,
+                                &mut processor,
+                                &buf[..n],
+                                &approval_regexes,
+                                &mut last_approval_check,
+                                &rev_ref,
+                                on_wakeup.as_ref(),
+                            );
                         }
                         Err(_) => break,
                     }
                 }
-                alive_ref.store(false, Ordering::SeqCst);
-                if let Ok(mut tx) = pty_write_tx_ref.lock() {
-                    let _ = tx.take();
-                }
-                if let Ok(mut guard) = state_ref.lock() {
-                    guard.state = AgentState::Exited;
-                }
-                rev_ref.fetch_add(1, Ordering::Relaxed);
-                if let Some(cb) = &on_wakeup {
-                    cb();
-                }
+                finalize_terminal_exit(
+                    &alive_ref,
+                    &pty_write_tx_ref,
+                    &state_ref,
+                    &rev_ref,
+                    on_wakeup.as_ref(),
+                );
             });
         }
 
-        let clean_provider_name = {
-            let trimmed = cfg.provider_name.trim();
-            if trimmed.is_empty() {
-                cfg.provider_id.clone()
-            } else {
-                trimmed.to_string()
-            }
-        };
-        let clean_model = cfg
-            .model
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let clean_phase_tag = cfg
-            .phase_tag
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let clean_provider_name =
+            clean_provider_display_name(&cfg.provider_id, &cfg.provider_name);
+        let clean_model = clean_optional_text(cfg.model);
+        let clean_phase_tag = clean_optional_text(cfg.phase_tag);
 
         Ok(Arc::new(Self {
-            workspace_id: cfg.workspace_id,
+            workspace_id: Mutex::new(cfg.workspace_id),
             agent_name: cfg.agent_name,
             role: cfg.role,
             provider_id: cfg.provider_id,
             provider_name: clean_provider_name,
             model: clean_model,
             phase_tag: Mutex::new(clean_phase_tag),
-            cwd: clean_cwd,
+            cwd: launch.cwd,
             spawned_unix,
             created_at_unix: if cfg.created_at_unix == 0 {
                 spawned_unix
@@ -1153,18 +1381,459 @@ impl ManagedTerminal {
             use_first_message_hint: cfg.use_first_message_hint,
             first_message_hint: Mutex::new(cfg.first_message_hint),
             session_id: Mutex::new(cfg.session_id),
-            title_state,
-            master: Mutex::new(pair.master),
-            writer: writer_arc,
-            child: Mutex::new(child),
+            title_state: rt.title_state,
+            approval_patterns: cfg.approval_patterns,
+            backend: TerminalBackend::Local {
+                master: Mutex::new(Some(pair.master)),
+                child: Mutex::new(Some(child)),
+            },
+            writer: terminal_writer,
             child_pid,
-            state,
-            pty_write_tx,
-            pending_clipboard,
+            state: rt.state,
+            pty_write_tx: rt.pty_write_tx,
+            pending_clipboard: rt.pending_clipboard,
             cached_snapshot: Mutex::new(None),
             alive,
-            revision,
+            detached,
+            revision: rt.revision,
         }))
+    }
+
+    /// 通过 arbiter-pty-host 创建并托管新终端
+    pub fn spawn_hosted(
+        cfg: TerminalSpawnConfig,
+        client: Arc<PtyHostClient>,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Arc<Self>> {
+        let (cols, rows) = clamp_pty_size(cfg.cols, cfg.rows);
+        let launch = resolve_launch_params(&cfg);
+        let clean_provider_name =
+            clean_provider_display_name(&cfg.provider_id, &cfg.provider_name);
+        let clean_model = clean_optional_text(cfg.model);
+        let clean_phase_tag = clean_optional_text(cfg.phase_tag);
+        let clean_session_title = clean_optional_text(cfg.session_title);
+        let clean_custom_title = clean_optional_text(cfg.custom_title);
+        let clean_session_id = clean_optional_text(cfg.session_id);
+
+        let now_unix = unix_now_secs();
+        let initial_created_at = if cfg.created_at_unix == 0 {
+            now_unix
+        } else {
+            cfg.created_at_unix
+        };
+
+        let meta = HostTerminalMeta {
+            terminal_id: Uuid::new_v4(),
+            workspace_id: cfg.workspace_id,
+            agent_name: cfg.agent_name.clone(),
+            role: cfg.role.clone(),
+            provider_id: cfg.provider_id.clone(),
+            provider_name: clean_provider_name.clone(),
+            cwd: launch.cwd.to_string_lossy().to_string(),
+            model: clean_model.clone(),
+            phase_tag: clean_phase_tag.clone(),
+            session_id: clean_session_id.clone(),
+            session_title: clean_session_title.clone(),
+            custom_title: clean_custom_title.clone(),
+            auto_titled: cfg.auto_titled,
+            use_first_message_hint: cfg.use_first_message_hint,
+            first_message_hint: cfg.first_message_hint.clone(),
+            first_message_sent: cfg.initial_first_message_sent,
+            approval_patterns: cfg.approval_patterns.clone(),
+            created_at_unix: initial_created_at,
+            spawned_unix: now_unix,
+        };
+
+        let handle = client.create_terminal(CreateTerminalRequest {
+            meta,
+            bin: launch.bin,
+            args: launch.args,
+            cwd: launch.cwd.to_string_lossy().to_string(),
+            env: launch.env,
+            cols,
+            rows,
+        })?;
+        let host_terminal_id = handle.terminal_id;
+        let spawned_unix = if handle.spawned_unix == 0 {
+            now_unix
+        } else {
+            handle.spawned_unix
+        };
+        let created_at_unix = if cfg.created_at_unix == 0 {
+            spawned_unix
+        } else {
+            cfg.created_at_unix
+        };
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let replaying = Arc::new(AtomicBool::new(false));
+        let detached = Arc::new(AtomicBool::new(false));
+        let rt = build_term_runtime(
+            cols,
+            rows,
+            DEFAULT_SCROLLBACK_LINES,
+            clean_session_title,
+            clean_custom_title,
+            cfg.auto_titled,
+            cfg.initial_first_message_sent,
+            replaying,
+            on_wakeup.clone(),
+        );
+
+        let terminal_writer = TerminalWriter::Hosted {
+            terminal_id: host_terminal_id,
+            client: client.clone(),
+        };
+        let _writeback_thread =
+            spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
+        let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
+
+        spawn_hosted_event_loop(
+            handle.events,
+            ansi::Processor::new(),
+            rt.state.clone(),
+            alive.clone(),
+            detached.clone(),
+            rt.revision.clone(),
+            rt.pty_write_tx.clone(),
+            approval_regexes,
+            on_wakeup,
+        );
+
+        Ok(Arc::new(Self {
+            workspace_id: Mutex::new(cfg.workspace_id),
+            agent_name: cfg.agent_name,
+            role: cfg.role,
+            provider_id: cfg.provider_id,
+            provider_name: clean_provider_name,
+            model: clean_model,
+            phase_tag: Mutex::new(clean_phase_tag),
+            cwd: launch.cwd,
+            spawned_unix,
+            created_at_unix,
+            use_first_message_hint: cfg.use_first_message_hint,
+            first_message_hint: Mutex::new(cfg.first_message_hint),
+            session_id: Mutex::new(clean_session_id),
+            title_state: rt.title_state,
+            approval_patterns: cfg.approval_patterns,
+            backend: TerminalBackend::Hosted {
+                host_terminal_id,
+                client,
+            },
+            writer: terminal_writer,
+            child_pid: handle.child_pid,
+            state: rt.state,
+            pty_write_tx: rt.pty_write_tx,
+            pending_clipboard: rt.pending_clipboard,
+            cached_snapshot: Mutex::new(None),
+            alive,
+            detached,
+            revision: rt.revision,
+        }))
+    }
+
+    /// 附着 arbiter-pty-host 中已存在的托管终端并执行静默历史回放
+    pub fn attach_hosted(cfg: HostedAttachConfig) -> Result<Arc<Self>> {
+        let meta = cfg.info.meta;
+        let host_terminal_id = meta.terminal_id;
+        let client = cfg.client;
+        let handle = client.attach(host_terminal_id)?;
+        let events = handle.events;
+
+        let (cols, rows) = match events.recv_timeout(Duration::from_secs(5)) {
+            Ok(TerminalStreamEvent::AttachBegin { cols, rows }) => clamp_pty_size(cols, rows),
+            Ok(TerminalStreamEvent::Disconnected { reason }) => {
+                anyhow::bail!("附着托管终端 {host_terminal_id} 时连接断开: {reason}");
+            }
+            Ok(other) => {
+                let _ = client.detach(host_terminal_id);
+                anyhow::bail!("附着托管终端 {host_terminal_id} 收到非预期首帧事件: {other:?}");
+            }
+            Err(err) => {
+                let _ = client.detach(host_terminal_id);
+                anyhow::bail!("等待托管终端 {host_terminal_id} AttachBegin 超时或断连: {err}");
+            }
+        };
+
+        let max_scrollback = if cfg.scrollback_lines == 0 {
+            DEFAULT_SCROLLBACK_LINES
+        } else {
+            cfg.scrollback_lines
+        };
+        let replaying = Arc::new(AtomicBool::new(true));
+        let detached = Arc::new(AtomicBool::new(false));
+        let rt = build_term_runtime(
+            cols,
+            rows,
+            max_scrollback,
+            meta.session_title,
+            meta.custom_title,
+            meta.auto_titled,
+            meta.first_message_sent,
+            replaying.clone(),
+            cfg.on_wakeup.clone(),
+        );
+
+        let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+        let mut saw_exited = false;
+        let ready = loop {
+            match events.recv_timeout(Duration::from_secs(10)) {
+                Ok(TerminalStreamEvent::ReplayData { data, .. }) => {
+                    if !data.is_empty()
+                        && let Ok(mut guard) = rt.state.lock()
+                    {
+                        feed_bytes(&mut guard, &mut processor, &data);
+                    }
+                }
+                Ok(TerminalStreamEvent::AttachReady {
+                    child_pid,
+                    alive,
+                    exit_code: _,
+                    last_output_age_ms,
+                    ..
+                }) => {
+                    break (child_pid, alive, last_output_age_ms);
+                }
+                Ok(TerminalStreamEvent::Exited { .. }) => {
+                    saw_exited = true;
+                }
+                Ok(TerminalStreamEvent::LiveData(data)) => {
+                    if !data.is_empty()
+                        && let Ok(mut guard) = rt.state.lock()
+                    {
+                        feed_bytes(&mut guard, &mut processor, &data);
+                    }
+                }
+                Ok(TerminalStreamEvent::AttachBegin { .. }) => {}
+                Ok(TerminalStreamEvent::Disconnected { reason }) => {
+                    anyhow::bail!("重放托管终端 {host_terminal_id} 历史期间连接断开: {reason}");
+                }
+                Err(err) => {
+                    let _ = client.detach(host_terminal_id);
+                    anyhow::bail!("等待托管终端 {host_terminal_id} AttachReady 超时或断连: {err}");
+                }
+            }
+        };
+
+        replaying.store(false, Ordering::Release);
+
+        let (ready_child_pid, ready_alive, last_output_age_ms) = ready;
+        let effective_alive = ready_alive && !saw_exited;
+        let effective_approval_patterns = if cfg.approval_patterns.is_empty() {
+            meta.approval_patterns
+        } else {
+            cfg.approval_patterns
+        };
+        let approval_regexes = build_approval_regexes(&effective_approval_patterns);
+
+        {
+            let now = Instant::now();
+            let restored_last_output_at = now
+                .checked_sub(Duration::from_millis(last_output_age_ms))
+                .unwrap_or(now);
+            if let Ok(mut guard) = rt.state.lock() {
+                guard.last_output_at = restored_last_output_at;
+                guard.state = if !effective_alive {
+                    AgentState::Exited
+                } else if matches_screen_approval(&guard.term, &approval_regexes) {
+                    AgentState::WaitingApproval
+                } else if meta.provider_id == "shell" {
+                    // shell 初始保持 Busy，由后台巡检线程按子进程树精确结算 Idle
+                    AgentState::Busy
+                } else if last_output_age_ms < 3500 {
+                    AgentState::Busy
+                } else {
+                    AgentState::Idle
+                };
+            }
+        }
+
+        let alive = Arc::new(AtomicBool::new(effective_alive));
+        let terminal_writer = TerminalWriter::Hosted {
+            terminal_id: host_terminal_id,
+            client: client.clone(),
+        };
+
+        if effective_alive {
+            let _writeback_thread =
+                spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
+            spawn_hosted_event_loop(
+                events,
+                processor,
+                rt.state.clone(),
+                alive.clone(),
+                detached.clone(),
+                rt.revision.clone(),
+                rt.pty_write_tx.clone(),
+                approval_regexes,
+                cfg.on_wakeup,
+            );
+        } else if let Ok(mut tx) = rt.pty_write_tx.lock() {
+            let _ = tx.take();
+        }
+
+        let cwd = {
+            let raw = meta.cwd.trim();
+            let path = if raw.is_empty() {
+                cfg.fallback_cwd
+            } else {
+                PathBuf::from(raw)
+            };
+            arbiter_workspace::strip_windows_verbatim_prefix(path)
+        };
+        let clean_provider_name =
+            clean_provider_display_name(&meta.provider_id, &meta.provider_name);
+        let clean_model = clean_optional_text(meta.model);
+        let clean_phase_tag = clean_optional_text(meta.phase_tag);
+        let clean_session_id = clean_optional_text(meta.session_id);
+        let spawned_unix = if meta.spawned_unix == 0 {
+            unix_now_secs()
+        } else {
+            meta.spawned_unix
+        };
+        let created_at_unix = if meta.created_at_unix == 0 {
+            spawned_unix
+        } else {
+            meta.created_at_unix
+        };
+
+        Ok(Arc::new(Self {
+            workspace_id: Mutex::new(meta.workspace_id),
+            agent_name: meta.agent_name,
+            role: meta.role,
+            provider_id: meta.provider_id,
+            provider_name: clean_provider_name,
+            model: clean_model,
+            phase_tag: Mutex::new(clean_phase_tag),
+            cwd,
+            spawned_unix,
+            created_at_unix,
+            use_first_message_hint: meta.use_first_message_hint,
+            first_message_hint: Mutex::new(meta.first_message_hint),
+            session_id: Mutex::new(clean_session_id),
+            title_state: rt.title_state,
+            approval_patterns: effective_approval_patterns,
+            backend: TerminalBackend::Hosted {
+                host_terminal_id,
+                client,
+            },
+            writer: terminal_writer,
+            child_pid: ready_child_pid.or(cfg.info.child_pid),
+            state: rt.state,
+            pty_write_tx: rt.pty_write_tx,
+            pending_clipboard: rt.pending_clipboard,
+            cached_snapshot: Mutex::new(None),
+            alive,
+            detached,
+            revision: rt.revision,
+        }))
+    }
+
+    pub fn workspace_id(&self) -> Uuid {
+        self.workspace_id
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|e| *e.into_inner())
+    }
+
+    pub fn set_workspace_id(&self, ws_id: Uuid) -> bool {
+        let changed = {
+            let mut g = self
+                .workspace_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *g != ws_id {
+                *g = ws_id;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.sync_host_meta();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn host_terminal_id(&self) -> Option<Uuid> {
+        match &self.backend {
+            TerminalBackend::Hosted {
+                host_terminal_id, ..
+            } => Some(*host_terminal_id),
+            TerminalBackend::Local { .. } => None,
+        }
+    }
+
+    pub fn is_hosted(&self) -> bool {
+        matches!(self.backend, TerminalBackend::Hosted { .. })
+    }
+
+    pub fn first_message_sent(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.first_message_sent)
+            .unwrap_or(false)
+    }
+
+    pub fn first_message_hint(&self) -> String {
+        self.first_message_hint
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn approval_patterns(&self) -> &[String] {
+        &self.approval_patterns
+    }
+
+    pub fn to_host_meta(&self) -> Option<HostTerminalMeta> {
+        let terminal_id = self.host_terminal_id()?;
+        let (session_title, custom_title, auto_titled) = self
+            .title_state
+            .lock()
+            .map(|g| {
+                (
+                    g.session_title.clone(),
+                    g.custom_title.clone(),
+                    g.auto_titled,
+                )
+            })
+            .unwrap_or((None, None, false));
+        Some(HostTerminalMeta {
+            terminal_id,
+            workspace_id: self.workspace_id(),
+            agent_name: self.agent_name.clone(),
+            role: self.role.clone(),
+            provider_id: self.provider_id.clone(),
+            provider_name: self.provider_name.clone(),
+            cwd: self.cwd.to_string_lossy().to_string(),
+            model: self.model.clone(),
+            phase_tag: self.phase_tag(),
+            session_id: self.session_id(),
+            session_title,
+            custom_title,
+            auto_titled,
+            use_first_message_hint: self.use_first_message_hint,
+            first_message_hint: self.first_message_hint(),
+            first_message_sent: self.first_message_sent(),
+            approval_patterns: self.approval_patterns.clone(),
+            created_at_unix: self.created_at_unix,
+            spawned_unix: self.spawned_unix,
+        })
+    }
+
+    pub fn sync_host_meta(&self) {
+        if let TerminalBackend::Hosted {
+            host_terminal_id,
+            client,
+        } = &self.backend
+            && let Some(meta) = self.to_host_meta()
+        {
+            let _ = client.update_meta(*host_terminal_id, meta);
+        }
     }
 
     pub fn child_pid(&self) -> Option<u32> {
@@ -1180,15 +1849,22 @@ impl ManagedTerminal {
     }
 
     pub fn set_phase_tag(&self, tag: Option<String>) -> bool {
-        let clean = tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Ok(mut g) = self.phase_tag.lock()
+        let clean = clean_optional_text(tag);
+        let changed = if let Ok(mut g) = self.phase_tag.lock()
             && *g != clean
         {
             *g = clean;
+            true
+        } else {
+            false
+        };
+        if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
-            return true;
+            self.sync_host_meta();
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn last_output_at(&self) -> Instant {
@@ -1203,15 +1879,22 @@ impl ManagedTerminal {
     }
 
     pub fn set_session_id(&self, sid: Option<String>) -> bool {
-        let clean = sid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Ok(mut g) = self.session_id.lock()
+        let clean = clean_optional_text(sid);
+        let changed = if let Ok(mut g) = self.session_id.lock()
             && *g != clean
         {
             *g = clean;
+            true
+        } else {
+            false
+        };
+        if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
-            return true;
+            self.sync_host_meta();
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn display_title(&self) -> String {
@@ -1243,17 +1926,22 @@ impl ManagedTerminal {
     }
 
     pub fn set_session_title(&self, title: Option<String>) -> bool {
-        let clean = title
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Ok(mut g) = self.title_state.lock()
+        let clean = clean_optional_text(title);
+        let changed = if let Ok(mut g) = self.title_state.lock()
             && g.session_title != clean
         {
             g.session_title = clean;
+            true
+        } else {
+            false
+        };
+        if changed {
             self.revision.fetch_add(1, Ordering::Relaxed);
-            return true;
+            self.sync_host_meta();
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn auto_titled(&self) -> bool {
@@ -1270,16 +1958,23 @@ impl ManagedTerminal {
         if clean.is_empty() {
             return false;
         }
-        if let Ok(mut g) = self.title_state.lock() {
+        let changed = if let Ok(mut g) = self.title_state.lock() {
             let changed = g.session_title.as_deref() != Some(&clean) || !g.auto_titled;
             if changed {
                 g.session_title = Some(clean);
                 g.auto_titled = true;
-                self.revision.fetch_add(1, Ordering::Relaxed);
-                return true;
             }
+            changed
+        } else {
+            false
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.sync_host_meta();
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn custom_title(&self) -> Option<String> {
@@ -1290,21 +1985,28 @@ impl ManagedTerminal {
     }
 
     pub fn set_custom_title(&self, title: Option<String>) -> bool {
-        let clean = title
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Ok(mut g) = self.title_state.lock() {
+        let clean = clean_optional_text(title);
+        let changed = if let Ok(mut g) = self.title_state.lock() {
             let clear_auto = clean.is_none() && g.auto_titled;
             if g.custom_title != clean || clear_auto {
                 g.custom_title = clean;
                 if clear_auto {
                     g.auto_titled = false;
                 }
-                self.revision.fetch_add(1, Ordering::Relaxed);
-                return true;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.sync_host_meta();
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn is_focused(&self) -> bool {
@@ -1443,10 +2145,7 @@ impl ManagedTerminal {
                 guard.last_unsubmitted_keystroke_at = Some(Instant::now());
             }
         }
-        if let Ok(mut w) = self.writer.lock() {
-            w.write_all(bytes)?;
-            w.flush()?;
-        }
+        self.writer.write_bytes(bytes)?;
         self.revision.fetch_add(1, Ordering::Relaxed);
         Ok(is_submit)
     }
@@ -1473,10 +2172,7 @@ impl ManagedTerminal {
         if bytes.is_empty() {
             return;
         }
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        let _ = self.writer.write_bytes(bytes);
     }
 
     /// 鼠标滚轮回滚或下翻终端历史缓冲区
@@ -1564,10 +2260,7 @@ impl ManagedTerminal {
         if cleared_primary {
             self.revision.fetch_add(1, Ordering::Relaxed);
         }
-        if let Ok(mut w) = self.writer.lock() {
-            w.write_all(b"\x0c")?;
-            w.flush()?;
-        }
+        self.writer.write_bytes(b"\x0c")?;
         Ok(())
     }
 
@@ -1581,16 +2274,28 @@ impl ManagedTerminal {
 
     /// 动态更新尚待发送的首次派单提示词
     pub fn set_first_message_hint(&self, hint: String) {
-        if let Ok(mut g) = self.first_message_hint.lock() {
-            *g = hint;
+        let changed = if let Ok(mut g) = self.first_message_hint.lock() {
+            if *g != hint {
+                *g = hint;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.sync_host_meta();
         }
     }
 
     /// 通过 Bracketed Paste 协议注入多行消息并延迟 50ms 发送回车
     pub fn inject_bracketed_paste(&self, mut message: String) -> Result<()> {
+        let mut first_sent_changed = false;
         if let Ok(mut guard) = self.state.lock() {
             if self.use_first_message_hint && !guard.first_message_sent {
                 guard.first_message_sent = true;
+                first_sent_changed = true;
                 let hint = self
                     .first_message_hint
                     .lock()
@@ -1611,24 +2316,17 @@ impl ManagedTerminal {
             guard.last_unsubmitted_keystroke_at = None;
             guard.last_output_at = Instant::now();
         }
+        if first_sent_changed {
+            self.sync_host_meta();
+        }
 
         let payload = format!("\x1b[200~{message}\x1b[201~");
-        {
-            let mut w = self
-                .writer
-                .lock()
-                .map_err(|e| anyhow::anyhow!("PTY writer 锁异常: {e}"))?;
-            w.write_all(payload.as_bytes())?;
-            w.flush()?;
-        }
+        self.writer.write_bytes(payload.as_bytes())?;
 
         let writer_ref = self.writer.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(180));
-            if let Ok(mut w) = writer_ref.lock() {
-                let _ = w.write_all(b"\r");
-                let _ = w.flush();
-            }
+            let _ = writer_ref.write_bytes(b"\r");
         });
 
         self.revision.fetch_add(1, Ordering::Relaxed);
@@ -1636,21 +2334,38 @@ impl ManagedTerminal {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        let cols = cols.max(20);
-        let rows = rows.max(6);
-        if let Ok(master) = self.master.lock() {
-            master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })?;
-        }
+        let (cols, rows) = clamp_pty_size(cols, rows);
+        let backend_res = match &self.backend {
+            TerminalBackend::Local { master, .. } => {
+                if let Ok(master_guard) = master.lock()
+                    && let Some(m) = master_guard.as_ref()
+                {
+                    m.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            TerminalBackend::Hosted {
+                host_terminal_id,
+                client,
+            } => {
+                if self.is_alive() {
+                    client.resize(*host_terminal_id, cols, rows)
+                } else {
+                    Ok(())
+                }
+            }
+        };
         if let Ok(mut guard) = self.state.lock() {
             resize_term_state(&mut guard, cols as usize, rows as usize);
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        backend_res
     }
 
     /// 提取当前终端可见屏幕共享渲染快照（按 revision 命中缓存，零重复分配）
@@ -1797,14 +2512,40 @@ impl ManagedTerminal {
         logical_line_range_in_term(&guard.term, guard.evicted_lines, abs_line)
     }
 
-    pub fn kill(&self) {
-        self.alive.store(false, Ordering::SeqCst);
+    /// 仅解除本地终端连接与写回线程，保持远端 Host PTY 存活
+    pub fn detach(&self) {
+        self.detached.store(true, Ordering::SeqCst);
         if let Ok(mut tx) = self.pty_write_tx.lock() {
             let _ = tx.take();
         }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+    }
+
+    pub fn kill(&self) {
+        self.detached.store(false, Ordering::SeqCst);
+        match &self.backend {
+            TerminalBackend::Local { child, .. } => {
+                self.alive.store(false, Ordering::SeqCst);
+                if let Ok(mut tx) = self.pty_write_tx.lock() {
+                    let _ = tx.take();
+                }
+                if let Ok(mut child_guard) = child.lock()
+                    && let Some(mut c) = child_guard.take()
+                {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            TerminalBackend::Hosted {
+                host_terminal_id,
+                client,
+            } => {
+                // 无论本地 alive 为 true 还是 false（覆盖 60s HostExitedRetained 保留期），无条件请求 Host 销毁
+                let _ = client.kill_terminal(*host_terminal_id, Duration::from_millis(500));
+                self.alive.store(false, Ordering::SeqCst);
+                if let Ok(mut tx) = self.pty_write_tx.lock() {
+                    let _ = tx.take();
+                }
+            }
         }
         if let Ok(mut guard) = self.state.lock() {
             guard.state = AgentState::Exited;
@@ -3031,6 +3772,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             revision: Arc::new(AtomicU64::new(0)),
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: Arc::new(Mutex::new(None)),
+            replaying: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
         let cfg = TermConfig {
@@ -3126,6 +3868,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             revision: Arc::new(AtomicU64::new(0)),
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: pending_clipboard.clone(),
+            replaying: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
         let mut term = Term::new(cfg, &PtyDimensions { cols: 20, rows: 4 }, listener);
@@ -3406,6 +4149,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             revision: revision.clone(),
             pty_write_tx: pty_write_tx.clone(),
             pending_clipboard: pending_clipboard.clone(),
+            replaying: Arc::new(AtomicBool::new(false)),
             on_wakeup: Some(wake_cb),
         };
 
@@ -3466,7 +4210,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         // 通道写回线程在发送端释放后立刻退出，不泄漏 OS 线程
         let sink: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
         let writer_arc = Arc::new(Mutex::new(sink));
-        let handle = spawn_pty_writeback_thread(writer_arc, rx);
+        let handle = spawn_pty_writeback_thread(TerminalWriter::Local(writer_arc), rx);
         if let Ok(mut tx) = pty_write_tx.lock() {
             let _ = tx.take();
         }

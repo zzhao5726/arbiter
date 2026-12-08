@@ -162,6 +162,20 @@ pub enum OpenFileKind {
     Binary { byte_size: u64 },
 }
 
+/// 待确认的统一退出/更新重启意图
+#[derive(Clone, Debug)]
+pub enum PendingExitIntent {
+    ManualQuit,
+    UpdateRelaunch { target_app: PathBuf },
+}
+
+/// 手动退出时针对活跃终端的处理策略
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitTerminalPolicy {
+    KeepAliveDetach,
+    KillAll,
+}
+
 pub fn is_image_preview_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
@@ -1942,9 +1956,12 @@ pub struct ArbiterApp {
     // 悬浮 Toast 与关闭确认
     pub status_banner: Option<(bool, String)>,
     pub notice_seq: u64,
-    pub pending_force_close: bool,
+    pub pending_exit_intent: Option<PendingExitIntent>,
+    pub confirmed_exit_policy: Option<ExitTerminalPolicy>,
+    pub unsaved_exit_resolved: bool,
+    pub exit_finalized: bool,
     pub show_unsaved_exit_modal: bool,
-    pub force_quit_confirmed: bool,
+    pub show_busy_exit_modal: bool,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -1985,10 +2002,28 @@ impl ArbiterApp {
         let hub = SwarmHub::new(home.clone(), ctl_bin_dir);
         hub.attach_project_store(store.clone());
 
-        let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
         let plugin_host =
             Arc::new(PluginHost::load_from_home(&home).expect("初始化 Arbiter 插件宿主失败"));
         set_extra_search_paths(collect_search_paths());
+        let approval_patterns: HashMap<String, Vec<String>> = plugin_host
+            .providers()
+            .into_iter()
+            .filter(|p| !p.approval_patterns.is_empty())
+            .map(|p| (p.id, p.approval_patterns))
+            .collect();
+        hub.set_provider_approval_patterns(approval_patterns);
+
+        match crate::self_check::sync_pty_host_binary(&home) {
+            Ok(path) => hub.set_pty_host_binary(path),
+            Err(err) => {
+                eprintln!(
+                    "[arbiter] 同步 arbiter-pty-host 二进制失败，将平滑降级为本地直连模式: {err:#}"
+                );
+            }
+        }
+        hub.attach_all_live_host_terminals();
+
+        let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
         let selected_provider_id = plugin_host
             .available_providers()
             .first()
@@ -3277,9 +3312,12 @@ impl ArbiterApp {
             updater_channel_switch_error: None,
             status_banner: None,
             notice_seq: 0,
-            pending_force_close: false,
+            pending_exit_intent: None,
+            confirmed_exit_policy: None,
+            unsaved_exit_resolved: false,
+            exit_finalized: false,
             show_unsaved_exit_modal: false,
-            force_quit_confirmed: false,
+            show_busy_exit_modal: false,
             _subscriptions: subscriptions,
         };
 
@@ -3722,7 +3760,7 @@ impl ArbiterApp {
                 .timer(Duration::from_millis(delay_ms))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.notice_seq == seq && !app.pending_force_close {
+                if app.notice_seq == seq && app.pending_exit_intent.is_none() {
                     app.status_banner = None;
                     cx.notify();
                 }
@@ -3734,7 +3772,6 @@ impl ArbiterApp {
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         self.status_banner = None;
-        self.pending_force_close = false;
         cx.notify();
     }
 
@@ -3849,37 +3886,106 @@ impl ArbiterApp {
         }
     }
 
-    /// 窗口关闭确认：存在未保存文件时弹出保存确认框；存在 Busy/WaitingApproval 终端时拦截一次提示确认；退出前清理合并租约
-    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.force_quit_confirmed {
-            if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
-                let _ = cleanup_merge_lease(lease);
-            }
-            self.lsp.shutdown_all_detached();
-            self.hub.shutdown_all();
-            return true;
+    /// 退出或重启前清理当前活跃合并租约
+    fn cleanup_active_merge_lease(&self) {
+        if let Some(lease) = self
+            .merge_resolver
+            .as_ref()
+            .and_then(|r| r.session.lease.as_ref())
+        {
+            let _ = cleanup_merge_lease(lease);
         }
-        if !self.collect_all_unsaved_files(cx).is_empty() {
+    }
+
+    /// 取消当前待确认的退出或更新重启意图并关闭对应弹窗
+    pub fn cancel_pending_exit(&mut self) {
+        self.pending_exit_intent = None;
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.show_unsaved_exit_modal = false;
+        self.show_busy_exit_modal = false;
+    }
+
+    /// 统一推进退出与更新重启状态机（依次完成未保存检查、活跃终端策略确认与收尾）
+    pub fn continue_pending_exit(&mut self, cx: &mut Context<Self>) {
+        if self.exit_finalized {
+            cx.quit();
+            return;
+        }
+        let Some(intent) = self.pending_exit_intent.clone() else {
+            return;
+        };
+        if !self.unsaved_exit_resolved && !self.collect_all_unsaved_files(cx).is_empty() {
             self.close_all_modals();
             self.show_unsaved_exit_modal = true;
             cx.notify();
-            return false;
+            return;
         }
-        if self.pending_force_close || !self.hub.any_busy() {
-            if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
-                let _ = cleanup_merge_lease(lease);
+        match intent {
+            PendingExitIntent::UpdateRelaunch { target_app } => {
+                if target_app.as_os_str().is_empty() || !target_app.exists() {
+                    self.cancel_pending_exit();
+                    self.set_notice(true, "未找到待更新重启的目标安装包或应用路径", cx);
+                    return;
+                }
+                self.cleanup_active_merge_lease();
+                self.hub.detach_all();
+                match relaunch_app(&target_app) {
+                    Err(e) => {
+                        self.cancel_pending_exit();
+                        self.hub.recover_after_failed_detach();
+                        self.set_notice(true, format!("重启新版失败，已恢复当前会话: {e:#}"), cx);
+                        cx.notify();
+                    }
+                    Ok(()) => {
+                        self.lsp.shutdown_all_detached();
+                        self.exit_finalized = true;
+                        cx.quit();
+                    }
+                }
             }
-            self.lsp.shutdown_all_detached();
-            self.hub.shutdown_all();
+            PendingExitIntent::ManualQuit => match self.confirmed_exit_policy {
+                Some(ExitTerminalPolicy::KeepAliveDetach) => {
+                    self.cleanup_active_merge_lease();
+                    self.hub.detach_all();
+                    self.lsp.shutdown_all_detached();
+                    self.exit_finalized = true;
+                    cx.quit();
+                }
+                Some(ExitTerminalPolicy::KillAll) => {
+                    self.cleanup_active_merge_lease();
+                    self.hub.kill_all();
+                    self.lsp.shutdown_all_detached();
+                    self.exit_finalized = true;
+                    cx.quit();
+                }
+                None => {
+                    if self.hub.busy_terminals_summary().is_empty() {
+                        self.cleanup_active_merge_lease();
+                        self.hub.kill_all();
+                        self.lsp.shutdown_all_detached();
+                        self.exit_finalized = true;
+                        cx.quit();
+                    } else {
+                        self.close_all_modals();
+                        self.show_busy_exit_modal = true;
+                        cx.notify();
+                    }
+                }
+            },
+        }
+    }
+
+    /// 窗口关闭确认：由统一退出状态机依次校验未保存文件与活跃/待审批 CLI 终端处理策略
+    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.exit_finalized {
             return true;
         }
-        self.pending_force_close = true;
-        self.status_banner = Some((
-            true,
-            "当前仍有运行中或等待审批的 CLI 终端：再次点击窗口关闭按钮可强制终止并退出".to_string(),
-        ));
-        cx.notify();
-        false
+        self.pending_exit_intent = Some(PendingExitIntent::ManualQuit);
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.continue_pending_exit(cx);
+        self.exit_finalized
     }
 
     /// 统一切换并持久化工作区当前激活终端焦点（并更新跨工作区记忆缓存）
@@ -3950,9 +4056,7 @@ impl ArbiterApp {
         self.inline_create = None;
         self.inline_create_sub = None;
         self.expanded_ro_ref.clear();
-        if self.hub.workspace_terminals(workspace_id).is_empty() {
-            self.restore_saved_terminals_for(workspace_id, true, cx);
-        }
+        self.restore_saved_terminals_for(workspace_id, true, cx);
 
         let terms = self.hub.workspace_terminals(workspace_id);
         if ws_changed {
@@ -4220,11 +4324,10 @@ impl ArbiterApp {
         if let Some(existing) = self.terminal_views.get(&key).cloned() {
             if !Arc::ptr_eq(&existing.read(cx).term, term) {
                 existing.update(cx, |tv, cx| {
-                    tv.term = term.clone();
+                    tv.rebind_terminal(term.clone(), cx);
                     tv.focus_handle = fh.clone();
                     tv.app = app_weak.clone();
                     tv.set_font_size(font_size, cx);
-                    cx.notify();
                 });
             }
             return existing;
@@ -4413,6 +4516,7 @@ impl ArbiterApp {
             || self.show_cli_edit_modal
             || self.force_delete_ws_confirm.is_some()
             || self.show_unsaved_exit_modal
+            || self.show_busy_exit_modal
             || !self.pending_rail_delete_sessions.is_empty()
             || self.show_sessions_modal
             || self.show_usage_modal
@@ -7185,6 +7289,7 @@ impl ArbiterApp {
         self.show_updater_modal = false;
         self.show_about_modal = false;
         self.show_unsaved_exit_modal = false;
+        self.show_busy_exit_modal = false;
         self.lsp_toolbar_menu_open = false;
         self.symbol_search = None;
         self.breadcrumbs.open_dropdown_idx = None;
@@ -11357,13 +11462,15 @@ impl ArbiterApp {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.hub.workspace_terminals(ws_id).is_empty() {
+        if self.hub.is_workspace_restored(ws_id) {
             return;
         }
         let saved = self.hub.load_saved_terminals(ws_id);
         if saved.is_empty() {
+            self.hub.mark_workspace_restored(ws_id);
             return;
         }
+        let existing_terms = self.hub.workspace_terminals(ws_id);
         let all_ws_ids = self.all_workspace_ids();
         let claimed_owners = self.hub.all_claimed_session_owners(&all_ws_ids);
         let cur_record_sids: HashSet<(String, String)> = self
@@ -11392,6 +11499,18 @@ impl ArbiterApp {
         let mut preferred_active: Option<String> = None;
 
         for entry in saved {
+            if let Some(matched) = existing_terms.iter().find(|t| {
+                entry
+                    .host_terminal_id
+                    .is_some_and(|hid| t.host_terminal_id() == Some(hid))
+                    || t.agent_name == entry.agent_name
+            }) {
+                if entry.is_active {
+                    preferred_active = Some(matched.agent_name.clone());
+                }
+                continue;
+            }
+
             let Some(provider) = self.plugin_host.find_provider(&entry.provider_id) else {
                 continue;
             };
@@ -11423,6 +11542,7 @@ impl ArbiterApp {
                 ok_count += 1;
             }
         }
+        self.hub.mark_workspace_restored(ws_id);
         if skipped_dup {
             self.hub.persist_workspace_terminals(ws_id);
         }
@@ -11478,6 +11598,7 @@ impl ArbiterApp {
             auto_titled: existing.auto_titled(),
             is_active: true,
             created_at_unix: existing.created_at_unix,
+            host_terminal_id: None,
         };
         match self
             .hub
@@ -25650,24 +25771,14 @@ impl ArbiterApp {
     }
 
     pub fn relaunch_updated_app_action(&mut self, cx: &mut Context<Self>) {
-        if !self.collect_all_unsaved_files(cx).is_empty() {
-            self.close_all_modals();
-            self.show_unsaved_exit_modal = true;
-            cx.notify();
-            return;
-        }
-        let Some(target) = self.updater_installed_app.clone() else {
+        let Some(target_app) = self.updater_installed_app.clone() else {
+            self.set_notice(true, "尚未就绪可用的更新重启目标", cx);
             return;
         };
-        match relaunch_app(&target) {
-            Ok(()) => {
-                self.force_quit_confirmed = true;
-                cx.quit();
-            }
-            Err(e) => {
-                self.set_notice(true, format!("重启新版失败: {e:#}"), cx);
-            }
-        }
+        self.pending_exit_intent = Some(PendingExitIntent::UpdateRelaunch { target_app });
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.continue_pending_exit(cx);
     }
 
     pub fn send_diff_review_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
