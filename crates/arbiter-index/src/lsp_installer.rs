@@ -14,6 +14,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// LSP 服务端工具链安装来源分类。
@@ -95,13 +97,27 @@ pub fn lsp_managed_root(arbiter_home: &Path) -> PathBuf {
     arbiter_home.join("tools/lsp")
 }
 
+/// 返回 Node 系语言（TypeScript / Vue / PHP / Python npm 路径）各自独立受管的隔离目录。
+pub fn lsp_node_managed_dir(arbiter_home: &Path, lang_id: LspLangId) -> Option<PathBuf> {
+    let root = lsp_managed_root(arbiter_home);
+    match lang_id {
+        LspLangId::TypeScript => Some(root.join("node/typescript")),
+        LspLangId::Vue => Some(root.join("node/vue")),
+        LspLangId::Php => Some(root.join("node/php")),
+        LspLangId::Python => Some(root.join("node/python")),
+        _ => None,
+    }
+}
+
 /// 返回指定语言的受管隔离根目录。
 pub fn lsp_managed_dir_for_lang(arbiter_home: &Path, lang_id: LspLangId) -> PathBuf {
     let root = lsp_managed_root(arbiter_home);
     match lang_id {
         LspLangId::Java => arbiter_home.join("tools/jdtls"),
         LspLangId::Go => root.join("go"),
-        LspLangId::TypeScript | LspLangId::Vue | LspLangId::Php => root.join("node"),
+        LspLangId::TypeScript | LspLangId::Vue | LspLangId::Php => {
+            lsp_node_managed_dir(arbiter_home, lang_id).unwrap()
+        }
         LspLangId::Python => root.join("python"),
         LspLangId::Rust => root.join("rust"),
         LspLangId::Cpp => root.join("clangd"),
@@ -112,8 +128,12 @@ pub fn lsp_managed_dir_for_lang(arbiter_home: &Path, lang_id: LspLangId) -> Path
 pub fn lsp_managed_bin_dirs(arbiter_home: &Path) -> Vec<PathBuf> {
     let root = lsp_managed_root(arbiter_home);
     let mut dirs = vec![
-        root.join("go/bin"),
+        root.join("node/typescript/node_modules/.bin"),
+        root.join("node/vue/node_modules/.bin"),
+        root.join("node/php/node_modules/.bin"),
+        root.join("node/python/node_modules/.bin"),
         root.join("node/node_modules/.bin"),
+        root.join("go/bin"),
         root.join("python/bin"),
         root.join("rust/bin"),
         root.join("clangd/bin"),
@@ -325,17 +345,18 @@ pub fn default_install_hint(lang_id: LspLangId) -> String {
                 .to_string()
         }
         LspLangId::Php => {
-            "intelephense（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node）".to_string()
+            "intelephense（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/php）".to_string()
         }
         LspLangId::TypeScript => {
-            "@vtsls/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node）"
+            "@vtsls/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/typescript）"
                 .to_string()
         }
         LspLangId::Vue => {
-            "@vue/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node）".to_string()
+            "@vue/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/vue）"
+                .to_string()
         }
         LspLangId::Python => {
-            "basedpyright（优先 npm 托管至 ~/.arbiter/tools/lsp/node，缺失 npm 时自动降级 python3 -m venv）"
+            "basedpyright（优先 npm 托管至 ~/.arbiter/tools/lsp/node/python，缺失 npm 时自动降级 python3 -m venv）"
                 .to_string()
         }
         LspLangId::Rust => {
@@ -742,6 +763,174 @@ fn plan_go(
     }
 }
 
+fn plan_node_new_dir_uninstall(
+    lang_id: LspLangId,
+    pkg: &str,
+    target_label: String,
+    probe: &LanguageProbeStatus,
+    new_node_dir: &Path,
+    legacy_node_dir: &Path,
+    legacy_node_bin: &Path,
+    env: &PrereqEnv,
+) -> LspInstallPlan {
+    let target_path = probe
+        .resolved_command
+        .clone()
+        .unwrap_or_else(|| new_node_dir.to_path_buf());
+    let source_label = probe.install_source.label().to_string();
+    let has_legacy_residual = legacy_node_bin.is_file();
+
+    if !has_legacy_residual {
+        let preview = format!("rm -rf {}", sh_quote(new_node_dir));
+        let shell = format!(
+            "rm -rf {} && echo \"已卸载 Arbiter 托管 {pkg}\"",
+            sh_quote(new_node_dir)
+        );
+        let win_guide = format!(
+            "请删除受管隔离目录：\nRemove-Item -Recurse -Force \"{}\"",
+            new_node_dir.display()
+        );
+        return finalize_platform_shell(
+            LspInstallPlan {
+                lang_id,
+                action: LspInstallAction::Uninstall,
+                target_label,
+                source_label,
+                target_path,
+                command_preview: preview,
+                shell_command: Some(shell),
+                manual_guide: None,
+                missing_prereq: None,
+            },
+            Some(win_guide),
+        );
+    }
+
+    if let Some(npm_bin) = env.npm.as_deref() {
+        let preview = format!(
+            "rm -rf {} && npm --prefix {} uninstall {pkg}",
+            sh_quote(new_node_dir),
+            sh_quote(legacy_node_dir)
+        );
+        let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
+        let shell = format!(
+            "set -e\n{path_prefix}\nrm -rf {new_dir}\n{npm} --prefix {legacy_dir} uninstall {pkg}\necho \"已卸载 Arbiter 托管 {pkg}（含旧共享目录残留）\"",
+            new_dir = sh_quote(new_node_dir),
+            legacy_dir = sh_quote(legacy_node_dir),
+            npm = sh_quote(npm_bin),
+        );
+        let win_guide = format!(
+            "请在终端运行以下命令删除受管隔离目录并清理旧共享目录残留：\nRemove-Item -Recurse -Force \"{}\" ; npm --prefix \"{}\" uninstall {pkg}",
+            new_node_dir.display(),
+            legacy_node_dir.display()
+        );
+        return finalize_platform_shell(
+            LspInstallPlan {
+                lang_id,
+                action: LspInstallAction::Uninstall,
+                target_label,
+                source_label,
+                target_path,
+                command_preview: preview,
+                shell_command: Some(shell),
+                manual_guide: None,
+                missing_prereq: None,
+            },
+            Some(win_guide),
+        );
+    }
+
+    let legacy_cmd = format!("npm --prefix {} uninstall {pkg}", sh_quote(legacy_node_dir));
+    let preview = format!("rm -rf {}", sh_quote(new_node_dir));
+    let residual_msg = format!(
+        "已删除隔离目录 {}，但旧共享目录仍有残留（{}）且缺少 npm；重探或安装 npm 后可执行：{legacy_cmd}",
+        new_node_dir.display(),
+        legacy_node_bin.display()
+    );
+    let shell = format!(
+        "rm -rf {} && printf '%s\\n' '{}'",
+        sh_quote(new_node_dir),
+        residual_msg.replace('\'', "'\\''")
+    );
+    let manual_guide = format!(
+        "检测到旧共享目录仍有残留（{}），但本机缺少 `npm` 命令。删除隔离目录后，重探或安装 `npm` 后可执行二次卸载：\n{legacy_cmd}",
+        legacy_node_bin.display()
+    );
+    let win_guide = format!(
+        "请删除受管隔离目录：\nRemove-Item -Recurse -Force \"{}\"\n检测到旧共享目录仍有残留（{}）且缺少 `npm`，重探或安装 `npm` 后请继续执行二次卸载：\nnpm --prefix \"{}\" uninstall {pkg}",
+        new_node_dir.display(),
+        legacy_node_bin.display(),
+        legacy_node_dir.display()
+    );
+    finalize_platform_shell(
+        LspInstallPlan {
+            lang_id,
+            action: LspInstallAction::Uninstall,
+            target_label,
+            source_label,
+            target_path,
+            command_preview: preview,
+            shell_command: Some(shell),
+            manual_guide: Some(manual_guide),
+            missing_prereq: None,
+        },
+        Some(win_guide),
+    )
+}
+
+fn plan_node_legacy_dir_uninstall(
+    lang_id: LspLangId,
+    pkg: &str,
+    target_label: String,
+    probe: &LanguageProbeStatus,
+    legacy_node_dir: &Path,
+    legacy_node_bin: PathBuf,
+    env: &PrereqEnv,
+) -> LspInstallPlan {
+    let preview = format!("npm --prefix {} uninstall {pkg}", sh_quote(legacy_node_dir));
+    let target_path = probe.resolved_command.clone().unwrap_or(legacy_node_bin);
+    let source_label = probe.install_source.label().to_string();
+    let Some(npm_bin) = env.npm.as_deref() else {
+        return LspInstallPlan {
+            lang_id,
+            action: LspInstallAction::Uninstall,
+            target_label,
+            source_label,
+            target_path,
+            command_preview: preview.clone(),
+            shell_command: None,
+            manual_guide: Some(format!(
+                "未检测到 `npm` 命令，无法执行自动卸载。请在安装 Node.js 后执行：\n{preview}"
+            )),
+            missing_prereq: Some("未检测到 Node.js / npm (`npm` 命令)".to_string()),
+        };
+    };
+    let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
+    let shell = format!(
+        "set -e\n{path_prefix}\n{npm} --prefix {dir} uninstall {pkg}\necho \"已卸载 Arbiter 托管 {pkg}\"",
+        dir = sh_quote(legacy_node_dir),
+        npm = sh_quote(npm_bin),
+    );
+    let win_guide = format!(
+        "请在终端运行以下命令卸载受管包：\nnpm --prefix \"{}\" uninstall {pkg}",
+        legacy_node_dir.display()
+    );
+    finalize_platform_shell(
+        LspInstallPlan {
+            lang_id,
+            action: LspInstallAction::Uninstall,
+            target_label,
+            source_label,
+            target_path,
+            command_preview: preview,
+            shell_command: Some(shell),
+            manual_guide: None,
+            missing_prereq: None,
+        },
+        Some(win_guide),
+    )
+}
+
 fn plan_node_lang(
     arbiter_home: &Path,
     lang_id: LspLangId,
@@ -751,8 +940,12 @@ fn plan_node_lang(
 ) -> LspInstallPlan {
     let (pkg, bin) = npm_pkg_and_bin(lang_id).expect("node-based language");
     let target_label = pkg.to_string();
-    let node_dir = lsp_managed_root(arbiter_home).join("node");
-    let target_bin = node_dir
+    let new_node_dir = lsp_node_managed_dir(arbiter_home, lang_id).expect("node-based language");
+    let legacy_node_dir = lsp_managed_root(arbiter_home).join("node");
+    let new_node_bin = new_node_dir
+        .join("node_modules/.bin")
+        .join(bin_name(bin, true));
+    let legacy_node_bin = legacy_node_dir
         .join("node_modules/.bin")
         .join(bin_name(bin, true));
 
@@ -760,7 +953,7 @@ fn plan_node_lang(
         LspInstallAction::Install | LspInstallAction::Upgrade => {
             let preview = format!(
                 "npm --prefix {} install --no-save {pkg}@latest",
-                sh_quote(&node_dir)
+                sh_quote(&new_node_dir)
             );
             let Some(npm_bin) = env.npm.as_deref() else {
                 return LspInstallPlan {
@@ -768,7 +961,7 @@ fn plan_node_lang(
                     action,
                     target_label,
                     source_label: LspInstallSource::ArbiterManaged.label().to_string(),
-                    target_path: target_bin,
+                    target_path: new_node_bin,
                     command_preview: preview.clone(),
                     shell_command: None,
                     manual_guide: Some(format!(
@@ -780,12 +973,12 @@ fn plan_node_lang(
             let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
             let shell = format!(
                 "set -e\n{path_prefix}\nmkdir -p {dir}\n{npm} --prefix {dir} install --no-save {pkg}@latest\necho \"{pkg} 安装成功: {dir}/node_modules/.bin/{bin}\"",
-                dir = sh_quote(&node_dir),
+                dir = sh_quote(&new_node_dir),
                 npm = sh_quote(npm_bin),
             );
             let win_guide = format!(
                 "Windows 端请在终端运行以下命令安装受管语言服务：\nnpm --prefix \"{}\" install --no-save {pkg}@latest",
-                node_dir.display()
+                new_node_dir.display()
             );
             finalize_platform_shell(
                 LspInstallPlan {
@@ -793,7 +986,7 @@ fn plan_node_lang(
                     action,
                     target_label,
                     source_label: LspInstallSource::ArbiterManaged.label().to_string(),
-                    target_path: target_bin,
+                    target_path: new_node_bin,
                     command_preview: preview,
                     shell_command: Some(shell),
                     manual_guide: None,
@@ -806,46 +999,44 @@ fn plan_node_lang(
             if probe.install_source != LspInstallSource::ArbiterManaged {
                 return external_uninstall_blocked_plan(lang_id, probe, arbiter_home);
             }
-            let preview = format!("npm --prefix {} uninstall {pkg}", sh_quote(&node_dir));
-            let Some(npm_bin) = env.npm.as_deref() else {
-                return LspInstallPlan {
+
+            let from_new_node = probe
+                .resolved_command
+                .as_deref()
+                .is_some_and(|p| is_path_under(p, &new_node_dir))
+                || (probe.resolved_command.is_none()
+                    && (new_node_bin.is_file() || new_node_dir.exists()));
+            if from_new_node {
+                return plan_node_new_dir_uninstall(
                     lang_id,
-                    action,
+                    pkg,
                     target_label,
-                    source_label: probe.install_source.label().to_string(),
-                    target_path: probe.resolved_command.clone().unwrap_or(target_bin),
-                    command_preview: preview.clone(),
-                    shell_command: None,
-                    manual_guide: Some(format!(
-                        "未检测到 `npm` 命令，无法执行自动卸载。请在安装 Node.js 后执行：\n{preview}"
-                    )),
-                    missing_prereq: Some("未检测到 Node.js / npm (`npm` 命令)".to_string()),
-                };
-            };
-            let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
-            let shell = format!(
-                "set -e\n{path_prefix}\n{npm} --prefix {dir} uninstall {pkg}\necho \"已卸载 Arbiter 托管 {pkg}\"",
-                dir = sh_quote(&node_dir),
-                npm = sh_quote(npm_bin),
-            );
-            let win_guide = format!(
-                "请在终端运行以下命令卸载受管包：\nnpm --prefix \"{}\" uninstall {pkg}",
-                node_dir.display()
-            );
-            finalize_platform_shell(
-                LspInstallPlan {
+                    probe,
+                    &new_node_dir,
+                    &legacy_node_dir,
+                    &legacy_node_bin,
+                    env,
+                );
+            }
+
+            let from_legacy_node = probe
+                .resolved_command
+                .as_deref()
+                .is_some_and(|p| is_path_under(p, &legacy_node_dir.join("node_modules")))
+                || (probe.resolved_command.is_none() && legacy_node_bin.is_file());
+            if from_legacy_node {
+                return plan_node_legacy_dir_uninstall(
                     lang_id,
-                    action,
+                    pkg,
                     target_label,
-                    source_label: probe.install_source.label().to_string(),
-                    target_path: probe.resolved_command.clone().unwrap_or(target_bin),
-                    command_preview: preview,
-                    shell_command: Some(shell),
-                    manual_guide: None,
-                    missing_prereq: None,
-                },
-                Some(win_guide),
-            )
+                    probe,
+                    &legacy_node_dir,
+                    legacy_node_bin,
+                    env,
+                );
+            }
+
+            external_uninstall_blocked_plan(lang_id, probe, arbiter_home)
         }
     }
 }
@@ -857,11 +1048,12 @@ fn plan_python(
     env: &PrereqEnv,
 ) -> LspInstallPlan {
     let target_label = target_label_for_lang(LspLangId::Python).to_string();
-    let node_dir = lsp_managed_root(arbiter_home).join("node");
+    let new_node_dir = lsp_node_managed_dir(arbiter_home, LspLangId::Python).unwrap();
+    let legacy_node_dir = lsp_managed_root(arbiter_home).join("node");
     let py_dir = lsp_managed_root(arbiter_home).join("python");
-    let node_bin = node_dir
-        .join("node_modules/.bin")
-        .join(bin_name("basedpyright-langserver", true));
+    let bin_cmd = bin_name("basedpyright-langserver", true);
+    let new_node_bin = new_node_dir.join("node_modules/.bin").join(&bin_cmd);
+    let legacy_node_bin = legacy_node_dir.join("node_modules/.bin").join(&bin_cmd);
     let py_bin = py_dir.join("bin").join(bin_name("basedpyright-langserver", false));
 
     match action {
@@ -869,17 +1061,17 @@ fn plan_python(
             if let Some(npm_bin) = env.npm.as_deref() {
                 let preview = format!(
                     "npm --prefix {} install --no-save basedpyright@latest",
-                    sh_quote(&node_dir)
+                    sh_quote(&new_node_dir)
                 );
                 let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
                 let shell = format!(
                     "set -e\n{path_prefix}\nmkdir -p {dir}\n{npm} --prefix {dir} install --no-save basedpyright@latest\necho \"basedpyright 安装成功: {dir}/node_modules/.bin/basedpyright-langserver\"",
-                    dir = sh_quote(&node_dir),
+                    dir = sh_quote(&new_node_dir),
                     npm = sh_quote(npm_bin),
                 );
                 let win_guide = format!(
                     "Windows 端请在终端运行以下命令安装 basedpyright：\nnpm --prefix \"{}\" install --no-save basedpyright@latest",
-                    node_dir.display()
+                    new_node_dir.display()
                 );
                 return finalize_platform_shell(
                     LspInstallPlan {
@@ -887,7 +1079,7 @@ fn plan_python(
                         action,
                         target_label,
                         source_label: LspInstallSource::ArbiterManaged.label().to_string(),
-                        target_path: node_bin,
+                        target_path: new_node_bin,
                         command_preview: preview,
                         shell_command: Some(shell),
                         manual_guide: None,
@@ -933,14 +1125,14 @@ fn plan_python(
 
             let preview = format!(
                 "npm --prefix {} install --no-save basedpyright@latest",
-                sh_quote(&node_dir)
+                sh_quote(&new_node_dir)
             );
             LspInstallPlan {
                 lang_id: LspLangId::Python,
                 action,
                 target_label,
                 source_label: LspInstallSource::ArbiterManaged.label().to_string(),
-                target_path: node_bin,
+                target_path: new_node_bin,
                 command_preview: preview.clone(),
                 shell_command: None,
                 manual_guide: Some(format!(
@@ -956,63 +1148,49 @@ fn plan_python(
                 return external_uninstall_blocked_plan(LspLangId::Python, probe, arbiter_home);
             }
 
-            let from_node = probe
+            let from_new_node = probe
                 .resolved_command
                 .as_deref()
-                .is_some_and(|p| is_path_under(p, &node_dir))
-                || (probe.resolved_command.is_none() && node_bin.is_file());
-            let from_venv = probe
-                .resolved_command
-                .as_deref()
-                .is_some_and(|p| is_path_under(p, &py_dir))
-                || (!from_node && py_dir.exists());
-
-            if from_node {
-                let preview = format!(
-                    "npm --prefix {} uninstall basedpyright",
-                    sh_quote(&node_dir)
-                );
-                let Some(npm_bin) = env.npm.as_deref() else {
-                    return LspInstallPlan {
-                        lang_id: LspLangId::Python,
-                        action,
-                        target_label,
-                        source_label: probe.install_source.label().to_string(),
-                        target_path: probe.resolved_command.clone().unwrap_or(node_bin),
-                        command_preview: preview.clone(),
-                        shell_command: None,
-                        manual_guide: Some(format!(
-                            "当前 basedpyright 托管于 Node 目录，但本机缺少 `npm` 命令。请在终端手动执行：\n{preview}"
-                        )),
-                        missing_prereq: Some("未检测到 Node.js / npm (`npm` 命令)".to_string()),
-                    };
-                };
-                let path_prefix = shell_path_prefix(&[Some(npm_bin)]);
-                let shell = format!(
-                    "set -e\n{path_prefix}\n{npm} --prefix {dir} uninstall basedpyright\necho \"已卸载 Arbiter 托管 basedpyright\"",
-                    dir = sh_quote(&node_dir),
-                    npm = sh_quote(npm_bin),
-                );
-                let win_guide = format!(
-                    "请在终端运行以下命令卸载 basedpyright：\nnpm --prefix \"{}\" uninstall basedpyright",
-                    node_dir.display()
-                );
-                return finalize_platform_shell(
-                    LspInstallPlan {
-                        lang_id: LspLangId::Python,
-                        action,
-                        target_label,
-                        source_label: probe.install_source.label().to_string(),
-                        target_path: probe.resolved_command.clone().unwrap_or(node_bin),
-                        command_preview: preview,
-                        shell_command: Some(shell),
-                        manual_guide: None,
-                        missing_prereq: None,
-                    },
-                    Some(win_guide),
+                .is_some_and(|p| is_path_under(p, &new_node_dir))
+                || (probe.resolved_command.is_none() && new_node_bin.is_file());
+            if from_new_node {
+                return plan_node_new_dir_uninstall(
+                    LspLangId::Python,
+                    "basedpyright",
+                    target_label,
+                    probe,
+                    &new_node_dir,
+                    &legacy_node_dir,
+                    &legacy_node_bin,
+                    env,
                 );
             }
 
+            let from_legacy_node = !from_new_node
+                && (probe
+                    .resolved_command
+                    .as_deref()
+                    .is_some_and(|p| is_path_under(p, &legacy_node_dir.join("node_modules")))
+                    || (probe.resolved_command.is_none() && legacy_node_bin.is_file()));
+            if from_legacy_node {
+                return plan_node_legacy_dir_uninstall(
+                    LspLangId::Python,
+                    "basedpyright",
+                    target_label,
+                    probe,
+                    &legacy_node_dir,
+                    legacy_node_bin,
+                    env,
+                );
+            }
+
+            let from_venv = !from_new_node
+                && !from_legacy_node
+                && (probe
+                    .resolved_command
+                    .as_deref()
+                    .is_some_and(|p| is_path_under(p, &py_dir))
+                    || (probe.resolved_command.is_none() && py_dir.exists()));
             if from_venv {
                 let preview = format!("rm -rf {}", sh_quote(&py_dir));
                 let shell = format!(
@@ -1484,10 +1662,21 @@ pub fn load_cached_lsp_version_statuses(
     serde_json::from_str(&content).unwrap_or_default()
 }
 
-fn save_cached_lsp_version_statuses(
+static VERSION_CACHE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static VERSION_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子增量合并写入 `<arbiter_home>/cache/lsp_version_status.json`。
+pub fn save_cached_lsp_version_statuses(
     arbiter_home: &Path,
     statuses: &HashMap<LspLangId, LspVersionStatus>,
 ) {
+    if statuses.is_empty() {
+        return;
+    }
+    let _guard = VERSION_CACHE_IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = lsp_version_cache_path(arbiter_home);
     let Some(parent) = path.parent() else {
         return;
@@ -1495,12 +1684,27 @@ fn save_cached_lsp_version_statuses(
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(body) = serde_json::to_string_pretty(statuses) else {
+    let mut merged: HashMap<LspLangId, LspVersionStatus> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default();
+    for (&lang_id, status) in statuses {
+        merged.insert(lang_id, status.clone());
+    }
+    let Ok(body) = serde_json::to_string_pretty(&merged) else {
         return;
     };
-    let tmp_path = parent.join(format!("{LSP_VERSION_CACHE_FILE}.tmp.{}", std::process::id()));
+    let seq = VERSION_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        "{LSP_VERSION_CACHE_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
     if fs::write(&tmp_path, body).is_ok() {
-        let _ = fs::rename(&tmp_path, &path);
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -1991,7 +2195,9 @@ where
         }
     }
 
-    save_cached_lsp_version_statuses(arbiter_home, &results);
+    if !results.is_empty() {
+        save_cached_lsp_version_statuses(arbiter_home, &results);
+    }
     results
 }
 
@@ -2011,6 +2217,17 @@ pub fn probe_and_check_lsp_updates(
         let curl = curl_bin.as_deref()?;
         fetch_url_via_curl(curl, &enriched_path, url)
     })
+}
+
+/// 检查单个语言的远端最新版本（复用 6 小时未过期缓存，除非 `force_remote == true`）并增量原子写盘。
+pub fn probe_and_check_single_lsp_update(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    probe: &LanguageProbeStatus,
+    force_remote: bool,
+) -> Option<LspVersionStatus> {
+    probe_and_check_lsp_updates(arbiter_home, cfg, std::slice::from_ref(probe), force_remote)
+        .remove(&probe.lang_id)
 }
 
 #[cfg(test)]
@@ -2083,9 +2300,9 @@ mod tests {
         assert_eq!(lsp_managed_root(&home), home.join("tools/lsp"));
         assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Java), home.join("tools/jdtls"));
         assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Go), home.join("tools/lsp/go"));
-        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::TypeScript), home.join("tools/lsp/node"));
-        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Vue), home.join("tools/lsp/node"));
-        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Php), home.join("tools/lsp/node"));
+        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::TypeScript), home.join("tools/lsp/node/typescript"));
+        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Vue), home.join("tools/lsp/node/vue"));
+        assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Php), home.join("tools/lsp/node/php"));
         assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Python), home.join("tools/lsp/python"));
         assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Rust), home.join("tools/lsp/rust"));
         assert_eq!(lsp_managed_dir_for_lang(&home, LspLangId::Cpp), home.join("tools/lsp/clangd"));

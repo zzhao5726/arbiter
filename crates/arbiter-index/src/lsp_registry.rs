@@ -5,6 +5,7 @@ use crate::lsp_bridge::{
 use crate::lsp_installer::{
     LspInstallSource, default_install_hint, detect_install_source_for_path, is_path_under,
     is_rustup_proxy, lsp_managed_bin_dirs, lsp_managed_dir_for_lang, lsp_managed_root,
+    lsp_node_managed_dir,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -1761,11 +1762,20 @@ fn read_npm_package_version_for_bin(
         return None;
     }
 
-    let managed_node_modules = lsp_managed_root(arbiter_home).join("node/node_modules");
-    if is_path_under(bin_path, &managed_node_modules) {
-        for pkg in pkg_names {
-            if let Some(ver) = read_package_json_version(&managed_node_modules.join(pkg).join("package.json")) {
-                return Some(ver);
+    let mut managed_candidates = Vec::with_capacity(2);
+    if let Some(new_dir) = lsp_node_managed_dir(arbiter_home, lang_id) {
+        managed_candidates.push(new_dir.join("node_modules"));
+    }
+    managed_candidates.push(lsp_managed_root(arbiter_home).join("node/node_modules"));
+
+    for node_modules in &managed_candidates {
+        if is_path_under(bin_path, node_modules) {
+            for pkg in pkg_names {
+                if let Some(ver) =
+                    read_package_json_version(&node_modules.join(pkg).join("package.json"))
+                {
+                    return Some(ver);
+                }
             }
         }
     }
@@ -2070,6 +2080,16 @@ pub fn probe_all_lsp_languages(
         .iter()
         .map(|&lang_id| probe_single_language(arbiter_home, cfg, lang_id, &tools))
         .collect()
+}
+
+/// 探测单个语言 LSP 的当前可用性、命令路径与版本信息。
+pub fn probe_single_lsp_language(
+    arbiter_home: &Path,
+    cfg: &MultiLspConfig,
+    lang_id: LspLangId,
+) -> LanguageProbeStatus {
+    let tools = PrereqToolchainPaths::probe(arbiter_home);
+    probe_single_language(arbiter_home, cfg, lang_id, &tools)
 }
 
 fn probe_single_language(

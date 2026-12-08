@@ -4,8 +4,8 @@
 | --- | --- |
 | 变更标识 | `board-manual-task-and-delivery-hints` |
 | 关联孵化单 | `disc-1796566039639` |
-| 提案版本 | `v8` |
-| 提案日期 | `2026-12-07` |
+| 提案版本 | `v9` |
+| 提案日期 | `2026-12-08` |
 | 影响子仓 | `arbiter`（单仓） |
 
 ---
@@ -47,6 +47,9 @@
 
 ### 7. 「交付」从右侧窄抽屉升级为第 5 一等主 Tab 痛点（v8）
 22. **右侧「交付」抽屉空间局促、交互割裂且存在异步作用域与按钮重影隐患**：右侧窄抽屉同时承载多仓变更清单与两步归档流水线，信息密度过高且与一级看板心智割裂；升级为第 5 一等主 Tab 后需保证单一主 CTA、切入 Scope 初始化不被覆盖，以及推送期间切换页签不丢失 `archive` 上下文。
+
+### 8. LSP 语言服务管理全局串行阻塞与目录写竞争痛点（v9）
+23. **Node 系共享目录写竞争与独立 LSP 管理中心全局单槽串行阻塞**：TypeScript、Vue、PHP 与 npm 路径 Python 共享 `~/.arbiter/tools/lsp/node` 目录，并发执行 `npm install/uninstall` 会产生 `node_modules` 与 `package-lock.json` 写竞争；`ArbiterApp` 使用全局单槽 `lsp_task_busy`、`lsp_task_log`、`lsp_last_failed_cmd` 与串行 `lsp_batch_upgrade_queue`，导致安装/升级/卸载或「一键重探本机 Shell 环境」期间锁死其他语言、Java `jdtls`/`JDK 21`、顶栏「检查更新」及右侧「保存配置」；此外后台任务整份克隆写盘 `MultiLspConfig`/`JavaLspConfig` 存在并发 Lost Update 风险，版本缓存使用固定 `.tmp.<pid>` 临时文件且全量探测未跳过忙碌语言，并发场景下易撞名覆写或将正在替换目录的语言误探为「未安装」。
 
 ---
 
@@ -285,6 +288,34 @@ flowchart TD
   - `deliver_drawer.rs` 导出 `mark_deliver_view_initialized(ws_id)`，从顶栏/其他子页切入「交付」时先设定来源推导 `DeliverScope` 再标记已初始化，`ensure_drawer_initial_state` 按来源子页推导默认值且不被 `DeliverScope::All` 覆盖；
   - `state.rs` 批量推送（`push_workspace_repos`）与单仓提交推送（`deliver_repo_with_selection_inner`）前在同步入口先行捕获 `PushOrigin`（区分 `PushOrigin::Archive` 与 `PushOrigin::StageDeliver(DeliverScope)`），确保推送中途切换看板页签既不丢失 `ArchiveConfirmStep::ArchivedPushed` 与 `"archive"` 阶段事件，也不丢失阶段交付事件或落错 `DeliverScope`。
 
+### 模块 13：LSP 语言服务按语言独立并发安装/升级/卸载与状态隔离（v9 新增）
+
+```mermaid
+flowchart TD
+    U["用户触发安装 / 升级 / 卸载 / 并发一键升级 / 环境重探"] --> K{"按任务键分桶路由"}
+    K -- "Lang(lang_id) / JavaJdk21" --> G{"该目标键是否已忙碌?"}
+    G -- "是" --> B["同目标防重入提示并保持状态"]
+    G -- "否" --> P["异目标完全并行（含 Java jdtls 与 JDK 21）<br/>Node 系按 node/<lang> 物理隔离 + 兼容旧 node 目录"]
+    P --> M["后台仅执行命令与单目标定向探测/版本检查<br/>主线程增量合并配置并热更新 LspManager<br/>缓存经进程锁 + 唯一临时后缀合并落盘"]
+    K -- "环境重探" --> E["独立 lsp_env_probing 通道<br/>写回自动跳过忙碌语言"]
+```
+
+- **Node 系目录物理隔离 + 旧目录向后兼容（1A）**：
+  - 将 TypeScript（`@vtsls/language-server`）、Vue（`@vue/language-server`）、PHP（`intelephense`）与 npm 路径 Python（`basedpyright`）的受管隔离目录拆分为 `~/.arbiter/tools/lsp/node/<lang>`，彻底消除共享 `~/.arbiter/tools/lsp/node` 目录带来的 `npm install/uninstall` 并发写竞争；
+  - `lsp_managed_bin_dirs`、`read_npm_package_version_for_bin`、环境探测与卸载计划优先识别新隔离目录，同时向后兼容存量 `~/.arbiter/tools/lsp/node` 目录（不强迫用户重装；旧目录卸载维持 `npm --prefix ... uninstall <pkg>` 防误删同目录其他语言）。
+- **按 `LspTaskKey` 分桶并发与 Java 细粒度隔离（2A）**：
+  - 将 `ArbiterApp` 全局单槽 `lsp_task_busy`、`lsp_task_log`、`lsp_last_failed_cmd` 与 `lsp_batch_upgrade_queue` 重构为按 `LspTaskKey`（`Lang(LspLangId)` + `JavaJdk21`）分桶的状态映射，另设独立 `lsp_env_probing: bool` 承载「一键重探本机 Shell 环境」；
+  - 实现同目标防重入（同一语言或同一 JDK 21 任务执行中禁止重复发起），异目标之间（含 Java `jdtls` 与 `JDK 21` 之间）完全并行互不阻塞。
+- **主线程单目标增量合并配置与缓存/探测并发安全**：
+  - 后台任务（`execute_lsp_plan_task` / `run_java_lsp_action`）严禁整份克隆并在后台落盘覆写 `MultiLspConfig` 与 `JavaLspConfig`（消除 Lost Update）；改为后台仅执行安装/升级/卸载命令与定向探测/单语言版本检查，回传单目标局部变更至主线程，基于最新配置增量合并后落盘并热更新 `LspManager`；
+  - `save_cached_lsp_version_statuses` 升级为进程内互斥锁保护下的「读取磁盘旧缓存 → 合并本次语言结果 → 写入唯一临时文件后缀（PID + 原子递增序列号）→ 原子重命名」；全量探测与 `check_lsp_updates_async` 写回时跳过当前正在忙碌的语言，防止目录替换瞬间被误探为「未安装」。
+- **并发「一键升级」与 Master-Detail 多任务 UI 可视化（3A）**：
+  - 解除全局 `busy` 对顶栏「检查更新」、右侧「保存配置」以及非忙碌语言操作按钮的阻塞；「恢复自动探测」「强制覆盖重装」「安装 / 升级 / 卸载」与 Java/JDK 21 按钮仅受各自目标任务键忙碌态限制；
+  - 顶栏「一键升级 (K)」自动过滤当前已在忙碌的语言，为其余可升级语言独立并发派发，单语言失败仅记录该语言独立日志，不中断其他语言升级；
+  - 左侧 8 语言导航列表展示各自独立忙碌/成功/失败状态微标；右侧详情展示当前选中语言的进度、结果日志与「在终端运行」兜底；当同时存在 > 1 个并发任务时，弹窗顶部展示一行紧凑汇总条（点击可直接切换至对应语言）。
+- **Homebrew 极低概率锁策略（4A + 5A）**：
+  - 不额外引入全局 `brew` 互斥锁，若极低概率触发 Homebrew 锁报错直接走单语言独立错误日志与「在终端运行」兜底。
+
 ---
 
 ## Capabilities
@@ -297,6 +328,7 @@ flowchart TD
 - `agent-collab-transparency-and-naming`：修订后端按阶段智能交接路由契约（严格同阶段在线终端匹配，彻底移除异阶段与自由聊天回退），统一 `merge_openspec_tasks_with_revision_ex` 外部交叉互审强制 `Review` 拦截与无审查人 `Review` 态幂等语义，停止盲填并清理历史脏审查人字段，保障 `[人工验收]` 任务始终无审查人；对接 CLI Provider 真实命令/stdio 模型探测缓存与三处可搜索下拉；并扩展既有 `arbiter-ctl hook`（`run_hook`）三厂商 JSON Hook、`Idle` 回车禁翻 `Busy` 与双路径 1s 防抢跑缓冲。
 - `worktree-repo-scope-diagnosis`：扩展冗余/转参考全局确认弹窗（含 `Esc` 关闭与含 SpecHub 看板/代码页 UI 末仓放开）、`Redundant + Applied` 徽章修正、领单 SpecHub 分支自动对齐（带默认基准与 `main`/`master`/`develop`/`dev` 保护、全关闭/切项目/恢复默认清空与 `refs/heads/` 收紧）、冗余仓禁写与单仓 `overall-design.md` 禁生成/残留一键清理，以及 0 业务仓直接触发 AI 探索规划与 `PlanPrecheckPrompt`。
 - `openspec-doc-standards-and-apply-loop`：新增多仓/总分仓 `spec validate` 基于 `is_spec_hub` 元数据精确豁免 SpecHub `CHANGE_NO_DELTAS`（覆盖 0 业务仓 SpecHub，非 SpecHub 单仓与业务仓零放宽，禁写 `skip_specs: true`）；清理 OpenSpec 与协同提示词模板中的强制单测语句并显式声明用户规则优先级高于内置模板。
+- `lsp-service-management`：修订禁止并发 LSP 修改任务、Node 系共享 `~/.arbiter/tools/lsp/node` 目录与串行批量升级三条基线约束，落地 Node 系 `~/.arbiter/tools/lsp/node/<lang>` 物理隔离及存量旧目录兼容、按 `LspTaskKey`（`Lang(LspLangId)` + `JavaJdk21`）分桶并发与主线程单目标增量合并配置、缓存并发安全写盘与探测跳过忙碌语言、并发「一键升级」，以及解除全局阻塞的 Master-Detail 多任务可视化与独立 `lsp_env_probing`。
 
 ---
 
@@ -342,12 +374,16 @@ flowchart TD
 | 36 | 看板重启自愈、跨工作区巡检、外部互审强拦幂等、人工变体与 `v3:` 指纹升级 | `design_sync_in_progress` 残留重启；切工作区背景活跃派发；开启外部互审无审查会话勾选 `[x]` 与 `Review` 二次同步；人工多变体占坑；改 `test-plan.md`/文末 Wiki | 冷启动复位 `design_sync_in_progress = false`；分桶 `last_ui_meta` 跨区巡检不丢状态；开启外部互审强拦 `[ ] -> [x]` 入 `Review` 并还原 `[ ]`，既已 `Review` 恒幂等保持；人工变体自愈回 `Todo`；`v3:` 兼容 v1/`v2:` 且改 `test-plan.md`/Wiki 不升版 |
 | 37 | 看板第 5 一等主 Tab「交付（Deliver）」与唯一主 CTA 收口 | 切换至「交付」一级主 Tab（及从待交付/可归档入口进入），检查顶栏/副栏/步骤 2 卡片 | 原右侧交付抽屉已移除；顶栏主按钮固定为次级「刷新状态」，副栏无重复刷新按钮，仅步骤 2 卡片保留「执行归档 / 顺序归档」唯一主 CTA，首次 `DeliverScope` 不被重置为 `All` |
 | 38 | 「交付」异步推送中切换页签仍保持归档与阶段交付上下文 | 在「归档收尾」或「阶段交付」步骤发起批量或单仓推送期间立即切往「开发/方案」等其他页签 | 推送前已同步前置捕获 `PushOrigin`（区分 `Archive` 与 `StageDeliver(DeliverScope)`），回调仍精准上报 `ArchivedPushed`/`"archive"` 或对应 `StageDeliver` 阶段事件且不落错 Scope |
+| 39 | Node 系 LSP 目录物理隔离与旧共享目录向后兼容 | 在独立 LSP 管理中心同时并发安装 TypeScript 与 Vue（或 PHP/Python npm 路径）；另测试仅存在存量 `~/.arbiter/tools/lsp/node` 托管二进制的环境 | 新装/升级均落盘至 `~/.arbiter/tools/lsp/node/<lang>` 且并发执行无 `npm` 目录写冲突；存量 `~/.arbiter/tools/lsp/node` 无需重装即可被优先探测/读取版本，卸载旧目录走 `npm uninstall` 不误删同目录其他语言，卸载新隔离目录直接安全清理 |
+| 40 | 按 `LspTaskKey` 分桶并发、防重入与主线程增量合并防 Lost Update | 在 TypeScript 升级中并发发起 Go 安装、Java `jdtls` 安装与 `JDK 21` 安装，期间再次点击 TypeScript 按钮，并在其中一项结束前修改 Rust 自定义配置后点击「保存配置」 | 异语言之间及 `jdtls` 与 `JDK 21` 之间并行执行互不阻塞，同目标重复点击被防重入提示拦截；后台完成回传单目标局部变更至主线程增量合并落盘并热更新 `LspManager`，Rust 自定义配置与各语言探测态均完整保留不丢失，版本缓存 JSON 完整无损坏 |
+| 41 | 并发「一键升级」过滤忙碌语言与更新检查/重探跳过忙碌语言 | 某语言正在升级忙碌期间，顶栏点击「检查更新」、调度页点击「一键重探本机 Shell 环境」以及点击「一键升级 (K)」（其中 1 个语言刻意模拟失败） | 「检查更新」与「一键重探本机 Shell 环境」不受阻塞且写回时跳过忙碌语言不误报未安装；「一键升级 (K)」自动排除忙碌语言并为其余可升级语言独立并发派发，单语言失败仅记录该语言独立日志，不中断其余语言升级完成 |
+| 42 | Master-Detail 多任务可视化、按钮解锁与 Homebrew 锁独立兜底 | 存在 >= 2 个并发 LSP 任务（含 1 个成功、1 个失败、1 个进行中及模拟 Homebrew 锁报错） | 顶栏「检查更新」、右侧「保存配置」与非忙碌语言按钮均可点击；左侧 8 语言导航各自展示独立忙碌/成功/失败微标；右侧仅展示当前选中语言进度/日志/「在终端运行」与关闭按钮；弹窗顶部存在 > 1 个并发任务时展示紧凑汇总条且点击可切换对应语言；Homebrew 锁报错走单语言独立日志与「在终端运行」兜底 |
 
 ---
 
 ## Impact
 
-- **影响范围**：`arbiter` 单仓，涉及看板交互（含升级第 5 一等主 Tab「交付」与移除右侧交付抽屉、唯一主 CTA 收口、顶栏/详情视图）、工作流状态机与自动调度编排、三派发槽状态管理、会话关闭/离线三层自愈与孤儿任务回收、Stop-Hook 三厂商协议与双路径 1s 缓冲、多仓 Worktree 范围治理（全局清理确认与含 SpecHub 末仓放开、领单 SpecHub 分支对齐、0 仓探索、冗余仓收敛与 `spec validate` 总仓豁免）、CLI Provider 异步模型探测缓存、OpenSpec 模板纠偏、方案修订指纹（`v3:` 与 v1/`v2:` 兼容）与规范校验过期判定治理、自动挑刺回流、后端跨会话阶段路由与外部交叉互审强制 `Review` 拦截治理，以及 OpenSpec 4 份增量规格文档。
+- **影响范围**：`arbiter` 单仓，涉及看板交互（含升级第 5 一等主 Tab「交付」与移除右侧交付抽屉、唯一主 CTA 收口、顶栏/详情视图）、工作流状态机与自动调度编排、三派发槽状态管理、会话关闭/离线三层自愈与孤儿任务回收、Stop-Hook 三厂商协议与双路径 1s 缓冲、多仓 Worktree 范围治理（全局清理确认与含 SpecHub 末仓放开、领单 SpecHub 分支对齐、0 仓探索、冗余仓收敛与 `spec validate` 总仓豁免）、CLI Provider 异步模型探测缓存、OpenSpec 模板纠偏、方案修订指纹（`v3:` 与 v1/`v2:` 兼容）与规范校验过期判定治理、自动挑刺回流、后端跨会话阶段路由与外部交叉互审强制 `Review` 拦截治理、`arbiter-index` 与独立 LSP 管理中心的按语言独立并发安装/升级/卸载与状态隔离，以及 OpenSpec 5 份增量规格文档。
 - **历史数据与存量兼容**：
   - 新增「挑刺阻塞自动回流修订」持久化配置默认开启，兼容存量工作区配置反序列化；
   - 新增「外部代码交叉互审」持久化开关默认关闭，兼容存量工作区配置；
@@ -358,7 +394,8 @@ flowchart TD
   - 存量 `Review` 态 `[人工验收]` 任务保留兼容操作入口；
   - 任务时间轴事件标签向后兼容历史事件名称并补齐 `session_released` 等中文标签；
   - 不修改任务状态枚举，存量状态数据与命令行契约无缝衔接；
-  - 同步更新既有阶段路由规范与关联单测，消除新旧路由回退策略冲突。
+  - 同步更新既有阶段路由规范与关联单测，消除新旧路由回退策略冲突；
+  - 存量 `~/.arbiter/tools/lsp/node` 托管二进制无需强制用户重装，新隔离目录（`~/.arbiter/tools/lsp/node/<lang>`）优先命中并向后兼容旧目录的探测、版本读取与 `npm uninstall` 安全卸载。
 - **Non-Goals（非目标范围）**：
   - 不新增任务状态枚举（维持 `Todo / Doing / Review / Done`）；
   - 在「交付」升级为第 5 一等主 Tab 并移除右侧交付抽屉后，保留全部「人工自检」检查项、归档校验流程与仓库交互能力，其余 4 个主 Tab（需求 | 方案 | 开发 | BUG）整体架构保持不变；
@@ -366,7 +403,8 @@ flowchart TD
   - 不限制用户手动显式指定的点对点会话消息发送；
   - 不降低后端 1.5s 后台轮询对 `tasks.md` 与目录改动的实时监听灵敏度（轮询变更指纹与规范校验内容指纹职责分离）；
   - 不自动回收 `[人工验收]` 任务或 `@user` 人类认领的 `Doing` 任务；
-  - 保留已完成的 27 项 `[x]` 实施任务（`1.1–16.1` 中除待人工验收的 `4.2/9.2/13.2/16.2`）与已落地代码；仅围绕未完成 `[ ]` 任务（`17.1–24.3`）补齐规划规格、契约与测试验证。
+  - 不引入全局 Homebrew 互斥锁，极低概率 Homebrew 锁冲突直接走单语言失败日志与「在终端运行」兜底；
+  - 保留已完成的全部 46 项 `[x]` 实施任务（`1.1–24.3`，0 项重开）与已落地代码；仅围绕模块 13（v9）增量追加任务组 25 并闭合校验与同步。
 - **待确认问题表**：
 
 | # | 问题 | 状态 | 结论 |
@@ -393,6 +431,8 @@ flowchart TD
 | 20 | 外部交叉互审开启但尚无 `default_reviewer` 或二次同步 `Review` 态任务如何判定 | 已拍板 | 采用 9A 统一语义：传入 `external_code_review: bool`，开启即强制拦截 `[ ] -> [x]` 入 `Review` 并回退 `[ ]`；已处于 `Review` 态二次同步恒幂等保持 `Review` |
 | 21 | 交付从窄抽屉升级为第 5 主 Tab 后的 CTA、初始化与异步推送一致性 | 已拍板 | 采用 v8 方案：顶栏主操作强制次级「刷新状态」、副栏去重、唯一主 CTA 留在步骤 2 卡片；引入 `mark_deliver_view_initialized` 与同步前置捕获 `PushOrigin`（覆盖 `Archive` 与 `StageDeliver`） |
 | 22 | OpenSpec 模板强制单测与单多仓生成边界 | 已拍板 | 采用 8A+5A：移除 `openspec.rs`/`hub.rs`/`protocol.rs` 强制单测语句，声明用户规则优先，并规范 0 业务仓直接探索、单仓禁生成 `overall-design.md` 与冗余仓禁写边界 |
+| 23 | Node 系共享目录并发写竞争与 LSP 任务分桶粒度 | 已拍板 | 采用 1A + 2A：拆分 Node 系为 `~/.arbiter/tools/lsp/node/<lang>` 并兼容旧目录；按 `LspTaskKey`（`Lang(LspLangId)` + `JavaJdk21`）分桶并发，单槽拆为 HashMap + 独立 `lsp_env_probing`，主线程单目标增量合并防 Lost Update |
+| 24 | 并发「一键升级」、多任务 UI 可视化与 Homebrew 锁策略 | 已拍板 | 采用 3A + 4A + 5A：解除全局阻塞、并发「一键升级」排除忙碌语言且单失败不中断、左侧 8 语言独立微标 + 右侧分语言日志 + >1 并发顶部紧凑汇总条；不引全局 `brew` 锁；保留全部 46 项 `[x]` 增量合入当前变更 |
 
 ---
 
@@ -407,3 +447,4 @@ flowchart TD
 | v5 | 2026-12-07 | 基于 rev4 影响探索已拍板（1A + 2A + 3A + 4A），在 v4（模块 1–9，保留 14 项已完成 `[x]` 与 2 项 `[人工验收]` 任务）基础上补强模块 4（挑刺修订期优先展示「方案修订中」并禁用通过/重审、刷新对账防提前升版、旧 `Block` 升版展示「已修订 · 待重审」、收敛「挑刺与校验」子页重复状态展示）并追加模块 10（会话删除/离线即时释放、刷新退出兜底、「开始执行」自动回收存量孤儿 `Doing` 任务与离线路由修复、非人工 `Doing` 详情退回待办及离线告警恢复） |
 | v6–v7 | 2026-12-07 | 追加模块 11（1A 全局移除/转参考清理确认弹窗含 `Esc` 与含 SpecHub UI 末仓放开、`Redundant + Applied` 徽章修正、2A 领单 SpecHub 分支对齐与全入口清预设/`refs/heads/` 收紧、3A 多仓 `spec validate` 总仓豁免、4A 冗余仓禁写与单仓 `overall-design.md` 收敛清理、5A 0 业务仓探索规划、6A CLI 模型异步探测缓存与三处可搜索下拉、7A Stop-Hook 三厂商协议/`Idle` 禁假忙/双路径 1s 缓冲与无 Hook 15s 保活、8A 模板去单测与规则优先、9A 纯内存 `design_sync_in_progress`/分桶 `last_ui_meta`/外部互审强拦幂等/人工多变体自愈/`v3:` 指纹升级） |
 | v8 | 2026-12-07 | 追加模块 12（将「交付」升级为看板第 5 一等主 Tab 并移除右侧交付抽屉、单一主 CTA 收口、切入 Scope 初始化保护、异步推送上下文前置捕获）并统一修正 P0-1~P0-5 与 P1-1~P1-2（含 `v3:` 指纹兼容 `v1`/`v2:` 与外部交叉互审强制 `Review` 拦截语义） |
+| v9 | 2026-12-08 | 基于 rev7 影响探索已拍板（1A + 2A + 3A + 4A + 5A），在保留既有 46 项已完成 `[x]` 任务（0 项重开）基础上追加模块 13：LSP 语言服务按语言独立并发安装/升级/卸载与状态隔离 |

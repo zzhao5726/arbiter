@@ -5,7 +5,7 @@ use arbiter_index::{
     GlobalLspConfig, JavaBackendKind, LanguageProbeStatus, LspInstallAction, LspInstallSource,
     LspKey, LspLangId, LspPhase, LspStatusSnapshot, LspVersionStatus, MultiLspConfig,
     detect_install_source_for_path, detect_lsp_language_id, lsp_managed_dir_for_lang,
-    lsp_managed_root, probe_all_lsp_languages, probe_java_lsp_env,
+    lsp_managed_root, probe_java_lsp_env, probe_single_lsp_language,
     resolve_effective_java_runtimes, resolve_jdtls_uninstall_cmd, save_multi_lsp_config,
     set_extra_search_paths,
 };
@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 use crate::modals::{render_box_resize_grip, render_modern_checkbox};
 use crate::state::{
-    ArbiterApp, LspSettingsTab, OpenFileKind, collect_batch_upgrade_langs,
+    ArbiterApp, LspSettingsTab, LspTaskKey, OpenFileKind, collect_batch_upgrade_langs,
 };
 use crate::ui_tokens;
 
@@ -910,7 +910,6 @@ fn render_lsp_modal_header(
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
-    let busy = app.lsp_task_busy.is_some();
     let enabled_count = LspLangId::all()
         .iter()
         .filter(|&&l| synced_cfg.is_lang_enabled(l))
@@ -931,7 +930,11 @@ fn render_lsp_modal_header(
                 && st.update_available
         })
         .count();
-    let batch_langs = collect_batch_upgrade_langs(&app.lsp_version_statuses, synced_cfg);
+    let batch_langs = collect_batch_upgrade_langs(
+        &app.lsp_version_statuses,
+        synced_cfg,
+        &app.busy_direct_lsp_langs(),
+    );
     let batch_k = batch_langs.len();
 
     let ok_color = ui_tokens::semantic_success(theme);
@@ -1024,7 +1027,7 @@ fn render_lsp_modal_header(
                     Button::new("lsp-header-check-updates")
                         .secondary()
                         .with_size(Size::XSmall)
-                        .disabled(app.lsp_checking_updates || busy)
+                        .disabled(app.lsp_checking_updates)
                         .icon(LucideIcon::RefreshCw)
                         .label(if app.lsp_checking_updates {
                             "检查中..."
@@ -1038,12 +1041,12 @@ fn render_lsp_modal_header(
                 .child({
                     let btn = Button::new("lsp-header-batch-upgrade")
                         .with_size(Size::XSmall)
-                        .disabled(batch_k == 0 || busy || app.lsp_checking_updates)
+                        .disabled(batch_k == 0 || app.lsp_checking_updates)
                         .icon(LucideIcon::CircleArrowUp);
                     let btn = if batch_k >= 1 {
                         btn.primary()
                             .label(format!("一键升级 ({batch_k})"))
-                            .tooltip("按顺序串行升级所有已确认有新版本的受管 LSP")
+                            .tooltip("并发升级所有已确认有新版本的非忙碌受管 LSP")
                     } else {
                         btn.secondary()
                             .label("一键升级")
@@ -1163,6 +1166,7 @@ fn render_services_nav_list(
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let ok_color = ui_tokens::semantic_success(theme);
+    let danger_color = ui_tokens::semantic_danger(theme);
     let mut nav = v_flex()
         .id("lsp-services-nav-scroll")
         .w(px(220.))
@@ -1201,6 +1205,17 @@ fn render_services_nav_list(
 
         let has_update = st.allow_version_actions
             && st.ver_status.is_some_and(|v| v.update_available);
+        let lang_busy = app.is_lsp_lang_busy(lang);
+        let log_badge = app.lsp_lang_log_badge(lang);
+        let task_badge = if lang_busy {
+            Some(("执行中", theme.primary))
+        } else {
+            match log_badge {
+                Some(true) => Some(("失败", danger_color)),
+                Some(false) => Some(("完成", ok_color)),
+                None => None,
+            }
+        };
 
         nav = nav.child(
             h_flex()
@@ -1288,18 +1303,43 @@ fn render_services_nav_list(
                                                 .child(lang.display_name()),
                                         ),
                                 )
-                                .when(has_update, |el| {
+                                .when(task_badge.is_some() || has_update, |el| {
                                     el.child(
-                                        div()
+                                        h_flex()
                                             .flex_shrink_0()
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .bg(ok_color.opacity(0.16))
-                                            .font_family("Menlo")
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ok_color)
-                                            .child("新版"),
+                                            .gap_1()
+                                            .items_center()
+                                            .when_some(
+                                                task_badge,
+                                                |row, (badge_lbl, badge_color)| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_1()
+                                                            .rounded(px(4.))
+                                                            .bg(badge_color.opacity(0.16))
+                                                            .font_family("Menlo")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(badge_color)
+                                                            .child(badge_lbl),
+                                                    )
+                                                },
+                                            )
+                                            .when(has_update, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1()
+                                                        .rounded(px(4.))
+                                                        .bg(ok_color.opacity(0.16))
+                                                        .font_family("Menlo")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ok_color)
+                                                        .child("新版"),
+                                                )
+                                            }),
                                     )
                                 }),
                         )
@@ -1328,7 +1368,7 @@ fn render_lang_hero_card(
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let enabled = synced_cfg.is_lang_enabled(lang);
-    let busy = app.lsp_task_busy.is_some();
+    let task_busy = app.is_lsp_task_busy(&LspTaskKey::Lang(lang));
     let ok_color = ui_tokens::semantic_success(theme);
     let warn_color = ui_tokens::semantic_warning(theme);
 
@@ -1548,7 +1588,7 @@ fn render_lang_hero_card(
                                 )))
                                 .primary()
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(task_busy)
                                 .icon(LucideIcon::Download)
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1576,7 +1616,7 @@ fn render_lang_hero_card(
                                 )))
                                 .primary()
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(task_busy)
                                 .icon(LucideIcon::CircleArrowUp)
                                 .label(upgrade_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1596,7 +1636,7 @@ fn render_lang_hero_card(
                                 )))
                                 .ghost()
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(task_busy)
                                 .icon(LucideIcon::Trash)
                                 .label("卸载")
                                 .tooltip("卸载该语言服务器（需二次确认）")
@@ -1647,7 +1687,8 @@ fn render_java_backend_config_section(
     let status = app.java_lsp_status.clone().unwrap_or_default();
     let cfg = &app.java_lsp_config;
     let multi_java = &app.multi_lsp_config.java;
-    let busy = app.lsp_task_busy.is_some();
+    let jdtls_busy = app.is_lsp_task_busy(&LspTaskKey::Lang(LspLangId::Java));
+    let jdk_busy = app.is_lsp_task_busy(&LspTaskKey::JavaJdk21);
     let ok_color = ui_tokens::semantic_success(theme);
     let warn_color = ui_tokens::semantic_warning(theme);
     let danger_color = ui_tokens::semantic_danger(theme);
@@ -1827,7 +1868,7 @@ fn render_java_backend_config_section(
                         Button::new("java-jdtls-pick")
                             .secondary()
                             .with_size(Size::XSmall)
-                            .disabled(busy)
+                            .disabled(jdtls_busy)
                             .icon(LucideIcon::FolderOpen)
                             .label("选择本地")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1839,6 +1880,7 @@ fn render_java_backend_config_section(
                             Button::new("java-jdtls-auto")
                                 .ghost()
                                 .with_size(Size::XSmall)
+                                .disabled(jdtls_busy)
                                 .label("自动")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.select_jdtls_bin_override(None, cx);
@@ -1866,7 +1908,6 @@ fn render_java_backend_config_section(
                     .px_2()
                     .py_0p5()
                     .rounded(px(5.))
-                    .cursor_pointer()
                     .border_1()
                     .border_color(if active { theme.primary } else { theme.border })
                     .bg(if active {
@@ -1880,14 +1921,17 @@ fn render_java_backend_config_section(
                     } else {
                         theme.muted_foreground
                     })
+                    .when(jdtls_busy, |el| el.opacity(0.5))
+                    .when(!jdtls_busy, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_jdtls_bin_override(Some(p_pick.clone()), cx);
+                        }))
+                    })
                     .child(format!(
                         "{}{ver_s} · {}",
                         item.source,
                         item.bin_path.display()
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_jdtls_bin_override(Some(p_pick.clone()), cx);
-                    })),
+                    )),
             );
         }
         box_view = box_view.child(jdtls_chips);
@@ -1980,7 +2024,7 @@ fn render_java_backend_config_section(
                         .child({
                             let btn = Button::new("java-jdk21-install")
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(jdk_busy)
                                 .icon(LucideIcon::Download)
                                 .label("一键安装 JDK 21");
                             let btn = if !jdk_ready {
@@ -1996,7 +2040,7 @@ fn render_java_backend_config_section(
                             Button::new("java-jdk-pick")
                                 .secondary()
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(jdk_busy)
                                 .icon(LucideIcon::FolderOpen)
                                 .label("浏览本地")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2008,6 +2052,7 @@ fn render_java_backend_config_section(
                                 Button::new("java-jdk-auto")
                                     .ghost()
                                     .with_size(Size::XSmall)
+                                    .disabled(jdk_busy)
                                     .label("自动")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.select_java_home_override(None, cx);
@@ -2067,7 +2112,6 @@ fn render_java_backend_config_section(
                     .px_2()
                     .py_0p5()
                     .rounded(px(5.))
-                    .cursor_pointer()
                     .border_1()
                     .border_color(if active { theme.primary } else { theme.border })
                     .bg(if active {
@@ -2081,10 +2125,13 @@ fn render_java_backend_config_section(
                     } else {
                         theme.foreground
                     })
-                    .child(short_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_java_home_override(Some(p_pick.clone()), cx);
-                    })),
+                    .when(jdk_busy, |el| el.opacity(0.5))
+                    .when(!jdk_busy, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_java_home_override(Some(p_pick.clone()), cx);
+                        }))
+                    })
+                    .child(short_label),
             );
         }
         server_jdk_box = server_jdk_box.child(jdk_chips);
@@ -2387,7 +2434,6 @@ fn render_java_backend_config_section(
                     Button::new("java-rt-add")
                         .secondary()
                         .with_size(Size::XSmall)
-                        .disabled(busy)
                         .icon(LucideIcon::Plus)
                         .label("添加 JDK 目录")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2398,7 +2444,6 @@ fn render_java_backend_config_section(
                     Button::new("java-rt-browse")
                         .secondary()
                         .with_size(Size::XSmall)
-                        .disabled(busy)
                         .icon(LucideIcon::FolderOpen)
                         .label("浏览")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2545,7 +2590,7 @@ fn render_lang_advanced_section(
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let adv_expanded = app.lsp_advanced_expanded.contains(&lang);
-    let busy = app.lsp_task_busy.is_some();
+    let task_busy = app.is_lsp_task_busy(&LspTaskKey::Lang(lang));
     let is_java_non_jdtls =
         lang == LspLangId::Java && synced_cfg.java.backend != JavaBackendKind::Jdtls;
 
@@ -2718,7 +2763,7 @@ fn render_lang_advanced_section(
                             )))
                             .ghost()
                             .with_size(Size::XSmall)
-                            .disabled(busy)
+                            .disabled(task_busy)
                             .icon(LucideIcon::RotateCcw)
                             .label("恢复自动探测")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2741,7 +2786,7 @@ fn render_lang_advanced_section(
                                 )))
                                 .secondary()
                                 .with_size(Size::XSmall)
-                                .disabled(busy)
+                                .disabled(task_busy)
                                 .icon(LucideIcon::Download)
                                 .label("强制覆盖重装")
                                 .tooltip("即使当前已是最新版本也重新拉取或覆盖安装")
@@ -2765,7 +2810,6 @@ fn render_lang_detail_panel(
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
-    let busy = app.lsp_task_busy.is_some();
     let st = resolve_lang_install_view_state(app, synced_cfg, lang);
     let runtime_snap = highest_phase_for_lang(all_statuses, lang);
 
@@ -2803,11 +2847,182 @@ fn render_lang_detail_panel(
         app, synced_cfg, lang, &st, theme, cx,
     ));
 
-    v_flex()
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .gap_2()
+    let mut panel = v_flex().flex_1().min_w(px(0.)).h_full().gap_2();
+
+    let mut task_keys = vec![LspTaskKey::Lang(lang)];
+    if lang == LspLangId::Java {
+        task_keys.push(LspTaskKey::JavaJdk21);
+    }
+    for key in task_keys {
+        let slug = key.id_slug();
+        if let Some((_, busy_msg)) = app.lsp_tasks_busy.get(&key) {
+            panel = panel.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "modal-lsp-task-busy-bar-{slug}"
+                    )))
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded_md()
+                    .bg(theme.primary.opacity(0.1))
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.25))
+                    .child(
+                        Icon::new(LucideIcon::RefreshCw)
+                            .size(px(13.))
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(busy_msg.clone()),
+                    ),
+            );
+        }
+
+        if let Some((is_err, title, detail)) = app.lsp_task_logs.get(&key) {
+            let color = if *is_err {
+                ui_tokens::semantic_danger(theme)
+            } else {
+                ui_tokens::semantic_success(theme)
+            };
+            let failed_cmd_opt = if *is_err {
+                app.lsp_last_failed_cmds.get(&key).cloned()
+            } else {
+                None
+            };
+            let first_line = detail
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let copy_text = format!("{title}\n{detail}");
+            let tip_detail = detail.clone();
+            let key_for_close = key.clone();
+
+            panel = panel.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "modal-lsp-task-log-bar-{slug}"
+                    )))
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(color.opacity(0.32))
+                    .bg(if *is_err {
+                        ui_tokens::banner_danger_bg(theme)
+                    } else {
+                        ui_tokens::card_surface_bg(theme)
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(tip_detail.clone()).build(window, cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Icon::new(if *is_err {
+                                    LucideIcon::TriangleAlert
+                                } else {
+                                    LucideIcon::CircleCheck
+                                })
+                                .size(px(13.))
+                                .text_color(color),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(title.clone()),
+                            )
+                            .when(!first_line.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(format!("· {first_line}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "modal-lsp-log-copy-{slug}"
+                                )))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Copy)
+                                .label("复制")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    this.set_notice(false, "已复制任务日志到剪贴板", cx);
+                                })),
+                            )
+                            .when_some(failed_cmd_opt, |el, (target_t, cmd_f)| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "modal-lsp-log-run-term-{slug}"
+                                    )))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Terminal)
+                                    .label("在终端运行")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run_lsp_cmd_in_terminal(
+                                            target_t.clone(),
+                                            cmd_f.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "modal-lsp-log-close-{slug}"
+                                )))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::X)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.lsp_task_logs.remove(&key_for_close);
+                                    this.lsp_last_failed_cmds.remove(&key_for_close);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    panel
         .child(scroll)
         .child(
             h_flex()
@@ -2831,7 +3046,6 @@ fn render_lang_detail_panel(
                     Button::new("lsp-detail-save-config")
                         .primary()
                         .with_size(Size::Small)
-                        .disabled(busy)
                         .icon(LucideIcon::Save)
                         .label("保存配置")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3279,7 +3493,6 @@ fn render_scheduling_tab(
     let max_active = global.max_active_servers;
     let idle_secs = global.idle_timeout_secs;
     let light_idle_secs = global.light_index_idle_timeout_secs;
-    let busy = app.lsp_task_busy.is_some();
     let ok_color = ui_tokens::semantic_success(theme);
 
     let home = arbiter_home();
@@ -3609,7 +3822,7 @@ fn render_scheduling_tab(
                     Button::new("lsp-scheduling-reprobe-shell")
                         .secondary()
                         .with_size(Size::Small)
-                        .disabled(busy || app.java_lsp_checking)
+                        .disabled(app.lsp_env_probing || app.java_lsp_checking)
                         .icon(LucideIcon::RefreshCw)
                         .label("一键重探本机 Shell 环境")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3665,9 +3878,10 @@ pub fn render_lsp_settings_modal(
             cx,
         ));
 
-    if let Some((_, busy_msg)) = &app.lsp_task_busy {
+    if app.lsp_env_probing {
         card = card.child(
             h_flex()
+                .id("modal-lsp-env-probing-bar")
                 .flex_shrink_0()
                 .px_3()
                 .py_1p5()
@@ -3690,133 +3904,113 @@ pub fn render_lsp_settings_modal(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .truncate()
-                        .child(busy_msg.clone()),
+                        .child("正在重探本机 Shell 环境与非忙碌语言工具链..."),
                 ),
         );
     }
 
-    if let Some((is_err, title, detail)) = &app.lsp_task_log {
-        let color = if *is_err {
-            ui_tokens::semantic_danger(&theme)
-        } else {
-            ui_tokens::semantic_success(&theme)
-        };
-        let failed_cmd_opt = if *is_err {
-            app.lsp_last_failed_cmd.clone()
-        } else {
-            None
-        };
-        let first_line = detail
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let copy_text = format!("{title}\n{detail}");
-        let tip_detail = detail.clone();
+    if app.lsp_tasks_busy.len() > 1 {
+        let mut ordered_busy: Vec<(LspTaskKey, &str)> = Vec::new();
+        for &lang in LspLangId::all() {
+            let lang_key = LspTaskKey::Lang(lang);
+            if let Some((_, msg)) = app.lsp_tasks_busy.get(&lang_key) {
+                ordered_busy.push((lang_key, msg.as_str()));
+            }
+            if lang == LspLangId::Java {
+                let jdk_key = LspTaskKey::JavaJdk21;
+                if let Some((_, msg)) = app.lsp_tasks_busy.get(&jdk_key) {
+                    ordered_busy.push((jdk_key, msg.as_str()));
+                }
+            }
+        }
 
-        card = card.child(
-            h_flex()
-                .id("modal-lsp-task-log-bar")
-                .flex_shrink_0()
-                .px_2p5()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .rounded_md()
-                .border_1()
-                .border_color(color.opacity(0.32))
-                .bg(if *is_err {
-                    ui_tokens::banner_danger_bg(&theme)
-                } else {
-                    ui_tokens::card_surface_bg(&theme)
-                })
-                .tooltip(move |window, cx| Tooltip::new(tip_detail.clone()).build(window, cx))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            Icon::new(if *is_err {
-                                LucideIcon::TriangleAlert
-                            } else {
-                                LucideIcon::CircleCheck
-                            })
-                            .size(px(13.))
-                            .text_color(color),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color)
-                                .child(title.clone()),
-                        )
-                        .when(!first_line.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(format!("· {first_line}")),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("modal-lsp-log-copy")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::Copy)
-                                .label("复制")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                    this.set_notice(false, "已复制任务日志到剪贴板", cx);
-                                })),
-                        )
-                        .when_some(failed_cmd_opt, |el, (target_t, cmd_f)| {
-                            el.child(
-                                Button::new("modal-lsp-log-run-term")
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Terminal)
-                                    .label("在终端运行")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_lsp_cmd_in_terminal(
-                                            target_t.clone(),
-                                            cmd_f.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("modal-lsp-log-close")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lsp_task_log = None;
-                                    this.lsp_last_failed_cmd = None;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        );
+        let mut summary_row = h_flex()
+            .id("modal-lsp-concurrent-summary-bar")
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .flex_wrap()
+            .rounded_md()
+            .bg(theme.primary.opacity(0.08))
+            .border_1()
+            .border_color(theme.primary.opacity(0.22))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Icon::new(LucideIcon::RefreshCw)
+                            .size(px(12.))
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary)
+                            .child(format!("并发进行中 ({})", ordered_busy.len())),
+                    ),
+            );
+
+        for (key, msg) in ordered_busy {
+            let slug = key.id_slug();
+            let label = key.display_label();
+            let target_lang = key.lang_id();
+            let active_target = app.lsp_settings_tab == LspSettingsTab::Services
+                && app.lsp_selected_lang == target_lang;
+            let tip_text = format!("{label} · {msg}");
+            summary_row = summary_row.child(
+                h_flex()
+                    .id(SharedString::from(format!("lsp-concurrent-pill-{slug}")))
+                    .px_1p5()
+                    .py_0p5()
+                    .gap_1()
+                    .items_center()
+                    .max_w(px(220.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if active_target {
+                        theme.primary
+                    } else {
+                        theme.primary.opacity(0.3)
+                    })
+                    .bg(if active_target {
+                        theme.primary.opacity(0.16)
+                    } else {
+                        theme.background
+                    })
+                    .hover(|s| s.bg(theme.primary.opacity(0.14)))
+                    .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.lsp_settings_tab = LspSettingsTab::Services;
+                        this.lsp_selected_lang = target_lang;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(msg.to_string()),
+                    ),
+            );
+        }
+
+        card = card.child(summary_row);
     }
 
     if let Some(pending) = app.pending_uninstall_lsp.clone() {
@@ -3938,13 +4132,31 @@ impl ArbiterApp {
     pub fn refresh_multi_lsp_probes(&mut self, cx: &mut Context<Self>) {
         let home = arbiter_home();
         let cfg = synced_multi_lsp_config(self);
+        let skip_langs = self.busy_lsp_langs();
+        let started_epochs = self.lsp_lang_result_epoch.clone();
         cx.spawn(async move |this, cx| {
             let statuses = cx
                 .background_executor()
-                .spawn(async move { probe_all_lsp_languages(&home, &cfg) })
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for &lang in LspLangId::all() {
+                        if !skip_langs.contains(&lang) {
+                            out.push(probe_single_lsp_language(&home, &cfg, lang));
+                        }
+                    }
+                    out
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.lsp_probe_statuses = statuses;
+                let current_busy = app.busy_lsp_langs();
+                for p in statuses {
+                    let started_epoch = started_epochs.get(&p.lang_id).copied().unwrap_or(0);
+                    let current_epoch =
+                        app.lsp_lang_result_epoch.get(&p.lang_id).copied().unwrap_or(0);
+                    if !current_busy.contains(&p.lang_id) && current_epoch == started_epoch {
+                        app.upsert_lsp_probe_status(p);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -3952,19 +4164,20 @@ impl ArbiterApp {
     }
 
     pub fn refresh_lsp_shell_environment(&mut self, cx: &mut Context<Self>) {
-        if self.lsp_task_busy.is_some() || self.java_lsp_checking {
+        if self.lsp_env_probing || self.java_lsp_checking {
             return;
         }
-        self.lsp_task_busy = Some((
-            "lsp-env-probe".to_string(),
-            "正在重探本机 Shell 环境与 8 语言工具链...".to_string(),
-        ));
+        self.lsp_env_probing = true;
         cx.notify();
 
         let home = arbiter_home();
         let bins = collect_lsp_shell_probe_bins(self);
         let java_cfg = self.java_lsp_config.clone();
         let multi_cfg = synced_multi_lsp_config(self);
+        let skip_langs = self.busy_lsp_langs();
+        let started_epochs = self.lsp_lang_result_epoch.clone();
+        let skip_java_env = self.is_lsp_task_busy(&LspTaskKey::Lang(LspLangId::Java))
+            && self.is_lsp_task_busy(&LspTaskKey::JavaJdk21);
 
         cx.spawn(async move |this, cx| {
             let (fresh_java, fresh_probes) = cx
@@ -3972,21 +4185,43 @@ impl ArbiterApp {
                 .spawn(async move {
                     refresh_env_probe_disk(&home, &bins);
                     set_extra_search_paths(collect_search_paths());
-                    let java_status = probe_java_lsp_env(&home, &java_cfg);
-                    let probes = probe_all_lsp_languages(&home, &multi_cfg);
+                    let java_status = if skip_java_env {
+                        None
+                    } else {
+                        Some(probe_java_lsp_env(&home, &java_cfg))
+                    };
+                    let mut probes = Vec::new();
+                    for &lang in LspLangId::all() {
+                        if !skip_langs.contains(&lang) {
+                            probes.push(probe_single_lsp_language(&home, &multi_cfg, lang));
+                        }
+                    }
                     (java_status, probes)
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                app.lsp_task_busy = None;
-                app.java_lsp_status = Some(fresh_java);
-                app.lsp_probe_statuses = fresh_probes;
-                app.set_notice(
-                    false,
-                    "已重探本机 Shell 环境并刷新全部 8 语言探测状态",
-                    cx,
-                );
+                app.lsp_env_probing = false;
+                if let Some(fresh_java) = fresh_java {
+                    app.merge_java_lsp_status(fresh_java);
+                }
+                let current_busy = app.busy_lsp_langs();
+                let mut updated_count = 0usize;
+                for p in fresh_probes {
+                    let started_epoch = started_epochs.get(&p.lang_id).copied().unwrap_or(0);
+                    let current_epoch =
+                        app.lsp_lang_result_epoch.get(&p.lang_id).copied().unwrap_or(0);
+                    if !current_busy.contains(&p.lang_id) && current_epoch == started_epoch {
+                        app.upsert_lsp_probe_status(p);
+                        updated_count += 1;
+                    }
+                }
+                let notice = if updated_count == LspLangId::all().len() {
+                    "已重探本机 Shell 环境并刷新全部 8 语言探测状态"
+                } else {
+                    "已重探本机 Shell 环境并刷新非忙碌语言探测状态"
+                };
+                app.set_notice(false, notice, cx);
                 cx.notify();
             });
         })

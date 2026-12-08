@@ -22,11 +22,15 @@ pub use lsp_client::{
     LspStatusSnapshot, WorkspaceSymbolHit,
 };
 pub use lsp_installer::{
-    LspVersionStatus, load_cached_lsp_version_statuses, probe_and_check_lsp_updates,
+    LspVersionStatus, load_cached_lsp_version_statuses, lsp_node_managed_dir,
+    probe_and_check_lsp_updates, probe_and_check_single_lsp_update,
+    save_cached_lsp_version_statuses,
 };
 pub use lsp_installer::*;
 pub use lsp_manager::{LspManager, LspPoolEntrySummary, SharedLspManager};
-pub use lsp_registry::{resolve_executable_with_prefix, set_extra_search_paths};
+pub use lsp_registry::{
+    probe_single_lsp_language, resolve_executable_with_prefix, set_extra_search_paths,
+};
 pub use lsp_registry::*;
 pub use lsp_uri::*;
 pub use maven_pom::{
