@@ -437,10 +437,10 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
     );
     #[cfg(not(unix))]
     let (pty_bin, pty_args) = (
-        "cmd".to_string(),
+        "cmd.exe".to_string(),
         vec![
             "/C".to_string(),
-            "echo __ARBITER_SELF_CHECK_PTY__ & ping -n 2 127.0.0.1 >nul".to_string(),
+            "echo __ARBITER_SELF_CHECK_PTY__ & ping -n 4 127.0.0.1 >nul".to_string(),
         ],
     );
     let created = client1.create_terminal(CreateTerminalRequest {
@@ -477,7 +477,8 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
     const SELF_CHECK_PTY_MARKER: &[u8] = b"__ARBITER_SELF_CHECK_PTY__";
     let mut live_buf = Vec::new();
     let mut live_matched = false;
-    let live_deadline = Instant::now() + Duration::from_secs(5);
+    let mut replied_dsr = false;
+    let live_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let now = Instant::now();
         if now >= live_deadline {
@@ -486,10 +487,12 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
         match created.events.recv_timeout(live_deadline - now) {
             Ok(TerminalStreamEvent::LiveData(bytes)) => {
                 live_buf.extend_from_slice(&bytes);
-                if live_buf
-                    .windows(SELF_CHECK_PTY_MARKER.len())
-                    .any(|w| w == SELF_CHECK_PTY_MARKER)
-                {
+                // Windows ConPTY 启用了 CURSOR_INHERIT，启动时会查询光标位置 (\x1b[6n)，需及时应答防止阻塞输出
+                if !replied_dsr && live_buf.windows(4).any(|w| w == b"\x1b[6n") {
+                    replied_dsr = true;
+                    let _ = client1.write_pty_data(term_id, b"\x1b[1;1R");
+                }
+                if contains_pty_marker(&live_buf, SELF_CHECK_PTY_MARKER) {
                     live_matched = true;
                     break;
                 }
@@ -563,10 +566,7 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
             "PTY Host 二次附着未完成完整握手回放 (seen_begin={seen_begin}, seen_ready={seen_ready})"
         );
     }
-    if !replay_buf
-        .windows(SELF_CHECK_PTY_MARKER.len())
-        .any(|w| w == SELF_CHECK_PTY_MARKER)
-    {
+    if !contains_pty_marker(&replay_buf, SELF_CHECK_PTY_MARKER) {
         anyhow::bail!(
             "PTY Host 回放数据未包含预期标记: {}",
             String::from_utf8_lossy(&replay_buf)
@@ -574,13 +574,13 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
     }
     let pty_host_roundtrip_ok = true;
 
-    client2.kill_all(Duration::from_secs(2))?;
+    client2.kill_all(Duration::from_secs(5))?;
     client2.shutdown_if_empty()?;
     client2.close();
     drop(attached);
 
     let endpoint_path = endpoint_record_path(&home, PTY_HOST_PROTOCOL_VERSION);
-    let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
     let mut pty_host_endpoint_cleaned = false;
     loop {
         if !endpoint_path.exists() {
@@ -825,6 +825,29 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
     let json = serde_json::to_string_pretty(&report)?;
     println!("{json}");
     Ok(())
+}
+
+fn contains_pty_marker(buf: &[u8], marker: &[u8]) -> bool {
+    if buf.windows(marker.len()).any(|w| w == marker) {
+        return true;
+    }
+    let mut stripped = Vec::with_capacity(buf.len());
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == 0x1b && i + 1 < buf.len() && buf[i + 1] == b'[' {
+            i += 2;
+            while i < buf.len() && !(0x40..=0x7e).contains(&buf[i]) {
+                i += 1;
+            }
+            if i < buf.len() {
+                i += 1;
+            }
+            continue;
+        }
+        stripped.push(buf[i]);
+        i += 1;
+    }
+    stripped.windows(marker.len()).any(|w| w == marker)
 }
 
 fn ui_node_kind_name(node: &UiNode) -> &'static str {

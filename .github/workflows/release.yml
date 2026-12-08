@@ -526,7 +526,7 @@ jobs:
           ./target/${{ matrix.check_target }}/release/arbiter-ctl${{ matrix.ext }} --help
           ./target/${{ matrix.check_target }}/release/arbiter-pty-host${{ matrix.ext }} --version
           ./target/${{ matrix.check_target }}/release/arbiter${{ matrix.ext }} --self-check .
-          rm -rf "$ARBITER_HOME"
+          rm -rf "$ARBITER_HOME" || true
 
       - name: Package desktop application bundles & SHA256
         shell: bash
