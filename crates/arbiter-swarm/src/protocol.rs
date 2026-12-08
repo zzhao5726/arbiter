@@ -381,12 +381,17 @@ pub enum IpcRequest {
     },
 }
 
+/// IPC 鉴权令牌无效错误码
+pub const IPC_ERR_AUTH_INVALID: &str = "auth_invalid";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub ok: bool,
     pub message: String,
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl IpcResponse {
@@ -395,6 +400,7 @@ impl IpcResponse {
             ok: true,
             message: msg.into(),
             data: None,
+            error_code: None,
         }
     }
 
@@ -403,6 +409,7 @@ impl IpcResponse {
             ok: true,
             message: msg.into(),
             data: Some(data),
+            error_code: None,
         }
     }
 
@@ -411,6 +418,16 @@ impl IpcResponse {
             ok: false,
             message: msg.into(),
             data: None,
+            error_code: None,
+        }
+    }
+
+    pub fn err_code(code: impl Into<String>, msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: msg.into(),
+            data: None,
+            error_code: Some(code.into()),
         }
     }
 }

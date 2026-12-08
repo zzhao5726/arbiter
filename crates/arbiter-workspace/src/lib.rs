@@ -6,7 +6,9 @@ pub mod store;
 pub mod worktree_ops;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -194,6 +196,85 @@ pub fn arbiter_home() -> PathBuf {
         return PathBuf::from(home).join(".arbiter");
     }
     std::env::temp_dir().join(".arbiter")
+}
+
+static ATOMIC_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// 原子写入字节到目标路径：同目录写临时文件（可选设置 Unix 0o600 权限）并 rename，Windows 下对并发读锁执行退避重试
+pub fn atomic_write_bytes(path: &Path, data: &[u8], unix_mode_0600: bool) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("file"));
+    let nonce = ATOMIC_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), nonce);
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+
+    #[cfg(unix)]
+    if unix_mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode_0600;
+
+    let rename_res = rename_with_retry(&tmp, path);
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+
+    Ok(())
+}
+
+fn rename_with_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const RETRY_DELAYS_MS: [u64; 8] = [15, 30, 50, 80, 120, 180, 250, 350];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < RETRY_DELAYS_MS.len()
+                        && (err.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, path)
+    }
 }
 
 #[cfg(test)]

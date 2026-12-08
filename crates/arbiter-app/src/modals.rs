@@ -7,7 +7,7 @@ use arbiter_plugin::{
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
-use arbiter_swarm::{FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
+use arbiter_swarm::{AgentState, FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
 use arbiter_workspace::{BranchNamingConfig, SpecHubMode, normalize_user_path};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -25,9 +25,10 @@ use gpui_kit::*;
 use crate::board::subbar::render_board_session_selector;
 use crate::state::{
     ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, DiscoveryEditorViewMode,
-    ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode, PendingDeleteBranchTarget,
-    PendingRepoRemoveConfirm, RenameTarget, RichBriefTarget, compose_brief_with_attachments,
-    is_image_preview_file, provider_supports_model_flag, resolve_markdown_image_source,
+    ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode,
+    PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm, RenameTarget,
+    RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
+    provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
@@ -143,6 +144,7 @@ pub fn render_modal_overlay(
         && !app.show_updater_modal
         && !app.show_about_modal
         && !app.show_unsaved_exit_modal
+        && !app.show_busy_exit_modal
         && app.attachment_image_preview.is_none()
     {
         return None;
@@ -150,6 +152,8 @@ pub fn render_modal_overlay(
 
     let card: Option<AnyElement> = if app.show_unsaved_exit_modal {
         Some(render_unsaved_exit_modal(app, cx))
+    } else if app.show_busy_exit_modal {
+        Some(render_busy_exit_modal(app, cx))
     } else if let Some(prompt) = app.force_delete_ws_confirm.clone() {
         Some(render_force_delete_ws_modal(app, &prompt, cx))
     } else if let Some(confirm) = app.pending_repo_remove_confirm.clone() {
@@ -236,6 +240,7 @@ pub fn render_modal_overlay(
                             this.cancel_pending_repo_remove(cx);
                         } else {
                             this.close_all_modals();
+                            this.cancel_pending_exit();
                             this.batch_merge_summary = None;
                         }
                         cx.notify();
@@ -8801,6 +8806,11 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
     let theme = cx.theme().clone();
     let unsaved = app.collect_all_unsaved_files(cx);
     let any_busy_term = app.hub.any_busy();
+    let is_relaunch = matches!(
+        app.pending_exit_intent,
+        Some(PendingExitIntent::UpdateRelaunch { .. })
+    );
+    let pty_host_active = app.hub.is_pty_host_active();
     let warn = ui_tokens::semantic_warning(&theme);
     let danger = ui_tokens::semantic_danger(&theme);
 
@@ -8839,11 +8849,47 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         );
     }
 
+    let title_text = if is_relaunch {
+        "重启更新前存在未保存的文件修改"
+    } else {
+        "退出前存在未保存的文件修改"
+    };
+    let desc_text = if is_relaunch {
+        format!(
+            "以下 {} 个文件仍有未保存到磁盘的修改，是否在重启更新前保存？",
+            unsaved.len()
+        )
+    } else {
+        format!(
+            "以下 {} 个文件仍有未保存到磁盘的修改，是否在退出前保存？",
+            unsaved.len()
+        )
+    };
+    let busy_hint_text = if is_relaunch {
+        if pty_host_active {
+            "提示：当前同时有运行中或等待审批的 CLI 终端，重启后后台无损保活并自动续接。"
+        } else {
+            "提示：PTY Host 未启用，当前为本地直连模式，继续重启更新将终止运行中的 CLI 终端。"
+        }
+    } else {
+        "提示：当前同时有运行中或等待审批的 CLI 终端，确认文件处理后下一步将确认终端处理方式。"
+    };
+    let discard_label = if is_relaunch {
+        "不保存直接重启更新"
+    } else {
+        "不保存直接退出"
+    };
+    let save_label = if is_relaunch {
+        "保存全部并重启更新"
+    } else {
+        "保存全部并退出"
+    };
+
     v_flex()
         .id("modal-unsaved-exit-card")
         .relative()
         .occlude()
-        .w(px(500.))
+        .w(px(520.))
         .p_5()
         .gap_3()
         .rounded_xl()
@@ -8866,17 +8912,14 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("存在未保存的文件修改"),
+                        .child(title_text),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "以下 {} 个文件仍有未保存到磁盘的修改，是否在退出前保存？",
-                    unsaved.len()
-                )),
+                .child(desc_text),
         )
         .child(list_box)
         .when(any_busy_term, |el| {
@@ -8888,7 +8931,7 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                     .bg(ui_tokens::banner_warning_bg(&theme))
                     .text_xs()
                     .text_color(warn)
-                    .child("提示：当前同时有运行中的 CLI 终端，确认退出将一并终止它们。"),
+                    .child(busy_hint_text),
             )
         })
         .child(
@@ -8902,7 +8945,7 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .with_size(Size::Small)
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_unsaved_exit_modal = false;
+                            this.cancel_pending_exit();
                             cx.notify();
                         })),
                 )
@@ -8910,13 +8953,11 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                     Button::new("unsaved-exit-discard")
                         .danger()
                         .with_size(Size::Small)
-                        .label("不保存直接退出")
+                        .label(discard_label)
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.unsaved_exit_resolved = true;
                             this.show_unsaved_exit_modal = false;
-                            this.force_quit_confirmed = true;
-                            this.lsp.shutdown_all_detached();
-                            this.hub.shutdown_all();
-                            cx.quit();
+                            this.continue_pending_exit(cx);
                         })),
                 )
                 .child(
@@ -8924,21 +8965,22 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .primary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::SaveAll)
-                        .label("保存全部并退出")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .label(save_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             match this.save_every_unsaved_file_across_workspaces(cx) {
                                 Ok(_) => {
+                                    this.unsaved_exit_resolved = true;
                                     this.show_unsaved_exit_modal = false;
-                                    this.force_quit_confirmed = true;
-                                    this.lsp.shutdown_all_detached();
-                                    this.hub.shutdown_all();
-                                    cx.quit();
+                                    this.continue_pending_exit(cx);
                                 }
                                 Err(err) => {
-                                    this.show_unsaved_exit_modal = false;
+                                    this.cancel_pending_exit();
                                     this.set_notice(
                                         true,
-                                        format!("保存失败，已取消退出: {err}"),
+                                        format!(
+                                            "保存失败，已取消{}: {err}",
+                                            if is_relaunch { "重启更新" } else { "退出" }
+                                        ),
                                         cx,
                                     );
                                 }
@@ -8947,6 +8989,186 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                 ),
         )
         .when(false, |el| el.border_color(danger))
+        .into_any_element()
+}
+
+/// 手动退出存在运行中或待审批终端时的二选一确认弹窗
+fn render_busy_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let busy_items = app.hub.busy_terminals_summary();
+    let pty_host_active = app.hub.is_pty_host_active();
+    let warn = ui_tokens::semantic_warning(&theme);
+
+    let mut list_box = v_flex()
+        .id("busy-exit-list")
+        .max_h(px(240.))
+        .overflow_y_scroll()
+        .p_2()
+        .gap_1p5()
+        .rounded_md()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border);
+
+    for item in &busy_items {
+        let state_color = ui_tokens::agent_state_color(item.state, &theme);
+        let state_label = match item.state {
+            AgentState::WaitingApproval => "待审批",
+            AgentState::Busy => "运行中",
+            AgentState::Starting => "启动中",
+            AgentState::Idle => "空闲",
+            AgentState::Exited => "已退出",
+        };
+        list_box = list_box.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(theme.popover)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(state_color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(item.workspace_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(item.display_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("@{}", item.agent_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(state_color.opacity(0.14))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(state_color)
+                        .child(state_label),
+                ),
+        );
+    }
+
+    v_flex()
+        .id("modal-busy-exit-card")
+        .relative()
+        .occlude()
+        .w(px(560.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(warn.opacity(0.45))
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .size(px(18.))
+                        .text_color(warn),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("存在运行中或待审批的 CLI 终端"),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "以下 {} 个跨工作区终端仍在执行任务或等待审批，请选择退出时的处理方式：",
+                    busy_items.len()
+                )),
+        )
+        .child(list_box)
+        .when(!pty_host_active, |el| {
+            el.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ui_tokens::banner_warning_bg(&theme))
+                    .text_xs()
+                    .text_color(warn)
+                    .child("提示：PTY Host 未启用，当前为本地直连模式，无法后台保活，仅可终止全部终端并退出。"),
+            )
+        })
+        .child(
+            h_flex()
+                .pt_1()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("busy-exit-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_exit();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("busy-exit-kill-all")
+                        .danger()
+                        .with_size(Size::Small)
+                        .label("终止全部终端并退出")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirmed_exit_policy = Some(ExitTerminalPolicy::KillAll);
+                            this.show_busy_exit_modal = false;
+                            this.continue_pending_exit(cx);
+                        })),
+                )
+                .child(
+                    Button::new("busy-exit-keep-alive")
+                        .primary()
+                        .with_size(Size::Small)
+                        .disabled(!pty_host_active)
+                        .label("后台保活（下次打开续接）")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.hub.is_pty_host_active() {
+                                return;
+                            }
+                            this.confirmed_exit_policy = Some(ExitTerminalPolicy::KeepAliveDetach);
+                            this.show_busy_exit_modal = false;
+                            this.continue_pending_exit(cx);
+                        })),
+                ),
+        )
         .into_any_element()
 }
 

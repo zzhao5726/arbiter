@@ -222,6 +222,7 @@ dependencies = [
  "arbiter-git",
  "arbiter-index",
  "arbiter-plugin",
+ "arbiter-pty-host",
  "arbiter-swarm",
  "arbiter-workspace",
  "gpui-kit",
@@ -297,12 +298,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbiter-pty-host"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "arbiter-workspace",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "arbiter-swarm"
 version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "arbiter-plugin",
+ "arbiter-pty-host",
  "arbiter-workspace",
  "portable-pty",
  "regex",

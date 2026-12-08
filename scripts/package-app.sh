@@ -54,7 +54,8 @@ case "${PLATFORM}" in
     mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources" "${ICONSET_DIR}"
     cp "${BIN_DIR}/arbiter" "${CONTENTS}/MacOS/arbiter"
     cp "${BIN_DIR}/arbiter-ctl" "${CONTENTS}/MacOS/arbiter-ctl"
-    chmod +x "${CONTENTS}/MacOS/arbiter" "${CONTENTS}/MacOS/arbiter-ctl"
+    cp "${BIN_DIR}/arbiter-pty-host" "${CONTENTS}/MacOS/arbiter-pty-host"
+    chmod +x "${CONTENTS}/MacOS/arbiter" "${CONTENTS}/MacOS/arbiter-ctl" "${CONTENTS}/MacOS/arbiter-pty-host"
 
     "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" "${BASE_PNG}" 1024
     sips -z 16 16     "${BASE_PNG}" --out "${ICONSET_DIR}/icon_16x16.png" >/dev/null
@@ -135,7 +136,8 @@ PLIST
 
     cp "${BIN_DIR}/arbiter" "${DEB_ROOT}/usr/bin/arbiter"
     cp "${BIN_DIR}/arbiter-ctl" "${DEB_ROOT}/usr/bin/arbiter-ctl"
-    chmod 755 "${DEB_ROOT}/usr/bin/arbiter" "${DEB_ROOT}/usr/bin/arbiter-ctl"
+    cp "${BIN_DIR}/arbiter-pty-host" "${DEB_ROOT}/usr/bin/arbiter-pty-host"
+    chmod 755 "${DEB_ROOT}/usr/bin/arbiter" "${DEB_ROOT}/usr/bin/arbiter-ctl" "${DEB_ROOT}/usr/bin/arbiter-pty-host"
 
     "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" \
       "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/arbiter.png" 256
@@ -170,7 +172,8 @@ CONTROL
     mkdir -p "${TAR_STAGE}"
     cp "${BIN_DIR}/arbiter" "${TAR_STAGE}/arbiter"
     cp "${BIN_DIR}/arbiter-ctl" "${TAR_STAGE}/arbiter-ctl"
-    chmod +x "${TAR_STAGE}/arbiter" "${TAR_STAGE}/arbiter-ctl"
+    cp "${BIN_DIR}/arbiter-pty-host" "${TAR_STAGE}/arbiter-pty-host"
+    chmod 755 "${TAR_STAGE}/arbiter" "${TAR_STAGE}/arbiter-ctl" "${TAR_STAGE}/arbiter-pty-host"
     TAR_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.tar.gz"
     rm -f "${TAR_PATH}"
     tar -C "${TAR_STAGE}" -czf "${TAR_PATH}" .
@@ -182,6 +185,7 @@ CONTROL
     mkdir -p "${WIN_STAGE}"
     cp "${BIN_DIR}/arbiter.exe" "${WIN_STAGE}/Arbiter.exe"
     cp "${BIN_DIR}/arbiter-ctl.exe" "${WIN_STAGE}/arbiter-ctl.exe"
+    cp "${BIN_DIR}/arbiter-pty-host.exe" "${WIN_STAGE}/arbiter-pty-host.exe"
     (
       cd "${WIN_STAGE}"
       "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" "arbiter.ico"
@@ -192,17 +196,17 @@ CONTROL
     if command -v 7z >/dev/null 2>&1; then
       (
         cd "${WIN_STAGE}"
-        7z a -tzip "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter.ico" >/dev/null
+        7z a -tzip "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter-pty-host.exe" "arbiter.ico" >/dev/null
       )
     elif command -v zip >/dev/null 2>&1; then
       (
         cd "${WIN_STAGE}"
-        zip -q "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter.ico"
+        zip -q "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter-pty-host.exe" "arbiter.ico"
       )
     else
       (
         cd "${WIN_STAGE}"
-        "${PYTHON_BIN}" -c "import zipfile; zf = zipfile.ZipFile('../arbiter.zip', 'w', zipfile.ZIP_DEFLATED); [zf.write(f, f) for f in ('Arbiter.exe', 'arbiter-ctl.exe', 'arbiter.ico')]; zf.close()"
+        "${PYTHON_BIN}" -c "import zipfile; zf = zipfile.ZipFile('../arbiter.zip', 'w', zipfile.ZIP_DEFLATED); [zf.write(f, f) for f in ('Arbiter.exe', 'arbiter-ctl.exe', 'arbiter-pty-host.exe', 'arbiter.ico')]; zf.close()"
       )
     fi
     mv -f "${STAGE_DIR}/arbiter.zip" "${ZIP_PATH}"
@@ -245,6 +249,7 @@ Section "Arbiter"
   SetOutPath "\$INSTDIR"
   File "win\\Arbiter.exe"
   File "win\\arbiter-ctl.exe"
+  File "win\\arbiter-pty-host.exe"
   File "win\\arbiter.ico"
   WriteUninstaller "\$INSTDIR\\Uninstall.exe"
 
@@ -261,6 +266,7 @@ Section "Uninstall"
   RMDir "\$SMPROGRAMS\\Arbiter"
   Delete "\$INSTDIR\\Arbiter.exe"
   Delete "\$INSTDIR\\arbiter-ctl.exe"
+  Delete "\$INSTDIR\\arbiter-pty-host.exe"
   Delete "\$INSTDIR\\arbiter.ico"
   Delete "\$INSTDIR\\Uninstall.exe"
   RMDir "\$INSTDIR"

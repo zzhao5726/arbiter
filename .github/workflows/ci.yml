@@ -89,9 +89,11 @@ jobs:
           fi
           cargo build --workspace --locked
 
-      - name: Verify arbiter-ctl CLI
+      - name: Verify arbiter-ctl & arbiter-pty-host CLI
         shell: bash
-        run: ./target/debug/arbiter-ctl${{ matrix.ext }} --help
+        run: |
+          ./target/debug/arbiter-ctl${{ matrix.ext }} --help
+          ./target/debug/arbiter-pty-host${{ matrix.ext }} --version
 
       - name: Run non-GUI end-to-end self-check
         shell: bash

@@ -872,6 +872,7 @@ impl Render for ArbiterApp {
                     && !this.show_cli_edit_modal
                     && this.force_delete_ws_confirm.is_none()
                     && !this.show_unsaved_exit_modal
+                    && !this.show_busy_exit_modal
                     && this.pending_rail_delete_sessions.is_empty()
                     && !this.show_sessions_modal
                     && !this.show_usage_modal
@@ -1017,6 +1018,7 @@ impl Render for ArbiterApp {
                         || this.pending_repo_remove_confirm.is_some()
                         || this.show_cli_edit_modal
                         || this.show_unsaved_exit_modal
+                        || this.show_busy_exit_modal
                         || !this.pending_rail_delete_sessions.is_empty()
                         || this.rename_target.is_some()
                         || this.show_sessions_modal
@@ -1091,6 +1093,7 @@ impl Render for ArbiterApp {
                     } else if this.show_global_search
                         || this.force_delete_ws_confirm.is_some()
                         || this.show_unsaved_exit_modal
+                        || this.show_busy_exit_modal
                         || !this.pending_rail_delete_sessions.is_empty()
                         || this.show_sessions_modal
                         || this.show_usage_modal
@@ -1111,6 +1114,7 @@ impl Render for ArbiterApp {
                         || this.show_about_modal
                     {
                         this.close_all_modals();
+                        this.cancel_pending_exit();
                         this.batch_merge_summary = None;
                         this.show_full_regenerate_confirm_modal = false;
                         this.show_global_search = false;
