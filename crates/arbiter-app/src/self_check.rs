@@ -19,7 +19,7 @@ use arbiter_pty_host::{
 };
 use arbiter_swarm::{ActiveIpcRecord, IpcServer, SwarmHub};
 use arbiter_workspace::{
-    CURRENT_BUILD_SEQ, CURRENT_VERSION, ProjectStore, WorkspaceKind, canonicalize_clean,
+    CURRENT_VERSION, ProjectStore, WorkspaceKind, canonicalize_clean,
     strip_windows_verbatim_prefix,
 };
 use serde::Serialize;
@@ -77,7 +77,7 @@ pub fn sync_arbiter_ctl_binary(home: &Path) -> Result<PathBuf> {
 
     if source.exists() {
         let should_copy = match (fs::metadata(&source), fs::metadata(&dest)) {
-            (Ok(s), Ok(d)) => s.len() != d.len() || s.modified().ok() > d.modified().ok(),
+            (Ok(s), Ok(d)) => s.len() != d.len() || s.modified().ok() != d.modified().ok(),
             _ => true,
         };
         if should_copy {
@@ -125,15 +125,9 @@ pub fn sync_pty_host_binary(home: &Path) -> Result<PathBuf> {
     };
     let dest = runtime_dir.join(&target_name);
 
-    let should_copy = if !dest.exists() {
-        true
-    } else if CURRENT_BUILD_SEQ == 0 {
-        match (fs::metadata(&source), fs::metadata(&dest)) {
-            (Ok(s), Ok(d)) => s.len() != d.len() || s.modified().ok() > d.modified().ok(),
-            _ => true,
-        }
-    } else {
-        false
+    let should_copy = match (fs::metadata(&source), fs::metadata(&dest)) {
+        (Ok(s), Ok(d)) => s.len() != d.len() || s.modified().ok() != d.modified().ok(),
+        _ => true,
     };
 
     let selected_path = if should_copy {

@@ -1,0 +1,2035 @@
+name: Publish & Govern Releases
+
+on:
+  workflow_run:
+    workflows:
+      - "Build Release Artifacts"
+    types:
+      - completed
+  delete: {}
+  pull_request_target:
+    types:
+      - closed
+    branches:
+      - main
+      - preview
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "治理动作：publish（按 build_run_id 补发）或 reconcile-cleanup（巡检清理）"
+        type: choice
+        default: publish
+        options:
+          - publish
+          - reconcile-cleanup
+      build_run_id:
+        description: "仅 action=publish 时必填：要补发的 Build Release Artifacts 运行 ID"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  route:
+    name: Route Release Governance Event
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      build_run_id: ${{ steps.resolve.outputs.build_run_id }}
+      publish_concurrency_group: ${{ steps.resolve.outputs.publish_concurrency_group }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      delete_branch: ${{ steps.resolve.outputs.delete_branch }}
+      delete_slug: ${{ steps.resolve.outputs.delete_slug }}
+
+    steps:
+      - name: Resolve event mode and concurrency group
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WF_RUN_ID: ${{ github.event.workflow_run.id }}
+          WF_RUN_PATH: ${{ github.event.workflow_run.path }}
+          WF_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WF_RUN_REPO_ID: ${{ github.event.workflow_run.repository.id }}
+          WF_RUN_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+          DEL_REF: ${{ github.event.ref }}
+          DEL_REF_TYPE: ${{ github.event.ref_type }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+          DISPATCH_ACTION: ${{ github.event.inputs.action }}
+          DISPATCH_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+
+          PR_TITLE_RE = re.compile(r"^Build Test PR #(\d+) \[([0-9a-fA-F]{40})\] \(test\)$")
+
+
+          def write_outputs(data):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+                  for k, v in data.items():
+                      fp.write(f"{k}={v}\n")
+              for k, v in data.items():
+                  print(f"{k}={v}")
+
+
+          def abort(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def skip(reason):
+              print(f"Routing to skip: {reason}")
+              write_outputs({
+                  "mode": "skip",
+                  "build_run_id": "",
+                  "publish_concurrency_group": "",
+                  "pr_number": "",
+                  "delete_branch": "",
+                  "delete_slug": "",
+              })
+              sys.exit(0)
+
+
+          def sanitize_test_slug(kind: str, key: str) -> str:
+              assert kind in ("branch", "pr")
+              fp = hashlib.sha256(f"{kind}:{key}".encode("utf-8")).hexdigest()[:6]
+              if kind == "pr":
+                  pr_num = re.sub(r"[^0-9]+", "", str(key))
+                  assert pr_num
+                  return f"pr-{pr_num}-{fp}"
+              raw = key.strip().lower()
+              label = re.sub(r"[^a-z0-9]+", "-", raw).strip("-") or "main"
+              label = label[:18].rstrip("-") or "main"
+              return f"br-{label}-{fp}"
+
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def gh_bytes(url):
+              token = os.environ["GITHUB_TOKEN"]
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-publish-route",
+                  },
+              )
+              with _HTTP_OPENER.open(req, timeout=30) as resp:
+                  return resp.read()
+
+
+          def gh_json(path_or_url):
+              repo = os.environ["GITHUB_REPOSITORY"]
+              url = path_or_url if path_or_url.startswith("http") else f"https://api.github.com/repos/{repo}{path_or_url}"
+              return json.loads(gh_bytes(url).decode("utf-8"))
+
+
+          def resolve_publish_route(build_run_id):
+              repo_id = str(os.environ["GITHUB_REPOSITORY_ID"])
+              run = gh_json(f"/actions/runs/{build_run_id}")
+              if run.get("path") != ".github/workflows/release-build.yml":
+                  abort(f"拒绝非 release-build.yml 的工作流运行: {run.get('path')}")
+              if str((run.get("repository") or {}).get("id")) != repo_id or str((run.get("head_repository") or {}).get("id")) != repo_id:
+                  abort("拒绝来自 Fork 仓库或外部仓库的工作流运行")
+              if run.get("conclusion") != "success":
+                  skip(f"构建运行 {build_run_id} 结论为 {run.get('conclusion')}，跳过发布")
+
+              artifacts = gh_json(f"/actions/runs/{build_run_id}/artifacts").get("artifacts", [])
+              manifest_art = next((a for a in artifacts if a.get("name") == "release-manifest" and not a.get("expired")), None)
+              if not manifest_art:
+                  skip(f"构建运行 {build_run_id} 未产出 release-manifest（可能已在 prepare 阶段跳过）")
+
+              raw_zip = gh_bytes(manifest_art["archive_download_url"])
+              with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                  if "build-manifest.json" not in zf.namelist():
+                      abort("release-manifest 缺少 build-manifest.json")
+                  manifest = json.loads(zf.read("build-manifest.json").decode("utf-8"))
+
+              channel = (manifest.get("channel") or "").strip()
+              if channel in ("stable", "legacy_beta_bridge"):
+                  group = "arbiter-publish-stable"
+              elif channel == "preview":
+                  group = "arbiter-publish-preview"
+              elif channel == "test":
+                  title_m = PR_TITLE_RE.match((run.get("display_title") or "").strip())
+                  if manifest.get("source_kind") == "pr" or title_m:
+                      pr_key = title_m.group(1) if title_m else str(manifest.get("pr_number") or "")
+                      if not pr_key:
+                          abort("无法解析 Fork PR 并发组标识")
+                      slug = sanitize_test_slug("pr", pr_key)
+                  else:
+                      head_branch = (run.get("head_branch") or "").strip()
+                      if not head_branch:
+                          abort("无法解析特性分支并发组标识")
+                      slug = sanitize_test_slug("branch", head_branch)
+                  group = f"arbiter-publish-test-{slug}"
+              else:
+                  abort(f"未知通道: {channel}")
+
+              write_outputs({
+                  "mode": "publish",
+                  "build_run_id": str(build_run_id),
+                  "publish_concurrency_group": group,
+                  "pr_number": "",
+                  "delete_branch": "",
+                  "delete_slug": "",
+              })
+
+
+          event_name = os.environ["EVENT_NAME"]
+
+          if event_name == "workflow_run":
+              wf_path = os.environ.get("WF_RUN_PATH") or ""
+              wf_conclusion = os.environ.get("WF_RUN_CONCLUSION") or ""
+              repo_id = str(os.environ["GITHUB_REPOSITORY_ID"])
+              if wf_path != ".github/workflows/release-build.yml":
+                  skip(f"非目标工作流路径: {wf_path}")
+              if os.environ.get("WF_RUN_REPO_ID") != repo_id or os.environ.get("WF_RUN_HEAD_REPO_ID") != repo_id:
+                  skip("非同仓 head_repository")
+              if wf_conclusion != "success":
+                  skip(f"workflow_run conclusion={wf_conclusion}")
+              resolve_publish_route(os.environ["WF_RUN_ID"])
+
+          elif event_name == "workflow_dispatch":
+              if os.environ.get("GITHUB_REF") != "refs/heads/main":
+                  abort("release-publish.yml 的 workflow_dispatch 仅允许在受保护 main 分支执行")
+              action = (os.environ.get("DISPATCH_ACTION") or "publish").strip()
+              if action == "reconcile-cleanup":
+                  write_outputs({
+                      "mode": "reconcile",
+                      "build_run_id": "",
+                      "publish_concurrency_group": "",
+                      "pr_number": "",
+                      "delete_branch": "",
+                      "delete_slug": "",
+                  })
+              elif action == "publish":
+                  build_run_id = (os.environ.get("DISPATCH_BUILD_RUN_ID") or "").strip()
+                  if not re.fullmatch(r"\d+", build_run_id):
+                      abort("action=publish 必须提供纯数字 build_run_id")
+                  resolve_publish_route(build_run_id)
+              else:
+                  abort(f"未知 action: {action}")
+
+          elif event_name == "schedule":
+              write_outputs({
+                  "mode": "reconcile",
+                  "build_run_id": "",
+                  "publish_concurrency_group": "",
+                  "pr_number": "",
+                  "delete_branch": "",
+                  "delete_slug": "",
+              })
+
+          elif event_name == "delete":
+              if os.environ.get("DEL_REF_TYPE") != "branch":
+                  skip("非分支删除事件")
+              branch = (os.environ.get("DEL_REF") or "").strip()
+              if not branch or branch in ("main", "preview", "beta") or branch.startswith("openspec-archive/"):
+                  skip(f"受保护或排除分支删除事件: {branch}")
+              slug = sanitize_test_slug("branch", branch)
+              write_outputs({
+                  "mode": "cleanup_delete",
+                  "build_run_id": "",
+                  "publish_concurrency_group": f"arbiter-publish-test-{slug}",
+                  "pr_number": "",
+                  "delete_branch": branch,
+                  "delete_slug": slug,
+              })
+
+          elif event_name == "pull_request_target":
+              pr_num = (os.environ.get("PR_NUMBER") or "").strip()
+              head_repo_id = (os.environ.get("PR_HEAD_REPO_ID") or "").strip()
+              base_repo_id = (os.environ.get("PR_BASE_REPO_ID") or "").strip()
+              is_fork = (not head_repo_id) or (head_repo_id != base_repo_id)
+              if is_fork:
+                  slug = sanitize_test_slug("pr", pr_num)
+                  write_outputs({
+                      "mode": "cleanup_pr",
+                      "build_run_id": "",
+                      "publish_concurrency_group": f"arbiter-publish-test-{slug}",
+                      "pr_number": pr_num,
+                      "delete_branch": "",
+                      "delete_slug": slug,
+                  })
+              else:
+                  merged = (os.environ.get("PR_MERGED") or "").strip().lower() == "true"
+                  if not merged:
+                      skip(f"同仓 PR #{pr_num} 未合入关闭，保留分支测试版至分支删除时清理")
+                  head_ref = (os.environ.get("PR_HEAD_REF") or "").strip()
+                  slug = sanitize_test_slug("branch", head_ref)
+                  write_outputs({
+                      "mode": "cleanup_pr",
+                      "build_run_id": "",
+                      "publish_concurrency_group": f"arbiter-publish-test-{slug}",
+                      "pr_number": pr_num,
+                      "delete_branch": head_ref,
+                      "delete_slug": slug,
+                  })
+
+          else:
+              skip(f"忽略事件: {event_name}")
+          PY
+
+  publish:
+    name: Publish Verified Release
+    needs: route
+    if: needs.route.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    environment: release-publisher
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ needs.route.outputs.publish_concurrency_group }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Mint Release Publisher GitHub App token
+        id: app_token
+        shell: bash
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import time
+          import urllib.parse
+          import urllib.request
+
+          app_id = (os.environ.get("RELEASE_APP_ID") or "").strip()
+          pem = (os.environ.get("RELEASE_APP_PRIVATE_KEY") or "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if not app_id or not pem:
+              raise RuntimeError("Missing RELEASE_APP_ID or RELEASE_APP_PRIVATE_KEY secret")
+
+          def b64url(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          now = int(time.time())
+          header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+          payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode("utf-8"))
+          signing_input = f"{header}.{payload}".encode("ascii")
+
+          with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as kf:
+              kf.write(pem + "\n")
+              key_path = kf.name
+          try:
+              os.chmod(key_path, 0o600)
+              sig = subprocess.check_output(
+                  ["openssl", "dgst", "-sha256", "-sign", key_path],
+                  input=signing_input,
+              )
+          finally:
+              try:
+                  os.remove(key_path)
+              except OSError:
+                  pass
+
+          jwt_tok = f"{header}.{payload}.{b64url(sig)}"
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def jwt_req(url, method="GET"):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {jwt_tok}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-publisher",
+                  },
+              )
+              with _HTTP_OPENER.open(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          inst = jwt_req(f"https://api.github.com/repos/{repo}/installation")
+          tok_resp = jwt_req(f"https://api.github.com/app/installations/{inst['id']}/access_tokens", method="POST")
+          token = tok_resp["token"]
+          print(f"::add-mask::{token}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+              fp.write(f"token={token}\n")
+          PY
+
+      - name: Checkout trusted main branch (read-only credentials)
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download build artifacts from verified run
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ needs.route.outputs.build_run_id }}
+          github-token: ${{ steps.app_token.outputs.token }}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify binding, run gates, publish Release & govern channels
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          BUILD_RUN_ID: ${{ needs.route.outputs.build_run_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          RELEASE_APP_BOT_LOGIN: ${{ vars.RELEASE_APP_BOT_LOGIN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          PREVIEW_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$")
+          TEST_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-test\.((?:br|pr)-[a-z0-9-]+-[0-9a-f]{6})\.(\d+)$")
+          BETA_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-beta\.1$")
+          PR_TITLE_RE = re.compile(r"^Build Test PR #(\d+) \[([0-9a-fA-F]{40})\] \(test\)$")
+          DRAFT_META_RE = re.compile(r"<!--\s*arbiter-draft-meta:\s*(.*?)\s*-->")
+          TEST_META_RE = re.compile(r"<!--\s*arbiter-test-meta:\s*(.*?)\s*-->")
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          REPO_ID = str(os.environ["GITHUB_REPOSITORY_ID"])
+          APP_TOKEN = os.environ["APP_TOKEN"]
+          BUILD_RUN_ID = os.environ["BUILD_RUN_ID"]
+          PUB_RUN_ID = os.environ["GITHUB_RUN_ID"]
+          PUB_RUN_ATTEMPT = os.environ["GITHUB_RUN_ATTEMPT"]
+          BOT_LOGIN = (os.environ.get("RELEASE_APP_BOT_LOGIN") or "arbiter-release-publisher[bot]").strip()
+          ASSETS_DIR = Path("release-assets")
+
+
+          def append_summary(text: str):
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fp:
+                      fp.write(text.rstrip() + "\n")
+
+
+          def abort(msg: str):
+              print(f"::error::{msg}", file=sys.stderr)
+              append_summary(f"### 发布中止\n\n- {msg}\n")
+              sys.exit(1)
+
+
+          def sanitize_test_slug(kind: str, key: str) -> str:
+              assert kind in ("branch", "pr")
+              fp = hashlib.sha256(f"{kind}:{key}".encode("utf-8")).hexdigest()[:6]
+              if kind == "pr":
+                  pr_num = re.sub(r"[^0-9]+", "", str(key))
+                  assert pr_num
+                  return f"pr-{pr_num}-{fp}"
+              raw = key.strip().lower()
+              label = re.sub(r"[^a-z0-9]+", "-", raw).strip("-") or "main"
+              label = label[:18].rstrip("-") or "main"
+              return f"br-{label}-{fp}"
+
+
+          def parse_kv_meta(raw: str) -> dict:
+              out = {}
+              for tok in raw.split():
+                  if "=" in tok:
+                      k, v = tok.split("=", 1)
+                      out[k.strip()] = v.strip()
+              return out
+
+
+          def parse_iso(ts: str) -> datetime:
+              norm = ts.strip()
+              if norm.endswith("Z"):
+                  norm = norm[:-1] + "+00:00"
+              return datetime.fromisoformat(norm).astimezone(timezone.utc)
+
+
+          def git(*args, check=True, use_auth=False):
+              cmd = ["git"]
+              if use_auth:
+                  b64 = base64.b64encode(f"x-access-token:{APP_TOKEN}".encode("utf-8")).decode("ascii")
+                  cmd.extend(["-c", f"http.https://github.com/.extraheader=Authorization: basic {b64}"])
+              cmd.extend(args)
+              res = subprocess.run(cmd, text=True, capture_output=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res
+
+
+          def rev_commit(ref: str) -> str:
+              return git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+
+          def is_ancestor(anc: str, desc: str) -> bool:
+              return git("merge-base", "--is-ancestor", f"{anc}^{{commit}}", f"{desc}^{{commit}}", check=False).returncode == 0
+
+
+          def ref_exists(ref: str) -> bool:
+              return git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def gh_req(path_or_url: str, method="GET", payload=None, allow_statuses=()):
+              url = path_or_url if path_or_url.startswith("http") else f"https://api.github.com/repos/{REPO}{path_or_url}"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {APP_TOKEN}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "arbiter-release-publisher",
+              }
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with _HTTP_OPENER.open(req, timeout=60) as resp:
+                      raw = resp.read()
+                      parsed = json.loads(raw.decode("utf-8")) if raw else None
+                      link = resp.headers.get("Link", "")
+                      next_url = None
+                      for part in link.split(","):
+                          m = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                          if m:
+                              next_url = m.group(1)
+                              break
+                      return resp.status, parsed, next_url
+              except urllib.error.HTTPError as exc:
+                  err_raw = exc.read().decode("utf-8", errors="replace")
+                  if exc.code in allow_statuses:
+                      return exc.code, err_raw, None
+                  raise RuntimeError(f"GitHub API {method} {url} -> HTTP {exc.code}: {err_raw}")
+
+
+          def fetch_all_releases():
+              out = []
+              next_url = "/releases?per_page=100"
+              while next_url:
+                  _, page, next_url = gh_req(next_url)
+                  if isinstance(page, list):
+                      out.extend(page)
+                  else:
+                      break
+              return out
+
+
+          def upload_asset(draft_id: int, file_path: Path):
+              qname = urllib.parse.quote(file_path.name)
+              url = f"https://uploads.github.com/repos/{REPO}/releases/{draft_id}/assets?name={qname}"
+              raw = file_path.read_bytes()
+              req = urllib.request.Request(
+                  url,
+                  data=raw,
+                  method="POST",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {APP_TOKEN}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/octet-stream",
+                      "Content-Length": str(len(raw)),
+                      "User-Agent": "arbiter-release-publisher",
+                  },
+              )
+              try:
+                  with _HTTP_OPENER.open(req, timeout=300) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError(f"Upload asset {file_path.name} failed HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}")
+
+
+          def ls_remote_tag_commit(tag_name: str):
+              out = git("ls-remote", "--tags", "origin", f"refs/tags/{tag_name}", f"refs/tags/{tag_name}^{{}}", use_auth=True).stdout.splitlines()
+              if not out:
+                  return None
+              peeled = None
+              direct = None
+              for line in out:
+                  parts = line.strip().split("\t")
+                  if len(parts) != 2:
+                      continue
+                  if parts[1] == f"refs/tags/{tag_name}^{{}}":
+                      peeled = parts[0]
+                  elif parts[1] == f"refs/tags/{tag_name}":
+                      direct = parts[0]
+              return peeled or direct
+
+
+          def delete_release_and_tag(rel_id, tag_name):
+              if rel_id is not None:
+                  status, _, _ = gh_req(f"/releases/{rel_id}", method="DELETE", allow_statuses=(404,))
+                  print(f"Deleted release id={rel_id} tag={tag_name} status={status}")
+              if tag_name:
+                  qtag = urllib.parse.quote(tag_name, safe="")
+                  status, _, _ = gh_req(f"/git/refs/tags/{qtag}", method="DELETE", allow_statuses=(404, 422))
+                  print(f"Deleted tag refs/tags/{tag_name} status={status}")
+
+
+          def parse_stable_core(tag_name: str):
+              m = STABLE_RE.match(tag_name)
+              if not m:
+                  raise RuntimeError(f"非正式版 Tag: {tag_name}")
+              return tuple(int(x) for x in m.groups())
+
+
+          # 1. 核验触发构建 run 来源与仓库绑定
+          _, run, _ = gh_req(f"/actions/runs/{BUILD_RUN_ID}")
+          if run.get("path") != ".github/workflows/release-build.yml":
+              abort(f"拒绝非 release-build.yml 的工作流: {run.get('path')}")
+          if str((run.get("repository") or {}).get("id")) != REPO_ID or str((run.get("head_repository") or {}).get("id")) != REPO_ID:
+              abort("拒绝来自非本仓库或 Fork 仓库的 workflow_run")
+          if run.get("status") != "completed" or run.get("conclusion") != "success":
+              abort(f"构建运行 {BUILD_RUN_ID} 未成功完成（status={run.get('status')}, conclusion={run.get('conclusion')}）")
+
+          # 2. 核验 build-manifest.json 与 SHA256SUMS.txt 逐文件 SHA-256 及字节数
+          manifest_path = ASSETS_DIR / "build-manifest.json"
+          sums_path = ASSETS_DIR / "SHA256SUMS.txt"
+          if not manifest_path.is_file() or not sums_path.is_file():
+              abort("缺少 build-manifest.json 或 SHA256SUMS.txt")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if str(manifest.get("build_run_id")) != str(BUILD_RUN_ID):
+              abort(f"build-manifest.json build_run_id={manifest.get('build_run_id')} 与当前 {BUILD_RUN_ID} 不匹配")
+
+          sums_map = {}
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              m = re.match(r"^([0-9a-f]{64})\s+(.+)$", line)
+              if not m:
+                  abort(f"SHA256SUMS.txt 格式非法: {line}")
+              sums_map[m.group(2).strip()] = m.group(1)
+
+          manifest_files = manifest.get("files") or []
+          if not manifest_files:
+              abort("build-manifest.json files 为空")
+          manifest_map = {}
+          for entry in manifest_files:
+              fname = entry["name"]
+              fp = ASSETS_DIR / fname
+              if not fp.is_file():
+                  abort(f"缺失构建产物文件: {fname}")
+              raw = fp.read_bytes()
+              actual_sha = hashlib.sha256(raw).hexdigest()
+              actual_size = len(raw)
+              if actual_sha != entry["sha256"] or actual_size != int(entry["size"]):
+                  abort(f"文件 {fname} 校验失败（manifest sha/size 不匹配）")
+              if sums_map.get(fname) != actual_sha:
+                  abort(f"文件 {fname} 与 SHA256SUMS.txt 不匹配")
+              manifest_map[fname] = actual_size
+          if set(sums_map.keys()) != set(manifest_map.keys()):
+              abort("SHA256SUMS.txt 与 build-manifest.json 文件集合不一致")
+
+          TAG = manifest["tag"].strip()
+          CHANNEL = manifest["channel"].strip()
+          ARTIFACT_FLAVOR = manifest["artifact_flavor"].strip()
+          PRERELEASE = bool(manifest["prerelease"])
+          MAKE_LATEST = bool(manifest["make_latest"])
+          SOURCE_KIND = (manifest.get("source_kind") or "").strip()
+          SOURCE_SHA = (manifest.get("source_sha") or "").strip().lower()
+          HEAD_SHA = (manifest.get("head_sha") or "").strip().lower()
+          SOURCE_BRANCH = (manifest.get("source_branch") or "").strip()
+          PR_NUMBER = str(manifest.get("pr_number") or "").strip()
+          SLUG = (manifest.get("slug") or "").strip()
+          PREV_TAG = (manifest.get("prev_tag") or "").strip()
+          PREV_STABLE = (manifest.get("prev_stable") or "").strip()
+          SYNC_MAIN = bool(manifest.get("sync_main"))
+          BUILD_CREATED_AT = (run.get("created_at") or "").strip()
+
+          # 校验产包前缀与全平台齐备
+          expected_prefix = f"arbiter-test-{TAG}-" if ARTIFACT_FLAVOR == "test" else f"arbiter-{TAG}-"
+          expected_names = {
+              f"{expected_prefix}macos-arm64.dmg",
+              f"{expected_prefix}macos-arm64.tar.gz",
+              f"{expected_prefix}macos-x86_64.dmg",
+              f"{expected_prefix}macos-x86_64.tar.gz",
+              f"{expected_prefix}linux-x86_64.deb",
+              f"{expected_prefix}linux-x86_64.tar.gz",
+              f"{expected_prefix}windows-x86_64-setup.exe",
+              f"{expected_prefix}windows-x86_64.zip",
+          }
+          if set(manifest_map.keys()) != expected_names:
+              abort(f"产物集合与风味 {ARTIFACT_FLAVOR} 预期不符: got={sorted(manifest_map.keys())}, expected={sorted(expected_names)}")
+          if ARTIFACT_FLAVOR == "standard" and any(n.startswith("arbiter-test-") for n in manifest_map):
+              abort("standard 风味产物禁止携带 arbiter-test- 前缀")
+
+          # 3. 独立核验 GitHub 权威上下文、提交绑定与通道准入
+          git("fetch", "origin", "--tags", "--force", use_auth=True)
+          git("fetch", "origin", "main", "--quiet", check=False, use_auth=True)
+          git("fetch", "origin", "preview", "--quiet", check=False, use_auth=True)
+
+          run_event = (run.get("event") or "").strip()
+          run_head_branch = (run.get("head_branch") or "").strip()
+          run_head_sha = (run.get("head_sha") or "").strip().lower()
+          run_actor = ((run.get("actor") or {}).get("login") or "").strip()
+          run_title = (run.get("display_title") or "").strip()
+
+          all_releases = fetch_all_releases()
+          published_stables = []
+          published_previews = []
+          for rel in all_releases:
+              if rel.get("draft"):
+                  continue
+              t = (rel.get("tag_name") or "").strip()
+              if STABLE_RE.match(t) and not rel.get("prerelease"):
+                  published_stables.append((parse_stable_core(t), t, rel))
+              elif PREVIEW_RE.match(t):
+                  published_previews.append((t, rel))
+          published_stables.sort(key=lambda x: x[0])
+          max_published_stable = published_stables[-1][1] if published_stables else None
+
+          st_latest, latest_rel_obj, _ = gh_req("/releases/latest", allow_statuses=(404,))
+          current_latest_tag = None
+          if st_latest == 200 and isinstance(latest_rel_obj, dict):
+              lt = (latest_rel_obj.get("tag_name") or "").strip()
+              if STABLE_RE.match(lt):
+                  current_latest_tag = lt
+
+          if SOURCE_KIND == "pr":
+              if CHANNEL != "test" or ARTIFACT_FLAVOR != "test" or not PRERELEASE or MAKE_LATEST:
+                  abort("Fork PR 受控提测通道属性非法")
+              if run_event != "workflow_dispatch" or run_head_branch != "main":
+                  abort(f"Fork PR 提测必须从 main workflow_dispatch 触发（当前 event={run_event}, head_branch={run_head_branch}）")
+              tm = PR_TITLE_RE.match(run_title)
+              if not tm or tm.group(1) != PR_NUMBER or tm.group(2).lower() != SOURCE_SHA:
+                  abort(f"run.display_title={run_title!r} 与 PR #{PR_NUMBER} [{SOURCE_SHA}] 不一致")
+              _, perm_obj, _ = gh_req(f"/collaborators/{run_actor}/permission")
+              if (perm_obj.get("permission") or "").lower() not in ("write", "maintain", "admin"):
+                  abort(f"触发者 {run_actor} 不具备维护者写权限")
+              expected_slug = sanitize_test_slug("pr", PR_NUMBER)
+              if SLUG != expected_slug:
+                  abort(f"PR slug 校验失败: {SLUG} != {expected_slug}")
+              if not re.fullmatch(rf"^v\d+\.\d+\.\d+-test\.{re.escape(expected_slug)}\.\d+$", TAG):
+                  abort(f"测试版 Tag {TAG} 与 PR slug {expected_slug} 不匹配")
+              _, pr_obj, _ = gh_req(f"/pulls/{PR_NUMBER}")
+              if pr_obj.get("state") != "open":
+                  abort(f"PR #{PR_NUMBER} 当前状态为 {pr_obj.get('state')}，已关闭不再发布")
+              if ((pr_obj.get("base") or {}).get("ref") or "").strip() not in ("preview", "main"):
+                  abort(f"PR #{PR_NUMBER} 基础分支非法")
+              if ((pr_obj.get("head") or {}).get("sha") or "").strip().lower() != SOURCE_SHA:
+                  abort(f"防 TOCTOU 拦截：PR #{PR_NUMBER} 当前 head.sha 已变更，拒绝发布 {SOURCE_SHA}")
+              git("fetch", "origin", f"+refs/pull/{PR_NUMBER}/head:refs/remotes/origin/pr-heads/{PR_NUMBER}", use_auth=True)
+              fetched_pr_sha = rev_commit(f"refs/remotes/origin/pr-heads/{PR_NUMBER}").lower()
+              if fetched_pr_sha != SOURCE_SHA:
+                  abort(f"refs/pull/{PR_NUMBER}/head={fetched_pr_sha} 与 {SOURCE_SHA} 不一致")
+              SOURCE_REF = SOURCE_SHA
+          else:
+              if HEAD_SHA != run_head_sha:
+                  abort(f"manifest head_sha={HEAD_SHA} 与权威 workflow_run.head_sha={run_head_sha} 不一致")
+              SOURCE_REF = SOURCE_SHA
+              if CHANNEL == "stable":
+                  if not STABLE_RE.match(TAG) or ARTIFACT_FLAVOR != "standard" or PRERELEASE or not MAKE_LATEST:
+                      abort(f"stable 通道元数据非法: tag={TAG}, flavor={ARTIFACT_FLAVOR}")
+                  if run_event == "push" and run_head_branch == "main":
+                      if run_actor == BOT_LOGIN:
+                          abort("拒绝由发布 App 触发的递归 stable 构建")
+                      if SOURCE_REF != run_head_sha:
+                          abort("main push 构建 source_sha 与 head_sha 不一致")
+                  elif run_event == "push" and run_head_branch == TAG:
+                      if run_actor == BOT_LOGIN:
+                          abort("拒绝由发布 App 触发的递归 Tag 构建")
+                      if not ref_exists(f"refs/tags/{TAG}"):
+                          abort(f"手工 Tag {TAG} 不存在")
+                      ann = git("for-each-ref", f"refs/tags/{TAG}", "--format=%(contents)").stdout
+                      if "Published-By: release-publish" in ann:
+                          abort(f"Tag {TAG} 含 Published-By: release-publish 去重标记")
+                      if not is_ancestor(SOURCE_REF, "refs/remotes/origin/main"):
+                          abort(f"手工 Tag {TAG} 提交 {SOURCE_REF} 不是 origin/main 的祖先")
+                  elif run_event == "workflow_dispatch" and run_head_branch == "main":
+                      if SYNC_MAIN:
+                          if not ref_exists("refs/remotes/origin/preview") or not is_ancestor(SOURCE_REF, "refs/remotes/origin/preview"):
+                              abort("workflow_dispatch(stable) 目标提交不是 origin/preview 的祖先")
+                          if not is_ancestor("refs/remotes/origin/main", SOURCE_REF):
+                              abort("workflow_dispatch(stable) 目标提交未包含 origin/main")
+                  else:
+                      abort(f"stable 通道拒绝来自 event={run_event}, head_branch={run_head_branch} 的运行")
+
+              elif CHANNEL == "legacy_beta_bridge":
+                  if run_event != "workflow_dispatch" or run_head_branch != "main":
+                      abort("legacy_beta_bridge 仅允许从 main workflow_dispatch 触发")
+                  if not BETA_RE.match(TAG) or ARTIFACT_FLAVOR != "standard" or not PRERELEASE or MAKE_LATEST:
+                      abort(f"legacy_beta_bridge 元数据非法: tag={TAG}")
+                  if not max_published_stable:
+                      abort("尚无已公开正式版，禁止发布 legacy_beta_bridge")
+                  if TAG != f"{max_published_stable}-beta.1":
+                      abort(f"legacy_beta_bridge Tag {TAG} 必须等于当前最新已公开正式版同核 {max_published_stable}-beta.1")
+                  if SOURCE_REF != rev_commit(f"refs/tags/{max_published_stable}").lower():
+                      abort(f"legacy_beta_bridge source_sha 必须与 {max_published_stable} 提交一致")
+
+              elif CHANNEL == "preview":
+                  if not PREVIEW_RE.match(TAG) or ARTIFACT_FLAVOR != "standard" or not PRERELEASE or MAKE_LATEST:
+                      abort(f"preview 通道元数据非法: tag={TAG}")
+                  if run_event == "push" and run_head_branch == "preview":
+                      pass
+                  elif run_event == "push" and run_head_branch == TAG:
+                      if not ref_exists("refs/remotes/origin/preview") or not is_ancestor(SOURCE_REF, "refs/remotes/origin/preview"):
+                          abort(f"手工预览 Tag {TAG} 必须是 origin/preview 的祖先")
+                  elif run_event == "workflow_dispatch" and run_head_branch in ("preview", "main"):
+                      pass
+                  else:
+                      abort(f"preview 通道拒绝来自 event={run_event}, head_branch={run_head_branch} 的运行")
+
+              elif CHANNEL == "test":
+                  if ARTIFACT_FLAVOR != "test" or not PRERELEASE or MAKE_LATEST:
+                      abort("test 通道元数据非法")
+                  if run_event not in ("push", "workflow_dispatch"):
+                      abort(f"test 通道拒绝 event={run_event}（禁止 push.tags）")
+                  if run_head_branch in ("main", "preview", "beta") or run_head_branch.startswith("openspec-archive/"):
+                      abort(f"分支 {run_head_branch} 禁止发布分支测试版")
+                  expected_slug = sanitize_test_slug("branch", run_head_branch)
+                  if SLUG != expected_slug:
+                      abort(f"分支 slug 校验失败: {SLUG} != {expected_slug}")
+                  if not re.fullmatch(rf"^v\d+\.\d+\.\d+-test\.{re.escape(expected_slug)}\.\d+$", TAG):
+                      abort(f"测试版 Tag {TAG} 与分支 slug {expected_slug} 不匹配")
+                  if SOURCE_REF != run_head_sha:
+                      abort("分支 test 构建 source_sha 与 head_sha 不一致")
+              else:
+                  abort(f"未知通道: {CHANNEL}")
+
+          # 4. 双向 commit <-> tag 去重
+          remote_tag_sha = ls_remote_tag_commit(TAG)
+          if remote_tag_sha and remote_tag_sha.lower() != SOURCE_REF:
+              abort(f"远端 Tag {TAG} 已存在且指向不同提交 {remote_tag_sha} != {SOURCE_REF}（严禁同名 Tag 改指）")
+
+          if CHANNEL == "stable":
+              for _, pub_tag, _ in published_stables:
+                  if pub_tag != TAG and ref_exists(f"refs/tags/{pub_tag}"):
+                      if rev_commit(f"refs/tags/{pub_tag}").lower() == SOURCE_REF:
+                          abort(f"提交 {SOURCE_REF} 已发布正式版 {pub_tag}，禁止同提交换号重发 {TAG}")
+          elif CHANNEL == "preview":
+              for pub_tag, _ in published_previews:
+                  if pub_tag != TAG and ref_exists(f"refs/tags/{pub_tag}"):
+                      if rev_commit(f"refs/tags/{pub_tag}").lower() == SOURCE_REF:
+                          abort(f"提交 {SOURCE_REF} 已发布预览版 {pub_tag}，禁止同提交换号重发 {TAG}")
+
+          # 5. 两阶段幂等判定（already_published）
+          published_rel = next((r for r in all_releases if not r.get("draft") and (r.get("tag_name") or "").strip() == TAG), None)
+          already_published = False
+          if published_rel is not None:
+              if not remote_tag_sha or remote_tag_sha.lower() != SOURCE_REF:
+                  abort(f"已公开 Release {TAG} 对应的远端 Tag 提交校验失败")
+              existing_assets = {a["name"]: int(a["size"]) for a in published_rel.get("assets", [])}
+              expected_upload_sizes = dict(manifest_map)
+              expected_upload_sizes["SHA256SUMS.txt"] = sums_path.stat().st_size
+              if existing_assets == expected_upload_sizes:
+                  already_published = True
+                  print(f"Release {TAG} 已公开且资产完整一致，置 already_published=true，跳过阶段一直接进入阶段二补偿。")
+              else:
+                  abort(f"Release {TAG} 已公开但资产列表与当前构建不一致（Immutable Releases 保护），拒绝覆写")
+
+          # 6. 门禁与发布阶段一
+          if not already_published:
+              skip_stage1_exit = False
+              if CHANNEL == "test" and SOURCE_KIND == "branch":
+                  branch_ls = git("ls-remote", "--heads", "origin", f"refs/heads/{SOURCE_BRANCH}", use_auth=True).stdout.strip()
+                  if not branch_ls:
+                      print(f"特性分支 {SOURCE_BRANCH} 已删除，跳过发布僵尸测试版。")
+                      skip_stage1_exit = True
+                  elif (
+                      is_ancestor(SOURCE_REF, "refs/remotes/origin/main")
+                      or (ref_exists("refs/remotes/origin/preview") and is_ancestor(SOURCE_REF, "refs/remotes/origin/preview"))
+                  ):
+                      print(f"提交 {SOURCE_REF} 已合入 main 或 preview，跳过发布过期测试版。")
+                      skip_stage1_exit = True
+                  else:
+                      owner = REPO.split("/", 1)[0]
+                      q_head = urllib.parse.quote(f"{owner}:{SOURCE_BRANCH}", safe="")
+                      _, closed_prs, _ = gh_req(f"/pulls?state=closed&head={q_head}&per_page=20")
+                      for cpr in closed_prs or []:
+                          if cpr.get("merged_at") and is_ancestor(SOURCE_REF, (cpr.get("head") or {}).get("sha", "")):
+                              print(f"提交 {SOURCE_REF} 已包含于已合入 PR #{cpr.get('number')}，跳过发布。")
+                              skip_stage1_exit = True
+                              break
+              if skip_stage1_exit:
+                  sys.exit(0)
+
+              if CHANNEL == "preview":
+                  if not max_published_stable:
+                      abort("尚无已公开正式版，禁止发布预览版")
+                  if not is_ancestor(f"refs/tags/{max_published_stable}", SOURCE_REF):
+                      msg = (
+                          f"预览版 {TAG} 提交 {SOURCE_REF} 未包含最新已公开正式版 {max_published_stable}。"
+                          f"请在 preview 分支执行 `git merge --no-ff origin/main`（严禁 Squash/Rebase）后再推送。"
+                      )
+                      append_summary(f"### 预览版发布阻断\n\n- {msg}\n")
+                      abort(msg)
+
+              if CHANNEL == "stable":
+                  # Stale Stable Gate（严格仅以已公开正式版与 /releases/latest 为基准）
+                  cand_core = parse_stable_core(TAG)
+                  ref_tags = []
+                  if max_published_stable and max_published_stable != TAG:
+                      ref_tags.append(max_published_stable)
+                  if current_latest_tag and current_latest_tag != TAG and current_latest_tag not in ref_tags:
+                      ref_tags.append(current_latest_tag)
+                  for ref_tag in ref_tags:
+                      ref_core = parse_stable_core(ref_tag)
+                      if cand_core <= ref_core:
+                          abort(f"Stale Stable Gate 拦截：候选 {TAG} 不高于已公开正式版 {ref_tag}，拒绝过时构建回拨 /releases/latest")
+                      if not ref_exists(f"refs/tags/{ref_tag}") or not is_ancestor(f"refs/tags/{ref_tag}", SOURCE_REF):
+                          abort(f"Stale Stable Gate 拦截：候选 {TAG} 提交 {SOURCE_REF} 不包含已公开正式版 {ref_tag}，拒绝过时构建")
+                  if SYNC_MAIN:
+                      if not is_ancestor("refs/remotes/origin/main", SOURCE_REF):
+                          abort(f"构建期间 origin/main 已有新提交（如 Hotfix），{SOURCE_REF} 不包含最新 origin/main，中止快进与发布")
+                      if rev_commit("refs/remotes/origin/main").lower() != SOURCE_REF:
+                          git("push", "origin", f"{SOURCE_REF}:refs/heads/main", use_auth=True)
+                          print(f"已由发布 App 快进 origin/main 至 {SOURCE_REF}")
+
+              # 生成 Release Notes 与独占元数据
+              changelog = ""
+              res_cl = git("show", f"{SOURCE_REF}:CHANGELOG.md", check=False)
+              if res_cl.returncode == 0:
+                  changelog = res_cl.stdout
+
+              body = ""
+              if changelog:
+                  m_cl = re.search(rf'^##\s+\[?{re.escape(TAG)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)', changelog, re.M | re.S)
+                  if m_cl:
+                      body = m_cl.group(1).strip()
+                  elif CHANNEL == "stable" and PREV_STABLE:
+                      next_core_prefix = TAG
+                      prev_matches = re.findall(
+                          rf'^(##\s+\[?{re.escape(next_core_prefix)}-preview\.\d+\]?[^\n]*\n.*?)(?=^##\s+|\Z)',
+                          changelog,
+                          re.M | re.S,
+                      )
+                      if prev_matches:
+                          body = "### 聚合预览版更新日志\n\n" + "\n\n".join(s.strip() for s in prev_matches)
+
+              if not body:
+                  rng = f"{PREV_TAG}..{SOURCE_REF}" if PREV_TAG and ref_exists(f"refs/tags/{PREV_TAG}") else SOURCE_REF
+                  log_out = git("log", rng, "--no-merges", "-n", "50", "--pretty=format:- %s (%h)", check=False).stdout.strip()
+                  body = "### 变更清单\n" + (log_out or "- 例行构建与维护更新")
+
+              if CHANNEL == "stable":
+                  badge = "🚀 正式版"
+              elif CHANNEL == "preview":
+                  badge = "🧪 预览版（Preview）"
+              elif CHANNEL == "legacy_beta_bridge":
+                  badge = "🌉 存量 Beta 迁移桥接版"
+              else:
+                  badge = f"🔬 测试版（{SLUG}）"
+
+              prefix_lbl = "arbiter-test" if ARTIFACT_FLAVOR == "test" else "arbiter"
+              app_title = f"Arbiter Test {TAG}" if ARTIFACT_FLAVOR == "test" else f"Arbiter {TAG}"
+              created_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+              notes_lines = [
+                  f"## {app_title} 发布说明（{badge}）",
+                  "",
+                  body,
+                  "",
+                  "### 📦 安装包说明",
+                  "| 平台 / 架构 | 安装包 | 压缩包 | 说明 |",
+                  "| :--- | :--- | :--- | :--- |",
+                  f"| macOS (Apple Silicon) | `{prefix_lbl}-{TAG}-macos-arm64.dmg` | `{prefix_lbl}-{TAG}-macos-arm64.tar.gz` | DMG 镜像 / `.app` 压缩包 |",
+                  f"| macOS (Intel x86_64) | `{prefix_lbl}-{TAG}-macos-x86_64.dmg` | `{prefix_lbl}-{TAG}-macos-x86_64.tar.gz` | DMG 镜像 / `.app` 压缩包 |",
+                  f"| Windows (x86_64) | `{prefix_lbl}-{TAG}-windows-x86_64-setup.exe` | `{prefix_lbl}-{TAG}-windows-x86_64.zip` | NSIS 安装包 / 绿色压缩包 |",
+                  f"| Linux (x86_64) | `{prefix_lbl}-{TAG}-linux-x86_64.deb` | `{prefix_lbl}-{TAG}-linux-x86_64.tar.gz` | DEB 系统包 / 二进制压缩包 |",
+                  "",
+                  "- 各平台安装包 SHA256 校验值见附件 `SHA256SUMS.txt`。",
+              ]
+              if PREV_TAG:
+                  notes_lines.extend(["", f"**完整提交对比**: https://github.com/{REPO}/compare/{PREV_TAG}...{TAG}"])
+
+              notes_lines.extend([
+                  "",
+                  f"<!-- arbiter-draft-meta: slug={SLUG or CHANNEL} tag={TAG} publish_run_id={PUB_RUN_ID} publish_run_attempt={PUB_RUN_ATTEMPT} build_run_id={BUILD_RUN_ID} created_utc={created_utc} -->",
+              ])
+              if CHANNEL == "test":
+                  pr_field = PR_NUMBER if SOURCE_KIND == "pr" else "none"
+                  branch_field = SOURCE_BRANCH if SOURCE_KIND == "branch" else f"pr-{PR_NUMBER}"
+                  notes_lines.append(
+                      f"<!-- arbiter-test-meta: kind={SOURCE_KIND} pr={pr_field} branch={branch_field} slug={SLUG} source_sha={SOURCE_REF} build_run_id={BUILD_RUN_ID} build_created_at={BUILD_CREATED_AT} publish_run_id={PUB_RUN_ID} publish_run_attempt={PUB_RUN_ATTEMPT} published_at={created_utc} -->"
+                  )
+              release_body = "\n".join(notes_lines) + "\n"
+
+              # 零接管：无条件删除 $TAG 下全部既有 Draft，再新建独占 Draft
+              for rel in all_releases:
+                  if rel.get("draft") and (rel.get("tag_name") or "").strip() == TAG:
+                      gh_req(f"/releases/{rel['id']}", method="DELETE", allow_statuses=(404,))
+                      print(f"已清除既有 Draft id={rel['id']} (tag={TAG})")
+
+              _, draft_rel, _ = gh_req(
+                  "/releases",
+                  method="POST",
+                  payload={
+                      "tag_name": TAG,
+                      "target_commitish": SOURCE_REF,
+                      "name": app_title,
+                      "body": release_body,
+                      "draft": True,
+                      "prerelease": PRERELEASE,
+                  },
+              )
+              draft_id = draft_rel["id"]
+              print(f"已创建独占 Draft id={draft_id} (publish_run_id={PUB_RUN_ID}, publish_run_attempt={PUB_RUN_ATTEMPT})")
+
+              # 上传全部资产与 SHA256SUMS.txt
+              upload_files = [ASSETS_DIR / n for n in sorted(expected_names)] + [sums_path]
+              expected_sizes = {fp.name: fp.stat().st_size for fp in upload_files}
+              for fp in upload_files:
+                  upload_asset(draft_id, fp)
+
+              # 回读核验 Draft 完整性
+              _, verified_draft, _ = gh_req(f"/releases/{draft_id}")
+              if not verified_draft.get("draft"):
+                  abort(f"Draft {draft_id} 状态异常变为非 Draft")
+              if bool(verified_draft.get("prerelease")) != PRERELEASE or verified_draft.get("name") != app_title or verified_draft.get("body") != release_body:
+                  abort(f"Draft {draft_id} 元数据回读不一致")
+              actual_assets = verified_draft.get("assets") or []
+              if len(actual_assets) != len(expected_sizes):
+                  abort(f"Draft {draft_id} 资产数量不一致: {len(actual_assets)} != {len(expected_sizes)}")
+              for asset in actual_assets:
+                  aname = asset.get("name")
+                  if expected_sizes.get(aname) != int(asset.get("size", -1)) or not asset.get("id"):
+                      abort(f"Draft {draft_id} 资产 {aname} 大小或 id 回读校验失败")
+
+              # 同提交已推 Tag 幂等续传（此时已通过 Stale Stable Gate）
+              remote_tag_sha_now = ls_remote_tag_commit(TAG)
+              if remote_tag_sha_now:
+                  if remote_tag_sha_now.lower() != SOURCE_REF:
+                      abort(f"推 Tag 前复检发现远端 {TAG} 指向不同提交 {remote_tag_sha_now} != {SOURCE_REF}")
+                  print(f"远端 Tag {TAG} 已存在且指向同一提交 {SOURCE_REF}（已通过 Stale Stable Gate），幂等跳过重复打 Tag 续行 PATCH 公开。")
+              else:
+                  git("config", "user.name", BOT_LOGIN)
+                  git("config", "user.email", f"{BOT_LOGIN}@users.noreply.github.com")
+                  tag_msg = (
+                      f"Release {TAG}\n\n"
+                      f"Published-By: release-publish\n"
+                      f"Build-Run-Id: {BUILD_RUN_ID}\n"
+                      f"Publish-Run-Id: {PUB_RUN_ID}\n"
+                      f"Publish-Run-Attempt: {PUB_RUN_ATTEMPT}\n"
+                  )
+                  git("tag", "-f", "-a", TAG, SOURCE_REF, "-m", tag_msg)
+                  git("push", "origin", f"refs/tags/{TAG}", use_auth=True)
+                  print(f"已创建并推送 Annotated Tag {TAG} -> {SOURCE_REF}")
+
+              # 一次性公开并设置 make_latest
+              make_latest_str = "true" if (CHANNEL == "stable" and MAKE_LATEST) else "false"
+              gh_req(
+                  f"/releases/{draft_id}",
+                  method="PATCH",
+                  payload={"draft": False, "make_latest": make_latest_str},
+              )
+              print(f"已公开 Release {TAG} (draft=false, make_latest={make_latest_str})")
+
+              # 公开后权威 /releases/latest 验证（2 次重试适配主从延迟）
+              verified_latest = None
+              for attempt in range(3):
+                  st_l, obj_l, _ = gh_req("/releases/latest", allow_statuses=(404,))
+                  if st_l == 200 and isinstance(obj_l, dict):
+                      verified_latest = obj_l
+                      if CHANNEL == "stable" and MAKE_LATEST and obj_l.get("tag_name") == TAG:
+                          break
+                      if not (CHANNEL == "stable" and MAKE_LATEST) and obj_l.get("tag_name") != TAG:
+                          break
+                  if attempt < 2:
+                      time.sleep(2)
+
+              if CHANNEL == "stable" and MAKE_LATEST:
+                  if not verified_latest or verified_latest.get("tag_name") != TAG or verified_latest.get("prerelease") is not False:
+                      abort(f"公开后 /releases/latest 核验失败：预期 {TAG} (prerelease=false)，实际 {verified_latest}")
+              else:
+                  if verified_latest and verified_latest.get("tag_name") == TAG:
+                      abort(f"非正式版通道 {CHANNEL} ({TAG}) 意外占用了 /releases/latest")
+
+          # 7. 阶段二：Release 后置治理与幂等补偿（无论新发布或 already_published 均执行）
+          git("fetch", "origin", "--tags", "--force", use_auth=True)
+          git("fetch", "origin", "main", "--quiet", check=False, use_auth=True)
+          git("fetch", "origin", "preview", "--quiet", check=False, use_auth=True)
+          all_releases_after = fetch_all_releases()
+
+          if CHANNEL == "test":
+              # 同 slug 仅保留最新 2 个已公开测试版
+              same_slug = []
+              pat = re.compile(rf"^v(\d+)\.(\d+)\.(\d+)-test\.{re.escape(SLUG)}\.(\d+)$")
+              for rel in all_releases_after:
+                  if rel.get("draft"):
+                      continue
+                  t = (rel.get("tag_name") or "").strip()
+                  m = pat.match(t)
+                  if m:
+                      core = tuple(int(x) for x in m.groups()[:3])
+                      seq = int(m.group(4))
+                      same_slug.append(((core, seq, rel.get("created_at") or ""), rel["id"], t))
+              same_slug.sort(key=lambda x: x[0], reverse=True)
+              for _, old_id, old_tag in same_slug[2:]:
+                  delete_release_and_tag(old_id, old_tag)
+
+              # Fork PR 评论回写
+              if SOURCE_KIND == "pr":
+                  _, comments, _ = gh_req(f"/issues/{PR_NUMBER}/comments?per_page=100")
+                  marker = f"<!-- arbiter-pr-test-comment:{TAG} -->"
+                  already_commented = any(marker in (c.get("body") or "") for c in (comments or []))
+                  if not already_commented:
+                      rel_url = f"https://github.com/{REPO}/releases/tag/{TAG}"
+                      comment_body = (
+                          f"{marker}\n"
+                          f"### 🔬 测试版已就绪：`{TAG}`\n\n"
+                          f"- **对应提交**：`{SOURCE_REF}`\n"
+                          f"- **下载地址**：{rel_url}\n"
+                          f"- **独立应用说明**：安装为独立 `Arbiter Test`，默认数据目录 `~/.arbiter-test/`，不覆盖正式版；安装包校验值见附件 `SHA256SUMS.txt`。\n"
+                      )
+                      st_c, _, _ = gh_req(f"/issues/{PR_NUMBER}/comments", method="POST", payload={"body": comment_body}, allow_statuses=(403, 404))
+                      if st_c >= 400:
+                          append_summary(f"- PR #{PR_NUMBER} 测试版评论回写受限（HTTP {st_c}），Release 地址：{rel_url}\n")
+
+          elif CHANNEL in ("preview", "stable"):
+              # 跨通道补偿清理已合入/已删分支/已关闭 PR 的残留测试版
+              remote_heads = {}
+              for line in git("ls-remote", "--heads", "origin", use_auth=True).stdout.splitlines():
+                  parts = line.strip().split("\t")
+                  if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                      remote_heads[parts[1][len("refs/heads/"):]] = parts[0]
+
+              _, active_pub_inprog, _ = gh_req("/actions/workflows/release-publish.yml/runs?status=in_progress&per_page=50")
+              _, active_pub_queued, _ = gh_req("/actions/workflows/release-publish.yml/runs?status=queued&per_page=50")
+              has_active_publish = any(
+                  str(r.get("id")) != str(PUB_RUN_ID)
+                  for r in (active_pub_inprog.get("workflow_runs", []) + active_pub_queued.get("workflow_runs", []))
+              )
+
+              for rel in all_releases_after:
+                  if rel.get("draft"):
+                      continue
+                  t = (rel.get("tag_name") or "").strip()
+                  if not TEST_RE.match(t):
+                      continue
+                  tm_meta = TEST_META_RE.search(rel.get("body") or "")
+                  if not tm_meta:
+                      continue
+                  meta = parse_kv_meta(tm_meta.group(1))
+                  kind = meta.get("kind")
+                  if kind == "pr":
+                      pr_n = meta.get("pr", "")
+                      b_created = meta.get("build_created_at", "")
+                      if not re.fullmatch(r"\d+", pr_n) or not b_created:
+                          continue
+                      st_p, pr_obj, _ = gh_req(f"/pulls/{pr_n}", allow_statuses=(404,))
+                      if st_p != 200 or not isinstance(pr_obj, dict):
+                          continue
+                      if pr_obj.get("state") == "closed" and pr_obj.get("closed_at"):
+                          closed_at = pr_obj["closed_at"]
+                          if parse_iso(b_created) <= parse_iso(closed_at):
+                              st_p2, pr_obj2, _ = gh_req(f"/pulls/{pr_n}", allow_statuses=(404,))
+                              if st_p2 == 200 and isinstance(pr_obj2, dict) and pr_obj2.get("state") == "closed" and pr_obj2.get("closed_at") == closed_at:
+                                  delete_release_and_tag(rel["id"], t)
+                  elif kind == "branch":
+                      orig_branch = meta.get("branch", "")
+                      tag_merged = False
+                      if ref_exists(f"refs/tags/{t}"):
+                          t_sha = rev_commit(f"refs/tags/{t}")
+                          if is_ancestor(t_sha, "refs/remotes/origin/main") or (
+                              ref_exists("refs/remotes/origin/preview") and is_ancestor(t_sha, "refs/remotes/origin/preview")
+                          ):
+                              tag_merged = True
+                      if tag_merged:
+                          delete_release_and_tag(rel["id"], t)
+                      elif orig_branch and orig_branch not in remote_heads and not has_active_publish:
+                          still_missing = not git("ls-remote", "--heads", "origin", f"refs/heads/{orig_branch}", use_auth=True).stdout.strip()
+                          if still_missing:
+                              delete_release_and_tag(rel["id"], t)
+
+              # 正式版 Hotfix main -> preview 回流 PR 幂等创建/补偿
+              if CHANNEL == "stable" and ref_exists("refs/remotes/origin/preview"):
+                  if not is_ancestor(SOURCE_REF, "refs/remotes/origin/preview"):
+                      owner = REPO.split("/", 1)[0]
+                      q_head = urllib.parse.quote(f"{owner}:main", safe="")
+                      _, open_prs, _ = gh_req(f"/pulls?state=open&base=preview&head={q_head}&per_page=20")
+                      if open_prs:
+                          pr_url = open_prs[0].get("html_url", "")
+                          append_summary(f"### main -> preview 回流 PR 已存在\n\n- {pr_url}（请务必使用 **Create a merge commit** 合并以保留祖先关系，严禁 Squash/Rebase）\n")
+                      else:
+                          pr_title = f"chore: 回流正式版 {TAG} 至 preview（请使用 Merge Commit）"
+                          pr_body = (
+                              f"正式版 `{TAG}`（`{SOURCE_REF}`）尚未包含于 `preview` 分支。\n\n"
+                              f"### ⚠️ 重要合并要求\n"
+                              f"- **必须使用 `Create a merge commit` 合并本 PR**（或本地执行 `git merge --no-ff origin/main`），以保留 `main` 提交祖先关系；\n"
+                              f"- **严禁使用 Squash and merge 或 Rebase and merge**，否则 `preview` 发布流水线将继续拦截发版。\n"
+                          )
+                          st_pr, pr_res, _ = gh_req(
+                              "/pulls",
+                              method="POST",
+                              payload={"title": pr_title, "head": "main", "base": "preview", "body": pr_body},
+                              allow_statuses=(403, 422),
+                          )
+                          if st_pr in (200, 201) and isinstance(pr_res, dict):
+                              append_summary(f"### 已创建 main -> preview 回流 PR\n\n- {pr_res.get('html_url')}（请使用 **Create a merge commit** 合并）\n")
+                          else:
+                              append_summary(
+                                  f"### ⚠️ 未能自动创建 main -> preview 回流 PR（HTTP {st_pr}）\n\n"
+                                  f"- 请维护者手动创建 `main -> preview` PR 并使用 **Create a merge commit**（`git merge --no-ff origin/main`）合并。\n"
+                              )
+          PY
+
+      - name: Revoke temporary GitHub App token
+        if: always() && steps.app_token.outputs.token != ''
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          curl -sS -X DELETE \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${APP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/installation/token" >/dev/null || true
+
+  cleanup-test-releases:
+    name: Cleanup Test Releases & Runs (${{ needs.route.outputs.delete_slug }})
+    needs: route
+    if: needs.route.outputs.mode == 'cleanup_pr' || needs.route.outputs.mode == 'cleanup_delete'
+    runs-on: ubuntu-24.04
+    environment: release-publisher
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ needs.route.outputs.publish_concurrency_group }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Mint Release Publisher GitHub App token
+        id: app_token
+        shell: bash
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import time
+          import urllib.parse
+          import urllib.request
+
+          app_id = (os.environ.get("RELEASE_APP_ID") or "").strip()
+          pem = (os.environ.get("RELEASE_APP_PRIVATE_KEY") or "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if not app_id or not pem:
+              raise RuntimeError("Missing RELEASE_APP_ID or RELEASE_APP_PRIVATE_KEY secret")
+
+          def b64url(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          now = int(time.time())
+          header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+          payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode("utf-8"))
+          signing_input = f"{header}.{payload}".encode("ascii")
+
+          with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as kf:
+              kf.write(pem + "\n")
+              key_path = kf.name
+          try:
+              os.chmod(key_path, 0o600)
+              sig = subprocess.check_output(
+                  ["openssl", "dgst", "-sha256", "-sign", key_path],
+                  input=signing_input,
+              )
+          finally:
+              try:
+                  os.remove(key_path)
+              except OSError:
+                  pass
+
+          jwt_tok = f"{header}.{payload}.{b64url(sig)}"
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def jwt_req(url, method="GET"):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {jwt_tok}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-cleanup",
+                  },
+              )
+              with _HTTP_OPENER.open(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          inst = jwt_req(f"https://api.github.com/repos/{repo}/installation")
+          tok_resp = jwt_req(f"https://api.github.com/app/installations/{inst['id']}/access_tokens", method="POST")
+          token = tok_resp["token"]
+          print(f"::add-mask::{token}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+              fp.write(f"token={token}\n")
+          PY
+
+      - name: Checkout trusted main branch (read-only credentials)
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Execute generation-safe test cleanup
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          MODE: ${{ needs.route.outputs.mode }}
+          PR_NUMBER: ${{ needs.route.outputs.pr_number }}
+          DELETE_BRANCH: ${{ needs.route.outputs.delete_branch }}
+          TARGET_SLUG: ${{ needs.route.outputs.delete_slug }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          REPO_ID = str(os.environ["GITHUB_REPOSITORY_ID"])
+          APP_TOKEN = os.environ["APP_TOKEN"]
+          MODE = os.environ["MODE"]
+          PR_NUMBER = os.environ.get("PR_NUMBER", "").strip()
+          DELETE_BRANCH = os.environ.get("DELETE_BRANCH", "").strip()
+          TARGET_SLUG = os.environ["TARGET_SLUG"].strip()
+
+          TEST_META_RE = re.compile(r"<!--\s*arbiter-test-meta:\s*(.*?)\s*-->")
+          PR_TITLE_RE = re.compile(r"^Build Test PR #(\d+) \[([0-9a-fA-F]{40})\]")
+
+
+          def append_summary(text: str):
+              p = os.environ.get("GITHUB_STEP_SUMMARY")
+              if p:
+                  with open(p, "a", encoding="utf-8") as fp:
+                      fp.write(text.rstrip() + "\n")
+
+
+          def parse_kv_meta(raw: str) -> dict:
+              out = {}
+              for tok in raw.split():
+                  if "=" in tok:
+                      k, v = tok.split("=", 1)
+                      out[k.strip()] = v.strip()
+              return out
+
+
+          def parse_iso(ts: str) -> datetime:
+              norm = ts.strip()
+              if norm.endswith("Z"):
+                  norm = norm[:-1] + "+00:00"
+              return datetime.fromisoformat(norm).astimezone(timezone.utc)
+
+
+          def git(*args, check=True, use_auth=False):
+              cmd = ["git"]
+              if use_auth:
+                  b64 = base64.b64encode(f"x-access-token:{APP_TOKEN}".encode("utf-8")).decode("ascii")
+                  cmd.extend(["-c", f"http.https://github.com/.extraheader=Authorization: basic {b64}"])
+              cmd.extend(args)
+              res = subprocess.run(cmd, text=True, capture_output=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res
+
+
+          def rev_commit(ref: str) -> str:
+              return git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+
+          def is_ancestor(anc: str, desc: str) -> bool:
+              return git("merge-base", "--is-ancestor", f"{anc}^{{commit}}", f"{desc}^{{commit}}", check=False).returncode == 0
+
+
+          def ref_exists(ref: str) -> bool:
+              return git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def gh_req(path_or_url: str, method="GET", allow_statuses=()):
+              url = path_or_url if path_or_url.startswith("http") else f"https://api.github.com/repos/{REPO}{path_or_url}"
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {APP_TOKEN}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-cleanup",
+                  },
+              )
+              try:
+                  with _HTTP_OPENER.open(req, timeout=60) as resp:
+                      raw = resp.read()
+                      parsed = json.loads(raw.decode("utf-8")) if raw else None
+                      link = resp.headers.get("Link", "")
+                      next_url = None
+                      for part in link.split(","):
+                          m = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                          if m:
+                              next_url = m.group(1)
+                              break
+                      return resp.status, parsed, next_url
+              except urllib.error.HTTPError as exc:
+                  err_raw = exc.read().decode("utf-8", errors="replace")
+                  if exc.code in allow_statuses:
+                      return exc.code, err_raw, None
+                  raise RuntimeError(f"GitHub API {method} {url} -> HTTP {exc.code}: {err_raw}")
+
+
+          def fetch_all_releases():
+              out = []
+              next_url = "/releases?per_page=100"
+              while next_url:
+                  _, page, next_url = gh_req(next_url)
+                  if isinstance(page, list):
+                      out.extend(page)
+                  else:
+                      break
+              return out
+
+
+          def fetch_active_build_runs():
+              runs = []
+              for status in ("in_progress", "queued"):
+                  next_url = f"/actions/workflows/release-build.yml/runs?status={status}&per_page=100"
+                  while next_url:
+                      _, page, next_url = gh_req(next_url)
+                      runs.extend((page or {}).get("workflow_runs", []))
+              return runs
+
+
+          def delete_release_and_tag(rel_id, tag_name):
+              gh_req(f"/releases/{rel_id}", method="DELETE", allow_statuses=(404,))
+              if tag_name:
+                  qtag = urllib.parse.quote(tag_name, safe="")
+                  gh_req(f"/git/refs/tags/{qtag}", method="DELETE", allow_statuses=(404, 422))
+              print(f"Cleaned release id={rel_id} tag={tag_name}")
+
+
+          slug_tag_re = re.compile(rf"^v\d+\.\d+\.\d+-test\.{re.escape(TARGET_SLUG)}\.\d+$")
+
+          if MODE == "cleanup_pr":
+              _, pr, _ = gh_req(f"/pulls/{PR_NUMBER}")
+              if pr.get("state") != "closed" or not pr.get("closed_at"):
+                  msg = f"PR #{PR_NUMBER} 当前实时状态为 state={pr.get('state')}（已重开），保守跳过旧关闭事件清理"
+                  print(msg)
+                  append_summary(f"### {msg}\n")
+                  raise SystemExit(0)
+
+              closed_at = pr["closed_at"]
+              closed_dt = parse_iso(closed_at)
+              head_repo = pr.get("head", {}).get("repo")
+              is_fork = (head_repo is None) or (str(head_repo.get("id")) != REPO_ID)
+
+              if is_fork:
+                  # Fork PR：merged==true 与 merged==false 均按 closed_at 代际上界清理
+                  for run in fetch_active_build_runs():
+                      tm = PR_TITLE_RE.match((run.get("display_title") or "").strip())
+                      if tm and tm.group(1) == str(PR_NUMBER):
+                          if parse_iso(run["created_at"]) <= closed_dt:
+                              gh_req(f"/actions/runs/{run['id']}/cancel", method="POST", allow_statuses=(404, 409))
+                              print(f"Cancelled historical Fork PR build run_id={run['id']}")
+
+                  for rel in fetch_all_releases():
+                      t = (rel.get("tag_name") or "").strip()
+                      if not slug_tag_re.match(t):
+                          continue
+                      tm_meta = TEST_META_RE.search(rel.get("body") or "")
+                      if not tm_meta:
+                          print(f"保留缺少 arbiter-test-meta 证据的测试版: {t}")
+                          continue
+                      meta = parse_kv_meta(tm_meta.group(1))
+                      b_created = meta.get("build_created_at", "")
+                      b_run_id = meta.get("build_run_id", "")
+                      if not b_created and re.fullmatch(r"\d+", b_run_id):
+                          st_r, run_obj, _ = gh_req(f"/actions/runs/{b_run_id}", allow_statuses=(404,))
+                          if st_r == 200 and isinstance(run_obj, dict):
+                              b_created = run_obj.get("created_at", "")
+                      if not b_created:
+                          print(f"保留缺少可信 build_created_at 的测试版: {t}")
+                          continue
+                      if parse_iso(b_created) <= closed_dt:
+                          # 删除前再次复核实时 PR 状态未被重开
+                          _, pr_recheck, _ = gh_req(f"/pulls/{PR_NUMBER}")
+                          if pr_recheck.get("state") != "closed" or pr_recheck.get("closed_at") != closed_at:
+                              msg = f"删前复核发现 PR #{PR_NUMBER} 已重开，中止清理 {t}"
+                              print(msg)
+                              append_summary(f"### {msg}\n")
+                              raise SystemExit(0)
+                          delete_release_and_tag(rel["id"], None if rel.get("draft") else t)
+              else:
+                  # 同仓特性分支：仅 merged==true 按 pr.head.sha 祖先清理
+                  if not pr.get("merged"):
+                      print(f"同仓 PR #{PR_NUMBER} 未合入（merged=false），保留测试版至分支删除时清理。")
+                      raise SystemExit(0)
+                  pr_head_sha = (pr.get("head") or {}).get("sha", "")
+                  orig_branch = (pr.get("head") or {}).get("ref", "") or DELETE_BRANCH
+                  git("fetch", "origin", "--tags", "--force", use_auth=True)
+                  if pr_head_sha:
+                      git("fetch", "origin", pr_head_sha, check=False, use_auth=True)
+
+                  for run in fetch_active_build_runs():
+                      if (run.get("head_branch") or "") == orig_branch:
+                          r_sha = (run.get("head_sha") or "").strip()
+                          if r_sha == pr_head_sha or (r_sha and pr_head_sha and is_ancestor(r_sha, pr_head_sha)):
+                              gh_req(f"/actions/runs/{run['id']}/cancel", method="POST", allow_statuses=(404, 409))
+                              print(f"Cancelled merged branch build run_id={run['id']}")
+
+                  for rel in fetch_all_releases():
+                      t = (rel.get("tag_name") or "").strip()
+                      if not slug_tag_re.match(t):
+                          continue
+                      if rel.get("draft"):
+                          continue
+                      if ref_exists(f"refs/tags/{t}"):
+                          t_sha = rev_commit(f"refs/tags/{t}")
+                          if t_sha == pr_head_sha or is_ancestor(t_sha, pr_head_sha):
+                              delete_release_and_tag(rel["id"], t)
+
+          elif MODE == "cleanup_delete":
+              # delete Webhook 无旧 SHA 或删分支时间戳：进入锁后现场核验 ls-remote
+              remote_head = git("ls-remote", "--heads", "origin", f"refs/heads/{DELETE_BRANCH}", use_auth=True).stdout.strip()
+              if remote_head:
+                  msg = f"同名分支 {DELETE_BRANCH} 已重建存在（{remote_head}），缺权威删除 SHA 证据，迟到 delete 保守跳过清理"
+                  print(msg)
+                  append_summary(f"### {msg}\n")
+                  raise SystemExit(0)
+
+              for run in fetch_active_build_runs():
+                  if (run.get("head_branch") or "") == DELETE_BRANCH:
+                      gh_req(f"/actions/runs/{run['id']}/cancel", method="POST", allow_statuses=(404, 409))
+                      print(f"Cancelled deleted-branch build run_id={run['id']}")
+
+              for rel in fetch_all_releases():
+                  t = (rel.get("tag_name") or "").strip()
+                  if slug_tag_re.match(t):
+                      delete_release_and_tag(rel["id"], None if rel.get("draft") else t)
+          PY
+
+      - name: Revoke temporary GitHub App token
+        if: always() && steps.app_token.outputs.token != ''
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          curl -sS -X DELETE \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${APP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/installation/token" >/dev/null || true
+
+  reconcile-cleanup:
+    name: Reconcile Orphan Drafts & Stale Test Releases
+    needs: route
+    if: needs.route.outputs.mode == 'reconcile'
+    runs-on: ubuntu-24.04
+    environment: release-publisher
+    permissions:
+      contents: read
+    concurrency:
+      group: arbiter-reconcile-cleanup
+      cancel-in-progress: false
+
+    steps:
+      - name: Mint Release Publisher GitHub App token
+        id: app_token
+        shell: bash
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import time
+          import urllib.parse
+          import urllib.request
+
+          app_id = (os.environ.get("RELEASE_APP_ID") or "").strip()
+          pem = (os.environ.get("RELEASE_APP_PRIVATE_KEY") or "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if not app_id or not pem:
+              raise RuntimeError("Missing RELEASE_APP_ID or RELEASE_APP_PRIVATE_KEY secret")
+
+          def b64url(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          now = int(time.time())
+          header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+          payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}, separators=(",", ":")).encode("utf-8"))
+          signing_input = f"{header}.{payload}".encode("ascii")
+
+          with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as kf:
+              kf.write(pem + "\n")
+              key_path = kf.name
+          try:
+              os.chmod(key_path, 0o600)
+              sig = subprocess.check_output(
+                  ["openssl", "dgst", "-sha256", "-sign", key_path],
+                  input=signing_input,
+              )
+          finally:
+              try:
+                  os.remove(key_path)
+              except OSError:
+                  pass
+
+          jwt_tok = f"{header}.{payload}.{b64url(sig)}"
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def jwt_req(url, method="GET"):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {jwt_tok}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-reconcile",
+                  },
+              )
+              with _HTTP_OPENER.open(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          inst = jwt_req(f"https://api.github.com/repos/{repo}/installation")
+          tok_resp = jwt_req(f"https://api.github.com/app/installations/{inst['id']}/access_tokens", method="POST")
+          token = tok_resp["token"]
+          print(f"::add-mask::{token}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+              fp.write(f"token={token}\n")
+          PY
+
+      - name: Checkout trusted main branch (read-only credentials)
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run reconciliation cleanup
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RELEASE_APP_BOT_LOGIN: ${{ vars.RELEASE_APP_BOT_LOGIN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          APP_TOKEN = os.environ["APP_TOKEN"]
+          CUR_RUN_ID = str(os.environ["GITHUB_RUN_ID"])
+          BOT_LOGIN = (os.environ.get("RELEASE_APP_BOT_LOGIN") or "arbiter-release-publisher[bot]").strip()
+
+          TEST_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-test\.((?:br|pr)-[a-z0-9-]+-[0-9a-f]{6})\.(\d+)$")
+          DRAFT_META_RE = re.compile(r"<!--\s*arbiter-draft-meta:\s*(.*?)\s*-->")
+          TEST_META_RE = re.compile(r"<!--\s*arbiter-test-meta:\s*(.*?)\s*-->")
+
+
+          def parse_kv_meta(raw: str) -> dict:
+              out = {}
+              for tok in raw.split():
+                  if "=" in tok:
+                      k, v = tok.split("=", 1)
+                      out[k.strip()] = v.strip()
+              return out
+
+
+          def parse_iso(ts: str) -> datetime:
+              norm = ts.strip()
+              if norm.endswith("Z"):
+                  norm = norm[:-1] + "+00:00"
+              return datetime.fromisoformat(norm).astimezone(timezone.utc)
+
+
+          def git(*args, check=True, use_auth=False):
+              cmd = ["git"]
+              if use_auth:
+                  b64 = base64.b64encode(f"x-access-token:{APP_TOKEN}".encode("utf-8")).decode("ascii")
+                  cmd.extend(["-c", f"http.https://github.com/.extraheader=Authorization: basic {b64}"])
+              cmd.extend(args)
+              res = subprocess.run(cmd, text=True, capture_output=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res
+
+
+          def rev_commit(ref: str) -> str:
+              return git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+
+          def is_ancestor(anc: str, desc: str) -> bool:
+              return git("merge-base", "--is-ancestor", f"{anc}^{{commit}}", f"{desc}^{{commit}}", check=False).returncode == 0
+
+
+          def ref_exists(ref: str) -> bool:
+              return git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def gh_req(path_or_url: str, method="GET", allow_statuses=()):
+              url = path_or_url if path_or_url.startswith("http") else f"https://api.github.com/repos/{REPO}{path_or_url}"
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {APP_TOKEN}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-reconcile",
+                  },
+              )
+              try:
+                  with _HTTP_OPENER.open(req, timeout=60) as resp:
+                      raw = resp.read()
+                      parsed = json.loads(raw.decode("utf-8")) if raw else None
+                      link = resp.headers.get("Link", "")
+                      next_url = None
+                      for part in link.split(","):
+                          m = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                          if m:
+                              next_url = m.group(1)
+                              break
+                      return resp.status, parsed, next_url
+              except urllib.error.HTTPError as exc:
+                  err_raw = exc.read().decode("utf-8", errors="replace")
+                  if exc.code in allow_statuses:
+                      return exc.code, err_raw, None
+                  raise RuntimeError(f"GitHub API {method} {url} -> HTTP {exc.code}: {err_raw}")
+
+
+          def fetch_all_releases():
+              out = []
+              next_url = "/releases?per_page=100"
+              while next_url:
+                  _, page, next_url = gh_req(next_url)
+                  if isinstance(page, list):
+                      out.extend(page)
+                  else:
+                      break
+              return out
+
+
+          def delete_release_and_tag(rel_id, tag_name):
+              gh_req(f"/releases/{rel_id}", method="DELETE", allow_statuses=(404,))
+              if tag_name:
+                  qtag = urllib.parse.quote(tag_name, safe="")
+                  gh_req(f"/git/refs/tags/{qtag}", method="DELETE", allow_statuses=(404, 422))
+              print(f"Reconciled release id={rel_id} tag={tag_name}")
+
+
+          git("fetch", "origin", "--tags", "--force", use_auth=True)
+          git("fetch", "origin", "main", "--quiet", check=False, use_auth=True)
+          git("fetch", "origin", "preview", "--quiet", check=False, use_auth=True)
+
+          remote_heads = {}
+          for line in git("ls-remote", "--heads", "origin", use_auth=True).stdout.splitlines():
+              parts = line.strip().split("\t")
+              if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                  remote_heads[parts[1][len("refs/heads/"):]] = parts[0]
+
+          active_pub_runs = []
+          for status in ("in_progress", "queued"):
+              _, page, _ = gh_req(f"/actions/workflows/release-publish.yml/runs?status={status}&per_page=50")
+              for r in (page or {}).get("workflow_runs", []):
+                  if str(r.get("id")) != CUR_RUN_ID:
+                      active_pub_runs.append(r)
+
+          active_build_branches = set()
+          for status in ("in_progress", "queued"):
+              _, page, _ = gh_req(f"/actions/workflows/release-build.yml/runs?status={status}&per_page=50")
+              for r in (page or {}).get("workflow_runs", []):
+                  hb = (r.get("head_branch") or "").strip()
+                  if hb:
+                      active_build_branches.add(hb)
+
+          now = datetime.now(timezone.utc)
+          all_releases = fetch_all_releases()
+
+          # 1. 孤儿 Draft 巡检（基于不可变 /runs/{id}/attempts/{attempt} 端点 + 24h TTL）
+          for rel in all_releases:
+              if not rel.get("draft"):
+                  continue
+              body = rel.get("body") or ""
+              dm = DRAFT_META_RE.search(body)
+              if not dm:
+                  author_login = ((rel.get("author") or {}).get("login") or "").strip()
+                  if author_login and author_login != BOT_LOGIN:
+                      gh_req(f"/releases/{rel['id']}", method="DELETE", allow_statuses=(404,))
+                      print(f"Removed poisoned non-app Draft id={rel['id']} author={author_login}")
+                  continue
+
+              meta = parse_kv_meta(dm.group(1))
+              pub_run_id = meta.get("publish_run_id", "")
+              pub_attempt = meta.get("publish_run_attempt", "")
+              created_utc = meta.get("created_utc", "")
+              if not (re.fullmatch(r"\d+", pub_run_id) and re.fullmatch(r"\d+", pub_attempt) and created_utc):
+                  continue
+              if now - parse_iso(created_utc) <= timedelta(hours=24):
+                  continue
+
+              st_att, att_obj, _ = gh_req(f"/actions/runs/{pub_run_id}/attempts/{pub_attempt}", allow_statuses=(404,))
+              if st_att == 404 or (st_att == 200 and isinstance(att_obj, dict) and att_obj.get("status") == "completed"):
+                  gh_req(f"/releases/{rel['id']}", method="DELETE", allow_statuses=(404,))
+                  print(f"Removed orphan Draft id={rel['id']} (run={pub_run_id}, attempt={pub_attempt})")
+
+          # 2. 已公开测试版代际巡检
+          for rel in all_releases:
+              if rel.get("draft"):
+                  continue
+              t = (rel.get("tag_name") or "").strip()
+              if not TEST_RE.match(t):
+                  continue
+              tm = TEST_META_RE.search(rel.get("body") or "")
+              if not tm:
+                  continue
+              meta = parse_kv_meta(tm.group(1))
+              kind = meta.get("kind")
+
+              if kind == "pr":
+                  pr_n = meta.get("pr", "")
+                  b_created = meta.get("build_created_at", "")
+                  b_run_id = meta.get("build_run_id", "")
+                  if not re.fullmatch(r"\d+", pr_n):
+                      continue
+                  st_p, pr_obj, _ = gh_req(f"/pulls/{pr_n}", allow_statuses=(404,))
+                  if st_p != 200 or not isinstance(pr_obj, dict):
+                      continue
+                  if pr_obj.get("state") != "closed" or not pr_obj.get("closed_at"):
+                      continue
+                  closed_at = pr_obj["closed_at"]
+                  if not b_created and re.fullmatch(r"\d+", b_run_id):
+                      st_r, run_obj, _ = gh_req(f"/actions/runs/{b_run_id}", allow_statuses=(404,))
+                      if st_r == 200 and isinstance(run_obj, dict):
+                          b_created = run_obj.get("created_at", "")
+                  if not b_created:
+                      continue
+                  if parse_iso(b_created) <= parse_iso(closed_at):
+                      # 删除前二次复核 PR 仍为关闭且 closed_at 未变化
+                      st_p2, pr_obj2, _ = gh_req(f"/pulls/{pr_n}", allow_statuses=(404,))
+                      if st_p2 == 200 and isinstance(pr_obj2, dict) and pr_obj2.get("state") == "closed" and pr_obj2.get("closed_at") == closed_at:
+                          delete_release_and_tag(rel["id"], t)
+
+              elif kind == "branch":
+                  orig_branch = meta.get("branch", "")
+                  merged_into_base = False
+                  if ref_exists(f"refs/tags/{t}"):
+                      t_sha = rev_commit(f"refs/tags/{t}")
+                      if is_ancestor(t_sha, "refs/remotes/origin/main") or (
+                          ref_exists("refs/remotes/origin/preview") and is_ancestor(t_sha, "refs/remotes/origin/preview")
+                      ):
+                          merged_into_base = True
+                  if merged_into_base:
+                      delete_release_and_tag(rel["id"], t)
+                  elif orig_branch and orig_branch not in remote_heads:
+                      if orig_branch in active_build_branches or active_pub_runs:
+                          continue
+                      still_missing = not git("ls-remote", "--heads", "origin", f"refs/heads/{orig_branch}", use_auth=True).stdout.strip()
+                      if still_missing:
+                          delete_release_and_tag(rel["id"], t)
+          PY
+
+      - name: Revoke temporary GitHub App token
+        if: always() && steps.app_token.outputs.token != ''
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          curl -sS -X DELETE \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${APP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/installation/token" >/dev/null || true

@@ -340,6 +340,52 @@ impl Render for ArbiterApp {
                     .child({
                         let is_dark = theme.is_dark();
                         let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
+                        if arbiter_workspace::is_test_flavor() {
+                            let test_badge_label = match crate::updater::current_test_slug() {
+                                Some(slug) => format!("测试版 · {slug}"),
+                                None => "测试版".to_string(),
+                            };
+                            right_actions = right_actions.child(
+                                h_flex()
+                                    .id("header-test-flavor-badge")
+                                    .flex_shrink_0()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .gap_1()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(tokens.warning.bg)
+                                    .border_1()
+                                    .border_color(tokens.warning.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("当前运行独立测试版，点击查看版本与发布通道")
+                                            .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_updater_modal(false, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Sparkles)
+                                            .size(px(11.))
+                                            .text_color(tokens.warning.fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(180.))
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.warning.fg)
+                                            .child(test_badge_label),
+                                    ),
+                            );
+                        }
                         if self.updater_installed_app.is_some() {
                             let (upd_icon, upd_label, upd_tip) = if self.updater_installed_replaced {
                                 (
@@ -408,16 +454,17 @@ impl Render for ArbiterApp {
                                         this.open_updater_modal(false, cx);
                                     })),
                             );
-                        } else if crate::updater::current_actual_channel()
-                            == crate::updater::ReleaseChannel::Beta
+                        } else if !arbiter_workspace::is_test_flavor()
+                            && crate::updater::current_actual_channel()
+                                == crate::updater::ReleaseChannel::Preview
                         {
                             right_actions = right_actions.child(
                                 Button::new("header-check-update")
                                     .ghost()
                                     .with_size(Size::XSmall)
                                     .icon(LucideIcon::Sparkles)
-                                    .label("测试版")
-                                    .tooltip("当前运行测试版，点击查看版本与发布通道")
+                                    .label("预览版")
+                                    .tooltip("当前运行预览版，点击查看版本与发布通道")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_updater_modal(false, cx);
                                     })),
@@ -1750,6 +1797,226 @@ impl gpui_kit::AssetSource for ArbiterAssets {
     }
 }
 
+/// 数据目录架构版本不兼容时的轻量阻断提示视图
+struct StartupBlockView {
+    error: arbiter_workspace::StartupGuardError,
+}
+
+impl Render for StartupBlockView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tokens = ui_tokens::UiTokens::from_theme(&theme);
+        let app_name = arbiter_workspace::app_display_name();
+        let err = &self.error;
+
+        v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                TitleBar::new()
+                    .h(px(ui_tokens::TITLE_BAR_H))
+                    .bg(theme.title_bar)
+                    .border_color(theme.title_bar_border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text_secondary)
+                                    .child(app_name),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .p_6()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .rounded(px(ui_tokens::RADIUS_LG))
+                                            .bg(tokens.danger.bg)
+                                            .border_1()
+                                            .border_color(tokens.danger.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(LucideIcon::TriangleAlert)
+                                                    .size(px(18.))
+                                                    .text_color(tokens.danger.fg),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.foreground)
+                                                    .child("数据目录版本不兼容"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("检测到数据目录架构版本高于当前程序支持范围，已阻止降级运行。"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .p_3p5()
+                                    .gap_2()
+                                    .rounded(px(ui_tokens::RADIUS_LG))
+                                    .bg(tokens.surface_elevated)
+                                    .border_1()
+                                    .border_color(tokens.border_default)
+                                    .text_xs()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("当前程序版本"),
+                                            )
+                                            .child(
+                                                div().font_weight(FontWeight::MEDIUM).child(
+                                                    format!(
+                                                        "v{} (schema v{})",
+                                                        err.current_version,
+                                                        err.current_schema_version
+                                                    ),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("数据目录版本"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.danger.fg)
+                                                    .child(format!(
+                                                        "v{} (schema v{})",
+                                                        err.stored_version,
+                                                        err.stored_schema_version
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(tokens.border_subtle)
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("数据目录路径"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.text_secondary)
+                                                    .child(err.home_path.display().to_string()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.text_secondary)
+                                    .child(format!(
+                                        "请升级 {app_name} 到兼容或更高版本（v{} 及以上）后重新启动。",
+                                        err.stored_version
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("startup-block-quit")
+                                .primary()
+                                .label("退出")
+                                .on_click(|_, _, cx| {
+                                    cx.quit();
+                                }),
+                        ),
+                    ),
+            )
+    }
+}
+
+fn run_startup_block_window(guard_err: arbiter_workspace::StartupGuardError) {
+    gpui_kit::application()
+        .with_assets(ArbiterAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            install_arbiter_modern_theme(cx);
+            let app_name = arbiter_workspace::app_display_name();
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([KeyBinding::new("ctrl-q", QuitApp, None)]);
+            cx.on_action(|_: &QuitApp, cx| cx.quit());
+            cx.set_menus(vec![Menu::new(app_name).items(vec![MenuItem::action(
+                format!("退出 {app_name}"),
+                QuitApp,
+            )])]);
+
+            let mut options = TitleBar::window_options();
+            options.app_id = Some(arbiter_workspace::app_id().to_string());
+            options.is_resizable = false;
+            options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(560.), px(380.)),
+                cx,
+            )));
+            if let Some(tb) = options.titlebar.as_mut() {
+                tb.title = Some(SharedString::from(format!(
+                    "{app_name} - 数据目录版本不兼容"
+                )));
+                tb.traffic_light_position = Some(point(px(12.0), px(12.0)));
+            }
+            let err_for_view = guard_err.clone();
+            gpui_kit::open_window(options, cx, |window, cx| {
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    true
+                });
+                cx.new(|_| StartupBlockView {
+                    error: err_for_view,
+                })
+            })
+            .expect("打开数据目录版本不兼容提示窗口失败");
+        });
+}
+
 fn main() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1758,15 +2025,28 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Arbiter\n\n\
-             用法:\n  arbiter [project_dir]\n  arbiter --self-check <project_dir>"
+            "{}\n\n\
+             用法:\n  arbiter [project_dir]\n  arbiter --self-check <project_dir>\n  arbiter -V, --version         显示当前版本",
+            arbiter_workspace::app_display_name()
         );
         return;
     }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("arbiter {}", arbiter_workspace::CURRENT_VERSION);
+        return;
+    }
 
-    if let Err(e) = arbiter_workspace::enforce_startup_version_guard() {
-        eprintln!("错误: {e:#}");
-        std::process::exit(1);
+    let is_self_check = args.iter().any(|a| a == "--self-check");
+    match arbiter_workspace::check_startup_schema_guard(true) {
+        Err(guard_err) if is_self_check => {
+            eprintln!("错误: {guard_err}");
+            std::process::exit(1);
+        }
+        Err(guard_err) => {
+            run_startup_block_window(guard_err);
+            return;
+        }
+        Ok(_prev_version) => {}
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--self-check") {
@@ -1780,6 +2060,8 @@ fn main() {
         }
         return;
     }
+
+    crate::updater::reconcile_pending_install_intent();
 
     let initial_project = args
         .iter()
@@ -1800,12 +2082,14 @@ fn main() {
             cx.set_menus(build_app_menus());
 
             let mut options = TitleBar::window_options();
+            options.app_id = Some(arbiter_workspace::app_id().to_string());
             options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(1420.), px(900.)),
                 cx,
             )));
             if let Some(tb) = options.titlebar.as_mut() {
+                tb.title = Some(SharedString::from(arbiter_workspace::app_display_name()));
                 tb.traffic_light_position = Some(point(px(12.0), px(12.0)));
             }
             let (window_handle, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -2019,8 +2303,9 @@ fn bind_app_shortcuts(cx: &mut App) {
 }
 
 fn build_app_menus() -> Vec<Menu> {
+    let app_name = arbiter_workspace::app_display_name();
     let mut app_items = vec![
-        MenuItem::action("关于 Arbiter", AboutArbiter),
+        MenuItem::action(format!("关于 {app_name}"), AboutArbiter),
         MenuItem::action("检查更新...", CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action("CLI 设置...", OpenCliSettings),
@@ -2032,17 +2317,17 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::os_submenu("服务", SystemMenuType::Services),
         MenuItem::separator(),
-        MenuItem::action("隐藏 Arbiter", HideApp),
+        MenuItem::action(format!("隐藏 {app_name}"), HideApp),
         MenuItem::action("隐藏其他应用", HideOtherApps),
         MenuItem::action("显示全部", ShowAllApps),
     ]);
     app_items.extend([
         MenuItem::separator(),
-        MenuItem::action("退出 Arbiter", QuitApp),
+        MenuItem::action(format!("退出 {app_name}"), QuitApp),
     ]);
 
     vec![
-        Menu::new("Arbiter").items(app_items),
+        Menu::new(app_name).items(app_items),
         Menu::new("文件").items(vec![
             MenuItem::action("添加根项目...", AddRootProject),
             MenuItem::action("新建工作区...", NewWorkspace),
@@ -2088,7 +2373,7 @@ fn build_app_menus() -> Vec<Menu> {
         ]),
         Menu::new("帮助").items(vec![
             MenuItem::action("检查更新...", CheckForUpdates),
-            MenuItem::action("关于 Arbiter", AboutArbiter),
+            MenuItem::action(format!("关于 {app_name}"), AboutArbiter),
         ]),
     ]
 }

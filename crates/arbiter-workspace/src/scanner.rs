@@ -243,6 +243,8 @@ pub fn scan_worktree_container(container_dir: &Path) -> Vec<MountedSubRepo> {
             branch,
             is_spec_hub: false,
             spec_change_slug: None,
+            base_branch: None,
+            base_origin: None,
         });
     }
 
@@ -267,6 +269,12 @@ pub(crate) fn preserve_mounted_repo_metadata(
             repo.is_spec_hub = old.is_spec_hub;
             if repo.spec_change_slug.is_none() {
                 repo.spec_change_slug = old.spec_change_slug.clone();
+            }
+            if repo.base_branch.is_none() {
+                repo.base_branch = old.base_branch.clone();
+                repo.base_origin = old.base_origin.clone();
+            } else if repo.base_origin.is_none() && repo.base_branch == old.base_branch {
+                repo.base_origin = old.base_origin.clone();
             }
         }
         if !repo.is_spec_hub

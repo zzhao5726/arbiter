@@ -1,6 +1,6 @@
 # Arbiter 系统架构与交互设计规格书
 
-> 本文档定义 **Arbiter（仲裁者）** `v0.2.0` 的核心架构、模块划分、数据结构、协同协议、代码检视/合并引擎与双分支发布规范。
+> 本文档定义 **Arbiter（仲裁者）** `v0.2.0` 的核心架构、模块划分、数据结构、协同协议、代码检视/合并引擎与三通道发布规范。
 
 ---
 
@@ -22,14 +22,14 @@
 
 ## 2. Rust Workspace 模块划分（Crate Architecture）
 
-整个工程采用单 Cargo Workspace 管理，划分为 7 个职责正交的 Crate：
+整个工程采用单 Cargo Workspace 管理，划分为 8 个职责正交的 Crate（`default-members` 为 `arbiter-app`、`arbiter-ctl`、`arbiter-pty-host`）：
 
 ```mermaid
 flowchart TD
-    APP["arbiter-app (gpui-kit)<br/>主窗口 / 三级左栏 / 终端工作台 / 4阶段看板<br/>文件编辑与导航 / Diff批注 / 两层冲突解决器 / 更新器"]
+    APP["arbiter-app (gpui-kit)<br/>主窗口 / 三级左栏 / 终端工作台 / 4阶段看板<br/>文件编辑与导航 / Diff批注 / 两层冲突解决器 / 三通道更新器"]
 
     subgraph Core["进程内共享核心引擎 (Arc + Async Channels)"]
-        WS["arbiter-workspace<br/>RootProject & 二元 Workspace 模型<br/>多子仓 .worktrees 管理 / 启动版本护栏"]
+        WS["arbiter-workspace<br/>RootProject & 二元 Workspace 模型 / AppFlavor & arbiter_home()<br/>多子仓 .worktrees 管理 / BaseRefOrigin / DATA_SCHEMA_VERSION 护栏"]
         SW["arbiter-swarm<br/>portable-pty + alacritty_terminal 终端池<br/>本地 IPC 服务 / 三级忙闲 / 熔断 / SpecFlow 状态机"]
         IDX["arbiter-index<br/>StringPool 基座 + Worktree 覆盖层 AST 引擎<br/>惰性引用扫描 / Maven POM / SingleActiveLsp & jdtls"]
         GIT["arbiter-git<br/>git CLI + similar 行级 Diff<br/>双向合并 / 临时 Detached Worktree / 三路冲突模型"]
@@ -37,6 +37,7 @@ flowchart TD
     end
 
     CTL["arbiter-ctl (独立轻量二进制)<br/>注入终端 $PATH，通过本地 IPC 与 arbiter-swarm 通信"]
+    PTY["arbiter-pty-host (独立轻量二进制)<br/>按 --home 隔离的持久化 PTY 宿主，支持重启无损 Attach/Detach"]
 
     APP --> WS
     APP --> SW
@@ -45,17 +46,20 @@ flowchart TD
     APP --> PLG
     SW --> WS
     SW --> PLG
+    PLG --> WS
     CTL --> WS
     CTL <-->|"UDS / Loopback TCP + Token (JSON-Line)"| SW
+    SW <-->|"--home 隔离端点 (UDS / Loopback TCP)"| PTY
 ```
 
 | Crate 名称 | 核心职责 | 关键依赖与技术栈 |
 | :--- | :--- | :--- |
-| `arbiter-app` | 主程序入口、`--self-check` 无窗口端到端自检、GPU 界面渲染（左栏树、顶栏、`Swarm`、`Board`、`Code`、`Diff`、两层冲突解决器、21 个模态弹窗与双通道更新器） | `gpui-kit`, `lsp-types`, `mermaid-rs-renderer`, `regex`, `trash`, `tracing-subscriber` |
-| `arbiter-workspace` | 维护 `RootProject` 与 `Workspace`（`Physical` / `Virtual`），SpecHub 与分支命名模板，扫描 `.worktrees` 与子仓库，安全/强制清理（含本地分支），及 `CURRENT_BUILD_SEQ` 启动护栏 | `anyhow`, `serde`, `serde_json`, `uuid` |
+| `arbiter-app` | 主程序入口、`--self-check` 无窗口端到端自检、GPU 界面渲染（左栏树、顶栏、`Swarm`、`Board`、`Code`、`Diff`、两层冲突解决器、模态弹窗与三通道更新器） | `gpui-kit`, `lsp-types`, `mermaid-rs-renderer`, `regex`, `trash`, `tracing-subscriber` |
+| `arbiter-workspace` | 维护 `RootProject` 与 `Workspace`（`Physical` / `Virtual`），`AppFlavor` 与唯一 `arbiter_home()` 真相源，SpecHub 与分支命名模板，扫描 `.worktrees` 与子仓库，安全/强制清理，`BaseRefOrigin` 基准解析及 `DATA_SCHEMA_VERSION` 启动护栏 | `anyhow`, `serde`, `serde_json`, `uuid` |
 | `arbiter-swarm` | 跨平台 PTY 终端池与网格状态机（含 SGR 样式与 `alt_screen` 滚屏）、28 种 IPC 请求服务端、三级忙闲审批检测、10s 打字冷却与 6 跳熔断唤醒、4 阶段 SpecFlow 状态机 | `portable-pty`, `alacritty_terminal`, `sysinfo`, `regex`, `serde_json` |
-| `arbiter-plugin` | 24 款内置 AI CLI Provider + Shell 配置与 6 种注入模式、7 家原生会话探测/4 家双向重命名、OpenSpec CLI 管理与多仓归档/MR、4 源 Token 统计与按需余量、Luau 沙箱与 13 种 `UiNode` | `mlua` (`luau`), `toml`, `serde`, `serde_json`, `sha2` |
-| `arbiter-ctl` | 轻量协同 CLI 二进制，启动时同步执行防降级护栏，为终端内 Agent 提供 `spec` / `discovery` / `send` / `broadcast` / `peers` / `repo` / `hook` 等命令 | `arbiter-swarm`, `arbiter-workspace`, `serde_json` |
+| `arbiter-pty-host` | 独立轻量 PTY 宿主二进制，按 `--home <arbiter_home>` 隔离持久化终端进程与 UDS/TCP 端点，支撑 `PendingExitIntent::UpdateRelaunch` 更新重启无损续接 | `arbiter-workspace`, `portable-pty`, `serde_json`, `uuid` |
+| `arbiter-plugin` | 24 款内置 AI CLI Provider + Shell 配置与 6 种注入模式、7 家原生会话探测/4 家双向重命名、OpenSpec CLI 管理与通用 `BaseRefOrigin` 归档/MR、4 源 Token 统计与按需余量、Luau 沙箱与 13 种 `UiNode` | `arbiter-workspace`, `mlua` (`luau`), `toml`, `serde`, `serde_json`, `sha2` |
+| `arbiter-ctl` | 轻量协同 CLI 二进制，启动时执行只读 `DATA_SCHEMA_VERSION` 防降级护栏，为终端内 Agent 提供 `spec` / `discovery` / `send` / `broadcast` / `peers` / `repo` / `hook` 等命令 | `arbiter-swarm`, `arbiter-workspace`, `serde_json` |
 | `arbiter-index` | `StringPool` 驻留 AST 基座与 Worktree 覆盖层、并发惰性引用扫描、6 语法多语言解析（含 Vue SFC）、Maven `pom.xml` 专用导航引擎、单活 `SingleActiveLsp` 与 `jdtls`/JDK 21 生命周期管理 | `tree-sitter` (6 语言), `ignore`, `lsp-types` |
 | `arbiter-git` | 多仓并行 Git 状态监控、历史检索与 `similar` 行级 Diff、双分支合并前预同步、受管临时 Detached Worktree 反向合并与三路块对齐状态模型 | `similar`, `sysinfo`, `serde`, `uuid`, `git` CLI |
 
@@ -166,42 +170,67 @@ arbiter-ctl repo list | add <repo...> [--base <branch>] | remove <repo> [--force
 
 ## 7. 本地数据持久化目录规范
 
-配置、索引与运行态数据统一存放在用户主目录 `~/.arbiter/`（Windows 下为 `%APPDATA%\arbiter\` 或 `%USERPROFILE%\.arbiter\`，支持环境变量 `ARBITER_HOME` 覆盖）：
+### 7.1 编译期风味隔离、`arbiter_home()` 收口与终端/PTY-Host 隔离
+
+全仓统一由 `arbiter_workspace::arbiter_home()` 作为唯一数据目录真相源，支持非空环境变量 `ARBITER_HOME` 最高优先级覆写，并依据编译期风味 `AppFlavor`（`option_env!("ARBITER_APP_VARIANT") == Some("test")` 或 `CURRENT_VERSION.contains("-test.")` → `AppFlavor::Test`，否则 `AppFlavor::Standard`）物理隔离运行态数据：
+
+| 风味与产品 | `app_id()` / Bundle ID | Unix 默认数据目录 | Windows 默认数据目录 | 适用通道 |
+| :--- | :--- | :--- | :--- | :--- |
+| `AppFlavor::Standard`（`Arbiter`） | `io.github.arbiter.desktop` | `~/.arbiter/` | `%APPDATA%\arbiter`（回退 `%USERPROFILE%\.arbiter`） | `Stable` / `Preview` |
+| `AppFlavor::Test`（`Arbiter Test`） | `io.github.arbiter.desktop.test` | `~/.arbiter-test/` | `%APPDATA%\arbiter-test`（回退 `%USERPROFILE%\.arbiter-test`） | `Test`（独立双开不互扰） |
+
+为确保 `Arbiter` 与 `Arbiter Test` 并行运行零碰撞，全仓执行以下收口与隔离规范：
+- **全仓路径收口**：`arbiter-plugin`（引入 `arbiter-workspace` 单向无环依赖，收口 `model-cache.json` 与 OpenSpec 本地配置）及 `arbiter-index`（收口 `default_arbiter_home` 与 `cache/env_probe.json`）均改调 `arbiter_workspace::arbiter_home()`；`jdtls` 工作区数据目录由系统共享临时目录迁入 `<arbiter_home>/cache/jdtls-data/<hash>`，彻底消除双开文件锁冲突。
+- **`arbiter-pty-host` 端点与 UDS 隔离**：`arbiter-pty-host` 按 `--home <arbiter_home>` 启动，将其端点元数据与 UDS 严格隔离于 `<arbiter_home>/run/pty-host-v{proto}.{json,sock}`（路径过长时降级 `/tmp/arbiter-pty-host-<fnv1a64(canonical_home)>-v{proto}.sock`）；`sync_pty_host_binary(&home)` 将同目录可执行文件按文件长度与修改时间同步至 `<arbiter_home>/runtime/` 版本化副本。
+- **终端环境显式注入**：`SwarmHub::spawn_terminal_inner` 构造 `launch.env` 时显式注入 `ARBITER_HOME = self.arbiter_home` 与 `ARBITER_CTL = self.ctl_bin_dir.join(ctl_name)` 并经 `arbiter-pty-host` 透传至子终端，确保多风味双开场景下终端内 `arbiter-ctl` 与 Hook 准确路由至对应宿主实例。
+
+### 7.2 持久化目录结构与关键文件契约
 
 ```text
-~/.arbiter/
-├── last_run.json                # 启动防降级护栏记录 { version, build_seq }
-├── updater.json                 # 更新偏好（channel: stable/beta, auto_check, auto_download, dismissed_tag）
-├── projects.json                # RootProject、Workspace、SpecHub 与分支命名模板注册表
-├── java_lsp.json                # 本机 JDK / jdtls 自定义与托管路径配置
-├── openspec-cli.json            # OpenSpec CLI 自定义安装/升级/卸载命令与镜像源配置
-├── cli-env-cache.json           # CLI 工具探测与 6h 更新缓存
-├── editor-prefs.json            # 编辑器自动保存等界面偏好
-├── providers/                   # 声明式 CLI Provider 插件目录（24 款内置释放与用户 *.toml）
-├── plugins/                     # Luau + 原生声明式 UiNode 插件（<id>/manifest.toml + init.luau）
-├── tools/                       # Arbiter 托管的外部工具（jdtls/、jdk/temurin-21/）
+<arbiter_home>/                    # Standard 默认 ~/.arbiter/；Test 默认 ~/.arbiter-test/
+├── last_run.json                  # 启动防降级护栏记录 { version, schema_version, build_seq }
+├── updater.json                   # 更新偏好（channel/channel_v2, tracked_test_slug, auto_check, auto_download, dismissed_tag）
+├── updater-pending.json           # 外部安装意图暂存（PendingInstallIntent，7 天 TTL，用于重启动期对账）
+├── worktree-bases.json            # 伴生归档基准保护映射 { <ws_id>: { <repo>: { branch, origin: BaseRefOrigin } } }
+├── projects.json                  # RootProject、Workspace、SpecHub、分支命名与 MountedSubRepo.{base_branch, base_origin}
+├── model-cache.json               # AI 模型列表本地缓存
+├── java_lsp.json                  # 本机 JDK / jdtls 自定义与托管路径配置
+├── openspec-cli.json              # OpenSpec CLI 自定义安装/升级/卸载命令与镜像源配置
+├── cli-env-cache.json             # CLI 工具探测与 6h 更新缓存
+├── editor-prefs.json              # 编辑器自动保存等界面偏好
+├── providers/                     # 声明式 CLI Provider 插件目录（24 款内置释放与用户 *.toml）
+├── plugins/                       # Luau + 原生声明式 UiNode 插件（<id>/manifest.toml + init.luau）
+├── tools/                         # Arbiter 托管的外部工具（jdtls/、jdk/temurin-21/）
 ├── bin/
-│   └── arbiter-ctl              # 启动自动覆盖同步的协同 CLI 二进制
-├── prompts/                     # 会话级系统提示词与 Hook 临时文件
-├── run/                         # 本地 IPC Unix Domain Socket 文件
-├── clipboard/                   # 终端剪贴板截图落盘 PNG（自动清理 7 天前文件）
-├── updates/                     # 下载的更新包缓存（按 tag 子目录存放）
-├── tmp-merge-worktrees/         # 受管反向合并临时 Detached Worktree 与租约元数据
+│   └── arbiter-ctl                # 启动同步覆盖的协同 CLI 二进制
+├── runtime/                       # 按版本隔离的 arbiter-pty-host 同步副本
+├── prompts/                       # 会话级系统提示词与 Hook 临时文件
+├── run/                           # 本地 IPC UDS 及 pty-host-v{proto}.{json,sock} 端点文件
+├── clipboard/                     # 终端剪贴板截图落盘 PNG（自动清理 7 天前文件）
+├── updates/                       # 下载的更新包缓存（按 tag 子目录存放）
+├── tmp-merge-worktrees/           # 受管反向合并临时 Detached Worktree 与租约元数据
 ├── cache/
-│   ├── base_v2_*.json           # RootProject StringPool AST 基座缓存
-│   └── overlay_v2_*.json        # Worktree 增量覆盖 AST 缓存
+│   ├── base_v2_*.json             # RootProject StringPool AST 基座缓存
+│   ├── overlay_v2_*.json          # Worktree 增量覆盖 AST 缓存
+│   ├── env_probe.json             # 外部工具与环境路径探测缓存
+│   └── jdtls-data/                # 按项目哈希隔离的 jdtls -data 工作区目录
 └── workspaces/
     └── <workspace-id>/
-        ├── terminals.json       # 终端角色、Provider ID 与布局配置
-        ├── sessions.json        # 关联/重命名会话元数据
-        ├── board.json           # 兼容看板状态
-        ├── spec_flow.json       # 工作区 SpecFlow 激活变更与编排状态
-        ├── flows/               # 按变更 slug 隔离的 SpecFlow 运行时状态（含 _scratch.json）
-        ├── discoveries.json     # 一句话需求孵化记录与终稿路径
-        ├── decisions.md         # 共享架构与契约决策日志
-        ├── handoffs/            # 任务交接与打回上下文数据包
-        └── swarm-timeline.jsonl # 跨终端调用与批注打回历史事件流
+        ├── terminals.json         # 终端角色、Provider ID 与布局配置
+        ├── sessions.json          # 关联/重命名会话元数据
+        ├── board.json             # 兼容看板状态
+        ├── spec_flow.json         # 工作区 SpecFlow 激活变更与编排状态
+        ├── flows/                 # 按变更 slug 隔离的 SpecFlow 运行时状态（含 _scratch.json）
+        ├── discoveries.json       # 一句话需求孵化记录与终稿路径
+        ├── decisions.md           # 共享架构与契约决策日志
+        ├── handoffs/              # 任务交接与打回上下文数据包
+        └── swarm-timeline.jsonl   # 跨终端调用与批注打回历史事件流
 ```
+
+关键持久化契约如下（所有新增 JSON 字段均标注 `#[serde(default)]` 并统一使用 `arbiter_workspace::atomic_write_bytes` 原子写盘）：
+- **`last_run.json` 与 `DATA_SCHEMA_VERSION` 护栏**：`LastRunRecord` 包含 `version`、`schema_version`（缺失旧文件反序列化为 `0`）与 `build_seq`。编译期显式常量 `DATA_SCHEMA_VERSION: u32 = 1` 替代原 `ARBITER_BUILD_SEQ`：`DATA_SCHEMA_VERSION <= 1` 时 `build_seq` 写 `0`（不阻断同架构 Hotfix/Preview/Stable 切换或回滚）；当未来 `DATA_SCHEMA_VERSION > 1` 发生破坏性结构升级时，`build_seq` 写入 `u64::MAX`，确保存量 `<= v0.2.2` 旧版按 `CURRENT_BUILD_SEQ < stored.build_seq` 拒开高版本目录。桌面端调用 `check_startup_schema_guard(true)`（`stored.schema_version > DATA_SCHEMA_VERSION` 时严禁初始化 `ProjectStore` 并直接弹出独立轻量化 GPUI 阻断提示窗）；`arbiter-ctl` 调用 `check_startup_schema_guard(false)` 执行只读校验（同 `schema_version` 下不竞争覆写，防止多终端并发 Hook 文件重命名冲突）。
+- **`updater.json` 双向兼容与 `updater-pending.json`**：`load_updater_config` 采用逐字段解析，绝不因单个未知枚举回退而抹除 `auto_check`、`auto_download`、`dismissed_tag`；通道优先读取 `channel_v2`（`"stable"` / `"preview"` / `"test"`），缺失时回退读 `channel`（`ReleaseChannel::Preview` 带 `#[serde(alias = "beta")]`）。`Standard` 写盘 `Preview` 时双写 `"channel": "beta"` 与 `"channel_v2": "preview"`，保障向 `<= v0.2.2` 回滚再升级仍无损恢复 `Preview`；`Test` 写入 `~/.arbiter-test/updater.json` 并持久化 `tracked_test_slug`。外部安装（Windows `WindowsRelaunchReady` 重启前或非旁路 `ManualPackageReady`）暂存 `PendingInstallIntent` 至 `updater-pending.json`，启动期 `reconcile_pending_install_intent()` 仅在未超 7 天 TTL 且 `pending.target_version == CURRENT_VERSION` 时提交目标通道至 `updater.json` 并删除临时意图文件，将安装对账与旧 `"beta"` 迁移彻底分离。
+- **`worktree-bases.json` 与 `BaseRefOrigin`**：`MountedSubRepo` 持久化 `base_branch: Option<String>` 与强类型三态 `base_origin: Option<BaseRefOrigin>`（`BaseRefOrigin::{ Remote { remote }, Local }`；`None` 仅表未知来源）。`ProjectStore::save()` 同步将已知基准写入伴生 `worktree-bases.json`，`ProjectStore::load_from_home()` 在 `projects.json` 字段被旧版保存抹除时自动回填自愈。
 
 ---
 
@@ -216,20 +245,63 @@ arbiter-ctl repo list | add <repo...> [--base <branch>] | remove <repo> [--force
 
 ---
 
-## 9. 双分支双通道发布模型、更新门禁与数据兼容规范
+## 9. 三通道双工作流发布模型、自更新门禁与通用归档契约
 
-### 9.1 版本线模型与分支职责
+### 9.1 三通道版本线、双工作流职责与公开仓权限边界
+
 ```text
-main 分支（正式版）:  v0.2.0 ──────────────────────────────► v0.2.1（由 beta.N 转正并快进）
-                         │                                      ▲
-beta 分支（测试版）:     └─► v0.2.0-beta.1 ─► … ─► v0.2.0-beta.N ─┘
+main 分支 (Stable):   v0.2.2 ──(Hotfix 直合)──► v0.2.3 ──────────────► v0.2.4 (from preview / dispatch)
+                         │                         │ (Merge Commit 回流)      ▲
+preview 分支 (Preview):  └─(切出)──► v0.2.3-preview.1 ──► v0.2.4-preview.1 ──┘
+                                         ▲                    ▲
+特性分支 / Fork PR (Test):               └─ v0.2.4-test.br-* / pr-* ─┘
 ```
-- **分支职责**：`main` 分支专责发布正式版（`prerelease: false`）；`beta` 分支专责发布测试版（`prerelease: true`）。
-- **版本线单向关闭**：测试版核心号始终等于当前最新稳定版（如 `0.2.0-beta.1..N`）；当通过 `workflow_dispatch` 选择 `channel=stable` 转正时，流水线**强制校验并锁定当前稳定线最大 `beta.N` 的提交**构建 `v0.2.1`（`bump` 默认 `patch`，可显式指定 `minor`/`major`），同时将 `main` 快进至该提交，旧 `0.2.0-beta.*` 测试线永久关闭。
-- **macOS Bundle 版本适配**：`scripts/package-app.sh` 自动将 `Info.plist` 中的 `CFBundleShortVersionString` 与 `CFBundleVersion` 剥离 `-beta.N` 后缀以满足 Apple 规范，完整版本由内嵌常量 `ARBITER_BUILD_VERSION` 承载。
 
-### 9.2 客户端更新判定与启动防降级护栏
-- **不再用 semver 大小判定升级**：因 `0.2.0` → `0.2.0-beta.5` 代码前进但 semver 更低、`0.2.0-beta.5` → `0.2.0` 代码回退但 semver 更高，客户端统一通过 GitHub `GET /repos/zzhao5726/arbiter/compare/v{current}...v{target}` 判定代码包含关系，仅 `ahead` 或 `identical` 允许升级/切换，其余状态一律保守阻止。
-- **通道切换原子事务与回滚**：切换通道前先拉取目标通道最新版本并校验全套门禁；不满足时绝不修改本地偏好；门禁通过后清空跨通道状态并下载安装，若下载/校验/替换失败自动回滚原通道配置。
-- **启动级单调序列护栏**：CI 在全量历史下注入 `ARBITER_BUILD_SEQ=$(git rev-list --count <source_ref>)`；桌面端 `arbiter` 与命令行 `arbiter-ctl` 启动时校验 `last_run.json`，`CURRENT_BUILD_SEQ < stored.build_seq` 时拒绝启动，彻底封堵手动安装旧包造成的降级数据破坏。
-- **单目录向前兼容三约束**：不拆分两份数据目录；JSON 模型只做 `#[serde(default)]` 加法扩充；缓存格式升级仅换文件前缀（如 `base_v2_*`），互不清理未知顶层目录。
+- **三通道标准 SemVer 模型**：预发布版本号核心号始终指向**下一目标正式版**：
+  - `Stable`（`main` 分支）：`vX.Y.Z`（`prerelease: false, make_latest: true`），允许 P0/P1 Hotfix（`hotfix/*`）直接合入 `main` 发布补丁正式版；
+  - `Preview`（`preview` 分支）：`vX.Y.Z-preview.N`（`prerelease: true, make_latest: false`），发版前强制校验已包含最新已公开正式版，缺失则阻断并提示合入 `origin/main`；
+  - `Test`（特性分支或受控 Fork PR）：`vX.Y.Z-test.<slug>.M`（`prerelease: true, make_latest: false`），打包为独立 `Arbiter Test`，同 `slug` 滚动保留最新 2 个公开版本。
+- **双工作流职责拆分与旧流程下线**：
+  - `.github/workflows/ci.yml`：`on.pull_request.branches` 为 `[main, preview]`，在 8 Crate 基线上只读校验编译与三二进制 `--version`；
+  - `.github/workflows/release-build.yml`（只读构建）：全 Job 仅声明 `permissions: { contents: read }`、`persist-credentials: false`，不绑定 Environment 或任何发布 Secrets，产出三平台安装包、`SHA256SUMS.txt` 与 `build-manifest.json` Artifact；
+  - `.github/workflows/release-publish.yml`（受保护发布治理）：固定从受保护默认分支 `main` 加载定义，写作业（`publish`、`cleanup-test-releases`、`reconcile-cleanup`）绑定仅允许 `main` 部署的 `environment: release-publisher`，通过 `workflow_run`（`Build Release Artifacts`）、`delete`、`pull_request_target(closed)`、`schedule`（6h 巡检）与受控 `workflow_dispatch` 执行独立校验与发布治理；
+  - **禁用旧 `.github/workflows/release.yml`**：平台级执行 `gh workflow disable release.yml` 并从 `main` 删除旧文件，彻底阻断未同步历史分支自带 `contents: write` 触发构建或发版。
+- **公开仓真实权限边界、互斥命名空间与 Fork PR 受控提测**：
+  - GitHub 文件路径 Push Rulesets 仅适用于私有/内部仓，公开仓维护者可直接操作 Release；因此公开仓 `zzhao5726/arbiter` 严格执行**维护者（`Write`/`Admin`）vs 非维护者（`Read`/`Triage`，严禁 `Write`）**角色边界，配合 `Workflow permissions = Read-only`、`main`/`preview`/`v*` Rulesets（Bypass 仅限专用发布 GitHub App）与 **GitHub Immutable Releases**。
+  - 互斥测试命名空间 `sanitize_test_slug(kind, key)`：同仓特性分支生成 `br-<label>-<fp6>`（小写截断 18 字符 + 6 位 SHA-256 指纹），Fork PR 生成 `pr-<N>-<fp6>`，数学正交彻底隔离同仓名为 `pr-42` 的分支与 Fork PR `#42`。
+  - **非维护者 Fork PR 受控提测（防 TOCTOU）**：维护者人工审阅 Fork PR `#<N>` 后从受保护 `main` 触发 `release-build.yml` 的 `workflow_dispatch(channel=test, pr_number, expected_head_sha)`；顶层动态 `run-name` 设为 `Build Test PR #<N> [<expected_head_sha>] (test)`，使在途运行可通过 `display_title` 精确反查绑定 PR 与 SHA；`prepare` 与 `release-publish.yml` 双重核验触发者具备维护权限、PR 仍为 `open` 且 `pr.head.sha == expected_head_sha`，并通过 `refs/pull/<N>/head` 拉取校验提交 SHA 严格等于 `expected_head_sha` 后由发布 App 公开并在 PR 评论下载提示。
+- **唯一发布 App 与入口立即去重**：全仓禁用 `GITHUB_TOKEN` 创建/编辑/删除 Release 或创建回流 PR，统一由 `release-publisher` 内的专用发布 GitHub App（`RELEASE_APP_ID` + `RELEASE_APP_PRIVATE_KEY` 现场换取短时 Token）执行写操作；`release-build.yml` 的 `prepare` Job 首行核验 `github.event.sender.login == vars.RELEASE_APP_BOT_LOGIN && github.event.sender.type == 'Bot'`，对 App 快进 `main` 与推 Annotated Tag 触发的回响 `push` 零时间窗立即跳过构建，并辅以 Tag annotation `Published-By: release-publish`、纯文档 / `[skip release]` / `preview` 空推去重兜底。
+
+### 9.2 发布串行治理、Stale Stable Gate 与零接管 Draft 状态机
+
+- **「提交 ↔ 版本」双向去重与两阶段幂等**：在 `release-publish.yml` 串行并发组内校验证明：① 同一 Tag 不得指向不同 commit；② 同一 commit 不得在同通道换号重发（`legacy_beta_bridge` 为唯一动态迁移白名单）；③ 若 `$TAG` 已指向同一 `$SOURCE_REF` 且资产完整已公开，置 `already_published = true` 跳过阶段 1 上传/推 Tag/公开，直接进入阶段 2 幂等执行回流 PR 与清理补偿。
+- **`arbiter-publish-stable` 串行锁 Stale Stable Gate**：对所有尚未公开的 `stable` 候选（覆盖 `main` push、手工 Tag、`workflow_dispatch`、GitHub 原生 Re-run 与 `build_run_id` 补跑），拉取权威远端状态并筛出全部已公开正式版（`draft == false && prerelease == false` 且匹配 `^v\d+\.\d+\.\d+$`）计算 `max_published_stable`，并获取 `GET /repos/{repo}/releases/latest` 的 `current_latest_tag`：
+  - **严格仅以已公开正式版与 `/releases/latest` 作版本与祖先锚点**：未公开或被拒后残留在远端的裸 Tag 严禁作为正式版本基准或祖先锚点（`prepare` 自动递增正式版本号时亦跳过远端已占用裸 Tag 名）；
+  - 对非自身 `$TAG` 的已公开参考版本 `ref_tag`，必须同时满足 `semver($TAG) > semver(ref_tag)` 与 `git merge-base --is-ancestor "refs/tags/${ref_tag}^{commit}" "$SOURCE_REF"`；任一失败立即判定为过时正式版构建并中止，绝不新建/公开 Draft、不推 Tag、不快进 `main`、不调用 `PATCH make_latest=true`，防止 `/releases/latest` 回拨至历史正式版。
+- **`(publish_run_id, publish_run_attempt)` 零接管 Draft 与幂等续行**：
+  - 每次进入写阶段（含 GitHub 原生 Re-run 递增 `github.run_attempt`），均无条件先删除 `$TAG` 下所有既有 Draft（`404` 视为幂等），随后新建独属于本次 `(publish_run_id, publish_run_attempt)` 的全新 Draft（正文嵌入 `arbiter-draft-meta`），绝不复用或接管旧 Draft；
+  - `reconcile-cleanup` 遇未公开 Draft 时查询不可变尝试级端点 `GET /repos/{repo}/actions/runs/{R_old}/attempts/{A_old}`，仅当 `attempt.status == "completed"` 且 `now - created_utc > 24h`（或非 App 毒化 Draft）才清理；
+  - 资产上传并回读核验后，在已通过 Stale Stable Gate 的前提下检查远端 `refs/tags/$TAG`：若已存在且指向同一 `$SOURCE_REF^{commit}`，跳过推 Tag 直接幂等续行 **`PATCH /repos/{repo}/releases/{new_draft_id}`**（`draft: false`, `make_latest: "true" | "false"`）；公开后立即调用 `GET /repos/{repo}/releases/latest` 核验 `stable` 返回 `$TAG`（且 `prerelease == false`）、非 `stable` 通道不等于 `$TAG`。
+- **关闭 PR 代际防误删与迟到 `delete` 保守跳过**：
+  - `pull_request_target(closed)`（覆盖 `merged == true | false`）与 `reconcile-cleanup` 共用 `arbiter-publish-test-${slug}` 串行锁：对 `pr-<N>-<fp6>` 实时调用 `GET /repos/{repo}/pulls/<N>`，若 `state != "closed"`（排队期间已重开）立即放弃清理；锁定 `closed_at = pr.closed_at`，仅取消 `run.created_at <= closed_at` 的旧代际构建并仅删除 `arbiter-test-meta`（交叉校验 `build_run_id`）满足 `build_created_at <= closed_at` 的测试 Release/Tag（删除前二次复核 PR 未重开），确保 PR 关闭后快速重开且提交 SHA 未变时绝不误删；
+  - 对同仓 `br-<label>-<fp6>`，合入仅清理 `tag_sha` 为 `pr_head_sha` 祖先的旧代际测试版；`delete` 事件持锁后现场执行 `git ls-remote --heads`——分支已不存在则全量清理，若捕获到分支已重新存在（因 GitHub `delete` Webhook 不含删除时间与旧 SHA 证据）则保守跳过任何破坏性删除与取消，交由后续构建滚动留 2 与最终清理回收。
+- **Hotfix `main -> preview` 回流与 `v0.2.2-beta.1` 动态桥接**：
+  - 阶段 2 检测到 `channel == "stable"` 且 `!is_ancestor($SOURCE_REF, origin/preview)` 时，幂等创建/核对 `main -> preview` 回流 PR（要求以 Merge Commit 保留祖先拓扑，权限受限时降级输出摘要警告）；
+  - 合入 `v0.2.2-beta.1` 领先的 5 个提交建立 8 Crate 基线以保证处于全部正式版祖先链中；发布首个实际公开三通道正式版 `v<first_core>`（如无占名 `v0.2.3`，占名顺延 `v0.2.4`）后，严格从 `refs/tags/v<first_core>` 切出 `origin/preview`，并从 `main` 触发 `workflow_dispatch(legacy_beta_bridge=true)` 动态发布同核同提交 **`v<first_core>-beta.1`**（`prerelease = true, make_latest = false`）平滑桥接存量 `v0.2.2-beta.1` 用户；错过桥接窗口的旧 `Beta` 用户可通过旧版切 `Stable` 在线升级、手动覆盖安装新版（自动保留 `"channel": "beta"` → `Preview` 迁移）或按需补发 `legacy_beta_bridge=true` 完成升级。
+
+### 9.3 跨平台双风味打包、客户端自更新门禁与 `DATA_SCHEMA_VERSION` 护栏
+
+- **三平台双风味 3 二进制打包**：`scripts/package-app.sh` 接收第 4 参数 `VARIANT`（`standard` / `test`），三平台均完整打包 `arbiter`、`arbiter-ctl` 与 `arbiter-pty-host` 三个核心二进制；`scripts/gen_icon.py --badge test` 为测试版叠加橙红色 `TEST` 角标：
+  - **macOS**：分别打包 `Arbiter.app`（`io.github.arbiter.desktop`）与 `Arbiter Test.app`（`io.github.arbiter.desktop.test`），`Info.plist` 版本号剥离预发布后缀（`BUNDLE_VERSION=${VERSION%%-*}`），完整版本号由内嵌常量 `ARBITER_BUILD_VERSION` 承载；
+  - **Linux**：`.deb` 包名分别为 `arbiter` 与 `arbiter-test`（`DEBIAN/control` `Version` 使用 `${VERSION/-/~}`）；`arbiter-test` 将全部 3 个二进制装入 `/opt/arbiter-test/` 并软链 `/usr/bin/arbiter-test -> /opt/arbiter-test/arbiter`，依赖 `/proc/self/exe` 解引用使 `sync_arbiter_ctl_binary` 与 `sync_pty_host_binary` 隔离复制测试版组件且零 `/usr/bin` 文件冲突；
+  - **Windows 事务性三二进制回退**：`.zip` 与 NSIS 均携带 `{Arbiter|ArbiterTest}.exe`、`arbiter-ctl.exe`、`arbiter-pty-host.exe` 及对应图标（分别安装至 `%LOCALAPPDATA%\Programs\Arbiter` 与 `Arbiter Test`）。`WINDOWS_RELAUNCH_SCRIPT` 参数化必填 `$TargetExeName`：在 `PendingExitIntent::UpdateRelaunch` + `hub.detach_all()` 后先将现存 3 个二进制及图标完整备份至 `%TEMP%\arbiter-update-backup-<pid>`，`.zip` 先解压暂存校验三件套齐全再写入、NSIS 核验退出码 `0` 与 3 二进制刷新；**任一环节失败立即整套还原 3 个旧二进制后再拉起完整旧版**（保持 `updater.json` 不变），严禁三二进制版本混杂启动。
+- **跨上限 `matching-refs` 续探测与门禁矩阵**：
+  - 结合 `GET /repos/{repo}/releases?per_page=100`（沿 `Link` 翻页扫描）与 `GET /repos/{repo}/git/matching-refs/tags/v` 按批跨上限续探测（跳过 404、`draft` 或缺少本平台对应风味前缀资产的条目）；触及单轮请求预算或 `X-RateLimit-Remaining <= 5` 时返回 `probe_truncated = true`、`skipped_incomplete_count`、`next_probe_cursor` 与中文 `truncation_reason`，提供「继续探测更早版本」入口，绝不静默误报「已是最新」；
+  - `Standard` 主线（`Stable`/`Preview`）升级与切换继续通过 `compare/v{cur}...{target}` 仅放行 `ahead` / `identical`（阻断 Hotfix 窗口期 `preview` 回退），「安装需求测试版」（`InstallSideBySideTest`）豁免 `compare` 并强制校验 `arbiter-test-` 前缀；`Test` 跟踪同 `slug` 仅比较目标 `(core, seq)` 严格递增（无视 rebase/force-push 导致的 `diverged`），跨 `slug` 切换豁免序列阻断。
+- **单目录向前兼容三约束与启动护栏**：`Standard` 正式版与预览版沿用 `~/.arbiter/`，遵循「不拆两份目录、JSON 仅做 `#[serde(default)]` 加法扩充、缓存升级仅换前缀互不清理未知顶层文件」约束；由 `DATA_SCHEMA_VERSION` 护栏（见 §7.2）取代 `ARBITER_BUILD_SEQ` 消除 Hotfix 与 `preview` 分叉时的启动阻断死锁。
+
+### 9.4 通用 `BaseRefOrigin` 归档与建树基准契约
+
+- **强类型来源解析（`resolve_worktree_base_ref`）**：分离「建树 `git_ref`」与「持久化归档目标 `(short_branch, BaseRefOrigin::{ Remote { remote }, Local })`」，建立不可破坏不变式：凡 `Remote { remote }` 必须严格配对 `<remote>` 上的真实远端短名（当从 `HEAD` 建树且存在异名上游跟踪如本地 `integration` 跟踪 `upstream/release/v2` 时，持久化 `short_branch = "release/v2"`、`origin = Remote { remote: "upstream" }`；显式或无上游本地分支锁定 `Local`，绝不隐式回退 `origin`）；`normalize_branch_short_name` 结合远端列表剥离前缀，完整保留 `release/v2` 等斜杠分支名。
+- **`unpushed` 统计与双向合并默认不变量**：`WorkspaceRepoTarget` 与 `RepoGitStatus` 透传 `base_ref` 供 `count_unpushed_commits_fallback` 精确统计非 `origin` 与斜杠分支的未推送提交；但严格禁止将只读 `base_ref` / `base_origin` 反推为双向合并 `PushToTarget` 的默认推送远端（默认仍优先 `origin`）。
+- **4 级归档目标回退链与读/推/提 PR 解耦**：`archive_openspec_repo_with_branch_and_mr` 按「① 归档步骤 2 逐仓改选 → ② `MountedSubRepo.{base_branch, base_origin}` → ③ `RootProject.repo_base_branches`（可在项目协同与规范设置弹窗编辑） → ④ Git 自动探测」解析 `(BaseRefOrigin, target_base_branch)`，严格解耦读基准（`BaseRefOrigin`）、推送远端（可写 `origin`）与 PR 目标仓（如 `upstream` + 可写 `origin` Fork 时执行 `gh pr create --repo <upstream_slug> --base <target> --head <fork_owner>:<archive_branch>`，绝不向只读 `upstream` 发起 `git push`；`Local` 仅本地合流并跳过远端 PR）；非 Git SpecHub（`!repo_path.join(".git").exists()`）按 `NonGitLocal` 放行，无效目标或远端仅存在同名 Tag 返回 `InvalidTarget` 立即标红阻断。

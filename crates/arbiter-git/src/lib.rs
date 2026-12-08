@@ -60,6 +60,8 @@ pub struct RepoGitStatus {
     pub is_worktree: bool,
     pub branch: String,
     pub base_branch: String,
+    #[serde(default)]
+    pub base_ref: String,
     pub ahead: usize,
     pub behind: usize,
     pub merging: bool,
@@ -122,6 +124,7 @@ pub struct WorkspaceRepoTarget {
     pub branch: String,
     pub is_worktree: bool,
     pub base_branch: String,
+    pub base_ref: String,
 }
 
 pub fn resolve_workspace_repo_targets(
@@ -148,24 +151,35 @@ pub fn resolve_workspace_repo_targets(
                 } else {
                     r.origin_repo_path.clone()
                 };
+                let base_ref = r
+                    .resolved_base_git_ref()
+                    .unwrap_or_else(|| resolve_base(&r.repo_name));
+                let base_branch = arbiter_workspace::normalize_branch_short_name(
+                    &base_ref,
+                    Some(&origin_repo_path),
+                );
                 targets.push(WorkspaceRepoTarget {
                     repo_name: r.repo_name.clone(),
                     repo_path: r.worktree_path.clone(),
                     origin_repo_path,
                     branch: r.branch.clone(),
                     is_worktree: true,
-                    base_branch: resolve_base(&r.repo_name),
+                    base_branch,
+                    base_ref,
                 });
             }
             if targets.is_empty() && path.join(".git").exists() {
-                let base = resolve_base(&workspace.name);
+                let base_ref = resolve_base(&workspace.name);
+                let base_branch =
+                    arbiter_workspace::normalize_branch_short_name(&base_ref, Some(path));
                 targets.push(WorkspaceRepoTarget {
                     repo_name: workspace.name.clone(),
                     repo_path: path.clone(),
                     origin_repo_path: path.clone(),
                     branch: String::new(),
                     is_worktree: true,
-                    base_branch: base,
+                    base_branch,
+                    base_ref,
                 });
             }
         }
@@ -178,25 +192,34 @@ pub fn resolve_workspace_repo_targets(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| workspace.name.clone());
-                let base = resolve_base(&name);
+                let base_ref = resolve_base(&name);
+                let base_branch =
+                    arbiter_workspace::normalize_branch_short_name(&base_ref, Some(path));
                 targets.push(WorkspaceRepoTarget {
                     repo_name: name,
                     repo_path: path.clone(),
                     origin_repo_path: path.clone(),
                     branch: String::new(),
                     is_worktree: false,
-                    base_branch: base,
+                    base_branch,
+                    base_ref,
                 });
             } else {
                 for r in &project.discovered_repos {
                     if r.abs_path.starts_with(path) {
+                        let base_ref = project.resolve_base_branch(r);
+                        let base_branch = arbiter_workspace::normalize_branch_short_name(
+                            &base_ref,
+                            Some(&r.abs_path),
+                        );
                         targets.push(WorkspaceRepoTarget {
                             repo_name: r.name.clone(),
                             repo_path: r.abs_path.clone(),
                             origin_repo_path: r.abs_path.clone(),
                             branch: String::new(),
                             is_worktree: false,
-                            base_branch: project.resolve_base_branch(r),
+                            base_branch,
+                            base_ref,
                         });
                     }
                 }
@@ -205,23 +228,35 @@ pub fn resolve_workspace_repo_targets(
         WorkspaceKind::Virtual => {
             if !arbiter_workspace::is_home_root(&project.root_path) {
                 for r in &project.discovered_repos {
+                    let base_ref = project.resolve_base_branch(r);
+                    let base_branch = arbiter_workspace::normalize_branch_short_name(
+                        &base_ref,
+                        Some(&r.abs_path),
+                    );
                     targets.push(WorkspaceRepoTarget {
                         repo_name: r.name.clone(),
                         repo_path: r.abs_path.clone(),
                         origin_repo_path: r.abs_path.clone(),
                         branch: String::new(),
                         is_worktree: false,
-                        base_branch: project.resolve_base_branch(r),
+                        base_branch,
+                        base_ref,
                     });
                 }
                 if targets.is_empty() && project.root_path.join(".git").exists() {
+                    let base_ref = resolve_base(&project.name);
+                    let base_branch = arbiter_workspace::normalize_branch_short_name(
+                        &base_ref,
+                        Some(&project.root_path),
+                    );
                     targets.push(WorkspaceRepoTarget {
                         repo_name: project.name.clone(),
                         repo_path: project.root_path.clone(),
                         origin_repo_path: project.root_path.clone(),
                         branch: String::new(),
                         is_worktree: false,
-                        base_branch: resolve_base(&project.name),
+                        base_branch,
+                        base_ref,
                     });
                 }
             }
@@ -244,6 +279,7 @@ pub fn scan_single_repo_status(
         String::new(),
         is_worktree,
         String::new(),
+        String::new(),
     )
 }
 
@@ -253,6 +289,7 @@ fn collect_single_repo_status(
     fallback_branch: String,
     is_wt: bool,
     base_branch: String,
+    base_ref: String,
 ) -> Result<RepoGitStatus> {
     let branch = if dir.exists() {
         current_branch(&dir)
@@ -274,6 +311,7 @@ fn collect_single_repo_status(
         is_worktree: is_wt,
         branch,
         base_branch,
+        base_ref,
         ahead,
         behind,
         merging,
@@ -298,6 +336,7 @@ pub fn collect_workspace_git_statuses(
                 t.branch,
                 t.is_worktree,
                 t.base_branch,
+                t.base_ref,
             )?);
         }
         list
@@ -318,6 +357,7 @@ pub fn collect_workspace_git_statuses(
                             t.branch.clone(),
                             t.is_worktree,
                             t.base_branch.clone(),
+                            t.base_ref.clone(),
                         )?);
                     }
                     Ok::<Vec<RepoGitStatus>, anyhow::Error>(local)
@@ -432,37 +472,54 @@ pub fn head_short_sha(repo_dir: &Path) -> Option<String> {
     if sha.is_empty() { None } else { Some(sha) }
 }
 
-/// 无 `@{upstream}` 时以 `<base_branch>..HEAD` 回退统计未推送本地提交数
-pub fn count_unpushed_commits_fallback(repo_dir: &Path, base_branch: &str) -> usize {
+fn commit_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
+    run_git_raw(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", &format!("{git_ref}^{{commit}}")],
+    )
+    .is_ok_and(|o| o.status.success())
+}
+
+/// 无 `@{upstream}` 时以 `<base_ref>..HEAD` 回退统计未推送本地提交数
+pub fn count_unpushed_commits_fallback(repo_dir: &Path, base_ref: &str) -> usize {
     if has_upstream(repo_dir) {
         return 0;
     }
-    let base = base_branch.trim();
+    let base = base_ref.trim();
     if base.is_empty() || base.starts_with('-') {
         return 0;
     }
-    let resolved_base = if run_git_raw(
-        repo_dir,
-        &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")],
-    )
-    .is_ok_and(|o| o.status.success())
-    {
+    let resolved_base = if base.starts_with("refs/") {
+        if commit_ref_exists(repo_dir, base) {
+            base.to_string()
+        } else {
+            return 0;
+        }
+    } else if commit_ref_exists(repo_dir, base) {
         base.to_string()
-    } else if !base.contains('/')
-        && run_git_raw(
-            repo_dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("origin/{base}^{{commit}}"),
-            ],
-        )
-        .is_ok_and(|o| o.status.success())
-    {
-        format!("origin/{base}")
     } else {
-        return 0;
+        let origin_ref = format!("refs/remotes/origin/{base}");
+        if commit_ref_exists(repo_dir, &origin_ref) {
+            origin_ref
+        } else {
+            let mut matched: Vec<String> = Vec::new();
+            if let Ok(remotes) = list_repo_remotes(repo_dir) {
+                for remote in remotes {
+                    if remote == "origin" {
+                        continue;
+                    }
+                    let candidate = format!("refs/remotes/{remote}/{base}");
+                    if commit_ref_exists(repo_dir, &candidate) {
+                        matched.push(candidate);
+                    }
+                }
+            }
+            if matched.len() == 1 {
+                matched.into_iter().next().unwrap()
+            } else {
+                return 0;
+            }
+        }
     };
 
     let range = format!("{resolved_base}..HEAD");
@@ -1757,6 +1814,8 @@ mod tests {
                             branch: "feat".to_string(),
                             is_spec_hub: false,
                             spec_change_slug: None,
+                            base_branch: None,
+                            base_origin: None,
                         },
                         MountedSubRepo {
                             repo_name: "svc-b".to_string(),
@@ -1765,6 +1824,8 @@ mod tests {
                             branch: "feat".to_string(),
                             is_spec_hub: false,
                             spec_change_slug: None,
+                            base_branch: None,
+                            base_origin: None,
                         },
                     ],
                 }),

@@ -765,7 +765,9 @@ pub(crate) fn enriched_search_dirs(prefix: &[PathBuf]) -> Vec<PathBuf> {
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let env_probe_path = home.join(".arbiter/cache/env_probe.json");
+    let env_probe_path = arbiter_workspace::arbiter_home()
+        .join("cache")
+        .join("env_probe.json");
     let nvm_dir = std::env::var_os("NVM_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);

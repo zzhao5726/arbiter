@@ -1264,6 +1264,16 @@ impl SwarmHub {
             "ARBITER_HOME".to_string(),
             self.arbiter_home.to_string_lossy().to_string(),
         );
+        let ctl_name = format!("arbiter-ctl{}", std::env::consts::EXE_SUFFIX);
+        let ctl_path = if self.ctl_bin_dir.as_os_str().is_empty() {
+            self.arbiter_home.join("bin").join(ctl_name)
+        } else {
+            self.ctl_bin_dir.join(ctl_name)
+        };
+        launch.env.insert(
+            "ARBITER_CTL".to_string(),
+            ctl_path.to_string_lossy().to_string(),
+        );
         if let Some(sr) = &ws_ctx.spec_root {
             launch
                 .env

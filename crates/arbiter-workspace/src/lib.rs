@@ -17,79 +17,181 @@ pub const CURRENT_VERSION: &str = match option_env!("ARBITER_BUILD_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
-const fn parse_const_u64(raw: Option<&str>) -> u64 {
-    let Some(s) = raw else {
-        return 0;
-    };
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut i = 0;
-    let mut val: u64 = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < b'0' || b > b'9' {
-            return 0;
-        }
-        val = val.saturating_mul(10).saturating_add((b - b'0') as u64);
-        i += 1;
-    }
-    val
+pub const DATA_SCHEMA_VERSION: u32 = 1;
+
+/// 编译期应用风味（正式版/预览版共用 Standard，测试版使用独立隔离的 Test）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFlavor {
+    Standard,
+    Test,
 }
 
-pub const CURRENT_BUILD_SEQ: u64 = parse_const_u64(option_env!("ARBITER_BUILD_SEQ"));
+const fn bytes_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i <= haystack.len() - needle.len() {
+        let mut j = 0;
+        let mut matched = true;
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 返回当前构建的编译期风味（优先判定 `ARBITER_APP_VARIANT=test`，其次判定版本号含 `-test.`）
+pub const fn current_app_flavor() -> AppFlavor {
+    if let Some(variant) = option_env!("ARBITER_APP_VARIANT")
+        && bytes_eq_ignore_ascii_case(variant.as_bytes(), b"test")
+    {
+        return AppFlavor::Test;
+    }
+    if bytes_contains(CURRENT_VERSION.as_bytes(), b"-test.") {
+        return AppFlavor::Test;
+    }
+    AppFlavor::Standard
+}
+
+/// 判断当前是否为测试版风味
+pub const fn is_test_flavor() -> bool {
+    matches!(current_app_flavor(), AppFlavor::Test)
+}
+
+/// 返回当前风味的应用展示名称
+pub const fn app_display_name() -> &'static str {
+    match current_app_flavor() {
+        AppFlavor::Standard => "Arbiter",
+        AppFlavor::Test => "Arbiter Test",
+    }
+}
+
+/// 返回当前风味的应用唯一标识（Bundle ID / Window app_id）
+pub const fn app_id() -> &'static str {
+    match current_app_flavor() {
+        AppFlavor::Standard => "io.github.arbiter.desktop",
+        AppFlavor::Test => "io.github.arbiter.desktop.test",
+    }
+}
+
+/// 数据目录架构版本不兼容错误（存储架构高于当前构建所能识别的最高版本）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupGuardError {
+    pub stored_version: String,
+    pub stored_schema_version: u32,
+    pub current_version: String,
+    pub current_schema_version: u32,
+    pub home_path: PathBuf,
+}
+
+impl std::fmt::Display for StartupGuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "数据目录 {} 已由更高架构版本 v{} (schema v{}) 写入，当前版本 v{} (schema v{}) 禁止降级运行，请升级后再启动",
+            self.home_path.display(),
+            self.stored_version,
+            self.stored_schema_version,
+            self.current_version,
+            self.current_schema_version
+        )
+    }
+}
+
+impl std::error::Error for StartupGuardError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LastRunRecord {
     pub version: String,
     #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
     pub build_seq: u64,
 }
 
-/// 启动级防降级护栏：禁止用低序号构建读写高版本已写入的数据目录
-pub fn enforce_startup_version_guard() -> anyhow::Result<()> {
-    if CURRENT_BUILD_SEQ == 0 {
-        return Ok(());
-    }
+/// 启动级数据架构防降级护栏：校验 `last_run.json` 并在需要时原子更新（返回更新前记录的 `previous_version`）
+pub fn check_startup_schema_guard(write_if_changed: bool) -> Result<Option<String>, StartupGuardError> {
     let home = arbiter_home();
     let guard_path = home.join("last_run.json");
-    if let Ok(raw) = fs::read_to_string(&guard_path)
-        && let Ok(stored) = serde_json::from_str::<LastRunRecord>(&raw)
-    {
-        if CURRENT_BUILD_SEQ < stored.build_seq {
-            anyhow::bail!(
-                "数据目录已由更高版本 v{} (build #{}) 写入，当前版本 v{} (build #{}) 禁止降级运行，请升级后再启动",
-                stored.version,
-                stored.build_seq,
-                CURRENT_VERSION,
-                CURRENT_BUILD_SEQ
-            );
+    let stored = fs::read_to_string(&guard_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<LastRunRecord>(&raw).ok());
+
+    let previous_version = if let Some(ref rec) = stored {
+        if rec.schema_version > DATA_SCHEMA_VERSION {
+            return Err(StartupGuardError {
+                stored_version: rec.version.clone(),
+                stored_schema_version: rec.schema_version,
+                current_version: CURRENT_VERSION.to_string(),
+                current_schema_version: DATA_SCHEMA_VERSION,
+                home_path: home,
+            });
         }
-        if stored.build_seq == CURRENT_BUILD_SEQ && stored.version == CURRENT_VERSION {
-            return Ok(());
+        Some(rec.version.clone())
+    } else {
+        None
+    };
+
+    if !write_if_changed {
+        return Ok(previous_version);
+    }
+
+    let needs_write = match &stored {
+        Some(rec) => rec.schema_version != DATA_SCHEMA_VERSION || rec.version != CURRENT_VERSION,
+        None => true,
+    };
+
+    if needs_write {
+        let record = LastRunRecord {
+            version: CURRENT_VERSION.to_string(),
+            schema_version: DATA_SCHEMA_VERSION,
+            build_seq: if DATA_SCHEMA_VERSION > 1 { u64::MAX } else { 0 },
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            let _ = atomic_write_bytes(&guard_path, &bytes, false);
         }
     }
 
-    fs::create_dir_all(&home)?;
-    let record = LastRunRecord {
-        version: CURRENT_VERSION.to_string(),
-        build_seq: CURRENT_BUILD_SEQ,
-    };
-    let json = serde_json::to_string_pretty(&record)?;
-    let tmp_path = home.join(format!("last_run.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, json)?;
-    if let Err(err) = fs::rename(&tmp_path, &guard_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
+    Ok(previous_version)
+}
+
+/// 启动级防降级护栏兼容包装（默认写入更新 `last_run.json`）
+pub fn enforce_startup_version_guard() -> anyhow::Result<()> {
+    check_startup_schema_guard(true)
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
 }
 
 pub use model::{
-    BranchNamingConfig, DEFAULT_WORKSPACE_NAME, MountedSubRepo, ProjectId, RepoMeta, RootProject,
-    SpecHubConfig, SpecHubMode, Workspace, WorkspaceId, WorkspaceKind, WorkspaceRegistry,
-    WorktreeSpec,
+    BaseRefOrigin, BranchNamingConfig, DEFAULT_WORKSPACE_NAME, MountedSubRepo, ProjectId, RepoMeta,
+    ResolvedWorktreeBase, RootProject, SpecHubConfig, SpecHubMode, Workspace, WorkspaceId,
+    WorkspaceKind, WorkspaceRegistry, WorktreeSpec,
 };
 pub use scanner::{discover_project, refresh_project};
 pub use store::ProjectStore;
@@ -176,26 +278,277 @@ pub fn is_home_root(path: &Path) -> bool {
     )
 }
 
-/// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖）
+/// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖，否则按编译期风味隔离）
 pub fn arbiter_home() -> PathBuf {
     if let Some(custom) = std::env::var_os("ARBITER_HOME")
         && !custom.is_empty()
     {
         return PathBuf::from(custom);
     }
+    let dot_dir = match current_app_flavor() {
+        AppFlavor::Standard => ".arbiter",
+        AppFlavor::Test => ".arbiter-test",
+    };
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("arbiter");
+        let appdata_dir = match current_app_flavor() {
+            AppFlavor::Standard => "arbiter",
+            AppFlavor::Test => "arbiter-test",
+        };
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join(appdata_dir);
         }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile).join(".arbiter");
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile).join(dot_dir);
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".arbiter");
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(dot_dir);
     }
-    std::env::temp_dir().join(".arbiter")
+    std::env::temp_dir().join(dot_dir)
+}
+
+fn list_repo_remotes_sorted(repo_dir: &Path) -> Vec<String> {
+    let Some(raw) = scanner::run_git_capture(repo_dir, &["remote"]) else {
+        return Vec::new();
+    };
+    let mut remotes: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    remotes.dedup();
+    remotes
+}
+
+fn split_remote_tracking_ref(full_ref: &str, remotes: &[String]) -> Option<(String, String)> {
+    let rest = full_ref.strip_prefix("refs/remotes/")?;
+    for remote in remotes {
+        if let Some(branch) = rest
+            .strip_prefix(remote.as_str())
+            .and_then(|s| s.strip_prefix('/'))
+            && !branch.is_empty()
+        {
+            return Some((remote.clone(), branch.to_string()));
+        }
+    }
+    if let Some((remote, branch)) = rest.split_once('/')
+        && !remote.is_empty()
+        && !branch.is_empty()
+    {
+        return Some((remote.to_string(), branch.to_string()));
+    }
+    None
+}
+
+fn git_commit_ref_exists(repo_dir: &Path, git_ref: &str) -> bool {
+    let target = format!("{git_ref}^{{commit}}");
+    scanner::run_git_capture(repo_dir, &["rev-parse", "--verify", "--quiet", &target]).is_some()
+}
+
+fn resolve_local_branch_tracking(
+    repo_dir: &Path,
+    local_short: &str,
+    remotes: &[String],
+) -> (Option<String>, Option<BaseRefOrigin>) {
+    let upstream_query = format!("{local_short}@{{upstream}}");
+    if let Some(full_ref) = scanner::run_git_capture(
+        repo_dir,
+        &["rev-parse", "--symbolic-full-name", &upstream_query],
+    ) && let Some((up_remote, up_short)) = split_remote_tracking_ref(&full_ref, remotes)
+    {
+        return (
+            Some(up_short),
+            Some(BaseRefOrigin::Remote { remote: up_remote }),
+        );
+    }
+    (Some(local_short.to_string()), Some(BaseRefOrigin::Local))
+}
+
+/// 规范化分支短名：严格剥离 `refs/heads/`、`refs/remotes/<remote>/` 及已知远端前缀，保留 `release/v2` 等斜杠分支名
+pub fn normalize_branch_short_name(raw: &str, repo_dir: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("refs/heads/") {
+        return rest.to_string();
+    }
+    let mut known_remotes = repo_dir.map(list_repo_remotes_sorted).unwrap_or_default();
+    if let Some(rest) = trimmed.strip_prefix("refs/remotes/") {
+        if let Some((_, branch)) = split_remote_tracking_ref(trimmed, &known_remotes) {
+            return branch;
+        }
+        return rest.to_string();
+    }
+    for fallback in ["origin", "upstream"] {
+        if !known_remotes.iter().any(|r| r == fallback) {
+            known_remotes.push(fallback.to_string());
+        }
+    }
+    known_remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    for remote in &known_remotes {
+        let r = remote.trim().trim_end_matches('/');
+        if !r.is_empty()
+            && let Some(rest) = trimmed.strip_prefix(r).and_then(|s| s.strip_prefix('/'))
+            && !rest.is_empty()
+        {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 解析 Worktree 建树基准引用与归档目标（保持 `Remote { remote }` 与真实远端分支短名一致的不变式）
+pub fn resolve_worktree_base_ref(
+    origin_path: &Path,
+    raw_base: &str,
+) -> anyhow::Result<ResolvedWorktreeBase> {
+    let trimmed = raw_base.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("基准分支不能为空");
+    }
+    let remotes = list_repo_remotes_sorted(origin_path);
+
+    // 规则 1：HEAD 分离建树 refs/heads/<cur> 与持久化归档目标（异名上游映射 / 纯本地 / detached HEAD）
+    if trimmed == "HEAD" {
+        if let Some(full_head) = scanner::run_git_capture(origin_path, &["symbolic-ref", "--quiet", "HEAD"])
+            && let Some(cur) = full_head.strip_prefix("refs/heads/")
+            && !cur.is_empty()
+        {
+            let git_ref = format!("refs/heads/{cur}");
+            if !git_commit_ref_exists(origin_path, &git_ref) {
+                anyhow::bail!("当前本地分支尚无有效提交: {git_ref}");
+            }
+            let (short_branch, origin) =
+                resolve_local_branch_tracking(origin_path, cur, &remotes);
+            return Ok(ResolvedWorktreeBase {
+                git_ref,
+                short_branch,
+                origin,
+            });
+        }
+        if !git_commit_ref_exists(origin_path, "HEAD") {
+            anyhow::bail!("源仓库 HEAD 无有效提交，无法作为建树基准");
+        }
+        return Ok(ResolvedWorktreeBase {
+            git_ref: "HEAD".to_string(),
+            short_branch: None,
+            origin: None,
+        });
+    }
+
+    // 规则 2a：显式 refs/remotes/<remote>/<short>
+    if trimmed.starts_with("refs/remotes/") {
+        let Some((remote, short)) = split_remote_tracking_ref(trimmed, &remotes) else {
+            anyhow::bail!("远端基准引用格式无效: {trimmed}");
+        };
+        let git_ref = format!("refs/remotes/{remote}/{short}");
+        if !git_commit_ref_exists(origin_path, &git_ref) {
+            anyhow::bail!("远端基准引用不存在: {git_ref}");
+        }
+        return Ok(ResolvedWorktreeBase {
+            git_ref,
+            short_branch: Some(short),
+            origin: Some(BaseRefOrigin::Remote { remote }),
+        });
+    }
+
+    // 规则 3：显式 refs/heads/<short>（严格锁定纯本地来源，绝不伪装为 Remote）
+    if let Some(short) = trimmed.strip_prefix("refs/heads/") {
+        if short.is_empty() {
+            anyhow::bail!("本地基准引用格式无效: {trimmed}");
+        }
+        let git_ref = format!("refs/heads/{short}");
+        if !git_commit_ref_exists(origin_path, &git_ref) {
+            anyhow::bail!("本地基准分支不存在: {git_ref}");
+        }
+        return Ok(ResolvedWorktreeBase {
+            git_ref,
+            short_branch: Some(short.to_string()),
+            origin: Some(BaseRefOrigin::Local),
+        });
+    }
+
+    if trimmed.starts_with("refs/") {
+        anyhow::bail!("不支持的基准引用格式: {trimmed}");
+    }
+
+    // 规则 2b：显式 <remote>/<short>（匹配已知 git remote 列表）
+    for remote in &remotes {
+        if let Some(short) = trimmed
+            .strip_prefix(remote.as_str())
+            .and_then(|s| s.strip_prefix('/'))
+            && !short.is_empty()
+        {
+            let git_ref = format!("refs/remotes/{remote}/{short}");
+            if !git_commit_ref_exists(origin_path, &git_ref) {
+                anyhow::bail!("远端基准引用不存在: {git_ref}");
+            }
+            return Ok(ResolvedWorktreeBase {
+                git_ref,
+                short_branch: Some(short.to_string()),
+                origin: Some(BaseRefOrigin::Remote {
+                    remote: remote.clone(),
+                }),
+            });
+        }
+    }
+
+    // 规则 4：裸短名配置（origin 远端优先 -> 本地分支及其上游跟踪 -> 唯一其他远端）
+    let origin_ref = format!("refs/remotes/origin/{trimmed}");
+    if git_commit_ref_exists(origin_path, &origin_ref) {
+        return Ok(ResolvedWorktreeBase {
+            git_ref: origin_ref,
+            short_branch: Some(trimmed.to_string()),
+            origin: Some(BaseRefOrigin::Remote {
+                remote: "origin".to_string(),
+            }),
+        });
+    }
+
+    let local_ref = format!("refs/heads/{trimmed}");
+    if git_commit_ref_exists(origin_path, &local_ref) {
+        let (short_branch, origin) =
+            resolve_local_branch_tracking(origin_path, trimmed, &remotes);
+        return Ok(ResolvedWorktreeBase {
+            git_ref: local_ref,
+            short_branch,
+            origin,
+        });
+    }
+
+    let mut matched_others: Vec<(String, String)> = Vec::new();
+    for remote in &remotes {
+        if remote == "origin" {
+            continue;
+        }
+        let remote_ref = format!("refs/remotes/{remote}/{trimmed}");
+        if git_commit_ref_exists(origin_path, &remote_ref) {
+            matched_others.push((remote.clone(), remote_ref));
+        }
+    }
+    match matched_others.len() {
+        1 => {
+            let (remote, git_ref) = matched_others.into_iter().next().unwrap();
+            Ok(ResolvedWorktreeBase {
+                git_ref,
+                short_branch: Some(trimmed.to_string()),
+                origin: Some(BaseRefOrigin::Remote { remote }),
+            })
+        }
+        0 => anyhow::bail!("未找到基准分支 \"{trimmed}\"（已检查 origin、本地分支及其他远端）"),
+        _ => {
+            let names: Vec<&str> = matched_others.iter().map(|(r, _)| r.as_str()).collect();
+            anyhow::bail!(
+                "基准分支 \"{trimmed}\" 同时存在于多个远端 ({})，请显式配置为 <remote>/{trimmed}",
+                names.join(", ")
+            )
+        }
+    }
 }
 
 static ATOMIC_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);

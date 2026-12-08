@@ -929,10 +929,19 @@ fn query_codex_app_server_quota(now_secs: u64) -> Option<AgentQuotaCard> {
         }
     });
 
-    let init_req = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"arbiter\",\"version\":\"",
-        env!("CARGO_PKG_VERSION"),
-        "\"}}}\n"
+    let init_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "arbiter",
+                    "version": arbiter_workspace::CURRENT_VERSION,
+                }
+            }
+        })
     );
     if stdin.write_all(init_req.as_bytes()).is_err() || stdin.flush().is_err() {
         let _ = child.kill();

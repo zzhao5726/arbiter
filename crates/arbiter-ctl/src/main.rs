@@ -21,8 +21,12 @@ fn run() -> Result<()> {
         print_help();
         return Ok(());
     }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("arbiter-ctl {}", arbiter_workspace::CURRENT_VERSION);
+        return Ok(());
+    }
 
-    arbiter_workspace::enforce_startup_version_guard()?;
+    arbiter_workspace::check_startup_schema_guard(false)?;
 
     if args[0] == "hook" {
         run_hook(args.get(1).map(String::as_str).unwrap_or(""));
@@ -1215,6 +1219,10 @@ fn load_hook_prompt() -> Option<String> {
 fn print_help() {
     println!(
         r#"arbiter-ctl - Arbiter 多 Agent 协同与 Spec 编排命令行工具
+
+通用选项:
+  -V, --version                                          显示版本信息
+  -h, --help                                             显示此帮助信息
 
 推荐 Spec 协同命令:
   arbiter-ctl spec status                                查看当前变更、阶段与任务归属

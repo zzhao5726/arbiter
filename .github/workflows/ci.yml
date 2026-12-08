@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, beta]
+    branches: [main, preview]
   workflow_dispatch:
 
 env:
@@ -26,6 +26,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -89,11 +91,13 @@ jobs:
           fi
           cargo build --workspace --locked
 
-      - name: Verify arbiter-ctl & arbiter-pty-host CLI
+      - name: Verify arbiter, arbiter-ctl & arbiter-pty-host CLI
         shell: bash
         run: |
-          ./target/debug/arbiter-ctl${{ matrix.ext }} --help
+          ./target/debug/arbiter${{ matrix.ext }} --version
+          ./target/debug/arbiter-ctl${{ matrix.ext }} --version
           ./target/debug/arbiter-pty-host${{ matrix.ext }} --version
+          ./target/debug/arbiter-ctl${{ matrix.ext }} --help
 
       - name: Run non-GUI end-to-end self-check
         shell: bash

@@ -39,6 +39,161 @@ def sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float)
     return math.hypot(pax - bax * h, pay - bay * h)
 
 
+def sd_rounded_box(
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    radius: float,
+) -> float:
+    qx = abs(px - cx) - (half_w - radius)
+    qy = abs(py - cy) - (half_h - radius)
+    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - radius
+
+
+def sd_test_letters(nx: float, ny: float) -> float:
+    """计算右下角 TEST 字样的最小有向距离。"""
+    lw = 0.070
+    gap = 0.032
+    tx_start = 0.517
+    ty0, ty1, ty_mid = 0.760, 0.890, 0.825
+    sr = 0.0155
+    d = 1e9
+
+    # 第 1 个字母: T
+    lx0 = tx_start
+    lx1 = lx0 + lw
+    lcx = 0.5 * (lx0 + lx1)
+    d = min(d, sd_segment(nx, ny, lx0, ty0, lx1, ty0), sd_segment(nx, ny, lcx, ty0, lcx, ty1))
+
+    # 第 2 个字母: E
+    lx0 = tx_start + (lw + gap)
+    lx1 = lx0 + lw
+    d = min(
+        d,
+        sd_segment(nx, ny, lx0, ty0, lx0, ty1),
+        sd_segment(nx, ny, lx0, ty0, lx1, ty0),
+        sd_segment(nx, ny, lx0, ty_mid, lx1 - 0.008, ty_mid),
+        sd_segment(nx, ny, lx0, ty1, lx1, ty1),
+    )
+
+    # 第 3 个字母: S
+    lx0 = tx_start + 2 * (lw + gap)
+    lx1 = lx0 + lw
+    d = min(
+        d,
+        sd_segment(nx, ny, lx1 - 0.004, ty0 + 0.003, lx0 + 0.014, ty0),
+        sd_segment(nx, ny, lx0 + 0.014, ty0, lx0, ty0 + 0.016),
+        sd_segment(nx, ny, lx0, ty0 + 0.016, lx0, ty_mid - 0.014),
+        sd_segment(nx, ny, lx0, ty_mid - 0.014, lx0 + 0.014, ty_mid),
+        sd_segment(nx, ny, lx0 + 0.014, ty_mid, lx1 - 0.014, ty_mid),
+        sd_segment(nx, ny, lx1 - 0.014, ty_mid, lx1, ty_mid + 0.014),
+        sd_segment(nx, ny, lx1, ty_mid + 0.014, lx1, ty1 - 0.016),
+        sd_segment(nx, ny, lx1, ty1 - 0.016, lx1 - 0.014, ty1),
+        sd_segment(nx, ny, lx1 - 0.014, ty1, lx0 + 0.004, ty1 - 0.003),
+    )
+
+    # 第 4 个字母: T
+    lx0 = tx_start + 3 * (lw + gap)
+    lx1 = lx0 + lw
+    lcx = 0.5 * (lx0 + lx1)
+    d = min(d, sd_segment(nx, ny, lx0, ty0, lx1, ty0), sd_segment(nx, ny, lcx, ty0, lcx, ty1))
+
+    return d - sr
+
+
+def rgba_to_scanlines(size: int, rgba: bytearray) -> bytearray:
+    stride = size * 4
+    out = bytearray(size * (stride + 1))
+    for y in range(size):
+        dst = y * (stride + 1)
+        out[dst] = 0
+        src = y * stride
+        out[dst + 1 : dst + 1 + stride] = rgba[src : src + stride]
+    return out
+
+
+def apply_badge(size: int, scanlines: bytes | bytearray, badge: str) -> bytes:
+    """在主图右下角叠加清晰醒目的橙红色 TEST 角标。"""
+    if badge != "test":
+        raise ValueError(f"不支持的 --badge 值: {badge}")
+
+    buf = bytearray(scanlines)
+    stride = size * 4 + 1
+    inv = 1.0 / size
+    aa = max(1.25 * inv, 0.0012)
+
+    cx, cy = 0.705, 0.825
+    half_w, half_h, radius = 0.245, 0.125, 0.062
+    bw = 0.011
+
+    x0 = max(0, int((cx - half_w - bw - 0.04) * size))
+    x1 = min(size, int((cx + half_w + bw + 0.04) * size) + 2)
+    y0 = max(0, int((cy - half_h - bw - 0.04) * size))
+    y1 = min(size, int((cy + half_h + bw + 0.05) * size) + 2)
+
+    for y in range(y0, y1):
+        ny = (y + 0.5) * inv
+        row_base = y * stride + 1
+        gt = clamp((ny - (cy - half_h)) / (2.0 * half_h))
+        fill_r = 255.0 * (1.0 - gt) + 220.0 * gt
+        fill_g = 94.0 * (1.0 - gt) + 48.0 * gt
+        fill_b = 40.0 * (1.0 - gt) + 18.0 * gt
+
+        for x in range(x0, x1):
+            nx = (x + 0.5) * inv
+            d_sh = sd_rounded_box(nx, ny, cx, cy + 0.014, half_w + bw + 0.006, half_h + bw + 0.006, radius + bw + 0.006)
+            sh_a = (1.0 - smoothstep(-0.010, 0.028, d_sh)) * 0.42
+
+            d_outer = sd_rounded_box(nx, ny, cx, cy, half_w + bw, half_h + bw, radius + bw)
+            outer_a = 1.0 - smoothstep(-aa, aa, d_outer)
+
+            if sh_a <= 0.001 and outer_a <= 0.001:
+                continue
+
+            d_inner = sd_rounded_box(nx, ny, cx, cy, half_w, half_h, radius)
+            inner_a = 1.0 - smoothstep(-aa, aa, d_inner)
+
+            # 先计算外圈浅色描边与橙红色内胆合成色
+            br = 255.0 * (1.0 - inner_a) + fill_r * inner_a
+            bg = 248.0 * (1.0 - inner_a) + fill_g * inner_a
+            bb = 244.0 * (1.0 - inner_a) + fill_b * inner_a
+
+            if inner_a > 0.01:
+                text_a = (1.0 - smoothstep(-aa, aa, sd_test_letters(nx, ny))) * inner_a
+                if text_a > 0.0:
+                    br = br * (1.0 - text_a) + 255.0 * text_a
+                    bg = bg * (1.0 - text_a) + 255.0 * text_a
+                    bb = bb * (1.0 - text_a) + 255.0 * text_a
+
+            # 与阴影合并得到角标总前景 (badge_r/g/b, badge_a)
+            badge_a = outer_a + sh_a * (1.0 - outer_a)
+            if badge_a <= 0.001:
+                continue
+            inv_ba = 1.0 / badge_a
+            badge_r = (br * outer_a) * inv_ba
+            badge_g = (bg * outer_a) * inv_ba
+            badge_b = (bb * outer_a) * inv_ba
+
+            # Porter-Duff Over 叠加到主图像素
+            p = row_base + x * 4
+            da = buf[p + 3] / 255.0
+            out_a = badge_a + da * (1.0 - badge_a)
+            if out_a <= 1e-4:
+                continue
+            inv_oa = 1.0 / out_a
+            dr, dg, db = buf[p], buf[p + 1], buf[p + 2]
+            keep = da * (1.0 - badge_a)
+            buf[p] = int(clamp((badge_r * badge_a + dr * keep) * inv_oa / 255.0) * 255)
+            buf[p + 1] = int(clamp((badge_g * badge_a + dg * keep) * inv_oa / 255.0) * 255)
+            buf[p + 2] = int(clamp((badge_b * badge_a + db * keep) * inv_oa / 255.0) * 255)
+            buf[p + 3] = int(clamp(out_a) * 255)
+
+    return bytes(buf)
+
+
 def paeth(a: int, b: int, c: int) -> int:
     p = a + b - c
     pa = abs(p - a)
@@ -378,20 +533,30 @@ def render_fallback_rgba(size: int) -> bytes:
     return bytes(raw)
 
 
-def encode_png(size: int, asset_icon: pathlib.Path | None = None) -> bytes:
+def encode_png(size: int, asset_icon: pathlib.Path | None = None, badge: str | None = None) -> bytes:
     if asset_icon is not None and asset_icon.is_file():
         raw_bytes = asset_icon.read_bytes()
         sw, sh, srgba = decode_png_rgba(raw_bytes)
         if sw == size and sh == size:
-            return raw_bytes
-        scanlines = resample_rgba(sw, sh, srgba, size)
+            if badge is None:
+                return raw_bytes
+            scanlines: bytes | bytearray = rgba_to_scanlines(size, srgba)
+        else:
+            scanlines = resample_rgba(sw, sh, srgba, size)
     else:
         scanlines = render_fallback_rgba(size)
+
+    if badge is not None:
+        scanlines = apply_badge(size, scanlines, badge)
     return encode_rgba_to_png(size, scanlines)
 
 
-def encode_ico(asset_icon: pathlib.Path | None = None, sizes=(16, 32, 48, 64, 256)) -> bytes:
-    pngs = [(s, encode_png(s, asset_icon)) for s in sizes]
+def encode_ico(
+    asset_icon: pathlib.Path | None = None,
+    sizes=(16, 32, 48, 64, 256),
+    badge: str | None = None,
+) -> bytes:
+    pngs = [(s, encode_png(s, asset_icon, badge=badge)) for s in sizes]
     header = struct.pack("<HHH", 0, 1, len(pngs))
     offset = 6 + 16 * len(pngs)
     entries = bytearray()
@@ -404,29 +569,77 @@ def encode_ico(asset_icon: pathlib.Path | None = None, sizes=(16, 32, 48, 64, 25
     return header + bytes(entries) + bytes(payload)
 
 
+def parse_args(argv: list[str]) -> tuple[str | None, bool, list[str]]:
+    badge: str | None = None
+    import_raw = False
+    positional: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--badge":
+            if i + 1 >= len(argv):
+                raise ValueError("--badge 缺少参数值")
+            badge = argv[i + 1].strip().lower()
+            i += 2
+        elif arg.startswith("--badge="):
+            badge = arg.split("=", 1)[1].strip().lower()
+            i += 1
+        elif arg == "--import-raw":
+            import_raw = True
+            i += 1
+        else:
+            positional.append(arg)
+            i += 1
+
+    if badge in ("", "none"):
+        badge = None
+    elif badge is not None and badge != "test":
+        raise ValueError(f"不支持的 --badge 值: {badge}（仅支持 test）")
+    return badge, import_raw, positional
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        print("用法: gen_icon.py <output.png|output.ico> [size] | --import-raw <raw.png> <dest.png> [size]", file=sys.stderr)
+        print(
+            "用法: gen_icon.py [--badge test] <output.png|output.ico> [size] | --import-raw <raw.png> <dest.png> [size]",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    if sys.argv[1] == "--import-raw":
-        src = pathlib.Path(sys.argv[2])
-        dst = pathlib.Path(sys.argv[3])
-        size = int(sys.argv[4]) if len(sys.argv) >= 5 else 1024
+    try:
+        badge, import_raw, positional = parse_args(sys.argv[1:])
+    except ValueError as err:
+        print(f"错误: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    if import_raw:
+        if len(positional) < 2:
+            print("用法: gen_icon.py [--badge test] --import-raw <raw.png> <dest.png> [size]", file=sys.stderr)
+            sys.exit(1)
+        src = pathlib.Path(positional[0])
+        dst = pathlib.Path(positional[1])
+        size = int(positional[2]) if len(positional) >= 3 else 1024
         sw, sh, srgba = decode_png_rgba(src.read_bytes())
+        scanlines = apply_squircle_mask(sw, sh, srgba, size)
+        if badge is not None:
+            scanlines = apply_badge(size, scanlines, badge)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(encode_rgba_to_png(size, apply_squircle_mask(sw, sh, srgba, size)))
+        dst.write_bytes(encode_rgba_to_png(size, scanlines))
         return
 
-    out = pathlib.Path(sys.argv[1])
+    if not positional:
+        print("用法: gen_icon.py [--badge test] <output.png|output.ico> [size]", file=sys.stderr)
+        sys.exit(1)
+
+    out = pathlib.Path(positional[0])
     out.parent.mkdir(parents=True, exist_ok=True)
     default_asset = pathlib.Path(__file__).resolve().parent.parent / "assets" / "icon.png"
     asset_icon = default_asset if default_asset.is_file() else None
     if out.suffix.lower() == ".ico":
-        out.write_bytes(encode_ico(asset_icon))
+        out.write_bytes(encode_ico(asset_icon, badge=badge))
     else:
-        size = int(sys.argv[2]) if len(sys.argv) >= 3 else 512
-        out.write_bytes(encode_png(size, asset_icon))
+        size = int(positional[1]) if len(positional) >= 2 else 512
+        out.write_bytes(encode_png(size, asset_icon, badge=badge))
 
 
 if __name__ == "__main__":
