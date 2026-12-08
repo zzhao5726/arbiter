@@ -519,7 +519,67 @@ fn parse_spec_bug(args: &[String]) -> Result<IpcRequest> {
                 .context(usage)?;
             Ok(IpcRequest::SpecBugEscalate { id, reason })
         }
-        other => bail!("未知 spec bug 子命令: {other}（add|triage|escalate|list）"),
+        "link-req" => {
+            let usage = "用法: arbiter-ctl spec bug link-req <id> [--external \"<备注>\"] [--sync] [--absorbed \"<原因>\"]";
+            let id = parse_id(usage)?;
+            let mut external_note: Option<String> = None;
+            let mut sync = false;
+            let mut absorbed_reason: Option<String> = None;
+            let set_non_empty = |flag: &str, slot: &mut Option<String>, raw: &str| -> Result<()> {
+                if slot.is_some() {
+                    bail!("重复参数 {flag}\n{usage}");
+                }
+                let val = raw.trim().to_string();
+                if val.is_empty() {
+                    bail!("{flag} 内容不能为空\n{usage}");
+                }
+                *slot = Some(val);
+                Ok(())
+            };
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if arg == "--sync" {
+                    if sync {
+                        bail!("重复参数 --sync\n{usage}");
+                    }
+                    sync = true;
+                    i += 1;
+                } else if arg == "--external" {
+                    let raw = args.get(i + 1).context(usage)?;
+                    set_non_empty("--external", &mut external_note, raw)?;
+                    i += 2;
+                } else if let Some(raw) = arg.strip_prefix("--external=") {
+                    set_non_empty("--external", &mut external_note, raw)?;
+                    i += 1;
+                } else if arg == "--absorbed" {
+                    let raw = args.get(i + 1).context(usage)?;
+                    set_non_empty("--absorbed", &mut absorbed_reason, raw)?;
+                    i += 2;
+                } else if let Some(raw) = arg.strip_prefix("--absorbed=") {
+                    set_non_empty("--absorbed", &mut absorbed_reason, raw)?;
+                    i += 1;
+                } else {
+                    bail!("未知或无效参数: {arg}\n{usage}");
+                }
+            }
+            let mode_count = usize::from(external_note.is_some())
+                + usize::from(sync)
+                + usize::from(absorbed_reason.is_some());
+            if mode_count == 0 {
+                bail!("必须指定 --external、--sync 或 --absorbed 之一\n{usage}");
+            }
+            if mode_count > 1 {
+                bail!("--external、--sync 与 --absorbed 互斥，仅能指定其中之一\n{usage}");
+            }
+            Ok(IpcRequest::SpecBugLinkProposal {
+                id,
+                external_note,
+                sync,
+                absorbed_reason,
+            })
+        }
+        other => bail!("未知 spec bug 子命令: {other}（add|triage|escalate|link-req|list）"),
     }
 }
 
@@ -1069,7 +1129,11 @@ fn run_hook(kind: &str) {
                 println!("{{}}");
             }
         }
-        "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" => {
+        "agy-pre-invocation" | "cursor-before-submit" | "pre-invocation" | "busy" => {
+            send_hook_state(&ws_id, AgentState::Busy);
+            println!("{{}}");
+        }
+        "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" | "idle" => {
             send_hook_state(&ws_id, AgentState::Idle);
             println!("{{}}");
         }
@@ -1165,6 +1229,8 @@ fn print_help() {
   arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason "<理由>"
                                                         缺陷归因建议
   arbiter-ctl spec bug escalate <id> --reason "<理由>"   [Bug] 修复任务升级回流
+  arbiter-ctl spec bug link-req <id> [--external "<备注>"] [--sync] [--absorbed "<原因>"]
+                                                        需求类 Bug 关联总仓提案 / 同步 / 吸收关闭
   arbiter-ctl spec bug list                             列出缺陷（含 stage）
   arbiter-ctl spec amend "需求变更说明"                  发起需求中途变更并唤醒规划增量调整
   arbiter-ctl spec reopen <task-key> ["重开原因"]        重开已完成任务回待办（同步取消勾选）
@@ -1274,5 +1340,185 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_spec_bug_link_req_variants_and_validation() {
+        match parse_spec(&vec_args(&[
+            "bug",
+            "link-req",
+            "3",
+            "--external",
+            "产品已认领",
+        ]))
+        .unwrap()
+        {
+            IpcRequest::SpecBugLinkProposal {
+                id,
+                external_note,
+                sync,
+                absorbed_reason,
+            } => {
+                assert_eq!(id, 3);
+                assert_eq!(external_note.as_deref(), Some("产品已认领"));
+                assert!(!sync);
+                assert_eq!(absorbed_reason, None);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        match parse_spec(&vec_args(&["bug", "link-req", "#3", "--sync"])).unwrap() {
+            IpcRequest::SpecBugLinkProposal {
+                id,
+                external_note,
+                sync,
+                absorbed_reason,
+            } => {
+                assert_eq!(id, 3);
+                assert_eq!(external_note, None);
+                assert!(sync);
+                assert_eq!(absorbed_reason, None);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        match parse_spec(&vec_args(&[
+            "bug",
+            "link-req",
+            "3",
+            "--absorbed",
+            "新需求已覆盖",
+        ]))
+        .unwrap()
+        {
+            IpcRequest::SpecBugLinkProposal {
+                id,
+                external_note,
+                sync,
+                absorbed_reason,
+            } => {
+                assert_eq!(id, 3);
+                assert_eq!(external_note, None);
+                assert!(!sync);
+                assert_eq!(absorbed_reason.as_deref(), Some("新需求已覆盖"));
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        // 冲突参数 / 无操作参数 / 无效选项 / 空值均应返回 Err
+        assert!(
+            parse_spec(&vec_args(&[
+                "bug",
+                "link-req",
+                "3",
+                "--external",
+                "a",
+                "--sync",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_spec(&vec_args(&[
+                "bug",
+                "link-req",
+                "3",
+                "--external",
+                "a",
+                "--absorbed",
+                "b",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_spec(&vec_args(&[
+                "bug",
+                "link-req",
+                "3",
+                "--sync",
+                "--absorbed",
+                "b",
+            ]))
+            .is_err()
+        );
+        assert!(parse_spec(&vec_args(&["bug", "link-req", "3"])).is_err());
+        assert!(parse_spec(&vec_args(&["bug", "link-req", "3", "--unknown"])).is_err());
+        assert!(parse_spec(&vec_args(&["bug", "link-req", "3", "--external", "   "])).is_err());
+        assert!(parse_spec(&vec_args(&["bug", "link-req", "abc", "--sync"])).is_err());
+    }
+
+    #[test]
+    fn parse_spec_bug_and_status_regression() {
+        assert!(matches!(
+            parse_spec(&vec_args(&["status"])).unwrap(),
+            IpcRequest::SpecStatus
+        ));
+        assert!(matches!(
+            parse_spec(&vec_args(&["bug", "list"])).unwrap(),
+            IpcRequest::SpecBugList
+        ));
+
+        match parse_spec(&vec_args(&[
+            "bug",
+            "add",
+            "登录失败",
+            "--severity",
+            "p1",
+            "--task",
+            "#1.2",
+            "--body",
+            "复现步骤",
+        ]))
+        .unwrap()
+        {
+            IpcRequest::SpecBugAdd {
+                title,
+                severity,
+                related_task,
+                body,
+                attachments,
+            } => {
+                assert_eq!(title, "登录失败");
+                assert_eq!(severity.as_deref(), Some("P1"));
+                assert_eq!(related_task.as_deref(), Some("1.2"));
+                assert_eq!(body.as_deref(), Some("复现步骤"));
+                assert!(attachments.is_empty());
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        match parse_spec(&vec_args(&[
+            "bug",
+            "triage",
+            "#7",
+            "--kind",
+            "requirement",
+            "--reason",
+            "需求边界变化",
+        ]))
+        .unwrap()
+        {
+            IpcRequest::SpecBugTriage { id, kind, reason } => {
+                assert_eq!(id, 7);
+                assert_eq!(kind, "requirement");
+                assert_eq!(reason, "需求边界变化");
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        match parse_spec(&vec_args(&[
+            "bug",
+            "escalate",
+            "8",
+            "--reason",
+            "影响核心路径",
+        ]))
+        .unwrap()
+        {
+            IpcRequest::SpecBugEscalate { id, reason } => {
+                assert_eq!(id, 8);
+                assert_eq!(reason, "影响核心路径");
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
     }
 }

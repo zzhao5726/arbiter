@@ -7,17 +7,14 @@ use arbiter_plugin::{
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
-use arbiter_swarm::{
-    AgentState, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowTask,
-    StageSessionPolicy, StageSlot, SwarmTaskStatus,
-};
+use arbiter_swarm::{AgentState, FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
 use arbiter_workspace::{BranchNamingConfig, SpecHubMode, normalize_user_path};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::text::{FrontmatterPlugin, TextView};
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,14 +22,13 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::board_view::render_board_session_selector;
+use crate::board::subbar::render_board_session_selector;
 use crate::state::{
-    ArbiterApp, ArchiveConfirmStep, BatchMergeOutcomeStatus, BoardSubView, CliFilterTab,
-    CodeSubMode, DeliverRepoSummary, DeliverScope, DiscoveryEditorViewMode,
-    ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode, MainTab, NewRequirementMode,
-    PendingDeleteBranchTarget, PendingExitIntent, RenameTarget, RichBriefTarget,
-    compose_brief_with_attachments, is_image_preview_file, provider_supports_model_flag,
-    resolve_markdown_image_source,
+    ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, DiscoveryEditorViewMode,
+    ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode,
+    PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm, RenameTarget,
+    RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
+    provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
@@ -128,12 +124,12 @@ pub fn render_modal_overlay(
         && app.pending_specs_modal_project_id.is_none()
         && !app.show_new_req_modal
         && !app.show_amend_modal
+        && !app.show_create_task_modal
         && !app.show_external_drift_diff_modal
         && !app.show_full_regenerate_confirm_modal
         && !app.show_baseline_restore_confirm
-        && !app.show_deliver_modal
-        && !app.show_archive_modal
         && app.force_delete_ws_confirm.is_none()
+        && app.pending_repo_remove_confirm.is_none()
         && !app.show_project_spec_settings
         && app.pending_delete_fs_target.is_none()
         && app.rename_target.is_none()
@@ -149,71 +145,76 @@ pub fn render_modal_overlay(
         && !app.show_about_modal
         && !app.show_unsaved_exit_modal
         && !app.show_busy_exit_modal
+        && app.attachment_image_preview.is_none()
     {
         return None;
     }
 
-    let card = if app.show_unsaved_exit_modal {
-        render_unsaved_exit_modal(app, cx)
+    let card: Option<AnyElement> = if app.show_unsaved_exit_modal {
+        Some(render_unsaved_exit_modal(app, cx))
     } else if app.show_busy_exit_modal {
-        render_busy_exit_modal(app, cx)
+        Some(render_busy_exit_modal(app, cx))
     } else if let Some(prompt) = app.force_delete_ws_confirm.clone() {
-        render_force_delete_ws_modal(app, &prompt, cx)
+        Some(render_force_delete_ws_modal(app, &prompt, cx))
+    } else if let Some(confirm) = app.pending_repo_remove_confirm.clone() {
+        Some(render_pending_repo_remove_modal(app, &confirm, cx))
     } else if app.pending_delete_fs_target.is_some() {
-        render_delete_fs_target_modal(app, cx)
+        Some(render_delete_fs_target_modal(app, cx))
     } else if app.show_cli_edit_modal {
-        render_cli_edit_submodal(app, cx)
+        Some(render_cli_edit_submodal(app, cx))
     } else if !app.pending_rail_delete_sessions.is_empty() {
-        render_rail_delete_session_modal(app, cx)
+        Some(render_rail_delete_session_modal(app, cx))
     } else if app.rename_target.is_some() {
-        render_rename_modal(app, cx)
+        Some(render_rename_modal(app, cx))
     } else if app.pending_specs_modal_project_id.is_some() {
-        render_pending_specs_modal(app, cx)
+        Some(render_pending_specs_modal(app, cx))
     } else if app.show_amend_modal && app.bug_modal_open {
-        render_bug_modal(app, cx)
+        Some(render_bug_modal(app, cx))
     } else if app.show_amend_modal {
-        render_amend_requirement_modal(app, cx)
+        Some(render_amend_requirement_modal(app, cx))
+    } else if app.show_create_task_modal {
+        Some(render_create_task_modal(app, cx))
     } else if app.show_full_regenerate_confirm_modal {
-        render_full_regenerate_confirm_modal(app, cx)
+        Some(render_full_regenerate_confirm_modal(app, cx))
     } else if app.show_baseline_restore_confirm {
-        render_baseline_restore_confirm_modal(app, cx)
-    } else if app.show_deliver_modal {
-        render_deliver_modal(app, window, cx)
-    } else if app.show_archive_modal {
-        render_archive_modal(app, cx)
+        Some(render_baseline_restore_confirm_modal(app, cx))
     } else if app.show_external_drift_diff_modal {
-        render_external_drift_diff_modal(app, cx)
+        Some(render_external_drift_diff_modal(app, cx))
     } else if app.show_new_req_modal {
-        render_new_req_modal(app, cx)
+        Some(render_new_req_modal(app, cx))
     } else if app.show_project_spec_settings {
-        render_project_spec_settings_modal(app, cx)
+        Some(render_project_spec_settings_modal(app, cx))
     } else if app.show_usage_modal {
-        render_usage_modal(app, cx)
+        Some(render_usage_modal(app, cx))
     } else if app.show_sessions_modal {
-        render_sessions_modal(app, cx)
+        Some(render_sessions_modal(app, cx))
     } else if app.show_add_project {
-        render_add_project_modal(app, cx)
+        Some(render_add_project_modal(app, cx))
     } else if app.show_new_workspace {
-        render_new_workspace_modal(app, cx)
+        Some(render_new_workspace_modal(app, cx))
     } else if app.show_git_ops_modal {
-        render_git_ops_modal(app, cx)
+        Some(render_git_ops_modal(app, cx))
     } else if app.show_updater_modal {
-        render_updater_modal(app, cx)
+        Some(render_updater_modal(app, cx))
     } else if app.show_about_modal {
-        render_about_modal(app, cx)
+        Some(render_about_modal(app, cx))
     } else if app.show_cli_settings {
-        render_cli_settings_modal(app, cx)
+        Some(render_cli_settings_modal(app, window, cx))
     } else if app.show_lsp_settings {
-        crate::lsp_ui::render_lsp_settings_modal(app, cx)
+        Some(crate::lsp_ui::render_lsp_settings_modal(app, cx))
+    } else if let Some(results) = app.batch_merge_summary.clone() {
+        Some(render_batch_merge_summary_modal(&results, cx))
     } else {
-        let results = app.batch_merge_summary.clone().unwrap_or_default();
-        render_batch_merge_summary_modal(&results, cx)
+        None
     };
 
     let attachment_preview = app
         .attachment_image_preview
         .clone()
         .map(|p| render_attachment_image_lightbox(&p, cx));
+    if card.is_none() && attachment_preview.is_none() {
+        return None;
+    }
     let modal_backdrop = ui_tokens::UiTokens::from_theme(cx.theme()).modal_backdrop;
     Some(
         deferred(
@@ -235,6 +236,8 @@ pub fn render_modal_overlay(
                             this.attachment_image_preview = None;
                         } else if this.show_cli_edit_modal {
                             this.show_cli_edit_modal = false;
+                        } else if this.pending_repo_remove_confirm.is_some() {
+                            this.cancel_pending_repo_remove(cx);
                         } else {
                             this.close_all_modals();
                             this.cancel_pending_exit();
@@ -243,12 +246,170 @@ pub fn render_modal_overlay(
                         cx.notify();
                     }),
                 )
-                .child(card)
+                .when_some(card, |el, c| el.child(c))
                 .when_some(attachment_preview, |el, ov| el.child(ov)),
         )
         .with_priority(10)
         .into_any_element(),
     )
+}
+
+fn render_pending_repo_remove_modal(
+    app: &mut ArbiterApp,
+    confirm: &PendingRepoRemoveConfirm,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+    let warning = tokens.warning.fg;
+    let is_busy = app
+        .busy_repo_ops
+        .contains(&(confirm.ws_id, confirm.repo_name.clone()));
+
+    let title_text = if confirm.convert_to_ref {
+        "清理 OpenSpec 文档并转为只读参考仓"
+    } else {
+        "清理 OpenSpec 文档并移除子仓库"
+    };
+    let cta_label = if confirm.convert_to_ref {
+        "确认清理并转为只读参考仓"
+    } else {
+        "确认清理并移除"
+    };
+
+    let mut files_box = v_flex()
+        .id("modal-repo-remove-files-scroll")
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .p_2p5()
+        .gap_1()
+        .rounded_md()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(format!("目录：{}", confirm.change_rel_dir)),
+        );
+
+    if confirm.files.is_empty() {
+        files_box = files_box.child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(confirm.change_rel_dir.clone()),
+        );
+    } else {
+        for file in &confirm.files {
+            files_box = files_box.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(warning))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(file.clone()),
+                    ),
+            );
+        }
+    }
+
+    v_flex()
+        .id("modal-repo-remove-confirm-card")
+        .occlude()
+        .w(px(480.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(warning.opacity(0.55))
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(16.))
+                                .text_color(warning),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title_text),
+                        ),
+                )
+                .child(
+                    Button::new("modal-repo-remove-close-x")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_repo_remove(cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(format!(
+                    "子仓库 {} 存在已生成的 OpenSpec 规划文档，继续前将先清理以下文件：",
+                    confirm.repo_name
+                )),
+        )
+        .child(files_box)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("仅清理上述自动生成的 OpenSpec 文档；若存在未提交源码改动或未推送提交仍会被安全拦截。"),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("modal-repo-remove-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_repo_remove(cx);
+                        })),
+                )
+                .child(
+                    Button::new("modal-repo-remove-confirm")
+                        .danger()
+                        .with_size(Size::Small)
+                        .disabled(is_busy)
+                        .label(cta_label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_pending_repo_remove(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_attachment_image_lightbox(
@@ -532,6 +693,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                                             this.new_ws_repo_base_overrides.clear();
                                                             this.new_ws_repo_branches_cache.clear();
                                                             this.new_ws_repo_branches_loading.clear();
+                                                            this.new_ws_spec_hub_branch_preset = None;
                                                             cx.notify();
                                                         });
                                                     }
@@ -549,6 +711,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                 .icon(LucideIcon::X)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_new_workspace = false;
+                                    this.new_ws_spec_hub_branch_preset = None;
                                     cx.notify();
                                 })),
                         ),
@@ -750,8 +913,32 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| "spec-hub".to_string());
+                let inc_hub = app.new_ws_include_spec_hub;
+                let hub_repo_path = proj
+                    .find_repo(&hub_label)
+                    .map(|r| r.abs_path.clone())
+                    .unwrap_or_else(|| hub_cfg.path.clone());
+                let cached_remote_names: Vec<String> = app
+                    .new_ws_repo_branches_cache
+                    .get(&hub_repo_path)
+                    .map(|(_, remotes)| {
+                        remotes
+                            .iter()
+                            .filter_map(|r| r.split_once('/').map(|(rem, _)| rem.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let remote_refs: Vec<&str> =
+                    cached_remote_names.iter().map(String::as_str).collect();
                 let hub_branch = if !branch_override_val.is_empty() {
                     branch_override_val.clone()
+                } else if let Some(preset) = app
+                    .new_ws_spec_hub_branch_preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    crate::state::strip_remote_branch_prefix(preset, &remote_refs)
                 } else {
                     proj.branch_naming.resolve_branch_name(
                         &preview_slug,
@@ -760,11 +947,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                         true,
                     )
                 };
-                let inc_hub = app.new_ws_include_spec_hub;
-                let hub_repo_path = proj
-                    .find_repo(&hub_label)
-                    .map(|r| r.abs_path.clone())
-                    .unwrap_or_else(|| hub_cfg.path.clone());
                 let hub_default_base = proj
                     .find_repo(&hub_label)
                     .map(|r| proj.resolve_base_branch(r))
@@ -1063,6 +1245,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_new_workspace = false;
+                            this.new_ws_spec_hub_branch_preset = None;
                             cx.notify();
                         })),
                 )
@@ -1223,6 +1406,9 @@ fn render_new_ws_base_branch_picker(
                                     if let Some(ent) = weak_reset.upgrade() {
                                         ent.update(cx, |this, cx| {
                                             this.new_ws_repo_base_overrides.remove(&key_reset);
+                                            if is_spec_hub {
+                                                this.new_ws_spec_hub_branch_preset = None;
+                                            }
                                             cx.notify();
                                         });
                                     }
@@ -1356,6 +1542,7 @@ fn render_new_ws_base_branch_picker(
                                                             }
                                                             if is_spec_hub {
                                                                 this.new_ws_include_spec_hub = true;
+                                                                this.new_ws_spec_hub_branch_preset = None;
                                                             } else {
                                                                 this.new_ws_selected_repos
                                                                     .insert(key_pick.clone());
@@ -1379,8 +1566,522 @@ fn render_new_ws_base_branch_picker(
         .into_any_element()
 }
 
+type ModelSelectCallback =
+    std::rc::Rc<dyn Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>)>;
+
+struct SearchableModelPickerEntry {
+    search_input: Entity<InputState>,
+    on_select: std::rc::Rc<std::cell::RefCell<Option<ModelSelectCallback>>>,
+    active_popover: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>>,
+}
+
+thread_local! {
+    static SEARCHABLE_MODEL_PICKERS: std::cell::RefCell<
+        std::collections::HashMap<(WindowId, String), SearchableModelPickerEntry>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 可搜索模型选择 Popover（0ms 读取缓存并后台静默刷新，支持搜索过滤、手动刷新、跟随默认与自定义输入回车采用）
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_model_picker(
+    id_prefix: impl Into<String>,
+    provider_id: &str,
+    current_model: Option<&str>,
+    model_flag_supported: bool,
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+    on_select: impl Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>) + Clone + 'static,
+) -> AnyElement {
+    let id_str: String = id_prefix.into();
+    let pid = provider_id.trim().to_string();
+    let cur_clean = current_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if !model_flag_supported || pid.is_empty() || pid == "shell" {
+        let tip = if pid == "shell" {
+            "终端 Shell 不支持指定模型".to_string()
+        } else {
+            "该 CLI 不支持指定模型（未声明 model_flag），将跟随 CLI 默认配置".to_string()
+        };
+        return div()
+            .id(SharedString::from(format!("{id_str}-disabled-wrap")))
+            .flex_shrink_0()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(
+                Button::new(SharedString::from(format!("{id_str}-btn")))
+                    .secondary()
+                    .with_size(Size::XSmall)
+                    .disabled(true)
+                    .label("跟随 CLI 默认配置"),
+            )
+            .into_any_element();
+    }
+
+    let native_hint = detect_native_default_model(&pid);
+    let trigger_label = match (&cur_clean, &native_hint) {
+        (Some(m), _) => format!("{m} ▾"),
+        (None, Some(hint)) => format!("默认 ({hint}) ▾"),
+        (None, None) => "跟随 CLI 默认 ▾".to_string(),
+    };
+    let trigger_tip = match (&cur_clean, &native_hint) {
+        (Some(m), Some(hint)) => format!("当前模型：{m}（本机 CLI 默认：{hint}），点击切换"),
+        (Some(m), None) => format!("当前模型：{m}，点击切换"),
+        (None, Some(hint)) => format!("跟随 CLI 默认（本机默认：{hint}），点击选择模型"),
+        (None, None) => "跟随 CLI 默认，点击选择模型".to_string(),
+    };
+
+    let win_id = window.window_handle().window_id();
+    let key = (win_id, id_str.clone());
+    let cb_rc: ModelSelectCallback = std::rc::Rc::new(on_select.clone());
+    let (search_input, popover_slot) = SEARCHABLE_MODEL_PICKERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(existing) = map.get(&key) {
+            *existing.on_select.borrow_mut() = Some(cb_rc.clone());
+            return (existing.search_input.clone(), existing.active_popover.clone());
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索模型 ID/名称，或输入后回车...")
+        });
+        let on_select_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(cb_rc)));
+        let popover_slot: std::rc::Rc<
+            std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>,
+        > = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let on_select_cb = on_select_slot.clone();
+        let popover_cb = popover_slot.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input_ent, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if let Some(pop_weak) =
+                        popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                    {
+                        pop_weak.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let trimmed = input_ent.read(cx).value().trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Some(pop_weak) =
+                            popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                        {
+                            pop_weak.update(cx, |pop_state, cx| {
+                                pop_state.dismiss(window, cx);
+                            });
+                        }
+                        if let Some(cb) = on_select_cb.borrow().as_ref().cloned() {
+                            cb(this, Some(trimmed), cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        map.insert(
+            key,
+            SearchableModelPickerEntry {
+                search_input: input.clone(),
+                on_select: on_select_slot,
+                active_popover: popover_slot.clone(),
+            },
+        );
+        (input, popover_slot)
+    });
+
+    let search_focus_handle = search_input.read(cx).focus_handle(cx);
+    let input_for_open = search_input.clone();
+    let app_weak = cx.weak_entity();
+    let weak_for_open = app_weak.clone();
+    let pid_for_open = pid.clone();
+    let popover_for_open = popover_slot.clone();
+
+    let input_for_content = search_input.clone();
+    let weak_for_content = app_weak.clone();
+    let pid_for_content = pid.clone();
+    let id_for_content = id_str.clone();
+    let cur_for_content = cur_clean.clone();
+    let native_for_content = native_hint.clone();
+    let on_select_for_content = on_select.clone();
+    let popover_for_content = popover_slot;
+
+    // 预热缓存读取（确保触发器渲染前无副作用，真正打开时触发后台静默刷新）
+    let _ = app;
+
+    let trigger_btn = Button::new(SharedString::from(format!("{id_str}-btn")))
+        .secondary()
+        .with_size(Size::XSmall)
+        .label(trigger_label)
+        .tooltip(trigger_tip);
+
+    div()
+        .id(SharedString::from(format!("{id_str}-wrap")))
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            Popover::new(SharedString::from(format!("{id_str}-popover")))
+                .anchor(Anchor::TopLeft)
+                .p_2()
+                .w(px(340.))
+                .track_focus(&search_focus_handle)
+                .trigger(trigger_btn)
+                .on_open_change(move |open, window, cx| {
+                    if *open {
+                        input_for_open.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                            input.focus(window, cx);
+                        });
+                        if let Some(ent) = weak_for_open.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.trigger_model_discovery(&pid_for_open, false, cx);
+                            });
+                        }
+                    } else {
+                        *popover_for_open.borrow_mut() = None;
+                    }
+                })
+                .content(move |_, _, cx| {
+                    *popover_for_content.borrow_mut() = Some(cx.entity().downgrade());
+                    let theme = cx.theme().clone();
+                    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+                    let raw_query = input_for_content.read(cx).value().to_string();
+                    let trimmed_query = raw_query.trim().to_string();
+                    let query_terms: Vec<String> = trimmed_query
+                        .split_whitespace()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+
+                    let (models, is_inflight) = weak_for_content
+                        .upgrade()
+                        .map(|ent| {
+                            let app_ref = ent.read(cx);
+                            (
+                                app_ref.cached_models_for_provider(&pid_for_content),
+                                app_ref.is_model_discovery_inflight(&pid_for_content),
+                            )
+                        })
+                        .unwrap_or_default();
+
+                    let filtered_models: Vec<arbiter_plugin::DiscoveredModel> = models
+                        .into_iter()
+                        .filter(|m| {
+                            if query_terms.is_empty() {
+                                return true;
+                            }
+                            let id_lower = m.id.to_ascii_lowercase();
+                            let name_lower = m
+                                .name
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            query_terms.iter().all(|term| {
+                                id_lower.contains(term.as_str())
+                                    || name_lower.contains(term.as_str())
+                            })
+                        })
+                        .collect();
+
+                    let has_exact_match = !trimmed_query.is_empty()
+                        && filtered_models.iter().any(|m| m.id == trimmed_query);
+
+                    let input_clear = input_for_content.clone();
+                    let weak_refresh = weak_for_content.clone();
+                    let pid_refresh = pid_for_content.clone();
+                    let search_bar = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .pb_1p5()
+                        .child(div().flex_1().child(Input::new(&input_for_content).small()))
+                        .when(!trimmed_query.is_empty(), |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("{id_for_content}-clear")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::X)
+                                    .on_click(move |_, window, cx| {
+                                        input_clear.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                            input.focus(window, cx);
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("{id_for_content}-refresh")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::RefreshCw)
+                                .disabled(is_inflight)
+                                .label(if is_inflight { "刷新中" } else { "刷新" })
+                                .tooltip("重新探测可用模型列表")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(ent) = weak_refresh.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.trigger_model_discovery(&pid_refresh, true, cx);
+                                        });
+                                    }
+                                }),
+                        );
+
+                    let is_default_cur = cur_for_content.is_none();
+                    let weak_default = weak_for_content.clone();
+                    let cb_default = on_select_for_content.clone();
+                    let pinned_default_row = h_flex()
+                        .id(SharedString::from(format!("{id_for_content}-default")))
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(if is_default_cur {
+                            tokens.row_active
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(|s| {
+                            if is_default_cur {
+                                s.bg(tokens.row_active)
+                            } else {
+                                s.bg(tokens.row_hover)
+                            }
+                        })
+                        .child(
+                            div()
+                                .w(px(12.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_default_cur, |el| {
+                                    el.child(
+                                        Icon::new(LucideIcon::Check)
+                                            .size(px(11.))
+                                            .text_color(theme.primary),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_default_cur {
+                                    theme.primary
+                                } else {
+                                    theme.foreground
+                                })
+                                .child("跟随 CLI 默认"),
+                        )
+                        .when_some(native_for_content.clone(), |el, hint| {
+                            el.child(
+                                div()
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(hint),
+                            )
+                        })
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.dismiss(window, cx);
+                            if let Some(ent) = weak_default.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    cb_default(this, None, cx);
+                                });
+                            }
+                        }));
+
+                    let mut list_col = v_flex()
+                        .id(SharedString::from(format!("{id_for_content}-scroll")))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .gap(px(2.));
+
+                    if !trimmed_query.is_empty() && !has_exact_match {
+                        let custom_id = trimmed_query.clone();
+                        let weak_custom = weak_for_content.clone();
+                        let cb_custom = on_select_for_content.clone();
+                        list_col = list_col.child(
+                            h_flex()
+                                .id(SharedString::from(format!("{id_for_content}-custom")))
+                                .h(px(26.))
+                                .flex_shrink_0()
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tokens.row_hover))
+                                .child(
+                                    Icon::new(LucideIcon::Plus)
+                                        .size(px(11.))
+                                        .text_color(theme.primary),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.primary)
+                                        .child(format!("使用自定义模型: {custom_id}")),
+                                )
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    if let Some(ent) = weak_custom.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            cb_custom(this, Some(custom_id.clone()), cx);
+                                        });
+                                    }
+                                })),
+                        );
+                    }
+
+                    if filtered_models.is_empty() {
+                        let empty_msg = if is_inflight && trimmed_query.is_empty() {
+                            "正在探测可用模型..."
+                        } else if trimmed_query.is_empty() {
+                            "暂无缓存模型，可点击「刷新」探测或输入模型 ID 回车"
+                        } else {
+                            "未匹配到模型，可直接回车使用自定义模型 ID"
+                        };
+                        list_col = list_col.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(empty_msg),
+                        );
+                    } else {
+                        for (idx, m) in filtered_models.into_iter().enumerate() {
+                            let is_cur = cur_for_content.as_deref() == Some(m.id.as_str());
+                            let model_id = m.id.clone();
+                            let display_name = m
+                                .name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != m.id.as_str())
+                                .map(str::to_string);
+                            let tip_text = match (&display_name, m.description.as_deref()) {
+                                (Some(name), Some(desc)) if !desc.trim().is_empty() => {
+                                    format!("{model_id} — {name}\n{desc}")
+                                }
+                                (Some(name), _) => format!("{model_id} — {name}"),
+                                (None, Some(desc)) if !desc.trim().is_empty() => {
+                                    format!("{model_id}\n{desc}")
+                                }
+                                _ => model_id.clone(),
+                            };
+                            let weak_item = weak_for_content.clone();
+                            let cb_item = on_select_for_content.clone();
+                            let pick_id = model_id.clone();
+                            list_col = list_col.child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "{id_for_content}-item-{idx}"
+                                    )))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        tokens.row_active
+                                    } else {
+                                        theme.transparent
+                                    })
+                                    .hover(|s| {
+                                        if is_cur {
+                                            s.bg(tokens.row_active)
+                                        } else {
+                                            s.bg(tokens.row_hover)
+                                        }
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip_text.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(12.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(is_cur, |el| {
+                                                el.child(
+                                                    Icon::new(LucideIcon::Check)
+                                                        .size(px(11.))
+                                                        .text_color(theme.primary),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(if is_cur {
+                                                theme.primary
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(model_id),
+                                    )
+                                    .when_some(display_name, |el, name| {
+                                        el.child(
+                                            div()
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(name),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                        state.dismiss(window, cx);
+                                        if let Some(ent) = weak_item.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                cb_item(this, Some(pick_id.clone()), cx);
+                                            });
+                                        }
+                                    })),
+                            );
+                        }
+                    }
+
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(search_bar)
+                        .child(pinned_default_row)
+                        .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.6)))
+                        .child(list_col)
+                }),
+        )
+        .into_any_element()
+}
+
 /// Agent 与 CLI 工具管理弹窗（内置 16 种工具 + 自定义扩展 + 新版本识别 + 原生安装/升级/卸载）
-fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+fn render_cli_settings_modal(
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
     let theme = cx.theme().clone();
     let (w, h) = app.box_size("cli-settings", 780.0, 600.0);
     let mut statuses = app.plugin_host.all_providers_status();
@@ -2215,7 +2916,7 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         .overflow_y_scroll()
         .gap_2p5()
         .child(render_openspec_engine_card(app, &theme, cx))
-        .child(render_global_stage_routes_card(app, &theme, cx))
+        .child(render_global_stage_routes_card(app, window, &theme, cx))
         .child(list_box);
 
     card.child(body_scroll)
@@ -2231,7 +2932,8 @@ fn render_cli_settings_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
 
 /// 核心协同引擎 OpenSpec CLI 一键安装 / 升级 / 卸载卡片
 fn render_global_stage_routes_card(
-    app: &ArbiterApp,
+    app: &mut ArbiterApp,
+    window: &mut Window,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
@@ -2248,7 +2950,7 @@ fn render_global_stage_routes_card(
         .unwrap_or_else(|| app.selected_provider_id.clone());
 
     let mut rows_col = v_flex().w_full().gap_1p5();
-    for (idx, slot) in StageSlot::ALL.into_iter().enumerate() {
+    for slot in StageSlot::ALL {
         let slot_cfg = app.global_stage_routes.slot(slot).clone();
         let slot_label = match slot {
             StageSlot::Planning => "规划 (planning)",
@@ -2270,9 +2972,10 @@ fn render_global_stage_routes_card(
         let supports_model = effective_provider
             .as_ref()
             .is_some_and(provider_supports_model_flag);
-        let native_hint = effective_provider
+        let effective_pid = effective_provider
             .as_ref()
-            .and_then(|p| detect_native_default_model(&p.id));
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
         let policy_label = match slot_cfg.session_policy {
             StageSessionPolicy::NewSession => "新建干净会话",
             StageSessionPolicy::ReusePhase => "复用同阶段会话",
@@ -2287,61 +2990,35 @@ fn render_global_stage_routes_card(
         let preferred_for_menu = preferred_name.clone();
         let cur_pid = slot_cfg.provider_id.clone();
 
-        let model_cell = if supports_model {
-            let tip_text = native_hint
-                .as_deref()
-                .map(|m| format!("模型覆写（留空则使用本机 CLI 默认: {m}）"))
-                .unwrap_or_else(|| "模型覆写（留空则跟随本机 CLI 默认配置）".to_string());
-            h_flex()
-                .flex_1()
-                .min_w(px(150.))
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("global-stage-model-wrap-{}", slot.as_tag())))
-                        .flex_1()
-                        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-                        .child(Input::new(&app.global_stage_model_inputs[idx]).small()),
-                )
-                .when_some(
-                    native_hint.filter(|_| slot_cfg.model.as_deref().is_none_or(|s| s.trim().is_empty())),
-                    |this, hint| {
-                        this.child(
-                            div()
-                                .max_w(px(120.))
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("默认 {hint}")),
-                        )
-                    },
-                )
-                .into_any_element()
-        } else {
-            h_flex()
-                .id(SharedString::from(format!(
-                    "global-stage-model-disabled-{}",
-                    slot.as_tag()
-                )))
-                .flex_1()
-                .min_w(px(150.))
-                .h(px(24.))
-                .px_2()
-                .items_center()
-                .rounded_md()
-                .bg(theme.secondary.opacity(0.35))
-                .border_1()
-                .border_color(theme.border.opacity(0.6))
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .tooltip(|window, cx| {
-                    Tooltip::new("该 CLI 未声明 model_flag，已禁用模型覆写并跟随 CLI 默认配置")
-                        .build(window, cx)
-                })
-                .child("跟随 CLI 默认配置")
-                .into_any_element()
-        };
+        let model_cell = h_flex()
+            .flex_1()
+            .min_w(px(150.))
+            .items_center()
+            .child(render_searchable_model_picker(
+                format!("global-stage-model-{}", slot.as_tag()),
+                &effective_pid,
+                slot_cfg.model.as_deref(),
+                supports_model,
+                app,
+                window,
+                cx,
+                move |this, next_model, cx| {
+                    let clean = next_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if this.global_stage_routes.slot(slot).model != clean {
+                        this.global_stage_routes.slot_mut(slot).model = clean;
+                        let _ = this
+                            .hub
+                            .save_global_stage_agent_routes(&this.global_stage_routes);
+                        this.auto_chain_retry_backoff.clear();
+                        cx.notify();
+                    }
+                },
+            ))
+            .into_any_element();
 
         rows_col = rows_col.child(
             h_flex()
@@ -6676,7 +7353,7 @@ fn render_sessions_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> 
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("CLI 会话管理（导入 / 重命名 / 恢复 / 清理）"),
+                        .child("CLI 会话管理"),
                 )
                 .child(
                     h_flex()
@@ -9419,7 +10096,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             .child(
                                 ui_tokens::segmented_item(
                                     "new-req-flow-quick",
-                                    "轻量变更 (Quick)",
+                                    "轻量变更",
                                     is_quick,
                                     &theme,
                                 )
@@ -9431,7 +10108,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             .child(
                                 ui_tokens::segmented_item(
                                     "new-req-flow-full",
-                                    "完整规范 (Full)",
+                                    "完整规范",
                                     !is_quick,
                                     &theme,
                                 )
@@ -9509,7 +10186,8 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             .secondary()
                             .with_size(Size::Small)
                             .icon(LucideIcon::FileCheck)
-                            .label("拍板生成完整需求文档")
+                            .label("定稿需求")
+                            .tooltip("拍板生成完整需求文档")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(expected_ws) = target_ws_id
                                     && this.active_workspace_id != Some(expected_ws)
@@ -9530,7 +10208,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .primary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::Sparkles)
-                        .label("创建并起草提案")
+                        .label("创建提案")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(expected_ws) = target_ws_id
                                 && this.active_workspace_id != Some(expected_ws)
@@ -9549,7 +10227,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .primary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::Sparkles)
-                        .label("探索代码并扩写场景")
+                        .label("开始孵化")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(expected_ws) = target_ws_id
                                 && this.active_workspace_id != Some(expected_ws)
@@ -9761,7 +10439,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     ui_tokens::segmented_item_with_icon(
                                         "new-req-tab-incubate",
                                         LucideIcon::Compass,
-                                        "只读孵化（推荐先探讨）",
+                                        "只读孵化",
                                         !is_direct,
                                         &theme,
                                     )
@@ -9777,7 +10455,7 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     ui_tokens::segmented_item_with_icon(
                                         "new-req-tab-direct",
                                         LucideIcon::Plus,
-                                        "直接建变更（Quick / Full）",
+                                        "直接建变更",
                                         is_direct,
                                         &theme,
                                     )
@@ -9878,6 +10556,26 @@ fn render_amend_requirement_modal(
     let target_badge_tip = target_spec_root
         .as_ref()
         .map(|p| format!("规范根目录: {}", p.display()));
+    let mut linked_bug_ids = app.amend_source_bug_ids.clone();
+    if let Some(ws_id) = target_ws_id
+        && let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
+        && ds.active_phase.as_deref() == Some("amend_explore")
+        && !ds.amend_source_bug_ids.is_empty()
+    {
+        for &bid in &ds.amend_source_bug_ids {
+            if !linked_bug_ids.contains(&bid) {
+                linked_bug_ids.push(bid);
+            }
+        }
+    }
+    let bug_badge_label = (!linked_bug_ids.is_empty()).then(|| {
+        let joined = linked_bug_ids
+            .iter()
+            .map(|id| format!("BUG-{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("关联缺陷 {joined}")
+    });
     let online_explore_target = two_phase
         && target_ws_id
             .is_some_and(|ws_id| app.is_amend_finalize_targeting_online_explore(ws_id));
@@ -9955,8 +10653,19 @@ fn render_amend_requirement_modal(
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("发起需求变更（仅修订需求，不直接覆写技术方案）"),
+                                .child("发起变更"),
                         )
+                        .when_some(bug_badge_label, |el, lbl| {
+                            el.child(
+                                div()
+                                    .id("modal-amend-bug-badge")
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("本次需求变更将精准回写关联缺陷状态")
+                                            .build(window, cx)
+                                    })
+                                    .child(ui_tokens::status_pill(lbl, &tokens.warning)),
+                            )
+                        })
                         .child(
                             div()
                                 .id("modal-amend-target-badge")
@@ -9991,7 +10700,7 @@ fn render_amend_requirement_modal(
                             ui_tokens::segmented_item_with_icon(
                                 "amend-mode-two-phase",
                                 LucideIcon::Compass,
-                                "① 先结合已有实现只读探索梳理变更项（推荐）→ 拍板仅更新需求",
+                                "先探索后更新",
                                 two_phase,
                                 &theme,
                             )
@@ -10004,7 +10713,7 @@ fn render_amend_requirement_modal(
                             ui_tokens::segmented_item_with_icon(
                                 "amend-mode-direct",
                                 LucideIcon::FileCheck,
-                                "② 直接修订需求文档（递增版本号）",
+                                "直接更新需求",
                                 !two_phase,
                                 &theme,
                             )
@@ -10112,11 +10821,11 @@ fn render_amend_requirement_modal(
                                     .secondary()
                                     .with_size(Size::Small)
                                     .icon(LucideIcon::FileCheck)
-                                    .label("拍板仅更新需求文档（v+1）")
+                                    .label("更新需求")
                                     .tooltip(if online_explore_target {
-                                        "将沿用当前探索会话上下文直接拍板修订 proposal.md（允许正文留空）"
+                                        "沿用当前探索会话上下文直接更新 proposal.md（允许正文留空）"
                                     } else {
-                                        "依据上方变更说明直接拍板修订 proposal.md"
+                                        "依据上方变更说明直接更新 proposal.md（递增版本号，不覆写方案）"
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(expected_ws) = target_ws_id
@@ -10137,7 +10846,8 @@ fn render_amend_requirement_modal(
                                     .primary()
                                     .with_size(Size::Small)
                                     .icon(LucideIcon::Compass)
-                                    .label("发起只读影响探索")
+                                    .label("影响探索")
+                                    .tooltip("先只读探索对现网代码与已完成任务的影响项")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(expected_ws) = target_ws_id
                                             && this.active_workspace_id != Some(expected_ws)
@@ -10159,7 +10869,8 @@ fn render_amend_requirement_modal(
                                     .primary()
                                     .with_size(Size::Small)
                                     .icon(LucideIcon::FileCheck)
-                                    .label("确认仅更新需求文档（v+1）")
+                                    .label("更新需求")
+                                    .tooltip("直接递增 proposal.md 版本号并记录变更")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(expected_ws) = target_ws_id
                                             && this.active_workspace_id != Some(expected_ws)
@@ -10184,6 +10895,176 @@ fn render_amend_requirement_modal(
             &theme,
             cx,
         ))
+        .into_any_element()
+}
+
+/// 「新建任务」极简弹窗（任务标题 / 前置依赖 / 执行者，不含波次字段）
+fn render_create_task_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let cur_assignee = app.create_task_assignee.clone();
+    let online_agents: Vec<String> = app
+        .active_workspace_id
+        .map(|ws_id| {
+            app.hub
+                .workspace_terminals(ws_id)
+                .into_iter()
+                .filter(|t| t.is_alive() && t.provider_id != "shell")
+                .map(|t| t.agent_name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let assignee_label = cur_assignee
+        .as_deref()
+        .map(|a| format!("@{a}"))
+        .unwrap_or_else(|| "待认领".to_string());
+    let app_weak = cx.weak_entity();
+
+    v_flex()
+        .id("modal-create-task-card")
+        .relative()
+        .occlude()
+        .w(px(500.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::Plus)
+                                .size(px(16.))
+                                .text_color(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("新建任务"),
+                        ),
+                )
+                .child(
+                    Button::new("modal-create-task-close")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_create_task_modal(cx);
+                        })),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("任务标题"),
+                )
+                .child(Input::new(&app.create_task_title_input)),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("前置依赖"),
+                )
+                .child(Input::new(&app.create_task_depends_input)),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("执行者"),
+                )
+                .child(
+                    Button::new("create-task-assignee-picker")
+                        .secondary()
+                        .with_size(Size::Small)
+                        .label(format!("{assignee_label} ▾"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let w_none = app_weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("待认领")
+                                    .checked(cur_assignee.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(ent) = w_none.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                this.create_task_assignee = None;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            );
+                            for name in &online_agents {
+                                let nc = name.clone();
+                                let w = app_weak.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("@{name}"))
+                                        .checked(cur_assignee.as_deref() == Some(name.as_str()))
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(ent) = w.upgrade() {
+                                                ent.update(cx, |this, cx| {
+                                                    this.create_task_assignee = Some(nc.clone());
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ),
+        )
+        .child(
+            h_flex()
+                .pt_1()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("modal-create-task-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_create_task_modal(cx);
+                        })),
+                )
+                .child(
+                    Button::new("modal-create-task-submit")
+                        .primary()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::Check)
+                        .label("创建")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_create_task_modal(window, cx);
+                        })),
+                ),
+        )
         .into_any_element()
 }
 
@@ -10286,7 +11167,7 @@ fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyEl
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("提 Bug（测试缺陷，提报后由 AI 归因、用户确认）"),
+                                .child("提 Bug"),
                         ),
                 )
                 .child(
@@ -10298,6 +11179,13 @@ fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyEl
                             this.close_bug_modal(cx);
                         })),
                 ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("测试缺陷提报后由 AI 自动归因，再由你确认分流"),
         )
         .child(
             h_flex()
@@ -10396,7 +11284,7 @@ fn render_external_drift_diff_modal(
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("需求变更 Diff 预览"),
+                            .child("需求变更对比"),
                     )
                     .child(
                         Button::new("modal-drift-empty-close-x")
@@ -10805,7 +11693,7 @@ fn render_external_drift_diff_modal(
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("需求变更 Diff 预览"),
+                                .child("需求变更对比"),
                         )
                         .child(ui_tokens::status_pill(
                             drift.change_slug.clone(),
@@ -10875,7 +11763,8 @@ fn render_external_drift_diff_modal(
                             .secondary()
                             .with_size(Size::Small)
                             .icon(LucideIcon::ArrowDownToLine)
-                            .label("安全拉取（git pull --ff-only）")
+                            .label("安全拉取")
+                            .tooltip("执行 git pull --ff-only 拉取远端更新")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.safe_pull_external_spec_repo(cx);
                             })),
@@ -10887,7 +11776,7 @@ fn render_external_drift_diff_modal(
                         .with_size(Size::Small)
                         .disabled(dirty_worktree)
                         .icon(LucideIcon::GitBranch)
-                        .label("仅同步最新 proposal.md 并更新方案")
+                        .label("同步并更新")
                         .tooltip(if dirty_worktree {
                             "本地规范仓存在未提交改动，已禁用覆盖同步；请先处理本地改动后再试"
                         } else {
@@ -10919,11 +11808,8 @@ fn render_external_drift_diff_modal(
                         .secondary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::Compass)
-                        .label(if has_default_branch_drift {
-                            "仅发起只读影响探索"
-                        } else {
-                            "发起只读影响探索"
-                        })
+                        .label("影响探索")
+                        .tooltip("发起只读影响探索，梳理变更影响范围")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_external_drift_diff_modal = false;
                             if let Some(ws_id) = this.active_workspace_id {
@@ -10939,7 +11825,7 @@ fn render_external_drift_diff_modal(
                         Button::new("modal-drift-goto-design")
                             .secondary()
                             .with_size(Size::Small)
-                            .label("前往 ② 方案增量同步")
+                            .label("前往方案")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_external_drift_diff_modal = false;
                                 this.set_active_board_sub_view(crate::state::BoardSubView::Design);
@@ -10952,7 +11838,7 @@ fn render_external_drift_diff_modal(
                             .ghost()
                             .with_size(Size::Small)
                             .icon(LucideIcon::Check)
-                            .label("标记方案已同步")
+                            .label("标为已同步")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_external_drift_diff_modal = false;
                                 this.confirm_mark_design_synced(cx);
@@ -10965,7 +11851,8 @@ fn render_external_drift_diff_modal(
                         .when(!has_default_branch_drift, |b| b.primary())
                         .when(has_default_branch_drift, |b| b.secondary())
                         .icon(LucideIcon::Sparkles)
-                        .label("同步业务仓并增量更新方案与任务")
+                        .label("增量同步")
+                        .tooltip("同步业务仓并增量更新方案与任务")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_external_drift_diff_modal = false;
                             this.trigger_incremental_design_recompute(window, cx);
@@ -10992,7 +11879,7 @@ fn render_external_drift_diff_modal(
         .into_any_element()
 }
 
-/// 全量重新生成方案套件二次确认弹窗（提示覆写风险并要求显式确认）
+/// 重写方案二次确认弹窗（提示并行覆盖风险并支持「增量重构」与「全部重规划」双策略）
 fn render_full_regenerate_confirm_modal(
     app: &mut ArbiterApp,
     cx: &mut Context<ArbiterApp>,
@@ -11003,6 +11890,19 @@ fn render_full_regenerate_confirm_modal(
     let has_parallel_dev = app
         .active_workspace_id
         .is_some_and(|ws_id| app.has_active_parallel_dev(ws_id));
+    let tasks = app
+        .active_workspace_id
+        .map(|ws_id| app.active_flow_tasks(ws_id))
+        .unwrap_or_default();
+    let done_count = tasks
+        .iter()
+        .filter(|t| t.status == SwarmTaskStatus::Done)
+        .count();
+    let active_dev_count = tasks
+        .iter()
+        .filter(|t| matches!(t.status, SwarmTaskStatus::Doing | SwarmTaskStatus::Review))
+        .count();
+    let has_non_todo = done_count > 0 || active_dev_count > 0 || has_parallel_dev;
     let parallel_agent_note = app
         .active_board_apply_dispatch_state()
         .and_then(|d| d.target_agent.as_deref())
@@ -11013,13 +11913,17 @@ fn render_full_regenerate_confirm_modal(
         .id("modal-full-regenerate-confirm-card")
         .relative()
         .occlude()
-        .w(px(500.))
+        .w(px(520.))
         .p_5()
         .gap_3()
         .rounded_xl()
         .bg(theme.popover)
         .border_1()
-        .border_color(danger.opacity(0.45))
+        .border_color(if has_non_todo {
+            tokens.warning.fg.opacity(0.55)
+        } else {
+            danger.opacity(0.45)
+        })
         .shadow_xl()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
@@ -11034,14 +11938,18 @@ fn render_full_regenerate_confirm_modal(
                         .child(
                             Icon::new(LucideIcon::TriangleAlert)
                                 .size(px(16.))
-                                .text_color(danger),
+                                .text_color(if has_non_todo {
+                                    tokens.warning.fg
+                                } else {
+                                    danger
+                                }),
                         )
                         .child(
                             div()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("确认全量重新生成方案套件？"),
+                                .child("重写方案"),
                         ),
                 )
                 .child(
@@ -11068,7 +11976,7 @@ fn render_full_regenerate_confirm_modal(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(danger)
-                        .child("全量重新生成将覆盖并重置以下已有规划工件，且可能清除人工修改与任务勾选状态："),
+                        .child("全部重规划将覆写以下规划工件，并重置人工修改与任务状态："),
                 )
                 .child(
                     div()
@@ -11080,7 +11988,7 @@ fn render_full_regenerate_confirm_modal(
                     div()
                         .text_xs()
                         .text_color(theme.foreground)
-                        .child("• specs/（覆写重写协议增量规范）"),
+                        .child("• specs/（覆写协议增量规范）"),
                 )
                 .child(
                     div()
@@ -11095,7 +12003,16 @@ fn render_full_regenerate_confirm_modal(
                         .child("• test-plan.md（覆写自测计划）"),
                 ),
         )
-        .when(has_parallel_dev, |el| {
+        .when(has_non_todo, |el| {
+            let risk_msg = if has_parallel_dev || active_dev_count > 0 {
+                format!(
+                    "并行覆盖风险：当前存在 {active_dev_count} 项进行中/待审查任务、{done_count} 项已完成任务{parallel_agent_note}。全量重写将覆盖或冲突在研进度，建议优先选择「增量重构」保留未受影响已完成任务。"
+                )
+            } else {
+                format!(
+                    "进度覆盖风险：当前已有 {done_count} 项已完成任务。全部重规划将清空已完成勾选状态，建议优先选择「增量重构」保留未受影响已完成任务。"
+                )
+            };
             el.child(
                 h_flex()
                     .p_2p5()
@@ -11117,9 +12034,7 @@ fn render_full_regenerate_confirm_modal(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.warning.fg)
-                            .child(format!(
-                                "并发风险提醒：当前有并行开发正在进行{parallel_agent_note}，全量覆盖重生成将重写 tasks.md 并可能覆盖或冲突正在实施的任务进度，建议改用「增量更新方案」仅追加新任务。"
-                            )),
+                            .child(risk_msg),
                     ),
             )
         })
@@ -11127,7 +12042,7 @@ fn render_full_regenerate_confirm_modal(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("提示：若希望保留已完成任务进度并仅针对需求变化局部调整，请点击「取消」并使用「增量更新方案」。"),
+                .child("增量重构：保留未受影响已完成任务；全部重规划：全量重置方案与任务清单。"),
         )
         .child(
             h_flex()
@@ -11136,7 +12051,7 @@ fn render_full_regenerate_confirm_modal(
                 .gap_2()
                 .child(
                     Button::new("modal-full-regen-cancel")
-                        .secondary()
+                        .ghost()
                         .with_size(Size::Small)
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -11145,14 +12060,27 @@ fn render_full_regenerate_confirm_modal(
                         })),
                 )
                 .child(
+                    Button::new("modal-full-regen-incremental")
+                        .secondary()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::Sparkles)
+                        .label("增量重构")
+                        .tooltip("保留未受影响已完成任务，仅原地重构方案与未完成任务")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_full_regenerate_confirm_modal = false;
+                            this.dispatch_openspec_plan_bundle_with_mode(true, cx);
+                        })),
+                )
+                .child(
                     Button::new("modal-full-regen-confirm")
                         .danger()
                         .with_size(Size::Small)
                         .icon(LucideIcon::RotateCw)
-                        .label("确认全量覆盖生成")
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .label("全部重规划")
+                        .tooltip("全量重写方案、协议规范与任务清单")
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.show_full_regenerate_confirm_modal = false;
-                            this.dispatch_openspec_plan_bundle(window, cx);
+                            this.dispatch_openspec_plan_bundle_with_mode(false, cx);
                         })),
                 ),
         )
@@ -11304,7 +12232,7 @@ fn render_force_delete_ws_modal(
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("确认强制清理 Worktree"),
+                                .child("清理 Worktree"),
                         ),
                 )
                 .child(
@@ -11371,7 +12299,8 @@ fn render_force_delete_ws_modal(
                     Button::new("force-del-ws-cancel")
                         .secondary()
                         .with_size(Size::Small)
-                        .label("取消（保留代码）")
+                        .label("取消")
+                        .tooltip("保留工作区与代码")
                         .disabled(is_busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_force_delete_workspace(cx);
@@ -11383,9 +12312,9 @@ fn render_force_delete_ws_modal(
                         .with_size(Size::Small)
                         .icon(LucideIcon::Trash)
                         .label(if is_busy {
-                            "强制清理中..."
+                            "清理中..."
                         } else {
-                            "确认强制清理"
+                            "强制清理"
                         })
                         .disabled(is_busy)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -11685,2285 +12614,6 @@ fn render_pending_specs_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
         .into_any_element()
 }
 
-/// 横切「阶段交付弹窗」内嵌本地自检（命令检查 / 等待门禁 / 人工验收）折叠区
-fn render_deliver_verify_fold(
-    app: &ArbiterApp,
-    ws_id: uuid::Uuid,
-    checks: &[FlowCheckItem],
-    repo_names: &[String],
-    theme: &Theme,
-    cx: &mut Context<ArbiterApp>,
-) -> AnyElement {
-    let tokens = ui_tokens::UiTokens::from_theme(theme);
-    let app_weak = cx.weak_entity();
-    let expanded = app.deliver_modal_checks_expanded;
-    let is_validating = app.busy_validate_ws.contains(&ws_id);
-    let val_state = app.board_validate_reports.get(&ws_id).cloned();
-    let cur_kind = app.check_new_kind;
-    let cur_repo = app.check_new_repo.clone();
-
-    let passed_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Passed)
-        .count();
-    let failed_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Failed)
-        .count();
-    let pending_checks = checks.len().saturating_sub(passed_checks + failed_checks);
-
-    let header = h_flex()
-        .id("deliver-verify-fold-toggle")
-        .px_3()
-        .py_2()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.deliver_modal_checks_expanded = !this.deliver_modal_checks_expanded;
-            cx.notify();
-        }))
-        .child(
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    Icon::new(if expanded {
-                        LucideIcon::ChevronDown
-                    } else {
-                        LucideIcon::ChevronRight
-                    })
-                    .size(px(14.))
-                    .text_color(theme.muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("本地自检（命令检查 / 等待门禁 / 人工验收）"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if failed_checks > 0 {
-                            tokens.danger.fg
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(format!(
-                            "通过 {passed_checks} · 失败 {failed_checks} · 待运行 {pending_checks}"
-                        )),
-                )
-                .when_some(val_state.as_ref(), |el, vs| {
-                    let (lbl, tone) = if vs.stale {
-                        ("规范校验待更新", &tokens.warning)
-                    } else if vs.ok {
-                        ("规范校验通过", &tokens.success)
-                    } else {
-                        ("规范校验未通过", &tokens.danger)
-                    };
-                    el.child(ui_tokens::status_pill(lbl, tone))
-                }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(if expanded { "收起" } else { "展开" }),
-        );
-
-    let mut box_col = v_flex()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(ui_tokens::card_surface_bg(theme))
-        .child(header);
-
-    if !expanded {
-        return box_col.into_any_element();
-    }
-
-    let add_bar = h_flex()
-        .px_3()
-        .py_2()
-        .gap_2()
-        .items_center()
-        .flex_wrap()
-        .border_t_1()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(
-            Button::new("deliver-verify-kind-picker")
-                .secondary()
-                .with_size(Size::XSmall)
-                .label(format!("{} ▾", cur_kind.label()))
-                .dropdown_menu(move |menu, _, _| {
-                    let w1 = app_weak.clone();
-                    let w2 = app_weak.clone();
-                    let w3 = app_weak.clone();
-                    menu.item(
-                        PopupMenuItem::new("命令检查 (编译/单测/Lint)")
-                            .checked(cur_kind == FlowCheckKind::Command)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w1.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.check_new_kind = FlowCheckKind::Command;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("人工等待门禁 (如公共包合入构建)")
-                            .checked(cur_kind == FlowCheckKind::WaitGate)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w2.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.check_new_kind = FlowCheckKind::WaitGate;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("人工验收项")
-                            .checked(cur_kind == FlowCheckKind::Manual)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w3.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.check_new_kind = FlowCheckKind::Manual;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                }),
-        )
-        .when(!repo_names.is_empty(), |el| {
-            let w_repo = cx.weak_entity();
-            let rnames = repo_names.to_vec();
-            let rlbl = cur_repo.clone().unwrap_or_else(|| "工作区根".to_string());
-            el.child(
-                Button::new("deliver-verify-repo-picker")
-                    .secondary()
-                    .with_size(Size::XSmall)
-                    .label(format!("{rlbl} ▾"))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let w0 = w_repo.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("工作区根")
-                                .checked(cur_repo.is_none())
-                                .on_click(move |_, _, cx| {
-                                    if let Some(ent) = w0.upgrade() {
-                                        ent.update(cx, |this, cx| {
-                                            this.check_new_repo = None;
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        );
-                        for rn in &rnames {
-                            let rn_c = rn.clone();
-                            let w = w_repo.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(rn.clone())
-                                    .checked(cur_repo.as_deref() == Some(rn.as_str()))
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(ent) = w.upgrade() {
-                                            ent.update(cx, |this, cx| {
-                                                this.check_new_repo = Some(rn_c.clone());
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-            )
-        })
-        .child(div().w(px(170.)).child(Input::new(&app.check_new_name_input).small()))
-        .when(cur_kind == FlowCheckKind::Command, |el| {
-            el.child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .child(Input::new(&app.check_new_cmd_input).small()),
-            )
-        })
-        .child(
-            Button::new("deliver-verify-add-btn")
-                .primary()
-                .with_size(Size::XSmall)
-                .icon(LucideIcon::Plus)
-                .label("添加检查项")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.board_add_check_from_ui(window, cx);
-                })),
-        )
-        .child(
-            Button::new("deliver-verify-run-openspec-val")
-                .secondary()
-                .with_size(Size::XSmall)
-                .icon(LucideIcon::FileCheck)
-                .label(if is_validating {
-                    "校验中..."
-                } else {
-                    "OpenSpec 规范校验"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !is_validating {
-                        this.validate_openspec_action(cx);
-                    }
-                })),
-        );
-
-    box_col = box_col.child(add_bar);
-
-    let mut list = v_flex().p_3().gap_2();
-    if let Some(vs) = val_state.as_ref()
-        && !vs.ok
-        && !vs.report.trim().is_empty()
-    {
-        list = list.child(
-            v_flex()
-                .p_2()
-                .gap_1()
-                .rounded_md()
-                .border_1()
-                .border_color(tokens.danger.border)
-                .bg(tokens.danger.bg)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.danger.fg)
-                        .child("OpenSpec 规范校验失败明细"),
-                )
-                .child(
-                    div()
-                        .id("deliver-validate-err-scroll")
-                        .max_h(px(120.))
-                        .overflow_y_scroll()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(vs.report.clone()),
-                ),
-        );
-    }
-
-    if checks.is_empty() {
-        list = list.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("暂无检查项；可按波次添加编译/单测命令（如 cargo check / cargo test）、人工等待门禁或人工验收项。"),
-        );
-    } else {
-        for ck in checks {
-            let cid_run = ck.id.clone();
-            let cid_pass = ck.id.clone();
-            let cid_fail = ck.id.clone();
-            let cid_fix = ck.id.clone();
-            let cid_del = ck.id.clone();
-            let ck_run = ck.clone();
-            let st_color = match ck.status {
-                FlowCheckStatus::Passed => tokens.success.fg,
-                FlowCheckStatus::Failed => tokens.danger.fg,
-                FlowCheckStatus::Running => tokens.info.fg,
-                FlowCheckStatus::Stale => tokens.warning.fg,
-                FlowCheckStatus::Pending => theme.muted_foreground,
-            };
-            let is_running = app.running_check_ids.contains(&ck.id);
-            let mut card = v_flex()
-                .p_2p5()
-                .gap_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(if ck.status == FlowCheckStatus::Failed {
-                    tokens.danger.fg.opacity(0.45)
-                } else {
-                    theme.border
-                })
-                .bg(theme.background)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(st_color))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(format!("[{}] {}", ck.id, ck.name)),
-                                )
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded(px(4.))
-                                        .bg(theme.secondary)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(ck.kind.label()),
-                                )
-                                .when_some(ck.repo_name.clone(), |el, rn| {
-                                    el.child(
-                                        div()
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .bg(theme.primary.opacity(0.1))
-                                            .font_family("Menlo")
-                                            .text_xs()
-                                            .text_color(theme.primary)
-                                            .child(rn),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded(px(4.))
-                                        .bg(st_color.opacity(0.14))
-                                        .text_xs()
-                                        .text_color(st_color)
-                                        .child(ck.status.label()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .when(ck.kind == FlowCheckKind::Command, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-ck-run-{cid_run}"
-                                        )))
-                                        .primary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::Play)
-                                        .label(if is_running { "运行中" } else { "运行" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !is_running {
-                                                this.board_run_command_check(ck_run.clone(), cx);
-                                            }
-                                        })),
-                                    )
-                                })
-                                .when(ck.kind != FlowCheckKind::Command, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-ck-pass-{cid_pass}"
-                                        )))
-                                        .primary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::Check)
-                                        .label("确认放行")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.board_toggle_manual_check(
-                                                cid_pass.clone(),
-                                                true,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-ck-fail-{cid_fail}"
-                                        )))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .label("标记阻断")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.board_toggle_manual_check(
-                                                cid_fail.clone(),
-                                                false,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                })
-                                .when(ck.status == FlowCheckStatus::Failed, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-ck-fix-{cid_fix}"
-                                        )))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::Sparkles)
-                                        .label("派给实现修复")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.board_dispatch_check_fix(
-                                                cid_fix.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deliver-ck-del-{cid_del}"
-                                    )))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Trash)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.board_remove_check(cid_del.clone(), cx);
-                                    })),
-                                ),
-                        ),
-                );
-            if !ck.command.is_empty() {
-                card = card.child(
-                    div()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("$ {}", ck.command)),
-                );
-            }
-            if !ck.output_tail.trim().is_empty() {
-                card = card.child(
-                    div()
-                        .p_2()
-                        .rounded_sm()
-                        .bg(ui_tokens::card_surface_bg(theme))
-                        .border_1()
-                        .border_color(theme.border)
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(ck.output_tail.clone()),
-                );
-            }
-            list = list.child(card);
-        }
-    }
-
-    box_col.child(list).into_any_element()
-}
-
-/// 渲染横切「阶段交付弹窗」（按阶段作用域预选仓库、内嵌本地自检、提交/推送/拉取/合并）
-fn render_deliver_modal(
-    app: &mut ArbiterApp,
-    window: &mut Window,
-    cx: &mut Context<ArbiterApp>,
-) -> AnyElement {
-    let theme = cx.theme().clone();
-    let tokens = ui_tokens::UiTokens::from_theme(&theme);
-    let (w, h) = app.box_size("deliver-modal", 860.0, 620.0);
-    let scope = app.deliver_modal_scope;
-    let mut repos: Vec<DeliverRepoSummary> = app.collect_deliver_repo_summaries(scope);
-    repos.sort_by_key(|r| (!r.recommended_for_scope, r.dirty_cnt == 0 && r.ahead == 0));
-
-    let pending_repo_cnt = repos
-        .iter()
-        .filter(|r| r.dirty_cnt > 0 || r.ahead > 0)
-        .count();
-    let total_behind: usize = repos.iter().map(|r| r.behind).sum();
-    let total_ahead: usize = repos.iter().map(|r| r.ahead).sum();
-    let selected_dirty_targets: Vec<(String, PathBuf)> = repos
-        .iter()
-        .filter(|r| {
-            r.dirty_cnt > 0
-                && app.deliver_selected_repos.contains(&r.repo_name)
-                && !app.busy_git_repos.contains(&r.repo_name)
-        })
-        .map(|r| (r.repo_name.clone(), r.repo_path.clone()))
-        .collect();
-    let selected_cnt = repos
-        .iter()
-        .filter(|r| app.deliver_selected_repos.contains(&r.repo_name))
-        .count();
-
-    let ws_id_opt = app.active_workspace_id;
-    let active_slug = ws_id_opt.and_then(|ws_id| {
-        let cfg = app.hub.workspace_flow_config(ws_id);
-        (cfg.mode != FlowMode::Scratch)
-            .then_some(cfg.active_change)
-            .flatten()
-    });
-    let checks = ws_id_opt
-        .map(|ws_id| app.hub.flow_checks(ws_id))
-        .unwrap_or_default();
-    let repo_names: Vec<String> = repos.iter().map(|r| r.repo_name.clone()).collect();
-    let open_bug_cnt = ws_id_opt
-        .map(|ws_id| {
-            app.hub
-                .flow_bugs(ws_id)
-                .0
-                .iter()
-                .filter(|b| b.closed_at.is_none())
-                .count()
-        })
-        .unwrap_or(0);
-    let busy_git_repos = app.busy_git_repos.clone();
-    let git_busy_label = app.git_busy_label.clone();
-
-    let scope_tabs = [
-        DeliverScope::Requirement,
-        DeliverScope::Design,
-        DeliverScope::Tasks,
-        DeliverScope::All,
-    ];
-    let mut scope_bar = h_flex()
-        .px_3()
-        .py_2()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .flex_wrap()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(ui_tokens::card_surface_bg(&theme));
-
-    let mut scope_pills = h_flex().gap_1p5().items_center().flex_wrap();
-    for (idx, sc) in scope_tabs.into_iter().enumerate() {
-        let active = scope == sc;
-        let btn = Button::new(SharedString::from(format!("deliver-scope-{idx}")))
-            .with_size(Size::XSmall)
-            .label(sc.label());
-        let btn = if active {
-            btn.primary()
-        } else {
-            btn.secondary()
-        };
-        scope_pills = scope_pills.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.set_deliver_modal_scope(sc, cx);
-        })));
-    }
-
-    scope_bar = scope_bar.child(scope_pills).child(
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .flex_wrap()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("已勾选 {selected_cnt}/{} 仓", repos.len())),
-            )
-            .when(total_behind > 0, |el| {
-                el.child(
-                    Button::new("deliver-pull-all")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::ArrowDownToLine)
-                        .label(format!("拉取全部 (↓{total_behind})"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pull_workspace_repos(None, cx);
-                        })),
-                )
-            })
-            .when(total_ahead > 0, |el| {
-                el.child(
-                    Button::new("deliver-push-all")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::ArrowUpFromLine)
-                        .label(format!("推送全部 (↑{total_ahead})"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.push_workspace_repos(None, cx);
-                        })),
-                )
-            }),
-    );
-
-    let mut scroll = v_flex()
-        .id("deliver-modal-scroll")
-        .flex_1()
-        .min_h(px(180.))
-        .overflow_y_scroll()
-        .gap_2p5();
-
-    if matches!(scope, DeliverScope::Tasks | DeliverScope::All)
-        && let Some(ws_id) = ws_id_opt
-    {
-        scroll = scroll.child(render_deliver_verify_fold(
-            app,
-            ws_id,
-            &checks,
-            &repo_names,
-            &theme,
-            cx,
-        ));
-    }
-
-    if repos.is_empty() {
-        scroll = scroll.child(ui_tokens::empty_state_view(
-            LucideIcon::GitCommitHorizontal,
-            "当前工作区无待交付仓库",
-            "当工作区或挂载子仓存在代码与文档改动时，可在此按阶段上下文生成说明并提交推送。",
-            &theme,
-        ));
-    } else {
-        for r in &repos {
-            let is_selected = app.deliver_selected_repos.contains(&r.repo_name);
-            let busy_this = busy_git_repos.contains(&r.repo_name);
-            let rname_toggle = r.repo_name.clone();
-            let rname_gen = r.repo_name.clone();
-            let rname_commit = r.repo_name.clone();
-            let rpath_commit = r.repo_path.clone();
-            let rname_push = r.repo_name.clone();
-            let rpath_push = r.repo_path.clone();
-            let rname_push_only = r.repo_name.clone();
-            let rname_pull = r.repo_name.clone();
-            let rname_merge = r.repo_name.clone();
-
-            let mut header_badges = h_flex().gap_1p5().items_center().flex_wrap();
-            if r.recommended_for_scope {
-                header_badges =
-                    header_badges.child(ui_tokens::status_pill("本阶段推荐", &tokens.info));
-            }
-            if r.dirty_cnt > 0 {
-                header_badges = header_badges.child(ui_tokens::status_pill(
-                    format!("未提交 {}", r.dirty_cnt),
-                    &tokens.warning,
-                ));
-            }
-            if r.ahead > 0 {
-                header_badges = header_badges.child(ui_tokens::status_pill(
-                    format!("待推送 ↑{}", r.ahead),
-                    &tokens.info,
-                ));
-            }
-            if r.behind > 0 {
-                header_badges = header_badges.child(ui_tokens::status_pill(
-                    format!("落后 ↓{}", r.behind),
-                    &tokens.warning,
-                ));
-            }
-            if r.dirty_cnt == 0 && r.ahead == 0 && r.behind == 0 {
-                header_badges =
-                    header_badges.child(ui_tokens::status_pill("已干净同步", &tokens.success));
-            }
-            header_badges = header_badges.child(
-                Button::new(SharedString::from(format!("deliver-diff-{}", r.repo_name)))
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::FileDiff)
-                    .label("查看 Diff")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.code_sub_mode = CodeSubMode::Changes;
-                        this.close_deliver_modal(cx);
-                        this.switch_main_tab(MainTab::Code, false, cx);
-                    })),
-            );
-
-            let mut card = v_flex()
-                .p_3()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(if is_selected {
-                    theme.primary.opacity(0.45)
-                } else if r.recommended_for_scope {
-                    tokens.info.border
-                } else {
-                    theme.border
-                })
-                .bg(ui_tokens::card_surface_bg(&theme))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "deliver-select-{}",
-                                            r.repo_name
-                                        )))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_deliver_repo_selected(&rname_toggle, cx);
-                                        }))
-                                        .child(render_modern_checkbox(is_selected, &theme)),
-                                )
-                                .child(
-                                    Icon::new(if r.is_spec_hub {
-                                        LucideIcon::BookOpen
-                                    } else {
-                                        LucideIcon::FolderGit2
-                                    })
-                                    .size(px(14.))
-                                    .text_color(theme.primary),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(if r.is_spec_hub {
-                                            format!("{}（需求总仓）", r.repo_name)
-                                        } else {
-                                            r.repo_name.clone()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded(px(4.))
-                                        .bg(theme.secondary)
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(r.branch.clone()),
-                                ),
-                        )
-                        .child(header_badges),
-                );
-
-            if !r.changed_files.is_empty() {
-                let preview_max = 5usize;
-                let extra = r.changed_files.len().saturating_sub(preview_max);
-                let mut files_row = h_flex().gap_1p5().items_center().flex_wrap();
-                for f in r.changed_files.iter().take(preview_max) {
-                    files_row = files_row.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(f.clone()),
-                    );
-                }
-                if extra > 0 {
-                    files_row = files_row.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("+{extra} 个文件")),
-                    );
-                }
-                card = card.child(files_row);
-            }
-
-            if r.dirty_cnt > 0 {
-                let input = app.ensure_deliver_commit_input(&r.repo_name, window, cx);
-                card = card.child(Input::new(&input).small()).child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new(SharedString::from(format!("deliver-gen-{}", r.repo_name)))
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::Sparkles)
-                                .label("AI/模板生成提交说明")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.generate_deliver_commit_msg(
-                                        &rname_gen, scope, window, cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .flex_wrap()
-                                .when(r.behind > 0, |el| {
-                                    let rn_pull = rname_pull.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-pull-dirty-{}",
-                                            r.repo_name
-                                        )))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::ArrowDownToLine)
-                                        .label(format!("拉取 (↓{})", r.behind))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pull_workspace_repos(Some(rn_pull.clone()), cx);
-                                        })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deliver-merge-{}",
-                                        r.repo_name
-                                    )))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::GitMerge)
-                                    .label("合并/分支…")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_git_ops_modal(Some(rname_merge.clone()), cx);
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deliver-commit-only-{}",
-                                        r.repo_name
-                                    )))
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::GitCommitHorizontal)
-                                    .label(if busy_this { "处理中..." } else { "仅提交" })
-                                    .disabled(busy_this)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !busy_this {
-                                            this.ship_commit_repo(
-                                                rname_commit.clone(),
-                                                rpath_commit.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deliver-commit-push-{}",
-                                        r.repo_name
-                                    )))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::ArrowUpFromLine)
-                                    .label(if busy_this {
-                                        "处理中..."
-                                    } else {
-                                        "提交并推送"
-                                    })
-                                    .disabled(busy_this)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !busy_this {
-                                            this.ship_commit_repo(
-                                                rname_push.clone(),
-                                                rpath_push.clone(),
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                                ),
-                        ),
-                );
-            } else {
-                card = card.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(if r.ahead > 0 {
-                                    format!(
-                                        "工作树无未提交改动，有 {} 个本地提交待推送至远端分支",
-                                        r.ahead
-                                    )
-                                } else {
-                                    "工作树已干净，无待提交/待推送变更".to_string()
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .when(r.behind > 0, |el| {
-                                    let rn_pull = rname_pull.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-pull-clean-{}",
-                                            r.repo_name
-                                        )))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::ArrowDownToLine)
-                                        .label(format!("拉取 (↓{})", r.behind))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pull_workspace_repos(Some(rn_pull.clone()), cx);
-                                        })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "deliver-merge-clean-{}",
-                                        r.repo_name
-                                    )))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::GitMerge)
-                                    .label("合并/分支…")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_git_ops_modal(Some(rname_merge.clone()), cx);
-                                    })),
-                                )
-                                .when(r.ahead > 0, |el| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "deliver-push-only-{}",
-                                            r.repo_name
-                                        )))
-                                        .primary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::ArrowUpFromLine)
-                                        .label(format!("推送分支 (↑{})", r.ahead))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.push_workspace_repos(
-                                                Some(rname_push_only.clone()),
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                }),
-                        ),
-                );
-            }
-
-            scroll = scroll.child(card);
-        }
-    }
-
-    let selected_dirty_cnt = selected_dirty_targets.len();
-
-    v_flex()
-        .id("modal-deliver-card")
-        .relative()
-        .occlude()
-        .overflow_hidden()
-        .w(px(w))
-        .h(px(h))
-        .max_w(px(1140.))
-        .max_h(px(820.))
-        .p_5()
-        .gap_3()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            Icon::new(LucideIcon::GitCommitHorizontal)
-                                .size(px(16.))
-                                .text_color(theme.primary),
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("阶段交付"),
-                        )
-                        .when_some(active_slug, |el, chg| {
-                            el.child(ui_tokens::status_pill(chg, &tokens.info))
-                        })
-                        .child(ui_tokens::status_pill(
-                            if pending_repo_cnt > 0 {
-                                format!("{pending_repo_cnt} 仓待交付")
-                            } else {
-                                "全部仓库已干净".to_string()
-                            },
-                            if pending_repo_cnt > 0 {
-                                &tokens.warning
-                            } else {
-                                &tokens.success
-                            },
-                        ))
-                        .when(open_bug_cnt > 0, |el| {
-                            el.child(ui_tokens::status_pill(
-                                format!("未关闭 Bug {open_bug_cnt}"),
-                                &tokens.warning,
-                            ))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            Button::new("deliver-modal-branches")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::GitBranch)
-                                .label("分支管理…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_git_ops_modal(None, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("deliver-modal-refresh")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::RefreshCw)
-                                .label("刷新状态")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_diffs(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("deliver-modal-close-x")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_deliver_modal(cx);
-                                })),
-                        ),
-                ),
-        )
-        .child(scope_bar)
-        .child(scroll)
-        .child(
-            h_flex()
-                .pt_1()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            git_busy_label
-                                .unwrap_or_else(|| "按当前阶段作用域提交或推送后可随时返回继续迭代。".to_string()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .when(selected_dirty_cnt > 0, |el| {
-                            let targets = selected_dirty_targets.clone();
-                            el.child(
-                                Button::new("deliver-commit-push-selected")
-                                    .secondary()
-                                    .with_size(Size::Small)
-                                    .icon(LucideIcon::ArrowUpFromLine)
-                                    .label(format!("提交并推送已选 ({selected_dirty_cnt})"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        for (rn, rp) in &targets {
-                                            this.ship_commit_repo(
-                                                rn.clone(),
-                                                rp.clone(),
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("deliver-modal-close")
-                                .secondary()
-                                .with_size(Size::Small)
-                                .label("关闭")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_deliver_modal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("deliver-modal-goto-archive")
-                                .primary()
-                                .with_size(Size::Small)
-                                .icon(LucideIcon::Archive)
-                                .label("前往独立归档收尾")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_archive_modal(cx);
-                                })),
-                        ),
-                ),
-        )
-        .child(render_box_resize_grip(
-            "deliver-modal",
-            (860.0, 620.0),
-            (620.0, 420.0),
-            &theme,
-            cx,
-        ))
-        .into_any_element()
-}
-
-/// 渲染独立「归档收尾弹窗」（完结总览 / OpenSpec 归档 & 知识沉淀 / 归档 MR / Worktree 清理与不可逆边界保护）
-fn render_archive_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let tokens = ui_tokens::UiTokens::from_theme(&theme);
-    let (w, h) = app.box_size("archive-modal", 860.0, 640.0);
-
-    let Some(ws) = app.active_workspace() else {
-        return v_flex()
-            .id("modal-archive-empty-card")
-            .relative()
-            .occlude()
-            .w(px(480.))
-            .p_5()
-            .gap_3()
-            .rounded_xl()
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .shadow_xl()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("归档收尾"),
-                    )
-                    .child(
-                        Button::new("archive-empty-close-x")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::X)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_archive_modal(cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("请先在左侧选择一个工作区后再执行归档收尾。"),
-            )
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("archive-empty-close")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .label("关闭")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_archive_modal(cx);
-                        })),
-                ),
-            )
-            .into_any_element();
-    };
-    let Some(proj) = app.active_project() else {
-        return div().into_any_element();
-    };
-
-    let ws_id = ws.id;
-    let pid_del = proj.id;
-    let wid_del = ws.id;
-    let ws_is_wt = ws.is_worktree();
-    let cfg = app.hub.workspace_flow_config(ws_id);
-    let tasks: Vec<FlowTask> = app.active_flow_tasks(ws_id);
-    let checks = app.hub.flow_checks(ws_id);
-    let rows = app.collect_deliver_repo_summaries(DeliverScope::All);
-
-    let total_tasks = tasks.len();
-    let done_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Done)
-        .count();
-    let review_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Review)
-        .count();
-    let doing_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Doing)
-        .count();
-    let todo_cnt = tasks
-        .iter()
-        .filter(|t| t.status == SwarmTaskStatus::Todo)
-        .count();
-    let unfinished_cnt = total_tasks.saturating_sub(done_cnt);
-    let completion_pct = if total_tasks == 0 {
-        100
-    } else {
-        (done_cnt * 100) / total_tasks
-    };
-
-    let passed_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Passed)
-        .count();
-    let failed_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Failed)
-        .count();
-    let pending_checks = checks.len().saturating_sub(passed_checks + failed_checks);
-    let val_state = app.board_validate_reports.get(&ws_id).cloned();
-
-    let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
-    let slug = if has_active_change {
-        cfg.active_change
-            .clone()
-            .or_else(|| ws.worktree_spec().and_then(|s| s.change_slug.clone()))
-    } else {
-        None
-    };
-
-    let is_multi_spec_archive = has_active_change
-        && (rows
-            .iter()
-            .filter(|r| r.spec_change_dir_name.is_some())
-            .count()
-            > 1
-            || ws.worktree_spec().is_some_and(|s| {
-                !s.business_repos().is_empty() && s.mounted_repos.iter().any(|r| r.is_spec_hub)
-            }));
-
-    let busy_arch = app.busy_archive_ws.contains(&ws_id);
-    let busy_del = app.busy_delete_ws.contains(&ws_id);
-    let busy_git_repos = app.busy_git_repos.clone();
-    let last_archive_report = app.last_archive_report.clone();
-    let irreversible = app.has_executed_irreversible_archive_action()
-        || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed;
-    let can_rollback_to_tasks =
-        app.archive_modal_confirm_step == ArchiveConfirmStep::Overview && !irreversible;
-
-    let dirty_repo_cnt = rows.iter().filter(|r| r.dirty_cnt > 0).count();
-    let ahead_repo_cnt = rows.iter().filter(|r| r.ahead > 0).count();
-    let pending_repo_cnt = rows
-        .iter()
-        .filter(|r| r.dirty_cnt > 0 || r.ahead > 0)
-        .count();
-
-    let mut scroll = v_flex()
-        .id("archive-modal-scroll")
-        .flex_1()
-        .min_h(px(200.))
-        .overflow_y_scroll()
-        .gap_3();
-
-    // Step 1：完结总览
-    let mut step1_card = v_flex()
-        .p_3()
-        .gap_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(ui_tokens::card_surface_bg(&theme))
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Step 1 · 完结总览"),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .flex_wrap()
-                        .child(ui_tokens::status_pill(
-                            format!("任务完成率: {done_cnt}/{total_tasks} ({completion_pct}%)"),
-                            if unfinished_cnt == 0 {
-                                &tokens.success
-                            } else {
-                                &tokens.warning
-                            },
-                        ))
-                        .child(ui_tokens::status_pill(
-                            format!("自检: {passed_checks} 通过 / {failed_checks} 失败 / {pending_checks} 待运行"),
-                            if failed_checks > 0 {
-                                &tokens.danger
-                            } else if pending_checks > 0 {
-                                &tokens.warning
-                            } else {
-                                &tokens.success
-                            },
-                        ))
-                        .when_some(val_state.as_ref(), |el, vs| {
-                            let (lbl, tone) = if vs.stale {
-                                ("规范校验待更新", &tokens.warning)
-                            } else if vs.ok {
-                                ("规范校验通过", &tokens.success)
-                            } else {
-                                ("规范校验未通过", &tokens.danger)
-                            };
-                            el.child(ui_tokens::status_pill(lbl, tone))
-                        }),
-                ),
-        );
-
-    if unfinished_cnt > 0 || failed_checks > 0 || dirty_repo_cnt > 0 {
-        let mut reminders = Vec::new();
-        if review_cnt > 0 || doing_cnt > 0 || todo_cnt > 0 {
-            reminders.push(format!(
-                "任务提醒：待审查 (Review) {review_cnt} 项、进行中 (Doing) {doing_cnt} 项、待办 {todo_cnt} 项"
-            ));
-        }
-        if failed_checks > 0 {
-            reminders.push(format!("自检提醒：存在 {failed_checks} 项未通过的本地自检"));
-        }
-        if dirty_repo_cnt > 0 {
-            reminders.push(format!(
-                "代码提醒：尚有 {dirty_repo_cnt} 个仓库存在未提交改动，建议先在阶段交付中提交后再归档"
-            ));
-        }
-        step1_card = step1_card.child(
-            h_flex()
-                .p_2()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .rounded_md()
-                .border_1()
-                .border_color(tokens.warning.border)
-                .bg(tokens.warning.bg)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(tokens.warning.fg)
-                        .child(reminders.join("；")),
-                )
-                .when(dirty_repo_cnt > 0, |el| {
-                    el.child(
-                        Button::new("archive-step1-goto-deliver")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::GitCommitHorizontal)
-                            .label("前往阶段交付提交")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_deliver_modal(DeliverScope::Tasks, cx);
-                            })),
-                    )
-                }),
-        );
-    } else {
-        step1_card = step1_card.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("全部任务已完成且无失败自检，可继续执行 OpenSpec 归档、推送/MR 与工作区清理。"),
-        );
-    }
-    let (archive_bugs, _) = app.hub.flow_bugs(ws_id);
-    let open_bug_cnt = archive_bugs.iter().filter(|b| b.closed_at.is_none()).count();
-    let unsynced_bug_ids: Vec<String> = archive_bugs
-        .iter()
-        .filter(|b| b.closed_at.is_none() && b.revision_pending)
-        .map(|b| b.id.to_string())
-        .collect();
-    if open_bug_cnt > 0 || !unsynced_bug_ids.is_empty() {
-        let mut hints = Vec::new();
-        if open_bug_cnt > 0 {
-            hints.push(format!("尚有 {open_bug_cnt} 个未关闭 Bug"));
-        }
-        if !unsynced_bug_ids.is_empty() {
-            hints.push(format!(
-                "方案缺陷（BUG-{}）对应的方案/需求文档尚未同步修订",
-                unsynced_bug_ids.join("/")
-            ));
-        }
-        step1_card = step1_card.child(
-            div()
-                .p_2()
-                .rounded_md()
-                .border_1()
-                .border_color(tokens.warning.border)
-                .bg(tokens.warning.bg)
-                .text_xs()
-                .text_color(tokens.warning.fg)
-                .child(format!("软提示（不阻断归档）：{}", hints.join("；"))),
-        );
-    }
-    scroll = scroll.child(step1_card);
-
-    // Step 2：OpenSpec 归档 & 知识沉淀
-    let archive_targets: Vec<(String, PathBuf, String, bool)> = rows
-        .iter()
-        .filter_map(|r| {
-            r.spec_change_dir_name.as_ref().map(|dir_name| {
-                (
-                    r.repo_name.clone(),
-                    r.repo_path.clone(),
-                    dir_name.clone(),
-                    r.is_spec_hub,
-                )
-            })
-        })
-        .collect();
-
-    let mut step2_card = v_flex()
-        .p_3()
-        .gap_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(ui_tokens::card_surface_bg(&theme))
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child("Step 2 · OpenSpec 归档 & 知识沉淀"),
-                                )
-                                .when_some(slug.clone(), |el, chg| {
-                                    el.child(ui_tokens::status_pill(chg, &tokens.info))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(if !has_active_change && last_archive_report.is_none() {
-                                    "当前工作区未绑定活跃 OpenSpec 变更（可直接执行下方分支推送或 Worktree 清理）。"
-                                } else if is_multi_spec_archive {
-                                    "按「业务子仓 → 需求总仓 (SpecHub)」顺序拉取合并主分支，创建 openspec-archive/<原分支>、沉淀本仓 openspec/knowledge/ 知识文档并推送创建 MR。"
-                                } else {
-                                    "自动拉取合并主分支，创建 openspec-archive/<原分支>、沉淀本仓 openspec/knowledge/ 知识文档并推送创建 MR。"
-                                }),
-                        )
-                        .when(!archive_targets.is_empty(), |el| {
-                            let mut pills = h_flex().gap_1p5().items_center().flex_wrap().child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("归档目标:"),
-                            );
-                            for (rname, _, dir_name, is_hub) in &archive_targets {
-                                let label = if *is_hub {
-                                    format!("{rname} (总仓)")
-                                } else if slug.as_deref() != Some(dir_name.as_str()) {
-                                    format!("{rname} · {dir_name}")
-                                } else {
-                                    rname.clone()
-                                };
-                                pills = pills.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(theme.secondary)
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(label),
-                                );
-                            }
-                            el.child(pills)
-                        }),
-                )
-                .when(has_active_change, |el| {
-                    el.child(
-                        Button::new("archive-step2-run-all")
-                            .primary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Archive)
-                            .label(if busy_arch {
-                                "归档中..."
-                            } else if is_multi_spec_archive {
-                                "一键归档（子仓 → 总仓）"
-                            } else {
-                                "归档当前 Spec"
-                            })
-                            .disabled(busy_arch)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !busy_arch {
-                                    this.ship_archive_workspace_specs(cx);
-                                }
-                            })),
-                    )
-                }),
-        );
-
-    if archive_targets.len() > 1 && has_active_change {
-        let mut single_row = h_flex().gap_1p5().items_center().flex_wrap().child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("按仓单独归档:"),
-        );
-        for (rname, rpath, dir_name, is_hub) in &archive_targets {
-            if *is_hub {
-                continue;
-            }
-            let rn_c = rname.clone();
-            let rp_c = rpath.clone();
-            let dir_c = dir_name.clone();
-            let repo_busy = busy_git_repos.contains(rname);
-            single_row = single_row.child(
-                Button::new(SharedString::from(format!("archive-single-{rname}")))
-                    .secondary()
-                    .with_size(Size::XSmall)
-                    .label(if repo_busy {
-                        format!("{rname} 归档中...")
-                    } else {
-                        format!("仅归档 {rname}")
-                    })
-                    .disabled(repo_busy || busy_arch)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ship_archive_repo_spec(rn_c.clone(), rp_c.clone(), dir_c.clone(), cx);
-                    })),
-            );
-        }
-        step2_card = step2_card.child(single_row);
-    }
-
-    if let Some(rep) = &last_archive_report {
-        let overall_color = if rep.all_ok {
-            tokens.success.fg
-        } else {
-            tokens.danger.fg
-        };
-        let is_missing_baseline_spec_err = !rep.all_ok
-            && rep.results.iter().any(|item| {
-                !item.ok
-                    && (item.message.contains("target spec does not exist")
-                        || item.message.contains("only ADDED requirements")
-                        || (item.message.contains("MODIFIED")
-                            && item.message.contains("existing spec")))
-            });
-        let mut rep_list = v_flex()
-            .p_2p5()
-            .gap_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(overall_color.opacity(0.35))
-            .bg(if rep.all_ok {
-                theme.background
-            } else {
-                tokens.danger.bg
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(overall_color)
-                    .child(if rep.all_ok {
-                        "归档全部成功"
-                    } else {
-                        "部分仓库归档失败，后续仓库与总仓已保护性中止"
-                    }),
-            );
-
-        for item in &rep.results {
-            let st_color = if item.ok {
-                tokens.success.fg
-            } else {
-                tokens.danger.fg
-            };
-            rep_list = rep_list.child(
-                v_flex()
-                    .p_2()
-                    .gap_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded_sm()
-                                            .bg(st_color.opacity(0.14))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(st_color)
-                                            .child(if item.ok { "成功" } else { "失败" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(if item.is_spec_hub {
-                                                format!("{} (总仓)", item.repo_name)
-                                            } else {
-                                                item.repo_name.clone()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .when_some(item.archive_branch.clone(), |el, abr| {
-                                        el.child(ui_tokens::status_pill(abr, &tokens.info))
-                                    })
-                                    .when_some(item.knowledge_path.clone(), |el, kpath| {
-                                        el.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded_sm()
-                                                .bg(theme.secondary)
-                                                .font_family("Menlo")
-                                                .text_xs()
-                                                .text_color(theme.foreground)
-                                                .child(kpath),
-                                        )
-                                    })
-                                    .when_some(item.mr_url.clone(), |el, url| {
-                                        let url_open = url.clone();
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "archive-open-mr-{}",
-                                                item.repo_name
-                                            )))
-                                            .secondary()
-                                            .with_size(Size::XSmall)
-                                            .icon(LucideIcon::ExternalLink)
-                                            .label("打开 MR 确认合并")
-                                            .tooltip(url)
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&url_open);
-                                            }),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .font_family("Menlo")
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(item.change_dir_name.clone()),
-                                    ),
-                            ),
-                    )
-                    .when(!item.message.trim().is_empty(), |el| {
-                        el.child(
-                            div()
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(if item.ok {
-                                    theme.muted_foreground
-                                } else {
-                                    tokens.danger.fg
-                                })
-                                .child(item.message.clone()),
-                        )
-                    }),
-            );
-        }
-
-        if !rep.all_ok {
-            for r in &rows {
-                if let Some(dir_name) = &r.spec_change_dir_name
-                    && !rep.results.iter().any(|res| res.repo_name == r.repo_name)
-                {
-                    rep_list = rep_list.child(
-                        h_flex()
-                            .p_2()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded_sm()
-                                            .bg(tokens.warning.bg)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.warning.fg)
-                                            .child("已跳过"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(if r.is_spec_hub {
-                                                format!("{} (总仓)", r.repo_name)
-                                            } else {
-                                                r.repo_name.clone()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(dir_name.clone()),
-                            ),
-                    );
-                }
-            }
-        }
-
-        if !rep.all_ok && has_active_change {
-            let hint_text = if is_missing_baseline_spec_err {
-                "原因：目标规范仓中尚未建立对应的基线 specs/ 文件，而变更内包含 MODIFIED/REMOVED 片段；可先补齐基线规范，或点击右侧「跳过 Specs 归档」仅归档变更目录。"
-            } else {
-                "若确定无需同步 specs/ 增量，可尝试「跳过 Specs 归档 (--skip-specs)」直接完成变更归档。"
-            };
-            rep_list = rep_list.child(
-                h_flex()
-                    .pt_1()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(hint_text),
-                    )
-                    .child(
-                        Button::new("archive-step2-skip-specs")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Archive)
-                            .label(if busy_arch {
-                                "归档中..."
-                            } else {
-                                "跳过 Specs 归档 (--skip-specs)"
-                            })
-                            .disabled(busy_arch)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !busy_arch {
-                                    this.ship_archive_workspace_specs_ex(true, cx);
-                                }
-                            })),
-                    ),
-            );
-        }
-
-        step2_card = step2_card.child(rep_list);
-    }
-    scroll = scroll.child(step2_card);
-
-    // Step 3：归档分支推送 / MR
-    let mut step3_card = v_flex()
-        .p_3()
-        .gap_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(ui_tokens::card_surface_bg(&theme))
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Step 3 · 归档分支推送与 MR"),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .when(ahead_repo_cnt > 0, |el| {
-                            el.child(
-                                Button::new("archive-step3-push-all")
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::ArrowUpFromLine)
-                                    .label(format!("推送全部待推送仓 ({ahead_repo_cnt})"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.push_workspace_repos(None, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("archive-step3-git-ops")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::GitBranch)
-                                .label("分支管理 / 合并…")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_git_ops_modal(None, cx);
-                                })),
-                        ),
-                ),
-        );
-
-    if rows.is_empty() {
-        step3_card = step3_card.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("当前工作区暂无可操作的 Git 仓库。"),
-        );
-    } else {
-        for r in &rows {
-            let rn_pull = r.repo_name.clone();
-            let rn_push = r.repo_name.clone();
-            let rn_merge = r.repo_name.clone();
-            let rep_item = last_archive_report
-                .as_ref()
-                .and_then(|rep| rep.results.iter().find(|x| x.repo_name == r.repo_name));
-
-            step3_card = step3_card.child(
-                h_flex()
-                    .p_2()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(if r.is_spec_hub {
-                                        format!("{} (总仓)", r.repo_name)
-                                    } else {
-                                        r.repo_name.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .bg(theme.secondary)
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(r.branch.clone()),
-                            )
-                            .when(r.dirty_cnt > 0, |el| {
-                                el.child(ui_tokens::status_pill(
-                                    format!("未提交 {}", r.dirty_cnt),
-                                    &tokens.warning,
-                                ))
-                            })
-                            .when(r.ahead > 0, |el| {
-                                el.child(ui_tokens::status_pill(
-                                    format!("待推送 ↑{}", r.ahead),
-                                    &tokens.info,
-                                ))
-                            })
-                            .when(r.behind > 0, |el| {
-                                el.child(ui_tokens::status_pill(
-                                    format!("落后 ↓{}", r.behind),
-                                    &tokens.warning,
-                                ))
-                            })
-                            .when(r.dirty_cnt == 0 && r.ahead == 0 && r.behind == 0, |el| {
-                                el.child(ui_tokens::status_pill("已同步", &tokens.success))
-                            })
-                            .when_some(
-                                rep_item.and_then(|x| x.archive_branch.clone()),
-                                |el, abr| el.child(ui_tokens::status_pill(abr, &tokens.info)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .when(r.behind > 0, |el| {
-                                let rn = rn_pull.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "archive-s3-pull-{}",
-                                        r.repo_name
-                                    )))
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::ArrowDownToLine)
-                                    .label(format!("拉取 (↓{})", r.behind))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.pull_workspace_repos(Some(rn.clone()), cx);
-                                    })),
-                                )
-                            })
-                            .when(r.ahead > 0, |el| {
-                                let rn = rn_push.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "archive-s3-push-{}",
-                                        r.repo_name
-                                    )))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::ArrowUpFromLine)
-                                    .label(format!("推送 (↑{})", r.ahead))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.push_workspace_repos(Some(rn.clone()), cx);
-                                    })),
-                                )
-                            })
-                            .when_some(
-                                rep_item.and_then(|x| x.mr_url.clone()),
-                                |el, url| {
-                                    let url_open = url.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "archive-s3-mr-{}",
-                                            r.repo_name
-                                        )))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::ExternalLink)
-                                        .label("打开 MR")
-                                        .tooltip(url)
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url_open);
-                                        }),
-                                    )
-                                },
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "archive-s3-merge-{}",
-                                    r.repo_name
-                                )))
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::GitMerge)
-                                .label("合并/分支…")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_git_ops_modal(Some(rn_merge.clone()), cx);
-                                })),
-                            ),
-                    ),
-            );
-        }
-    }
-    scroll = scroll.child(step3_card);
-
-    // Step 4：Worktree 与本地分支安全清理
-    if ws_is_wt {
-        let branch_cleanup_previews: Vec<String> = rows
-            .iter()
-            .filter(|r| {
-                !r.branch.is_empty()
-                    && !matches!(
-                        r.branch.as_str(),
-                        "main" | "master" | "develop" | "dev" | "HEAD"
-                    )
-            })
-            .map(|r| {
-                let orig = r.branch.strip_prefix("openspec-archive/").unwrap_or(&r.branch);
-                format!("{} ({}、openspec-archive/{})", r.repo_name, orig, orig)
-            })
-            .collect();
-
-        scroll = scroll.child(
-            v_flex()
-                .p_3()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(if pending_repo_cnt > 0 {
-                    tokens.warning.border
-                } else {
-                    theme.border
-                })
-                .bg(ui_tokens::card_surface_bg(&theme))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child("Step 4 · Worktree 与本地分支安全清理"),
-                                )
-                                .child(if pending_repo_cnt == 0 {
-                                    ui_tokens::status_pill("全部仓库已干净，可安全清理", &tokens.success)
-                                } else {
-                                    ui_tokens::status_pill(
-                                        format!("尚有 {pending_repo_cnt} 仓含未提交或未推送变更"),
-                                        &tokens.warning,
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new("archive-step4-cleanup-wt")
-                                .danger()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::Trash)
-                                .label(if busy_del {
-                                    "清理中..."
-                                } else {
-                                    "安全清理 Worktree 及分支"
-                                })
-                                .disabled(busy_del)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !busy_del {
-                                        this.delete_workspace_by_id(pid_del, wid_del, false, cx);
-                                    }
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("安全校验未提交修改、未追踪文件与未推送提交后移除 Worktree 工作区，并一并清理已合并/已推送的本地业务分支与 openspec-archive/ 归档分支（不删远端分支；若存在未提交/未推送改动将弹出强制清理二次确认）。"),
-                )
-                .when(!branch_cleanup_previews.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "将同步清理本地分支：{}",
-                                branch_cleanup_previews.join("、")
-                            )),
-                    )
-                }),
-        );
-    }
-
-    v_flex()
-        .id("modal-archive-card")
-        .relative()
-        .occlude()
-        .overflow_hidden()
-        .w(px(w))
-        .h(px(h))
-        .max_w(px(1140.))
-        .max_h(px(820.))
-        .p_5()
-        .gap_3()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(if irreversible {
-            tokens.danger.fg.opacity(0.45)
-        } else {
-            theme.border
-        })
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            Icon::new(LucideIcon::Archive)
-                                .size(px(16.))
-                                .text_color(theme.primary),
-                        )
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("归档收尾"),
-                        )
-                        .when_some(slug.clone(), |el, chg| {
-                            el.child(ui_tokens::status_pill(chg, &tokens.info))
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("Rev {}", cfg.revision.max(1))),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            Button::new("archive-modal-refresh")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::RefreshCw)
-                                .label("刷新状态")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_diffs(cx);
-                                    this.refresh_openspec_snapshot(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("archive-modal-close-x")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_archive_modal(cx);
-                                })),
-                        ),
-                ),
-        )
-        .when(irreversible, |el| {
-            el.child(
-                h_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .items_start()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(tokens.danger.border)
-                    .bg(tokens.danger.bg)
-                    .child(
-                        Icon::new(LucideIcon::TriangleAlert)
-                            .size(px(15.))
-                            .text_color(tokens.danger.fg),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.danger.fg)
-                                    .child("不可逆物理边界警示：已执行外部归档 / 推送 / MR 动作"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child("OpenSpec 归档、远端分支推送与 MR 创建属于外部不可逆动作，不支持在界面上伪造一键回退；如需继续修正，请在归档分支或新变更中增量处理。"),
-                            ),
-                    ),
-            )
-        })
-        .child(scroll)
-        .child(
-            h_flex()
-                .pt_1()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .when(can_rollback_to_tasks, |el| {
-                            el.child(
-                                Button::new("archive-modal-back-to-tasks")
-                                    .secondary()
-                                    .with_size(Size::Small)
-                                    .icon(LucideIcon::RotateCcw)
-                                    .label("退回 ③ 任务继续修改")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_active_board_sub_view(BoardSubView::Tasks);
-                                        this.close_archive_modal(cx);
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    Button::new("archive-modal-close")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .label("关闭")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_archive_modal(cx);
-                        })),
-                ),
-        )
-        .child(render_box_resize_grip(
-            "archive-modal",
-            (860.0, 640.0),
-            (640.0, 440.0),
-            &theme,
-            cx,
-        ))
-        .into_any_element()
-}
-
 /// Proposal 基线快照恢复二次确认框（展示基线与当前磁盘 `proposal.md` 版本对比及 unified diff 预览）
 fn render_baseline_restore_confirm_modal(
     app: &mut ArbiterApp,
@@ -13996,7 +12646,7 @@ fn render_baseline_restore_confirm_modal(
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("恢复 Proposal 基线快照"),
+                            .child("恢复提案基线"),
                     )
                     .child(
                         Button::new("baseline-restore-empty-close-x")
@@ -14118,7 +12768,7 @@ fn render_baseline_restore_confirm_modal(
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("确认恢复 Proposal 基线快照"),
+                                .child("恢复提案基线"),
                         )
                         .child(ui_tokens::status_pill(
                             preview.change_slug.clone(),
@@ -14216,7 +12866,7 @@ fn render_baseline_restore_confirm_modal(
                         .danger()
                         .with_size(Size::Small)
                         .icon(LucideIcon::RotateCcw)
-                        .label("确认恢复至基线快照")
+                        .label("恢复基线")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_restore_proposal_baseline_snapshot(cx);
                         })),

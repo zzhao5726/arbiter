@@ -105,6 +105,17 @@ pub struct CliProvider {
     pub pre_launch_cmd: Option<String>,
     #[serde(default)]
     pub model_flag: Option<String>,
+    #[serde(default)]
+    pub models_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub models_probe: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// 判断指定 Provider 是否支持原生 Stop Hook 权威忙闲通知
+pub fn provider_has_stop_hook(provider_id: &str) -> bool {
+    matches!(provider_id, "agy" | "claude" | "cursor-agent")
 }
 
 impl CliProvider {
@@ -305,6 +316,12 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 provider.session_config = def.session_config.clone();
                 dirty = true;
             }
+            if provider.id == "claude"
+                && let Some(sc) = provider.session_config.as_mut()
+                && merge_claude_user_prompt_submit_hook(&mut sc.template)
+            {
+                dirty = true;
+            }
             if provider.model_flag.is_none() && def.model_flag.is_some() {
                 provider.model_flag = def.model_flag.clone();
                 dirty = true;
@@ -322,6 +339,38 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(providers)
+}
+
+fn merge_claude_user_prompt_submit_hook(template: &mut String) -> bool {
+    let Ok(mut root) = serde_json::from_str::<Value>(template) else {
+        return false;
+    };
+    let Some(root_obj) = root.as_object_mut() else {
+        return false;
+    };
+    let hooks_val = root_obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(hooks_obj) = hooks_val.as_object_mut() else {
+        return false;
+    };
+    if hooks_obj.contains_key("UserPromptSubmit") {
+        return false;
+    }
+    hooks_obj.insert(
+        "UserPromptSubmit".to_string(),
+        serde_json::json!([{
+            "hooks": [{
+                "type": "command",
+                "command": "arbiter-ctl notify-state busy"
+            }]
+        }]),
+    );
+    let Ok(pretty) = serde_json::to_string_pretty(&root) else {
+        return false;
+    };
+    *template = format!("{pretty}\n");
+    true
 }
 
 fn provider_sort_rank(id: &str) -> usize {
@@ -560,14 +609,16 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
 }
 "#;
     #[cfg(target_os = "windows")]
-    let (start_cmd, stop_cmd) = (
+    let (start_cmd, pre_cmd, stop_cmd) = (
         "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-session-start) else (echo {})",
+        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-pre-invocation) else (echo {})",
         "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-stop) else (echo {})",
     );
     #[cfg(not(target_os = "windows"))]
-    let (start_cmd, stop_cmd) = (
-        "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(arbiter-ctl hook agy-session-start 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
-        "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(arbiter-ctl hook agy-stop 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
+    let (start_cmd, pre_cmd, stop_cmd) = (
+        "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook agy-session-start 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
+        "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook agy-pre-invocation 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
+        "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook agy-stop 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
     );
 
     let hooks_json = serde_json::to_string_pretty(&serde_json::json!({
@@ -576,6 +627,11 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
             "SessionStart": [{
                 "type": "command",
                 "command": start_cmd,
+                "timeout": 5
+            }],
+            "PreInvocation": [{
+                "type": "command",
+                "command": pre_cmd,
                 "timeout": 5
             }],
             "Stop": [{
@@ -821,13 +877,19 @@ pub fn build_launch_command_with_model(
                     "---\ndescription: Arbiter workspace context and multi-agent collaboration instructions\nglobs: *\nalwaysApply: true\n---\n\n{collab_prompt}\n"
                 );
                 #[cfg(target_os = "windows")]
-                let stop_cmd =
-                    "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook cursor-stop) else (echo {})";
+                let (before_submit_cmd, stop_cmd) = (
+                    "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook cursor-before-submit) else (echo {})",
+                    "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook cursor-stop) else (echo {})",
+                );
                 #[cfg(not(target_os = "windows"))]
-                let stop_cmd = "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(arbiter-ctl hook cursor-stop 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi";
+                let (before_submit_cmd, stop_cmd) = (
+                    "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook cursor-before-submit 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
+                    "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook cursor-stop 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
+                );
                 let hooks_json = serde_json::to_string_pretty(&serde_json::json!({
                     "version": 1,
                     "hooks": {
+                        "beforeSubmitPrompt": [{ "command": before_submit_cmd }],
                         "stop": [{ "command": stop_cmd }]
                     }
                 }))?;
@@ -1054,6 +1116,7 @@ format = "json"
 template = '''
 {
   "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state busy"}]}],
     "Stop": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state idle"}]}],
     "Notification": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state waiting-approval"}]}]
   }
@@ -1486,6 +1549,9 @@ pub fn builtin_shell_provider() -> CliProvider {
         approval_patterns: Vec::new(),
         pre_launch_cmd: None,
         model_flag: None,
+        models_cmd: None,
+        models_probe: None,
+        models: Vec::new(),
     }
 }
 
@@ -2658,6 +2724,9 @@ mod tests {
             approval_patterns: Vec::new(),
             pre_launch_cmd: None,
             model_flag: model_flag.map(str::to_string),
+            models_cmd: None,
+            models_probe: None,
+            models: Vec::new(),
         }
     }
 
