@@ -3,7 +3,7 @@
     windows_subsystem = "windows"
 )]
 
-mod board_view;
+mod board;
 mod code_view;
 mod diff_view;
 mod inline_peek;
@@ -34,18 +34,18 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tooltip::{Tooltip, TooltipDefaults};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, Size, Theme, ThemeMode, ThemeRegistry, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, Icon, Sizable as _, Size, Theme, ThemeMode, ThemeRegistry, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::board_view::render_board_view;
+use crate::board::render_board_view;
 use crate::code_view::render_code_view;
 use crate::modals::render_box_resize_grip;
 use crate::plugin_view::render_plugin_panel_view;
 use crate::self_check::run_self_check;
-use crate::state::{ArbiterApp, CodeSubMode, GlobalSearchTab, MainTab};
+use crate::state::{ArbiterApp, BoardSubView, CodeSubMode, GlobalSearchTab, MainTab};
 use crate::swarm_view::render_swarm_view;
 use crate::workspace_rail::render_workspace_rail;
 
@@ -85,6 +85,14 @@ actions!(
         QuitApp,
     ]
 );
+
+impl ArbiterApp {
+    fn is_terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.terminal_views
+            .values()
+            .any(|tv| tv.read(cx).focus_handle.contains_focused(window, cx))
+    }
+}
 
 impl Render for ArbiterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -272,26 +280,29 @@ impl Render for ArbiterApp {
                             ),
                     )
                     .child({
-                        let board_label = if let Some(ws_id) = self.active_workspace_id {
-                            let flow_tasks = self.active_flow_tasks(ws_id);
-                            let rev_cnt = flow_tasks
+                        let has_pending_review = self.active_workspace_id.is_some_and(|ws_id| {
+                            self.active_flow_tasks(ws_id)
                                 .iter()
-                                .filter(|t| t.status == arbiter_swarm::SwarmTaskStatus::Review)
-                                .count();
-                            let done_cnt = flow_tasks
-                                .iter()
-                                .filter(|t| t.status == arbiter_swarm::SwarmTaskStatus::Done)
-                                .count();
-                            if rev_cnt > 0 {
-                                format!("看板 · 待审 {rev_cnt}")
-                            } else if !flow_tasks.is_empty() {
-                                format!("看板 · {done_cnt}/{}", flow_tasks.len())
-                            } else {
-                                "看板".to_string()
-                            }
-                        } else {
-                            "看板".to_string()
-                        };
+                                .any(|t| t.status == arbiter_swarm::SwarmTaskStatus::Review)
+                        });
+                        let mut board_tab = tab_btn_owned(
+                            "tab-board".to_string(),
+                            "看板".to_string(),
+                            Some(LucideIcon::Kanban),
+                            MainTab::Board,
+                            &self.active_tab,
+                            &theme,
+                            cx,
+                        );
+                        if has_pending_review {
+                            board_tab = board_tab.child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(ui_tokens::semantic_warning(&theme)),
+                            );
+                        }
                         let mut tab_bar = ui_tokens::segmented_bar(&theme)
                             .child(tab_btn(
                                 "终端",
@@ -301,15 +312,7 @@ impl Render for ArbiterApp {
                                 &theme,
                                 cx,
                             ))
-                            .child(tab_btn_owned(
-                                "tab-board".to_string(),
-                                board_label,
-                                Some(LucideIcon::Kanban),
-                                MainTab::Board,
-                                &self.active_tab,
-                                &theme,
-                                cx,
-                            ))
+                            .child(board_tab)
                             .child(tab_btn(
                                 "文件",
                                 Some(LucideIcon::FolderOpen),
@@ -599,10 +602,16 @@ impl Render for ArbiterApp {
                 }),
             )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.mermaid_lightbox.is_some() && event.keystroke.key == "escape" {
-                    this.close_mermaid_lightbox(cx);
-                    cx.notify();
-                    cx.stop_propagation();
+                if event.keystroke.key == "escape" {
+                    if this.attachment_image_preview.is_some() {
+                        this.attachment_image_preview = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.mermaid_lightbox.is_some() {
+                        this.close_mermaid_lightbox(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -730,10 +739,7 @@ impl Render for ArbiterApp {
                     }
                 }
 
-                let any_terminal_focused = this
-                    .terminal_views
-                    .values()
-                    .any(|tv| tv.read(cx).focus_handle.contains_focused(window, cx));
+                let any_terminal_focused = this.is_terminal_focused(window, cx);
                 let is_term_find = (cfg!(target_os = "macos")
                     && primary_mod
                     && !ks.modifiers.shift
@@ -797,6 +803,49 @@ impl Render for ArbiterApp {
                     }
                     cx.notify();
                     cx.stop_propagation();
+                } else if primary_mod
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("k")
+                    && !this.is_terminal_focused(window, cx)
+                {
+                    this.show_global_search = !this.show_global_search;
+                    if this.show_global_search {
+                        this.global_search_tab = GlobalSearchTab::FilesAndSymbols;
+                        this.run_global_search(cx);
+                        this.search_input.update(cx, |i, cx| i.focus(window, cx));
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if primary_mod
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("d")
+                    && this.active_tab == MainTab::Board
+                    && !window.has_focused_input(cx)
+                {
+                    this.toggle_deliver_board_view(cx);
+                    cx.stop_propagation();
+                } else if primary_mod
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("n")
+                {
+                    if this.active_tab == MainTab::Code {
+                        if cfg!(target_os = "macos") || !this.is_terminal_focused(window, cx) {
+                            this.begin_inline_create(None, false, window, cx);
+                            cx.stop_propagation();
+                        }
+                    } else if this.active_tab == MainTab::Board
+                        && (cfg!(target_os = "macos")
+                            || (!this.is_terminal_focused(window, cx)
+                                && !window.has_focused_input(cx)))
+                    {
+                        if this.active_board_sub_view() == BoardSubView::Bugs {
+                            this.open_bug_modal(window, cx);
+                        } else {
+                            this.open_create_task_modal(window, cx);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                 } else if ((cfg!(target_os = "macos")
                     && ks.modifiers.platform
                     && !ks.modifiers.control)
@@ -835,13 +884,12 @@ impl Render for ArbiterApp {
                     && !this.show_amend_modal
                     && !this.show_external_drift_diff_modal
                     && !this.show_full_regenerate_confirm_modal
-                    && !this.board_design_regen_menu_open
                     && !this.stage_action_menu_open
+                    && !this.board_stage_routes_popover_open
+                    && !this.show_create_task_modal
                     && !this.show_cli_settings
                     && !this.show_lsp_settings
                     && !this.show_git_ops_modal
-                    && !this.show_deliver_modal
-                    && !this.show_archive_modal
                     && !this.show_baseline_restore_confirm
                     && this.batch_merge_summary.is_none()
                     && !this.show_updater_modal
@@ -959,12 +1007,14 @@ impl Render for ArbiterApp {
                     }
                     cx.stop_propagation();
                 } else if ks.key == "escape"
-                    && (this.mermaid_lightbox.is_some()
+                    && (this.attachment_image_preview.is_some()
+                        || this.mermaid_lightbox.is_some()
                         || this
                             .merge_resolver
                             .as_ref()
                             .is_some_and(|_| !this.merge_resolver_minimized)
                         || this.force_delete_ws_confirm.is_some()
+                        || this.pending_repo_remove_confirm.is_some()
                         || this.show_cli_edit_modal
                         || this.show_unsaved_exit_modal
                         || !this.pending_rail_delete_sessions.is_empty()
@@ -975,17 +1025,16 @@ impl Render for ArbiterApp {
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
+                        || this.show_create_task_modal
                         || this.pending_delete_fs_target.is_some()
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
-                        || this.board_design_regen_menu_open
                         || this.stage_action_menu_open
+                        || this.board_stage_routes_popover_open
                         || this.show_cli_settings
                         || this.show_lsp_settings
                         || this.show_git_ops_modal
-                        || this.show_deliver_modal
-                        || this.show_archive_modal
                         || this.show_baseline_restore_confirm
                         || this.batch_merge_summary.is_some()
                         || this.show_updater_modal
@@ -1001,7 +1050,9 @@ impl Render for ArbiterApp {
                         || this.has_active_ws_terminal_context_menu(cx)
                         || this.has_active_ws_terminal_search_open(cx))
                 {
-                    if this.mermaid_lightbox.is_some() {
+                    if this.attachment_image_preview.is_some() {
+                        this.attachment_image_preview = None;
+                    } else if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
                     } else if this.symbol_search.is_some() {
                         this.close_symbol_search(cx);
@@ -1029,12 +1080,14 @@ impl Render for ArbiterApp {
                         this.pending_uninstall_lsp = None;
                     } else if this.show_baseline_restore_confirm {
                         this.close_baseline_restore_confirm(cx);
-                    } else if this.show_deliver_modal {
-                        this.close_deliver_modal(cx);
-                    } else if this.show_archive_modal {
-                        this.close_archive_modal(cx);
+                    } else if this.pending_repo_remove_confirm.is_some() {
+                        this.cancel_pending_repo_remove(cx);
                     } else if this.stage_action_menu_open {
                         this.stage_action_menu_open = false;
+                    } else if this.board_stage_routes_popover_open {
+                        this.board_stage_routes_popover_open = false;
+                    } else if this.show_create_task_modal {
+                        this.close_create_task_modal(cx);
                     } else if this.show_global_search
                         || this.force_delete_ws_confirm.is_some()
                         || this.show_unsaved_exit_modal
@@ -1050,7 +1103,6 @@ impl Render for ArbiterApp {
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
-                        || this.board_design_regen_menu_open
                         || this.show_cli_settings
                         || this.show_lsp_settings
                         || this.show_git_ops_modal
@@ -1061,7 +1113,6 @@ impl Render for ArbiterApp {
                         this.close_all_modals();
                         this.batch_merge_summary = None;
                         this.show_full_regenerate_confirm_modal = false;
-                        this.board_design_regen_menu_open = false;
                         this.show_global_search = false;
                     } else if this.inline_create.is_some() {
                         this.cancel_inline_create(cx);
@@ -1090,7 +1141,7 @@ impl Render for ArbiterApp {
                     h_resizable("arbiter-main-workspace-split")
                         .child(
                             resizable_panel()
-                                .size(px(260.))
+                                .size(px(220.))
                                 .size_range(px(180.)..px(560.))
                                 .fixed()
                                 .child(rail),
@@ -1645,7 +1696,7 @@ fn tab_btn_owned(
     current: &MainTab,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<ArbiterApp>,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let active = &target == current;
     let id = SharedString::from(format!("nav-tab-{key}"));
     let item = match icon {
@@ -1937,7 +1988,6 @@ fn bind_app_shortcuts(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenCliSettings, None),
-        KeyBinding::new("cmd-n", NewCodeFile, None),
         KeyBinding::new("cmd-s", SaveActiveFile, None),
         KeyBinding::new("alt-cmd-s", SaveAllFiles, None),
         KeyBinding::new("cmd-p", GlobalSearch, None),
@@ -1952,7 +2002,6 @@ fn bind_app_shortcuts(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-,", OpenCliSettings, None),
-        KeyBinding::new("ctrl-n", NewCodeFile, None),
         KeyBinding::new("ctrl-s", SaveActiveFile, None),
         KeyBinding::new("ctrl-alt-s", SaveAllFiles, None),
         KeyBinding::new("ctrl-shift-p", GlobalSearch, None),
@@ -2105,6 +2154,7 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &NewWorkspace, cx| {
             a.update(cx, |state, cx| {
                 state.close_all_modals();
+                state.new_ws_spec_hub_branch_preset = None;
                 state.show_new_workspace = true;
                 cx.notify();
             });
@@ -2116,7 +2166,16 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &NewCodeFile, cx| {
             let _ = wh.update(cx, |_, window, cx| {
                 a.update(cx, |state, cx| {
-                    state.begin_inline_create(None, false, window, cx);
+                    if state.active_tab == MainTab::Board {
+                        if state.active_board_sub_view() == BoardSubView::Bugs {
+                            state.open_bug_modal(window, cx);
+                        } else {
+                            state.open_create_task_modal(window, cx);
+                        }
+                        cx.notify();
+                    } else {
+                        state.begin_inline_create(None, false, window, cx);
+                    }
                 });
             });
         });

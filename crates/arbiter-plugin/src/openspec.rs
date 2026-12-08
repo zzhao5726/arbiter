@@ -1658,6 +1658,11 @@ pub fn toggle_openspec_task_in_file(tasks_path: &Path, line_idx: usize) -> Resul
     Ok(now_done)
 }
 
+/// 声明用户全局规则与仓库规则优先级的公共提示头
+fn openspec_rule_priority_header() -> &'static str {
+    "> **规则优先级声明**：用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板；未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试。\n"
+}
+
 /// 构造单条 OpenSpec Task 的精准 AI 派发提示词
 pub fn build_openspec_single_task_prompt(
     spec_root: &Path,
@@ -1673,12 +1678,14 @@ pub fn build_openspec_single_task_prompt(
     };
     format!(
         "[OpenSpec 单项实施 · Change: {change}]\n\
+         {}\n\
          规范目录: `{}`（参考其中的 proposal.md、specs/**/*.md、design.md 与 tasks.md）\n\n\
          请完成以下实施任务{group_part}：\n\
          - [ ] {task_text}\n\n\
          要求：\n\
-         1. 严格遵循设计规范与代码风格完成实现并执行相应验证；\n\
-         2. 完成后请在 `tasks.md` 中将此项勾选为 `- [x]`，并汇报改动与验证结果。",
+         1. 严格遵循设计规范与代码风格完成实现，执行编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）；\n\
+         2. 完成后请在 `tasks.md` 中将此项勾选为 `- [x]`，并汇报改动与校验结果。",
+        openspec_rule_priority_header().trim_end(),
         change_dir.display()
     )
 }
@@ -1706,7 +1713,9 @@ pub fn fetch_openspec_instructions(
         if !stdout.is_empty() {
             return format!(
                 "[OpenSpec 协同工作流 · Change: {change} · Stage: {phase_or_artifact}]\n\
+                 {}\n\
                  OpenSpec 仓库路径: {}\n\n{}",
+                openspec_rule_priority_header().trim_end(),
                 spec_root.display(),
                 truncate_chars(&stdout, 3800)
             );
@@ -1728,16 +1737,20 @@ pub fn fetch_openspec_instructions(
     if phase_or_artifact == "apply" {
         format!(
             "[OpenSpec 规范实施 · Change: {change}]\n\
+             {}\n\
              请严格阅读并遵循变更目录下的 `proposal.md`、`specs/**/*.md`、`design.md` 与 `tasks.md`（位于 `{}`）：\n\
-             1. 逐项完成 `tasks.md` 中未勾选 `- [ ]` 的开发任务并自测；\n\
+             1. 逐项完成 `tasks.md` 中未勾选 `- [ ]` 的开发任务，执行编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）；\n\
              2. 每完成一项立即将该项更新为 `- [x]`；\n\
-             3. 完成后汇报改动与验证结果。{config_hint}",
+             3. 完成后汇报改动与校验结果。{config_hint}",
+            openspec_rule_priority_header().trim_end(),
             change_dir.display()
         )
     } else {
         format!(
             "[OpenSpec 工件编写 · Change: {change} · Artifact: {phase_or_artifact}]\n\
+             {}\n\
              请在 `{}` 下生成或完善 `{phase_or_artifact}` 工件，务必遵循团队规范。{config_hint}",
+            openspec_rule_priority_header().trim_end(),
             change_dir.display()
         )
     }
@@ -1915,7 +1928,12 @@ pub fn openspec_repo_scope_audit_section(scope_ctx: &RepoScopeDispatchContext) -
     }
 
     lines.push(
-        "- **多选仓安全铁律（双模式通用）**：若发现某个已挂载业务仓完全无需改动，**严禁 AI 自动执行 `arbiter-ctl repo remove` 或传 `--force`**，仅允许执行 `arbiter-ctl repo suggest <repo> --kind redundant --reason \"...\"` 交由用户决定。"
+        "- **多选仓安全铁律（双模式通用）**：若发现某个已挂载业务仓完全无需改动，**严禁 AI 自动执行 `arbiter-ctl repo remove` 或传 `--force`**，仅允许执行 `arbiter-ctl repo suggest <repo> --kind redundant --reason \"...\"` 交由用户决定。\n\
+         - **冗余仓与只读参考仓文档收口铁律（双模式通用）**：\n  \
+           - 上报 `--kind redundant` 的仓库**严禁在其目录生成任何规划文档**（`design.md`、`overall-design.md`、`specs/`、`tasks.md`、`test-plan.md` 等）；\n  \
+           - 保留仓的规划文档**严禁提及该冗余仓的改造内容，也严禁写入“需卸载/移除 Worktree”等运维描述**；\n  \
+           - 转为只读参考仓（`--kind reference`）时，保留仓文档**仅允许说明只读接口/上下游契约依赖**，同样**严禁提及卸载/移除 Worktree**；\n  \
+           - **有效业务仓判定 `overall-design.md`**：按扣除 `--kind redundant` 后的**有效需改造业务仓数**判定是否生成 `overall-design.md`——若扣除冗余仓后仅剩 **1 个有效业务仓**，**严禁生成 `overall-design.md`**（仅当有效需改造业务仓数 `>= 2` 时才在主仓生成）。"
             .to_string(),
     );
 
@@ -2036,7 +2054,7 @@ fn openspec_overall_design_skeleton_section() -> &'static str {
 
 fn openspec_tasks_format_rules_section() -> &'static str {
     "\n## `tasks.md` 任务格式与验证绑定规范（必须遵守）\n\
-     - 每条 `- [ ]` 任务必须写清：**「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（测试/命令/可观察行为）」**；\n\
+     - 每条 `- [ ]` 任务必须写清：**「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（编译命令/静态校验/可观察行为）」**；**严禁拆出单元测试任务或将执行测试方法写入验证条件**（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）；\n\
      - **前置阻塞分组**：数据库 DDL 与跨仓接口契约必须独立作为第一组（如 `## 1. DDL 与跨仓接口契约`）并阻塞后续依赖实现组；\n\
      - 按依赖分层分组，**组间串行、组内按文件边界可并行**；区分本仓代码开发任务与外部联调/人工验收任务。"
 }
@@ -2079,7 +2097,10 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
     let change_dir = spec_root.join("openspec").join("changes").join(change);
     let prompt_path = prompt_dir.join(format!("step-{change}-{stage}.md"));
 
-    let mut md_sections = vec![format!("# OpenSpec 阶段指令 · {change} / {stage}\n")];
+    let mut md_sections = vec![
+        format!("# OpenSpec 阶段指令 · {change} / {stage}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     md_sections.push(format!("- 规范根目录 (SpecHub): `{}`", spec_root.display()));
     md_sections.push(format!("- 总仓变更目录: `{}`", change_dir.display()));
     if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2156,8 +2177,11 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
         "overall-design" | "design" | "specs" | "tasks" | "test-plan"
     );
     let can_auto_expand_to_multi = is_planning_stage
-        && business_repos.len() == 1
-        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
+        && business_repos.len() <= 1
+        && scope_ctx.is_some_and(|ctx| {
+            ctx.auto_mount_missing_repos
+                && business_repos.len() + ctx.candidate_repos.len() >= 2
+        });
 
     md_sections.extend(load_repo_openspec_context_sections(
         Some(spec_root),
@@ -2169,7 +2193,14 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
     match stage {
         "proposal" => md_sections.push(openspec_proposal_skeleton_section().to_string()),
         "overall-design" => {
-            md_sections.push(openspec_overall_design_skeleton_section().to_string())
+            if business_repos.len() >= 2 || can_auto_expand_to_multi {
+                md_sections.push(openspec_overall_design_skeleton_section().to_string());
+            } else {
+                md_sections.push(
+                    "\n## 单仓全局方案禁令\n- **当前为单业务仓（或有效需改造业务仓不足 2 个）：严禁生成 `overall-design.md`**，请将全部技术方案写入本仓 `design.md`。"
+                        .to_string(),
+                );
+            }
         }
         "design" => md_sections.push(openspec_design_skeleton_section().to_string()),
         "tasks" => md_sections.push(openspec_tasks_format_rules_section().to_string()),
@@ -2180,7 +2211,7 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
             md_sections.push(openspec_overall_design_skeleton_section().to_string());
         }
         md_sections.push(
-            "- **单→多仓自动扩展说明**：当前初始为单业务仓，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）。"
+            "- **单→多仓自动扩展说明**：当前初始有效业务仓不足 2 个，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后有效需改造业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）；若仍仅剩 1 个有效业务仓，严禁生成 `overall-design.md`。"
                 .to_string(),
         );
     }
@@ -2190,27 +2221,41 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
             stage,
             "overall-design" | "design" | "tasks" | "specs" | "test-plan"
         );
+    let is_zero_biz_worktree_planning =
+        is_planning_stage && business_repos.is_empty() && scope_ctx.is_some();
     let mut sub_target_hints = Vec::new();
     if is_subrepo_stage {
         md_sections.push("\n## 多仓 OpenSpec 分层约束（必须遵守）".to_string());
         md_sections.push(format!(
-            "- **需求总仓（`{}`）仅用于存放总需求提案 `proposal.md`**；",
+            "- **需求总仓（`{}`）仅用于存放总需求提案 `proposal.md`**；**严禁为绕过校验向总仓 `.openspec.yaml` 补写 `skip_specs: true`**；",
             change_dir.display()
         ));
         md_sections.push(
-            "- **严禁将各业务子仓的 `overall-design.md`、`design.md`、`specs/`、`tasks.md` 或 `test-plan.md` 写入需求总仓！**"
+            "- **严禁将各业务子仓的 `overall-design.md`、`design.md`、`specs/`、`tasks.md` 或 `test-plan.md` 写入需求总仓！**\n\
+             - 若某已挂载仓被判定为 `--kind redundant`，严禁在其目录生成任何规划文档，保留仓文档严禁提及该冗余仓改造或“需卸载/移除 Worktree”；仅当扣除冗余仓后有效需改造业务仓数 `>= 2` 时才允许在主仓生成 `overall-design.md`。"
                 .to_string(),
         );
         if stage == "overall-design" {
-            if let Some((pname, ppath)) = business_repos.first() {
-                let target = resolve_subrepo_change_dir(ppath, change, change_id)
-                    .join("overall-design.md")
+            if business_repos.len() >= 2 || can_auto_expand_to_multi {
+                if let Some((pname, ppath)) = business_repos.first() {
+                    let target = resolve_subrepo_change_dir(ppath, change, change_id)
+                        .join("overall-design.md")
+                        .display()
+                        .to_string();
+                    md_sections.push(format!(
+                        "- 仅当有效需改造业务仓数 `>= 2` 时，请在选定主仓 `{pname}` 产出真正的跨仓端到端全局技术方案（非简单拼凑各子仓内容）：`{target}`"
+                    ));
+                    sub_target_hints.push(format!("- `{pname}` [主仓]: `{target}`"));
+                }
+            } else if let Some((pname, ppath)) = business_repos.first() {
+                let design_target = resolve_subrepo_change_dir(ppath, change, change_id)
+                    .join("design.md")
                     .display()
                     .to_string();
                 md_sections.push(format!(
-                    "- 请在选定主仓 `{pname}` 产出真正的跨仓端到端全局技术方案（非简单拼凑各子仓内容）：`{target}`"
+                    "- **单业务仓模式严禁生成 `overall-design.md`**：请直接完善 `{pname}` 的 `{design_target}`。"
                 ));
-                sub_target_hints.push(format!("- `{pname}` [主仓]: `{target}`"));
+                sub_target_hints.push(format!("- `{pname}` (请写 `design.md`，勿生成 `overall-design.md`): `{design_target}`"));
             }
         } else {
             md_sections.push("- 请根据实际改动范围，在各自涉及的业务子仓变更目录下产出对应文件（若目录不存在请先创建 `openspec/changes/<sub-slug>/`）：".to_string());
@@ -2227,9 +2272,19 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
                 sub_target_hints.push(format!("- `{repo_name}`: `{target}`"));
             }
         }
+    } else if is_zero_biz_worktree_planning {
+        md_sections.push("\n## 0 业务仓探索模式约束（必须遵守）".to_string());
+        md_sections.push(format!(
+            "- **需求总仓（`{}`）仅用于存放总需求提案 `proposal.md`**：**严禁回退将 `{stage}` 或任何方案/任务文件写入需求总仓，也严禁向总仓 `.openspec.yaml` 写入 `skip_specs: true`！**",
+            change_dir.display()
+        ));
+        md_sections.push(
+            "- 请先根据上方候选仓清单并行只读探索：自动补充模式使用 `arbiter-ctl repo add <repo>` 挂载需改造业务仓（同步 `--kind auto-mounted`，只读仓 `--kind reference`）后在对应业务子仓产出工件（仅 1 仓严禁生成 `overall-design.md`）；手动确认模式使用 `arbiter-ctl repo suggest <repo> --kind missing --pause` 上报并暂停等待用户确认。"
+                .to_string(),
+        );
     } else if !business_repos.is_empty() && stage == "proposal" {
         md_sections.push("\n## 多仓分工提示".to_string());
-        md_sections.push("- 本阶段仅在需求总仓撰写总需求提案 `proposal.md`；后续多仓全局方案 `overall-design.md` 放在选定主仓（单仓不生成），各子仓 `design.md`、`tasks.md`、`test-plan.md` 与涉及仓的协议 `specs/` 均落在各自业务子仓目录下。".to_string());
+        md_sections.push("- 本阶段仅在需求总仓撰写总需求提案 `proposal.md`；后续仅当有效需改造业务仓数 `>= 2` 时才在选定主仓生成 `overall-design.md`（单仓严禁生成），各子仓 `design.md`、`tasks.md`、`test-plan.md` 与涉及仓的协议 `specs/` 均落在各自业务子仓目录下。".to_string());
     }
 
     md_sections.push(openspec_chinese_doc_constraints_section().to_string());
@@ -2240,10 +2295,17 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
         format!(
             "[Spec 阶段任务 · Change: {change} · Stage: {stage}]\n\
              请阅读完整阶段指令 `{}`，在**各自涉及的业务子仓目录**下产出 `{stage}` 工件（严禁写入需求总仓 `{}`）：\n{}\n\
-             完成后请汇报摘要并执行 `arbiter-ctl spec status` 确认看板同步。",
+             完成后请执行 `arbiter-ctl spec validate`、`arbiter-ctl spec status` 确认看板同步并汇报摘要。",
             prompt_path.display(),
             change_dir.display(),
             sub_target_hints.join("\n")
+        )
+    } else if is_zero_biz_worktree_planning {
+        format!(
+            "[Spec 阶段探索 · Change: {change} · Stage: {stage}]\n\
+             当前 Worktree 尚未挂载业务子仓，请阅读 `{}` 并先探索候选仓（严禁回退写入需求总仓 `{}`）。",
+            prompt_path.display(),
+            change_dir.display()
         )
     } else {
         format!(
@@ -2281,7 +2343,10 @@ pub fn prepare_openspec_task_dispatch(
         .collect();
     let prompt_path = prompt_dir.join(format!("task-{safe_key}.md"));
 
-    let mut md = format!("# 任务实施指南 · #{task_key}\n\n");
+    let mut md = format!(
+        "# 任务实施指南 · #{task_key}\n\n{}\n",
+        openspec_rule_priority_header()
+    );
     if !group.trim().is_empty() {
         md.push_str(&format!("- 所属分组: {group}\n"));
     }
@@ -2296,7 +2361,9 @@ pub fn prepare_openspec_task_dispatch(
         md.push_str(&format!("- 审查责任人: @{rev}\n"));
     }
     md.push_str(&format!(
-        "\n## 完成后回传\n执行：`arbiter-ctl spec submit {task_key} \"改动与验证摘要\"`\n"
+        "\n## 完成后回传\n\
+         完成实现后执行编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试），再执行：\n\
+         `arbiter-ctl spec submit {task_key} \"改动与校验摘要\"`\n"
     ));
     let is_bug_task = task_text.trim_start().starts_with("[Bug]");
     if is_bug_task {
@@ -2318,7 +2385,7 @@ pub fn prepare_openspec_task_dispatch(
     let short_msg = format!(
         "[任务 #{task_key}]{rev_hint} {task_text}{spec_hint}\n\
          上下文文件: `{}`\n\
-         完成后请自测并执行：`arbiter-ctl spec submit {task_key} \"一句话改动与验证摘要\"`",
+         完成后请执行编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试），再执行：`arbiter-ctl spec submit {task_key} \"一句话改动与校验摘要\"`",
         prompt_path.display()
     );
     let short_msg = if is_bug_task {
@@ -2371,13 +2438,18 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
     let change_dir = spec_root.join("openspec").join("changes").join(change);
     let prompt_path = prompt_dir.join(format!("plan-bundle-{change}.md"));
     let is_multi_repo = business_repos.len() >= 2;
+    let is_zero_business_worktree = business_repos.is_empty() && scope_ctx.is_some();
     let can_auto_expand_to_multi = !is_multi_repo
-        && business_repos.len() == 1
-        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
+        && business_repos.len() <= 1
+        && scope_ctx.is_some_and(|ctx| {
+            ctx.auto_mount_missing_repos
+                && business_repos.len() + ctx.candidate_repos.len() >= 2
+        });
 
-    let mut md = vec![format!(
-        "# OpenSpec 一体化规划指令（探索对齐 · 方案 · 协议 · 任务 · 自测）· {change}\n"
-    )];
+    let mut md = vec![
+        format!("# OpenSpec 一体化规划指令（探索对齐 · 方案 · 协议 · 任务 · 自测）· {change}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     md.push(format!("- 规范根目录: `{}`", spec_root.display()));
     md.push(format!("- 总需求提案目录: `{}`", change_dir.display()));
     if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2393,7 +2465,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
 
     if !ref_repos.is_empty() {
         md.push(
-            "\n## 只读参考仓库（仅查阅复用既有实现模式，严禁建分支/改代码/生成方案文档）"
+            "\n## 只读参考仓库（仅查阅复用既有实现模式或说明只读接口/上下游契约依赖，严禁建分支/改代码/生成方案文档，严禁在保留仓文档中提及卸载/移除 Worktree）"
                 .to_string(),
         );
         for (rname, rpath) in ref_repos {
@@ -2407,12 +2479,12 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
 
     md.push(
         "\n## 两段式规划流程与一体化要求（本次一次出齐，禁止分步等待或漏项）\n\
-         1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓，如有）的关键代码、既有业务规则文档（如 `docs/architecture.md`）与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
-         2. **Phase 2 并行产出全套规划工件**：基于统一对齐后的结论，在**本次执行中一次性同步生成**（仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）：\n\
+         1. **Phase 1 并行代码探索与约束对齐**：先阅读总需求提案 `proposal.md`；建议主 Agent 并行拉起只读 Subagent 按关键词精准查阅各涉事业务子仓（以及只读参考仓/未挂载候选仓，如有）的关键代码、既有业务规则文档（如 `docs/architecture.md`）与现网接口，各自提炼结构化设计摘要；多仓场景下先核对跨仓入口/服务端/提供方开放范围一致、新字段/事件从产生到消费的端到端链路以及多实例本地资源归属，必要时在主仓变更目录写入 `design-constraints.md` 收敛共识；**尚未确定的产品细节显式标记待产品确认，不要臆造写入 `specs/` 与 `tasks.md`**；\n\
+         2. **Phase 2 并行产出全套规划工件**：基于统一对齐后的结论，在**本次执行中一次性同步生成**（用户全局规则与仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）：\n\
             - **技术方案（`design.md`）**：严格遵循下方 6 章标准骨架与 Mermaid 图表规范；\n\
             - **协议与增量规范（`specs/<capability>/spec.md`）**：涉及 HTTP API、RPC/Thrift/Proto、MQ 事件、配置 Schema 或 DB DDL 等协议变更时，一并定义完整接口契约与 delta spec 场景，并放在**涉及该协议的业务子仓目录下（不要全部堆在单一仓库）**；\n\
-            - **实施任务清单（`tasks.md`）**：严格遵循下方任务格式与验证绑定规范（含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式」，DDL 与跨仓契约独立作第一组阻塞后续组），方便后续主 Agent 拉起 Subagent 并发编码；\n\
-            - **自测计划（`test-plan.md`）**：覆盖主流程、异常边界、幂等并发、存量回归用例及可直接执行的编译/单测/自测命令；\n\
+            - **实施任务清单（`tasks.md`）**：严格遵循下方任务格式与验证绑定规范（含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式」，DDL 与跨仓契约独立作第一组阻塞后续组；**禁止拆出单元测试任务或将执行测试方法写入验证条件**），方便后续主 Agent 拉起 Subagent 并发编码；\n\
+            - **自测计划（`test-plan.md`）**：仅面向验收/手工/接口自测场景，覆盖主流程、异常边界、幂等并发与存量回归用例（严禁写入新增或执行单元测试要求；编译命令默认跳过测试）；\n\
             - **按需提取交付辅助文件（无变更则跳过）**：若 `design.md` 涉及建表或 DDL 变更，同步提取至 `changes.sql`；若涉及配置变更（无论使用何种配置中心或本地配置），同步提取至 `config-changes.properties`（或按项目配置格式用 `config-changes.yaml`，**文件名统一为 `config-changes.*`，不要加 `apollo-` / `nacos-` 等配置中心前缀**）。"
             .to_string(),
     );
@@ -2436,14 +2508,15 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
         md.push(format!(
             "\n## 多子仓协同规则与选定主仓（{p_name}）\n\
              - **选定主仓**: `{p_name}`\n\
-             - **需求总仓 (SpecHub `{}`) 铁律**: 总仓**仅保留总需求提案 `proposal.md`**；严禁将 `overall-design.md`、`design-constraints.md`、`design.md`、`specs/`、`tasks.md`、`test-plan.md`、`changes.sql`、`config-changes.*` 写入需求总仓！\n\
-             - **全局技术方案（必须放在选定主仓）**: `{}`\n\
+             - **需求总仓 (SpecHub `{}`) 铁律**: 总仓**仅保留总需求提案 `proposal.md`**；严禁将 `overall-design.md`、`design-constraints.md`、`design.md`、`specs/`、`tasks.md`、`test-plan.md`、`changes.sql`、`config-changes.*` 写入需求总仓！**严禁为绕过校验向总仓 `.openspec.yaml` 补写 `skip_specs: true`**（`arbiter-ctl spec validate` 已在总分仓模式下自动豁免总仓无 `specs/`）；\n\
+             - **全局技术方案（仅当扣除 `--kind redundant` 后有效需改造业务仓数 `>= 2` 时放在选定主仓；若仅剩 1 个有效仓严禁生成）**: `{}`\n\
                - **禁止简单拼凑各子仓方案！** 请以端到端全局视角撰写：\n\
                  1) 系统边界与各子仓职责划分矩阵；\n\
                  2) 跨仓调用时序图（Mermaid `sequenceDiagram`）与完整数据流；\n\
                  3) 跨仓协议对齐索引（列出每个涉及仓 `specs/` 契约链接）；\n\
                  4) 分布式事务/最终一致性、状态机对齐、错误码与降级兜底策略；\n\
                  5) 跨仓上线依赖顺序（发布先后/兼容窗口）与灰度回滚方案。\n\
+             - **冗余仓与只读仓排除**: 若某个已挂载业务仓无需改动并已上报 `--kind redundant`，严禁在其目录生成任何规划文档，保留仓文档亦严禁提及该冗余仓改造或“需卸载/移除 Worktree”；\n\
              - **协议存放原则**: 凡涉及接口/MQ/Schema/DDL 的契约规范，必须同步生成在**实际涉及改造的业务子仓**的 `specs/<capability>/spec.md` 中，不可全塞在一个仓库。",
             change_dir.display(),
             overall_path.display()
@@ -2457,7 +2530,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
             md.push(format!("\n### `{repo_name}`{tag}"));
             if is_primary {
                 md.push(format!(
-                    "- 全局方案: `{}`",
+                    "- 全局方案（仅有效需改造业务仓 >= 2 时生成）: `{}`",
                     sub_dir.join("overall-design.md").display()
                 ));
                 md.push(format!(
@@ -2480,18 +2553,62 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
 
         md.push(
             "\n## 完成后自检\n\
-             执行 `openspec validate`（如有格式/引用问题直接修正）及 `arbiter-ctl spec status` 确认各仓方案、协议、任务与自测计划均已正确识别；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并向用户汇报全局方案结论、待确认事项（如有）与各仓产出文件清单。"
+             执行 `arbiter-ctl spec validate`（如有格式/引用问题直接修正；总分仓模式已自动豁免总仓无 `specs/`，严禁向总仓 `.openspec.yaml` 补写 `skip_specs: true`）及 `arbiter-ctl spec status` 确认各仓方案、协议、任务与自测计划均已正确识别；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并向用户汇报全局方案结论、待确认事项（如有）与各仓产出文件清单。"
                 .to_string(),
         );
         fs::write(&prompt_path, md.join("\n"))?;
 
         let short_msg = format!(
             "[OpenSpec 多仓一体化规划 · Change: {change} · 主仓: {p_name}]\n\
-             请先并行探索各业务子仓（及参考仓）关键代码并对齐跨仓约束，然后一次性产出：**主仓全局方案 (`overall-design.md`) + 各子仓 `design.md` / `tasks.md` / `test-plan.md` + 各涉及仓协议 (`specs/`) + 按需 `changes.sql` / `config-changes.*`**（需求总仓仅保留 `proposal.md`）。\n\
+             请先并行探索各业务子仓（及参考仓）关键代码并对齐跨仓约束，然后一次性产出：**主仓全局方案 (`overall-design.md`，仅有效需改仓 >= 2 时生成) + 各需改子仓 `design.md` / `tasks.md` / `test-plan.md` + 各涉及仓协议 (`specs/`) + 按需 `changes.sql` / `config-changes.*`**（需求总仓仅保留 `proposal.md`，冗余仓不生成规划文档）。\n\
              完整路径清单与约束见：`{}`\n\
-             完成后请执行 `openspec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
+             完成后请执行 `arbiter-ctl spec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
             prompt_path.display()
         );
+        Ok((prompt_path, short_msg))
+    } else if is_zero_business_worktree {
+        let auto_mode = scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos);
+        md.push("\n## 0 业务仓探索规划规范（严禁回退写入需求总仓 SpecHub）".to_string());
+        md.push(format!(
+            "- **需求总仓 (SpecHub `{}`) 铁律**：当前 Worktree 尚未挂载任何业务子仓，总仓**仅保留总需求提案 `proposal.md`**！**严禁将 `design.md`、`overall-design.md`、`specs/`、`tasks.md`、`test-plan.md`、`changes.sql`、`config-changes.*` 回退写入需求总仓，也严禁向总仓 `.openspec.yaml` 补写 `skip_specs: true`**。",
+            change_dir.display()
+        ));
+        if auto_mode {
+            md.push(
+                "- **自动补充探索流程**：\n  \
+                 1. 先并行拉起只读 Subagent 勘察上方「未挂载候选仓清单」（及已挂载只读参考仓）源码；\n  \
+                 2. 对确认需要修改代码的候选仓调用 `arbiter-ctl repo add <repo>` 挂载为业务子仓，并同步调用 `arbiter-ctl repo suggest <repo> --kind auto-mounted --reason \"...\"`；对仅需只读查阅接口/契约依赖的仓调用 `arbiter-ctl repo suggest <repo> --kind reference --reason \"...\"`；\n  \
+                 3. 按挂载后最终有效需改造业务仓数一次性在各业务子仓变更目录生成方案：**若最终有效业务仓数 `>= 2`**，须以 `repo add` 返回的 `primary_repo` 为归属同步生成 `overall-design.md`（使用上方 5 章骨架，见 `overall_design_path`）；**若最终仅 1 个有效业务仓，严禁生成 `overall-design.md`**；\n  \
+                 4. 完成后执行 `arbiter-ctl spec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。"
+                    .to_string(),
+            );
+        } else {
+            md.push(
+                "- **手动确认探索流程**：\n  \
+                 1. 先并行拉起只读 Subagent 勘察上方「未挂载候选仓清单」（及已挂载只读参考仓）源码，识别本需求实际需改造的仓库；\n  \
+                 2. 逐一执行 `arbiter-ctl repo suggest <repo> --kind missing --pause --reason \"...\"` 上报需改造仓（只读参考仓用 `--kind reference`）；\n  \
+                 3. **严禁在未挂载业务子仓前写入任何规划文档，也严禁回退写入需求总仓**，向用户汇报探索结论与建议挂载清单后立即暂停等待用户确认（确认挂载后自动续跑生成方案）。"
+                    .to_string(),
+            );
+        }
+        fs::write(&prompt_path, md.join("\n"))?;
+
+        let short_msg = if auto_mode {
+            format!(
+                "[OpenSpec 0 业务仓探索与自动规划 · Change: {change}]\n\
+                 当前 Worktree 尚未挂载业务子仓，请先并行探索候选仓代码并用 `arbiter-ctl repo add <repo>` 挂载需改造仓（同步 `--kind auto-mounted`，只读仓 `--kind reference`），再按最终有效仓数在对应业务子仓目录产出方案（**严禁回退写入需求总仓 SpecHub**；仅 1 仓勿生成 `overall-design.md`）。\n\
+                 完整指令见：`{}`\n\
+                 完成后请执行 `arbiter-ctl spec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
+                prompt_path.display()
+            )
+        } else {
+            format!(
+                "[OpenSpec 0 业务仓只读探索 · Change: {change}]\n\
+                 当前 Worktree 尚未挂载业务子仓，请先并行只读探索候选仓代码并执行 `arbiter-ctl repo suggest <repo> --kind missing --pause --reason \"...\"` 上报需改造仓后暂停等待用户确认（**严禁写入任何方案文件或回退写入需求总仓 SpecHub**）。\n\
+                 完整指令见：`{}`",
+                prompt_path.display()
+            )
+        };
         Ok((prompt_path, short_msg))
     } else {
         let target_dir = if let Some((_, repo_path)) = business_repos.first() {
@@ -2503,7 +2620,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
         md.push("\n## 单仓库规划规范".to_string());
         if can_auto_expand_to_multi {
             md.push(
-                "- **当前初始为单子仓库，但已开启自动补充候选仓**：若维持单仓则不要生成 `overall-design.md`；**若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属自动生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）**。"
+                "- **当前初始为单子仓库，但已开启自动补充候选仓**：若维持单仓则不要生成 `overall-design.md`；**若经 `arbiter-ctl repo add` 自动补充后有效需改造业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属自动生成 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）**。"
                     .to_string(),
             );
         } else {
@@ -2514,7 +2631,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
         }
         if has_spechub_split {
             md.push(format!(
-                "- 需求总仓 `{}` 仅保留 `proposal.md`；本仓所有设计、协议、任务与自测计划全部落在本子仓变更目录 `{}`：",
+                "- 需求总仓 `{}` 仅保留 `proposal.md`（严禁向总仓 `.openspec.yaml` 补写 `skip_specs: true`）；本仓所有设计、协议、任务与自测计划全部落在本子仓变更目录 `{}`：",
                 change_dir.display(),
                 target_dir.display()
             ));
@@ -2543,7 +2660,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
         ));
         md.push(
             "\n## 完成后自检\n\
-             执行 `openspec validate`（如有格式/引用问题直接修正）及 `arbiter-ctl spec status` 确认方案、协议、任务与自测计划已完整同步；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并汇报摘要。"
+             执行 `arbiter-ctl spec validate`（如有格式/引用问题直接修正；总分仓模式已自动豁免总仓无 `specs/`，严禁向总仓 `.openspec.yaml` 补写 `skip_specs: true`）及 `arbiter-ctl spec status` 确认方案、协议、任务与自测计划已完整同步；校验通过后执行 `arbiter-ctl spec sync-design` 闭合方案同步状态，并汇报摘要。"
                 .to_string(),
         );
         fs::write(&prompt_path, md.join("\n"))?;
@@ -2557,7 +2674,7 @@ pub fn prepare_openspec_plan_bundle_dispatch_with_scope(
             "[OpenSpec 一体化规划 · Change: {change}]\n\
              请先探索关键代码再一次性产出：**技术方案 (`design.md`) + 涉及协议 (`specs/`) + 实施清单 (`tasks.md`) + 自测计划 (`test-plan.md`) + 按需 `changes.sql` / `config-changes.*`**{overall_hint}。\n\
              完整指令与落盘路径见：`{}`\n\
-             完成后请执行 `openspec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
+             完成后请执行 `arbiter-ctl spec validate`、`arbiter-ctl spec status` 与 `arbiter-ctl spec sync-design` 并汇报摘要。",
             prompt_path.display()
         );
         Ok((prompt_path, short_msg))
@@ -2582,15 +2699,16 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
     let is_multi_repo = business_repos.len() >= 2;
     let ready_cnt = tasks.iter().filter(|t| t.ready).count();
 
-    let mut md = vec![format!(
-        "# OpenSpec 一键并行开发指令（主 Agent + 内置 Subagent 并发与质量闭环）· {change}\n"
-    )];
+    let mut md = vec![
+        format!("# OpenSpec 一键并行开发指令（主 Agent + 内置 Subagent 并发与质量闭环）· {change}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     md.push(
         "## 执行模型、分级节奏与写边界控制\n\
          - **你当前是唯一主 Agent（Orchestrator）**，严禁逐条串行亲自写完所有任务！\n\
          - **分级执行节奏**：\n\
-           - **轻量节奏**（小改动/单模块聚焦任务）：划分聚焦 Subagent 并行实施后，执行对应编译与单测即可推进；\n\
-           - **标准节奏**（跨模块/多仓/涉及状态机或 DDL 契约）：严格分波次并发、全量构建/测试验证与独立只读复核；\n\
+           - **轻量节奏**（小改动/单模块聚焦任务）：划分聚焦 Subagent 并行实施后，执行对应编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）即可推进；\n\
+           - **标准节奏**（跨模块/多仓/涉及状态机或 DDL 契约）：严格分波次并发、全量编译/静态校验（编译默认跳过测试）与独立只读复核；\n\
          - **保护既有现场与严格写边界**：进入实现前先识别工作区已有的未提交改动，为每个并发 Subagent 明确划定文件/模块写边界（严禁越界修改无关文件或并发编辑同一文件；共享接口与配置由主 Agent 先对齐或放在前置波次）；严禁执行 `git stash`、`git commit`、`git push`、`git merge` 或 `openspec archive`。\n\
          - 请根据下方子仓与任务波次，**调用你自身的 Subagent 工具并行分派编码任务**，你在主会话统筹：对齐接口契约、划清并发 Subagent 的文件写边界避免覆盖冲突、统筹验证与独立审查闭环。"
             .to_string(),
@@ -2696,19 +2814,25 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
         }
     }
 
-    let review_and_close_clause = if has_external_reviewer {
-        "3. **机器校验先于语义审查（有外部 Reviewer 模式）**：所有实现完成后，必须先跑通各子仓编译、静态检查与单元测试（机器校验未通过不得进入审查或提交）；单任务完成机器校验并由主 Agent 单点顺序勾选 `- [x]` 后，逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；站内波次修复或被外部 Reviewer 退回/重开后，**严禁 Fixer 自证关闭**，必须重新跑通机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核后再重新提交外部审批；"
+    let (step1_clause, review_and_close_clause) = if has_external_reviewer {
+        (
+            "1. **单任务完成由主 Agent 单点顺序提交审查（严禁预先手改 `[x]`）**：每个实现 Subagent 完成后执行必要的编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并向主 Agent 汇报；由**主 Agent 单点顺序执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"`** 推入 `Review` 态并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接修改同一个 `tasks.md`，也严禁开发侧预先手改 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**）；",
+            "3. **机器校验先于语义审查（有外部 Reviewer 模式）**：所有实现完成后，必须先跑通各子仓编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试；机器校验未通过不得进入审查或提交）；单任务完成机器校验后，开发 Agent **仅执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"`** 进入 `Review` 交由外部 Reviewer 审批（**严禁预先手改 `tasks.md` 为 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**）；站内波次修复或被外部 Reviewer 退回/重开后，**严禁 Fixer 自证关闭**，必须重新跑通机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核后再重新提交外部审批；",
+        )
     } else {
-        "3. **机器校验先于语义审查 + 独立只读 Reviewer 复核（无外部 Reviewer 模式）**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，**必须先跑通各子仓编译、静态检查与单元测试（机器校验未通过不得进入语义审查）**，对照 `test-plan.md` 验证通过后，再拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）基于最新磁盘源码全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接及并发/SQL/缓存/异步/定时任务实际风险，只阻塞真实缺陷与漏实现）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，**严禁 Fixer 自证关闭**，修复后必须重跑机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核通过后再重勾 `- [x]`；"
+        (
+            "1. **单任务完成即由主 Agent 单点顺序勾选**：每个实现 Subagent 完成后执行必要的编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并向主 Agent 汇报；由**主 Agent 单点顺序勾选**对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`**）；",
+            "3. **机器校验先于语义审查 + 独立只读 Reviewer 复核（无外部 Reviewer 模式）**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，**必须先跑通各子仓编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试；机器校验未通过不得进入语义审查）**，对照 `test-plan.md` 核验验收/手工/接口自测场景后，再拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）基于最新磁盘源码全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接及并发/SQL/缓存/异步/定时任务实际风险，只阻塞真实缺陷与漏实现）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，**严禁 Fixer 自证关闭**，修复后必须重跑机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核通过后再重勾 `- [x]`；",
+        )
     };
 
     md.push(format!(
         "\n## 质量闭环、止损熔断与收尾要求\n\
-         1. **单任务完成即由主 Agent 单点顺序勾选**：每个实现 Subagent 完成后执行必要的编译/静态/单测自检并向主 Agent 汇报；由**主 Agent 单点顺序勾选**对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`**）；\n\
+         {step1_clause}\n\
          2. **后续波次依赖解锁推进**：后续波次依赖解锁后，主 Agent 先执行 `arbiter-ctl spec claim <task-key>` 将任务推入 `Doing` 再并发派发 Subagent；\n\
          {review_and_close_clause}\n\
          4. **修复轮次上限与连续失败熔断止损**：闭环修复**最大轮次上限默认 5 轮**；若**同一问题连续 2 次修复失败，必须立即停止循环熔断**，整理已尝试方案、失败报错与当前磁盘现场，**交由人工介入决策**（严禁无限重试空耗）；\n\
-         5. **收尾清爽**：全部通过后清理临时过程文件，执行 `arbiter-ctl spec status` 确认最终进度，向用户汇报改动文件清单、实测结果与剩余人工/联调项。"
+         5. **收尾清爽**：全部通过后清理临时过程文件，执行 `arbiter-ctl spec status` 确认最终进度，向用户汇报改动文件清单、编译/静态校验结果与剩余人工/联调项。"
     ));
 
     fs::write(&prompt_path, md.join("\n"))?;
@@ -2719,9 +2843,9 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
         "单仓多任务并发".to_string()
     };
     let short_mode_hint = if has_external_reviewer {
-        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`），随后逐项执行 `arbiter-ctl spec submit <task-key> \"改动与自测摘要\"` 进入 `Review` 交由外部 Reviewer 审批；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发；严格遵循机器校验先于语义审查、严禁 Fixer 自证关闭、修复上限 5 轮及同问题连续 2 次失败熔断交人。"
+        "每个 Subagent 完成编译与静态校验汇报后（默认跳过测试），由主 Agent 单点顺序执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"` 进入 `Review` 交由外部 Reviewer 审批（**严禁预先手改 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**，并严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发；严格遵循机器校验先于语义审查、严禁 Fixer 自证关闭、修复上限 5 轮及同问题连续 2 次失败熔断交人。"
     } else {
-        "每个 Subagent 轻量自检汇报后由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后先跑通编译/单测/静态校验再拉起独立只读 Reviewer Subagent 基于最新源码复核，发现缺陷执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 返工（严禁 Fixer 自证关闭，修复上限 5 轮，同问题连续 2 次失败立即熔断交人）。"
+        "每个 Subagent 完成编译与静态校验汇报后（默认跳过测试）由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后先跑通编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）再拉起独立只读 Reviewer Subagent 基于最新源码复核，发现缺陷执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 返工（严禁 Fixer 自证关闭，修复上限 5 轮，同问题连续 2 次失败立即熔断交人）。"
     };
     let short_msg = format!(
         "[OpenSpec 一键并行开发 · Change: {change} · {scope_desc}]\n\
@@ -2828,7 +2952,10 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
         clean_summary
     };
 
-    let mut md = vec![format!("# OpenSpec 拍板生成完整需求文档 · {change}\n")];
+    let mut md = vec![
+        format!("# OpenSpec 拍板生成完整需求文档 · {change}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     md.push(format!("- 选定规范根目录: `{}`", target_spec_root.display()));
     md.push(format!("- 目标需求文件: `{}`", proposal_path.display()));
     let mut extra_context_repos: Vec<(String, PathBuf)> = Vec::new();
@@ -2921,9 +3048,12 @@ pub fn prepare_openspec_amend_explore_dispatch_with_prompt_dir(
     let prompt_path = prompt_dir.join(format!("amend-explore-{change}-rev{revision}.md"));
     let summary_path = amend_explore_summary_file_path(&prompt_dir, change, revision);
 
-    let mut md = vec![format!(
-        "# OpenSpec 两段式需求变更 · 阶段一：只读影响探索 · {change} (rev {revision})\n"
-    )];
+    let mut md = vec![
+        format!(
+            "# OpenSpec 两段式需求变更 · 阶段一：只读影响探索 · {change} (rev {revision})\n"
+        ),
+        openspec_rule_priority_header().to_string(),
+    ];
     if let Some(sr) = resolve_effective_spec_root(spec_root) {
         let change_dir = sr.join("openspec").join("changes").join(change);
         md.push(format!("- 规范根目录: `{}`", sr.display()));
@@ -3096,9 +3226,12 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs(
     let prompt_path =
         prompt_dir.join(format!("incremental-recompute-{change}-v{new_version}.md"));
 
-    let mut md = vec![format!(
-        "# OpenSpec 需求变更增量重算指令（v{old_version} → v{new_version}）· {change}\n"
-    )];
+    let mut md = vec![
+        format!(
+            "# OpenSpec 需求变更增量重算指令（v{old_version} → v{new_version}）· {change}\n"
+        ),
+        openspec_rule_priority_header().to_string(),
+    ];
     if let Some(sr) = resolve_effective_spec_root(spec_root) {
         let change_dir = sr.join("openspec").join("changes").join(change);
         md.push(format!("- 规范根目录: `{}`", sr.display()));
@@ -3155,11 +3288,14 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs(
     if let Some(ctx) = scope_ctx {
         md.push(openspec_repo_scope_audit_section(ctx));
     }
-    let can_auto_expand_to_multi = business_repos.len() == 1
-        && scope_ctx.is_some_and(|ctx| ctx.auto_mount_missing_repos && !ctx.candidate_repos.is_empty());
+    let is_multi_repo = business_repos.len() >= 2;
+    let can_auto_expand_to_multi = business_repos.len() <= 1
+        && scope_ctx.is_some_and(|ctx| {
+            ctx.auto_mount_missing_repos
+                && business_repos.len() + ctx.candidate_repos.len() >= 2
+        });
 
     if !business_repos.is_empty() {
-        let is_multi_repo = business_repos.len() >= 2;
         let primary_name = primary_repo
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3179,26 +3315,31 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs(
                 sub_dir.display()
             ));
         }
-        md.push("- **注意**：需求总仓仅保留 `proposal.md`；技术方案、协议、`tasks.md` 与 `test-plan.md` 请在各自涉及的业务子仓变更目录增量更新。".to_string());
+        md.push("- **注意**：需求总仓仅保留 `proposal.md`（严禁向总仓 `.openspec.yaml` 补写 `skip_specs: true`）；技术方案、协议、`tasks.md` 与 `test-plan.md` 请在各自涉及的业务子仓变更目录增量更新。".to_string());
     }
 
-    md.push(
+    let overall_clause = if is_multi_repo || can_auto_expand_to_multi {
+        "（仅当扣除 `--kind redundant` 后有效需改造业务仓数 `>= 2` 时含主仓 `overall-design.md`；若仅剩 1 个有效业务仓严禁生成 `overall-design.md`；若变更目录仍检出遗留旧 `overall-design.md` 且已降为单仓，将有价值内容并入 `design.md` 后删除旧文件）"
+    } else {
+        "（单仓模式严禁生成 `overall-design.md`；若目标变更目录仍检出遗留的旧 `overall-design.md`，请先将其中的有价值内容并入 `design.md` 后删除该旧 `overall-design.md` 文件）"
+    };
+    md.push(format!(
         "\n## 增量重算防坑守卫与原地修订要求（必须严格遵守）\n\
          1. **严禁覆盖式重写 `tasks.md`**：未受本次需求变更影响的 `[x]` 已完成任务必须原样保留 `[x]`，禁止抹除已有完成进度；\n\
-         2. **并发写防护守卫（开发与规划并行推进期间）**：新增任务优先通过 `arbiter-ctl spec add` 原子追加；若需直接编辑 `tasks.md`，写前必须二次读取磁盘最新 `tasks.md` 并**仅在文件末尾追加**新分组/新条目，严禁基于旧快照整文件覆写冲掉并行开发刚勾选的 `[x]`；新任务继续保持「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式」；\n\
+         2. **并发写防护守卫（开发与规划并行推进期间）**：新增任务优先通过 `arbiter-ctl spec add` 原子追加；若需直接编辑 `tasks.md`，写前必须二次读取磁盘最新 `tasks.md` 并**仅在文件末尾追加**新分组/新条目，严禁基于旧快照整文件覆写冲掉并行开发刚勾选的 `[x]`；新任务继续保持「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（编译命令/静态校验/可观察行为）」，**禁止拆出单元测试任务或将执行测试方法写入验证条件**；\n\
          3. **受影响已完成任务显式重开**：确实因需求变更需要返工的 `[x]` 任务，必须执行 `arbiter-ctl spec reopen <task-key> \"变更原因\"` 将其重开回待办并保留原因链；\n\
          4. **谨慎处理进行中/待审任务**：结合现网已改动代码评估受波及任务，避免按旧需求继续推进或漏改；\n\
          5. **新任务按新编号向后追加**：新增实施任务必须追加在已有最大编号之后或新建分组中，禁止复用或顶替原有任务编号；\n\
-         6. **原地修订受影响章节与 Mermaid 图表（防腐铁律）**：同步修订受影响的 `design.md`（多仓含主仓 `overall-design.md`）、`specs/` 协议、`test-plan.md` 及按需 `changes.sql` / `config-changes.*` 时，**必须对受影响章节与对应 Mermaid 图表（`flowchart TD` / `sequenceDiagram` / `stateDiagram-v2` / `erDiagram`）执行原地修订，严禁仅在文档末尾追加补丁段落导致图与文脱节**（仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）；\n\
-         7. **完成后必须校验并闭合同步**：更新完 `design.md`、`specs/`、`tasks.md` 与 `test-plan.md` 后，依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec status`；校验通过后**必须执行 `arbiter-ctl spec sync-design`** 闭合方案同步状态、刷新需求基线并解除受影响任务的陈旧标记。"
-            .to_string(),
-    );
+         6. **原地修订受影响章节与 Mermaid 图表（防腐铁律）**：同步修订受影响的 `design.md`{overall_clause}、`specs/` 协议、`test-plan.md`（仅面向验收/手工/接口自测场景）及按需 `changes.sql` / `config-changes.*` 时，**必须对受影响章节与对应 Mermaid 图表（`flowchart TD` / `sequenceDiagram` / `stateDiagram-v2` / `erDiagram`）执行原地修订，严禁仅在文档末尾追加补丁段落导致图与文脱节**（用户全局规则与仓库自身 `openspec/config.yaml` / `docs/architecture.md` 优先级高于 Arbiter 内置通用默认模板）；\n\
+         7. **冗余仓与只读参考仓收口**：上报 `--kind redundant` 的仓库严禁生成任何规划文档，保留仓文档严禁提及该冗余仓改造或“需卸载/移除 Worktree”；只读参考仓（`--kind reference`）仅允许说明只读接口/上下游契约依赖，同样严禁提及卸载/移除 Worktree；\n\
+         8. **完成后必须校验并闭合同步**：更新完 `design.md`、`specs/`、`tasks.md` 与 `test-plan.md` 后，依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec status`；校验通过后**必须执行 `arbiter-ctl spec sync-design`** 闭合方案同步状态、刷新需求基线并解除受影响任务的陈旧标记。"
+    ));
     md.push(openspec_design_skeleton_section().to_string());
-    if business_repos.len() >= 2 || can_auto_expand_to_multi {
+    if is_multi_repo || can_auto_expand_to_multi {
         md.push(openspec_overall_design_skeleton_section().to_string());
         if can_auto_expand_to_multi {
             md.push(
-                "- **单→多仓自动扩展说明**：当前初始为单业务仓，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成或更新 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）。"
+                "- **单→多仓自动扩展说明**：当前初始有效业务仓不足 2 个，但已开启自动补充候选仓；若经 `arbiter-ctl repo add` 自动补充后有效需改造业务仓数 `>= 2`，须以当前主仓（`repo add` 响应返回之 `primary_repo`）为归属同步生成或更新 `overall-design.md`（使用上方 5 章骨架，并参见 `repo add` 返回的 `overall_design_path`）；若仍仅剩 1 个有效业务仓，严禁生成 `overall-design.md`。"
                     .to_string(),
             );
         }
@@ -3264,7 +3405,10 @@ pub fn prepare_openspec_bug_triage_dispatch(
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("bug-triage-{change}-bug{bug_id}.md"));
-    let mut md = vec![format!("# 测试缺陷归因分流指令 · BUG-{bug_id} · {change}\n")];
+    let mut md = vec![
+        format!("# 测试缺陷归因分流指令 · BUG-{bug_id} · {change}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     md.push(format!("- Bug 标题: {bug_title}"));
     bug_change_context(spec_root, change, business_repos, change_id, &mut md);
     md.push(
@@ -3297,21 +3441,29 @@ pub fn prepare_openspec_bug_design_revision_dispatch(
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("bug-design-revision-{change}.md"));
-    let mut md = vec![format!("# 方案缺陷批量增量修订指令 · {change}\n")];
+    let mut md = vec![
+        format!("# 方案缺陷批量增量修订指令 · {change}\n"),
+        openspec_rule_priority_header().to_string(),
+    ];
     bug_change_context(spec_root, change, business_repos, change_id, &mut md);
     md.push("\n## 本轮待修订的方案缺陷".to_string());
     for (id, title) in bugs {
         md.push(format!("- BUG-{id}：{title}（详情 `bugs/BUG-{id}.md`）"));
     }
-    md.push(
+    let overall_clause = if business_repos.len() >= 2 {
+        "（有效需改造业务仓 `>= 2` 时含主仓 `overall-design.md`；扣除 `--kind redundant` 后仅剩 1 个有效仓严禁生成 `overall-design.md`）"
+    } else {
+        "（单仓模式严禁生成 `overall-design.md`；若检出遗留旧 `overall-design.md`，将有价值内容并入 `design.md` 后删除旧文件）"
+    };
+    md.push(format!(
         "\n## 增量修订要求（必须严格遵守）\n\
          1. **合并为一次增量修订**：上述 Bug 一并分析、一次修订，不得逐个重写整份方案；\n\
-         2. **原地修订受影响章节与 Mermaid 图表**：只改受影响的 `design.md`（多仓含主仓 `overall-design.md`）章节及对应 Mermaid 图、`specs/`、`tasks.md`、`test-plan.md`，禁止整文件重写，禁止新增补丁式章节；\n\
-         3. **严禁覆盖 `tasks.md` 已有 `[x]`**，新增任务只在文件末尾追加；\n\
-         4. **生成修复任务**：每个 Bug 通过 `arbiter-ctl spec add \"修复任务\" --bug <id>` 生成关联修复任务（动词 + 对象 + 涉及文件 + 关联 `design.md` 章节 + 验证方式）；\n\
-         5. **收尾**：依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`，并汇报修订摘要。"
-            .to_string(),
-    );
+         2. **原地修订受影响章节与 Mermaid 图表**：只改受影响的 `design.md`{overall_clause} 章节及对应 Mermaid 图、`specs/`、`tasks.md`、`test-plan.md`（仅面向验收/手工/接口自测场景），禁止整文件重写，禁止新增补丁式章节；\n\
+         3. **冗余仓与只读参考仓收口**：`--kind redundant` 仓严禁生成规划文档，保留仓文档严禁提及该冗余仓改造或“需卸载/移除 Worktree”；只读参考仓仅允许说明只读接口/上下游契约依赖，同样严禁提及卸载/移除 Worktree；\n\
+         4. **严禁覆盖 `tasks.md` 已有 `[x]`**，新增任务只在文件末尾追加；\n\
+         5. **生成修复任务**：每个 Bug 通过 `arbiter-ctl spec add \"修复任务\" --bug <id>` 生成关联修复任务（动词 + 对象 + 涉及文件 + 关联 `design.md` 章节 + 验证方式，禁止拆出单测任务或写入测试方法验证条件）；\n\
+         6. **收尾**：依次执行 `arbiter-ctl spec validate` 与 `arbiter-ctl spec sync-design`，并汇报修订摘要。"
+    ));
     md.push(openspec_chinese_doc_constraints_section().to_string());
     fs::write(&prompt_path, md.join("\n"))?;
     let ids = bugs
@@ -3622,7 +3774,7 @@ rules:
     - 第 3 章必含 `flowchart TD` 与 `sequenceDiagram`（覆盖正常/异常/异步链路），涉及状态变更时必附 `stateDiagram-v2`；涉及表结构变更时第 4 章附完整 DDL 与 `erDiagram`。
     - 增量更新时对受影响章节与对应 Mermaid 图表执行原地修订，禁止仅在末尾追加补丁段落。
   tasks:
-    - 每条任务包含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（测试/命令/可观察行为）」。
+    - 每条任务包含「动词 + 对象 + 涉及文件路径/模块 + 关联 `design.md` 章节 + 完成验证方式（编译命令/静态校验/可观察行为）」，禁止拆出单元测试任务或写入测试方法验证条件。
     - 数据库 DDL 与跨仓接口契约独立作为第一组阻塞后续依赖实现组。
   specs:
     - 保留 `## Purpose`、`## ADDED|MODIFIED|REMOVED|RENAMED Requirements`、`### Requirement:`、`#### Scenario:`、`WHEN`、`THEN` 英文锚点，Requirement 与 Scenario 标题使用中文。
@@ -3738,6 +3890,14 @@ pub struct WorkspaceArchiveReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct RepoValidateTarget {
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    pub change_dir_name: String,
+    pub is_spec_hub: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct WorkspaceValidateReport {
     pub all_ok: bool,
     /// 按仓汇总的校验结果：(repo_name, ok, raw_report)
@@ -3745,11 +3905,85 @@ pub struct WorkspaceValidateReport {
     pub merged_report: String,
 }
 
-/// 聚合校验总仓与所有业务子仓 OpenSpec 变更合规性
-pub fn validate_openspec_workspace(
-    roots: &[(String, PathBuf, String)],
+/// 当总仓（SpecHub）变更目录无 `specs/` 时，调用 `--json` 解析 `items[].issues` 精准豁免 `CHANGE_NO_DELTAS`
+fn validate_spec_hub_without_specs(spec_root: &Path, change: &str) -> Result<(bool, String)> {
+    let out = run_openspec_cmd(spec_root, &["validate", change, "--json", "--no-color"])?;
+    let stdout_raw = String::from_utf8_lossy(&out.stdout);
+    let stdout = stdout_raw.trim();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if let Ok(val) = serde_json::from_str::<Value>(stdout)
+        && let Some(items) = val.get("items").and_then(|v| v.as_array())
+    {
+        let mut all_issues: Vec<(&str, &str, &str)> = Vec::new();
+        for item in items {
+            if let Some(issues) = item.get("issues").and_then(|v| v.as_array()) {
+                for issue in issues {
+                    let level = issue.get("level").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = issue.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let message = issue.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    all_issues.push((level, path, message));
+                }
+            }
+        }
+        let error_issues: Vec<&(&str, &str, &str)> = all_issues
+            .iter()
+            .filter(|(level, _, _)| level.eq_ignore_ascii_case("ERROR"))
+            .collect();
+        if error_issues.is_empty() && out.status.success() {
+            return Ok((true, format!("{change} 校验通过")));
+        }
+        if !error_issues.is_empty()
+            && error_issues
+                .iter()
+                .all(|(_, _, msg)| msg.contains("Change must have at least one delta"))
+        {
+            return Ok((
+                true,
+                format!(
+                    "{change} 校验通过（总分仓模式已自动豁免总仓无 `specs/`，无需在 `.openspec.yaml` 写入 `skip_specs: true`）"
+                ),
+            ));
+        }
+        if !all_issues.is_empty() {
+            let formatted = all_issues
+                .iter()
+                .map(|(level, path, msg)| {
+                    if path.is_empty() {
+                        format!("[{level}] {msg}")
+                    } else {
+                        format!("[{level}] {path}: {msg}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok((false, formatted));
+        }
+        if !out.status.success() {
+            return Ok((false, format!("{change} 校验未通过")));
+        }
+    }
+
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => {
+            if out.status.success() {
+                format!("{change} 校验通过")
+            } else {
+                format!("{change} 校验未通过")
+            }
+        }
+        (false, true) => stdout.to_string(),
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+    Ok((out.status.success(), combined))
+}
+
+/// 聚合校验总仓与所有业务子仓 OpenSpec 变更合规性（支持 SpecHub 无 `specs/` 精准豁免）
+pub fn validate_openspec_workspace_ex(
+    targets: &[RepoValidateTarget],
 ) -> WorkspaceValidateReport {
-    if roots.is_empty() {
+    if targets.is_empty() {
         return WorkspaceValidateReport {
             all_ok: false,
             repo_reports: Vec::new(),
@@ -3757,18 +3991,29 @@ pub fn validate_openspec_workspace(
         };
     }
     let mut all_ok = true;
-    let mut repo_reports = Vec::with_capacity(roots.len());
-    for (repo_name, repo_path, change_dir_name) in roots {
-        match validate_openspec_change(repo_path, change_dir_name) {
+    let mut repo_reports = Vec::with_capacity(targets.len());
+    for t in targets {
+        let specs_dir = t
+            .repo_path
+            .join("openspec")
+            .join("changes")
+            .join(&t.change_dir_name)
+            .join("specs");
+        let res = if t.is_spec_hub && collect_all_markdown_in(&specs_dir).is_empty() {
+            validate_spec_hub_without_specs(&t.repo_path, &t.change_dir_name)
+        } else {
+            validate_openspec_change(&t.repo_path, &t.change_dir_name)
+        };
+        match res {
             Ok((ok, raw_report)) => {
                 if !ok {
                     all_ok = false;
                 }
-                repo_reports.push((repo_name.clone(), ok, raw_report));
+                repo_reports.push((t.repo_name.clone(), ok, raw_report));
             }
             Err(err) => {
                 all_ok = false;
-                repo_reports.push((repo_name.clone(), false, err.to_string()));
+                repo_reports.push((t.repo_name.clone(), false, err.to_string()));
             }
         }
     }
@@ -3789,6 +4034,22 @@ pub fn validate_openspec_workspace(
         repo_reports,
         merged_report,
     }
+}
+
+/// 聚合校验总仓与所有业务子仓 OpenSpec 变更合规性（兼容旧签名，默认 `is_spec_hub = false`）
+pub fn validate_openspec_workspace(
+    roots: &[(String, PathBuf, String)],
+) -> WorkspaceValidateReport {
+    let targets: Vec<RepoValidateTarget> = roots
+        .iter()
+        .map(|(repo_name, repo_path, change_dir_name)| RepoValidateTarget {
+            repo_name: repo_name.clone(),
+            repo_path: repo_path.clone(),
+            change_dir_name: change_dir_name.clone(),
+            is_spec_hub: false,
+        })
+        .collect();
+    validate_openspec_workspace_ex(&targets)
 }
 
 /// 归档已完成的 OpenSpec Change（支持 `--skip-specs` 与 `--no-validate`）
@@ -4967,6 +5228,254 @@ pub fn compute_change_dir_fingerprint_multi(
 /// 计算指定 OpenSpec Change 目录的轻量级文件指纹（单目录兼容入口）
 pub fn compute_change_dir_fingerprint(spec_root: &Path, change: &str) -> u64 {
     compute_change_dir_fingerprint_multi(spec_root, change, &[])
+}
+
+/// v3 设计文档指纹版本前缀（仅纳入 `overall-design.md`、`design.md` 与 `specs/**/*.md`，排除 `proposal.md`、`tasks.md`、`test-plan.md` 与 `bugs/`）
+pub const DESIGN_DOCS_FINGERPRINT_PREFIX: &str = "v3:";
+
+/// 旧版 v2 设计文档指纹版本前缀（曾包含 `test-plan.md`）
+pub const LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX: &str = "v2:";
+
+/// 判断持久化设计文档指纹是否属于旧版（未带 `v3:` 前缀，含无前缀 v1 与旧 `v2:`）格式
+pub fn is_legacy_design_docs_fingerprint(fp: &str) -> bool {
+    !fp.trim().is_empty() && !fp.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX)
+}
+
+/// 剥离 `overall-design.md` / `design.md` 末尾由 `cs-wiki` 回写的纯 Wiki 链接块（对不含 Wiki 尾部的文档零字节变更）
+fn strip_trailing_wiki_link_block(content: &str) -> &str {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        let trimmed_line = line.trim_end_matches(['\r', '\n']);
+        lines.push((offset, trimmed_line));
+        offset += line.len();
+    }
+    if offset < content.len() {
+        let tail = &content[offset..];
+        lines.push((offset, tail.trim_end_matches(['\r', '\n'])));
+    }
+
+    let Some(url_idx) = lines.iter().rposition(|(_, l)| !l.trim().is_empty()) else {
+        return content;
+    };
+    let url_trimmed = lines[url_idx].1.trim();
+    if !(url_trimmed.starts_with("http://") || url_trimmed.starts_with("https://"))
+        || url_trimmed.contains(char::is_whitespace)
+    {
+        return content;
+    }
+    if url_idx == 0 {
+        return content;
+    }
+    let label_idx = url_idx - 1;
+    let label_trimmed = lines[label_idx].1.trim();
+    if label_trimmed != "技术文档 Wiki：" && label_trimmed != "技术文档 Wiki:" {
+        return content;
+    }
+    let mut cut_idx = label_idx;
+    while cut_idx > 0 && lines[cut_idx - 1].1.trim().is_empty() {
+        cut_idx -= 1;
+    }
+    &content[..lines[cut_idx].0]
+}
+
+fn should_strip_wiki_tail_for_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "overall-design.md" || name == "design.md")
+}
+
+fn collect_markdown_rel_paths_in(base_dir: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    if !dir.is_dir() {
+        return;
+    }
+    for path in collect_all_markdown_in(dir) {
+        if path.is_file()
+            && let Ok(rel) = path.strip_prefix(base_dir)
+        {
+            out.push((rel.to_string_lossy().replace('\\', "/"), path));
+        }
+    }
+}
+
+fn compute_repo_docs_sha256(
+    repo_change_dirs: &[(String, PathBuf)],
+    fixed_files: &[&str],
+    prefix: Option<&str>,
+    strip_wiki_tail: bool,
+) -> Option<String> {
+    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    for (repo_name, dir) in repo_change_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for fixed in fixed_files {
+            let p = dir.join(fixed);
+            if p.is_file() {
+                entries.push((repo_name.clone(), (*fixed).to_string(), p));
+            }
+        }
+        let mut spec_files = Vec::new();
+        collect_markdown_rel_paths_in(dir, &dir.join("specs"), &mut spec_files);
+        for (rel, p) in spec_files {
+            entries.push((repo_name.clone(), rel, p));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut payload = String::new();
+    let mut read_any = false;
+    for (repo_name, rel_path, full_path) in entries {
+        let Ok(bytes) = fs::read(&full_path) else {
+            continue;
+        };
+        read_any = true;
+        let raw_content = String::from_utf8_lossy(&bytes);
+        let content = if strip_wiki_tail && should_strip_wiki_tail_for_path(&full_path) {
+            strip_trailing_wiki_link_block(&raw_content)
+        } else {
+            raw_content.as_ref()
+        };
+        payload.push_str(&repo_name);
+        payload.push('\0');
+        payload.push_str(&rel_path);
+        payload.push('\0');
+        payload.push_str(content);
+        payload.push('\0');
+    }
+    if !read_any {
+        return None;
+    }
+    let hex = compute_sha256_hex(&payload);
+    Some(match prefix {
+        Some(pfx) => format!("{pfx}{hex}"),
+        None => hex,
+    })
+}
+
+/// 计算主仓及全部业务子仓变更目录的设计文档内容 SHA-256（带 `v3:` 前缀，仅纳入 `overall-design.md`、`design.md` 与 `specs/**/*.md` 并剥离末尾 Wiki 链接块）
+pub fn compute_design_docs_sha256(repo_change_dirs: &[(String, PathBuf)]) -> Option<String> {
+    compute_repo_docs_sha256(
+        repo_change_dirs,
+        &["overall-design.md", "design.md"],
+        Some(DESIGN_DOCS_FINGERPRINT_PREFIX),
+        true,
+    )
+}
+
+/// 计算旧版（v1）设计文档汇总 SHA-256（含 `tasks.md` 与 `test-plan.md`，无前缀，用于存量迁移判定）
+pub fn compute_legacy_design_docs_sha256(repo_change_dirs: &[(String, PathBuf)]) -> Option<String> {
+    compute_repo_docs_sha256(
+        repo_change_dirs,
+        &["overall-design.md", "design.md", "tasks.md", "test-plan.md"],
+        None,
+        false,
+    )
+}
+
+/// 计算旧版（v2）设计文档汇总 SHA-256（含 `test-plan.md`，带 `v2:` 前缀，用于存量静默升版判定）
+pub fn compute_legacy_v2_design_docs_sha256(
+    repo_change_dirs: &[(String, PathBuf)],
+) -> Option<String> {
+    compute_repo_docs_sha256(
+        repo_change_dirs,
+        &["overall-design.md", "design.md", "test-plan.md"],
+        Some(LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX),
+        false,
+    )
+}
+
+/// 按存量基线格式（v1 无前缀或旧 `v2:`）计算对应历史口径的 SHA-256
+pub fn compute_matching_legacy_design_docs_sha256(
+    repo_change_dirs: &[(String, PathBuf)],
+    baseline: &str,
+) -> Option<String> {
+    if !is_legacy_design_docs_fingerprint(baseline) {
+        return None;
+    }
+    if baseline.starts_with(LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX) {
+        compute_legacy_v2_design_docs_sha256(repo_change_dirs)
+    } else {
+        compute_legacy_design_docs_sha256(repo_change_dirs)
+    }
+}
+
+/// 计算 OpenSpec 校验规范文档的内容 SHA-256（基于规范化绝对路径去重，排除 `tasks.md`、`bugs/` 与 `mtime`）
+pub fn compute_validate_docs_sha256(
+    spec_root: &Path,
+    change: &str,
+    extra_change_dirs: &[PathBuf],
+) -> Option<String> {
+    let hub_change_dir = spec_root.join("openspec").join("changes").join(change);
+    let fixed_files = [
+        ".openspec.yaml",
+        "proposal.md",
+        "overall-design.md",
+        "design.md",
+        "design-constraints.md",
+        "test-plan.md",
+        "changes.sql",
+    ];
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for dir in std::iter::once(&hub_change_dir).chain(extra_change_dirs.iter()) {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut candidates: Vec<PathBuf> = fixed_files.iter().map(|f| dir.join(f)).collect();
+        if let Ok(read_dir) = fs::read_dir(dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.starts_with("config-changes."))
+                {
+                    candidates.push(p);
+                }
+            }
+        }
+        candidates.extend(collect_all_markdown_in(&dir.join("specs")));
+        for p in candidates {
+            if !p.is_file() {
+                continue;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let norm_key = canon.to_string_lossy().replace('\\', "/");
+            entries.push((norm_key, canon));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut payload = String::new();
+    let mut read_any = false;
+    for (norm_key, path) in entries {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        read_any = true;
+        let raw_content = String::from_utf8_lossy(&bytes);
+        let content = if should_strip_wiki_tail_for_path(&path) {
+            strip_trailing_wiki_link_block(&raw_content)
+        } else {
+            raw_content.as_ref()
+        };
+        payload.push_str(&norm_key);
+        payload.push('\0');
+        payload.push_str(content);
+        payload.push('\0');
+    }
+    if !read_any {
+        return None;
+    }
+    Some(compute_sha256_hex(&payload))
 }
 
 /// Worktree 内单仓 OpenSpec 规范单元进度
@@ -7647,11 +8156,14 @@ mod tests {
         )
         .unwrap();
         let body_ext_rev = fs::read_to_string(&p_ext_rev).unwrap();
-        assert!(body_ext_rev.contains("主 Agent 单点顺序勾选"));
+        assert!(!body_ext_rev.contains("主 Agent 单点顺序勾选"));
+        assert!(body_ext_rev.contains("严禁预先手改"));
         assert!(body_ext_rev.contains("arbiter-ctl spec claim <task-key>"));
         assert!(body_ext_rev.contains("arbiter-ctl spec submit <task-key>"));
+        assert!(body_ext_rev.contains("arbiter-ctl spec approve"));
         assert!(!body_ext_rev.contains("不再调用 `arbiter-ctl spec submit`"));
         assert!(msg_ext_rev.contains("arbiter-ctl spec submit <task-key>"));
+        assert!(msg_ext_rev.contains("严禁预先手改 `[x]`"));
         assert!(msg_ext_rev.contains("外部 Reviewer"));
 
         let _ = fs::remove_dir_all(&base);
@@ -8499,6 +9011,230 @@ mod tests {
         assert!(row.starts_with("| TC-BUG-3 |") && row.ends_with("|\n"));
         assert!(row.contains("a\\|b") && row.contains("#2.1") && row.contains("#9.1"));
         assert!(!render_bug_regression_case(4, "t", None, None).contains("关联任务"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn docs_sha256_dedup_ignores_tasks_and_mtime_and_matches_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "arbiter-docs-sha256-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let hub_change = base.join("hub").join("openspec").join("changes").join("chg-1");
+        let sub_a = base.join("repo-a").join("openspec").join("changes").join("chg-1");
+        let sub_b = base.join("repo-b").join("openspec").join("changes").join("chg-1");
+        let missing = base.join("missing").join("openspec").join("changes").join("chg-1");
+
+        // 1. 无文件时全部返回 None
+        assert_eq!(compute_design_docs_sha256(&[]), None);
+        assert_eq!(
+            compute_design_docs_sha256(&[("missing".to_string(), missing.clone())]),
+            None
+        );
+        assert_eq!(compute_legacy_design_docs_sha256(&[]), None);
+        assert_eq!(
+            compute_validate_docs_sha256(&base.join("hub"), "chg-1", &[missing.clone()]),
+            None
+        );
+
+        // 2. 仅存在被排除文件时返回 None
+        fs::create_dir_all(hub_change.join("bugs")).unwrap();
+        fs::write(hub_change.join("tasks.md"), "- [ ] 1.1 todo\n").unwrap();
+        fs::write(hub_change.join("bugs").join("bug-1.md"), "bug\n").unwrap();
+        assert_eq!(
+            compute_validate_docs_sha256(&base.join("hub"), "chg-1", &[]),
+            None
+        );
+        fs::write(hub_change.join("proposal.md"), "# Proposal\n").unwrap();
+        assert_eq!(
+            compute_design_docs_sha256(&[("hub".to_string(), hub_change.clone())]),
+            None
+        );
+        // legacy 含 tasks.md，此时应有值且无 v2: 前缀
+        let legacy_only_tasks =
+            compute_legacy_design_docs_sha256(&[("hub".to_string(), hub_change.clone())]).unwrap();
+        assert!(!legacy_only_tasks.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+
+        // 3. 构造多仓与重复/别名路径输入
+        fs::create_dir_all(sub_a.join("specs").join("api")).unwrap();
+        fs::create_dir_all(sub_b.join("specs").join("core")).unwrap();
+        fs::write(hub_change.join("overall-design.md"), "# Overall\n").unwrap();
+        fs::write(sub_a.join("design.md"), "# Design A\n").unwrap();
+        fs::write(sub_a.join("test-plan.md"), "# Plan A\n").unwrap();
+        fs::write(sub_a.join("tasks.md"), "- [ ] 2.1 sub a\n").unwrap();
+        fs::write(sub_a.join("specs").join("api").join("spec.md"), "## API\n").unwrap();
+        fs::write(sub_a.join("config-changes.toml"), "k = \"v\"\n").unwrap();
+        fs::write(sub_b.join("design.md"), "# Design B\n").unwrap();
+        fs::write(sub_b.join("specs").join("core").join("spec.md"), "## Core\n").unwrap();
+
+        let alias_sub_a = sub_a.join(".").join("..").join("chg-1");
+        let design_base = compute_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        assert!(design_base.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+        // 乱序 + 重复 + 别名路径输入一致
+        let design_dup = compute_design_docs_sha256(&[
+            ("repo-b".to_string(), sub_b.clone()),
+            ("repo-a".to_string(), alias_sub_a.clone()),
+            ("repo-a".to_string(), sub_a.clone()),
+            ("missing".to_string(), missing),
+        ]);
+        assert_eq!(design_dup.as_deref(), Some(design_base.as_str()));
+
+        let validate_base = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        )
+        .unwrap();
+        assert!(!validate_base.starts_with(DESIGN_DOCS_FINGERPRINT_PREFIX));
+        // 把 hub_change、alias_sub_a、重复 sub_b 混入 extra_change_dirs，结果必须完全一致
+        let validate_dup = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_b.clone(), alias_sub_a, hub_change.clone(), sub_a.clone()],
+        );
+        assert_eq!(validate_dup.as_deref(), Some(validate_base.as_str()));
+
+        // 4. 修改 tasks.md：两类新 SHA-256 不变，legacy 与 1.5s 指纹变化
+        let legacy_before = compute_legacy_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        let fp_before = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        fs::write(sub_a.join("tasks.md"), "- [x] 2.1 sub a\n- [ ] 2.2 extra\n").unwrap();
+        let fp_after_tasks = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        assert_ne!(fp_before, fp_after_tasks);
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        assert_eq!(
+            compute_validate_docs_sha256(
+                &base.join("hub"),
+                "chg-1",
+                &[sub_a.clone(), sub_b.clone()],
+            )
+            .as_deref(),
+            Some(validate_base.as_str())
+        );
+        let legacy_after = compute_legacy_design_docs_sha256(&[
+            ("repo-a".to_string(), sub_a.clone()),
+            ("repo-b".to_string(), sub_b.clone()),
+        ])
+        .unwrap();
+        assert_ne!(legacy_before, legacy_after);
+
+        // 5. 仅修改 mtime（内容不变）：两类 SHA-256 不变，1.5s 指纹变化
+        let bumped_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(sub_a.join("design.md"))
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+        let fp_after_mtime = compute_change_dir_fingerprint_multi(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        );
+        assert_ne!(fp_after_tasks, fp_after_mtime);
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        assert_eq!(
+            compute_validate_docs_sha256(
+                &base.join("hub"),
+                "chg-1",
+                &[sub_a.clone(), sub_b.clone()],
+            )
+            .as_deref(),
+            Some(validate_base.as_str())
+        );
+
+        // 6. 验证 legacy 算法精确等价性
+        let expected_legacy_payload = [
+            "repo-a",
+            "design.md",
+            "# Design A\n",
+            "repo-a",
+            "specs/api/spec.md",
+            "## API\n",
+            "repo-a",
+            "tasks.md",
+            "- [x] 2.1 sub a\n- [ ] 2.2 extra\n",
+            "repo-a",
+            "test-plan.md",
+            "# Plan A\n",
+            "repo-b",
+            "design.md",
+            "# Design B\n",
+            "repo-b",
+            "specs/core/spec.md",
+            "## Core\n",
+        ]
+        .into_iter()
+        .map(|s| format!("{s}\0"))
+        .collect::<String>();
+        assert_eq!(legacy_after, compute_sha256_hex(&expected_legacy_payload));
+
+        // 7. 修改 proposal.md 与 config-changes.*：仅 validate SHA-256 变化，design SHA-256 不变
+        fs::write(hub_change.join("proposal.md"), "# Proposal v2\n").unwrap();
+        assert_eq!(
+            compute_design_docs_sha256(&[
+                ("repo-a".to_string(), sub_a.clone()),
+                ("repo-b".to_string(), sub_b.clone()),
+            ])
+            .as_deref(),
+            Some(design_base.as_str())
+        );
+        let validate_after_proposal = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a.clone(), sub_b.clone()],
+        )
+        .unwrap();
+        assert_ne!(validate_base, validate_after_proposal);
+
+        fs::write(sub_a.join("config-changes.toml"), "k = \"v2\"\n").unwrap();
+        let validate_after_cfg = compute_validate_docs_sha256(
+            &base.join("hub"),
+            "chg-1",
+            &[sub_a, sub_b],
+        )
+        .unwrap();
+        assert_ne!(validate_after_proposal, validate_after_cfg);
+
+        // 8. is_legacy_design_docs_fingerprint 边界
+        assert!(!is_legacy_design_docs_fingerprint(""));
+        assert!(!is_legacy_design_docs_fingerprint("   "));
+        assert!(is_legacy_design_docs_fingerprint("deadbeef1234"));
+        assert!(is_legacy_design_docs_fingerprint(&legacy_after));
+        assert!(!is_legacy_design_docs_fingerprint(&design_base));
+        assert!(is_legacy_design_docs_fingerprint("v2:0000"));
+        assert!(!is_legacy_design_docs_fingerprint("v3:0000"));
 
         let _ = fs::remove_dir_all(&base);
     }

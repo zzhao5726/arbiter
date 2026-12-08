@@ -214,6 +214,8 @@ pub struct SpecAmendment {
     pub only_proposal: bool,
     #[serde(default)]
     pub proposal_version: u32,
+    #[serde(default)]
+    pub source_bug_ids: Vec<u32>,
 }
 
 /// 需求级共享决策记录（用于跨仓契约/接口对齐广播）
@@ -435,6 +437,12 @@ pub struct WorkspaceFlowConfig {
     pub auto_mount_missing_repos: bool,
     #[serde(default)]
     pub stage_agent_routes: Option<StageAgentRoutes>,
+    /// 挑刺阻塞后是否自动回流给规划终端增量修订（默认开启，可持久化关闭）
+    #[serde(default = "default_true_bool")]
+    pub auto_critic_replan: bool,
+    /// 并行开发 / 提交审查是否开启外部代码交叉互审（默认关闭，与方案挑刺解耦）
+    #[serde(default)]
+    pub external_code_review: bool,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -455,6 +463,8 @@ impl Default for WorkspaceFlowConfig {
             decisions: Vec::new(),
             auto_mount_missing_repos: true,
             stage_agent_routes: None,
+            auto_critic_replan: true,
+            external_code_review: false,
         }
     }
 }
@@ -499,6 +509,9 @@ pub struct FlowTask {
     pub findings: Vec<ReviewFinding>,
     #[serde(default)]
     pub escalated: bool,
+    /// 最近一次进入 `Review` 态时是否已成功向独立代码审查终端自动投递审查交接包
+    #[serde(default)]
+    pub review_delivered: bool,
 }
 
 /// Proposal 文档基线快照元数据（用于检测外部规范仓与本地内容漂移）
@@ -539,6 +552,33 @@ pub struct StageFlowEvent {
     pub note: String,
 }
 
+/// 多轮交付检查点记录
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub id: String,
+    pub timestamp: i64,
+    pub scope: String,
+    #[serde(default)]
+    pub proposal_version: u32,
+    #[serde(default)]
+    pub design_revision: u32,
+    pub repo_name: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub commit_subject: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub included_task_keys: Vec<String>,
+    #[serde(default)]
+    pub included_bug_ids: Vec<u32>,
+    #[serde(default)]
+    pub pushed: bool,
+}
+
 /// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowRuntimeOverlay {
@@ -555,10 +595,16 @@ pub struct FlowRuntimeOverlay {
     #[serde(default)]
     pub design_synced_version: u32,
     #[serde(default)]
+    pub design_revision: u32,
+    #[serde(default)]
+    pub design_docs_sha256: Option<String>,
+    #[serde(default)]
+    pub tasks_synced_design_rev: u32,
+    #[serde(default)]
     pub proposal_baseline: Option<ProposalBaseline>,
     #[serde(default)]
     pub proposal_content_drifted: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub design_sync_in_progress: bool,
     #[serde(default)]
     pub last_drift_alert_sha256: Option<String>,
@@ -567,17 +613,35 @@ pub struct FlowRuntimeOverlay {
     #[serde(default)]
     pub design_critic_reviewed_version: Option<u32>,
     #[serde(default)]
+    pub design_critic_reviewed_design_rev: Option<u32>,
+    #[serde(default)]
     pub repo_scope_suggestions: Vec<RepoScopeSuggestion>,
     #[serde(default)]
     pub design_critic_verdict: Option<CriticVerdict>,
     #[serde(default)]
     pub design_critic_dispatched_version: Option<u32>,
     #[serde(default)]
+    pub design_critic_dispatched_design_rev: Option<u32>,
+    #[serde(default)]
     pub validate_snapshot: Option<ValidateSnapshot>,
     #[serde(default)]
     pub bugs: Vec<BugRecord>,
     #[serde(default = "default_next_id")]
     pub next_bug_id: u32,
+    #[serde(default)]
+    pub deliveries: Vec<DeliveryRecord>,
+    /// 已自动派发方案挑刺的 `(proposal_version, design_revision)` 幂等键
+    #[serde(default)]
+    pub auto_critic_last_key: Option<(u32, u32)>,
+    /// 已自动回流修订的 `(proposal_version, design_revision)` 幂等键
+    #[serde(default)]
+    pub auto_replan_last_key: Option<(u32, u32)>,
+    /// 当前提案版本阻塞后自动回流修订的累计轮次
+    #[serde(default)]
+    pub auto_critic_replan_rounds: u32,
+    /// 方案同步写盘置位的自动挑刺事件门禁键（存量未挑刺旧变更默认 `None` 不误触发）
+    #[serde(default)]
+    pub pending_auto_critic_key: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +655,8 @@ pub enum CriticOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CriticVerdict {
     pub version: u32,
+    #[serde(default)]
+    pub design_revision: u32,
     pub outcome: CriticOutcome,
     #[serde(default)]
     pub summary: String,
@@ -606,6 +672,8 @@ pub struct ValidateSnapshot {
     #[serde(default)]
     pub report: String,
     pub fingerprint: u64,
+    #[serde(default)]
+    pub docs_sha256: Option<String>,
     pub at: i64,
     pub source: String,
 }
@@ -693,6 +761,23 @@ pub struct BugEvent {
     pub note: String,
 }
 
+/// 需求类 Bug 需求变更来源路径
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugReqChangeSource {
+    DeveloperAmend,
+    ExternalPmUpdate,
+}
+
+/// 需求类 Bug 需求变更联动状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugReqChangeStatus {
+    LocalAmending,
+    ExternalPending,
+    ProposalSynced,
+}
+
 /// 测试缺陷记录（阶段由 `bug_stage` 推导，不持久化独立状态）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BugRecord {
@@ -722,15 +807,36 @@ pub struct BugRecord {
     pub close_reason: Option<String>,
     #[serde(default)]
     pub history: Vec<BugEvent>,
+    #[serde(default)]
+    pub req_change_source: Option<BugReqChangeSource>,
+    #[serde(default)]
+    pub req_change_status: Option<BugReqChangeStatus>,
+    #[serde(default)]
+    pub req_external_note: Option<String>,
+    #[serde(default)]
+    pub linked_proposal_version: Option<u32>,
+    #[serde(default)]
+    pub linked_amendment_rev: Option<u32>,
 }
 
-/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 修订中 / 待验证 / 修复中
+/// 由 Bug 与任务状态推导阶段：已关闭 / 待归因 / 待分流 / 等产品改需求 / 修订中 / 待验证 / 修复中
 pub fn bug_stage(bug: &BugRecord, tasks: &[FlowTask]) -> &'static str {
     if bug.closed_at.is_some() {
         return "已关闭";
     }
-    if !bug.triage.as_ref().is_some_and(|t| t.confirmed) {
+    let Some(triage) = bug.triage.as_ref().filter(|t| t.confirmed) else {
         return "待归因";
+    };
+    if triage.kind == BugKind::Requirement {
+        match bug.req_change_status {
+            Some(BugReqChangeStatus::ExternalPending) => return "等产品改需求",
+            None => return "待分流",
+            Some(BugReqChangeStatus::LocalAmending | BugReqChangeStatus::ProposalSynced) => {
+                if bug.revision_pending || bug.fix_task_key.is_none() {
+                    return "修订中";
+                }
+            }
+        }
     }
     if bug.revision_pending {
         return "修订中";
@@ -760,20 +866,48 @@ impl Default for FlowRuntimeOverlay {
             next_check_id: 1,
             proposal_version: 0,
             design_synced_version: 0,
+            design_revision: 0,
+            design_docs_sha256: None,
+            tasks_synced_design_rev: 0,
             proposal_baseline: None,
             proposal_content_drifted: false,
             design_sync_in_progress: false,
             last_drift_alert_sha256: None,
             stage_history: Vec::new(),
             design_critic_reviewed_version: None,
+            design_critic_reviewed_design_rev: None,
             repo_scope_suggestions: Vec::new(),
             design_critic_verdict: None,
             design_critic_dispatched_version: None,
+            design_critic_dispatched_design_rev: None,
             validate_snapshot: None,
             bugs: Vec::new(),
             next_bug_id: 1,
+            deliveries: Vec::new(),
+            auto_critic_last_key: None,
+            auto_replan_last_key: None,
+            auto_critic_replan_rounds: 0,
+            pending_auto_critic_key: None,
         }
     }
+}
+
+/// 变更专属代码审查会话 `phase_tag` 前缀（与 `StageSlot` 严格隔离）
+pub const CODE_REVIEW_PHASE_PREFIX: &str = "code_review:";
+
+/// 生成指定变更键的专属代码审查终端标签 `code_review:<change_key>`
+pub fn code_review_phase_tag(change_key: &str) -> String {
+    format!("{CODE_REVIEW_PHASE_PREFIX}{}", change_key.trim())
+}
+
+/// 校验终端 `phase_tag` 是否为目标变更的专属代码审查会话
+pub fn is_code_review_phase_tag(tag: Option<&str>, change_key: &str) -> bool {
+    let clean_key = change_key.trim();
+    if clean_key.is_empty() {
+        return false;
+    }
+    tag.map(str::trim)
+        .is_some_and(|t| t == format!("{CODE_REVIEW_PHASE_PREFIX}{clean_key}"))
 }
 
 pub fn now_unix_ts() -> i64 {
@@ -799,6 +933,22 @@ pub fn overlay_storage_key(change: Option<&str>) -> String {
     }
 }
 
+/// 提交审查投递结果枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDeliveryOutcome {
+    Delivered,
+    QueuedBackgroundSpawn,
+    NotAutoDelivered,
+}
+
+/// `merge_openspec_tasks_with_revision_ex` 合并同步结果
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeTasksOutcome {
+    pub changed: bool,
+    pub newly_intercepted: Vec<String>,
+    pub revert_done_keys: Vec<String>,
+}
+
 /// 将 `tasks.md` 作为事实主干，与本地运行时 Overlay 双向同步
 pub fn merge_openspec_tasks(
     md_tasks: &[OpenSpecTaskItem],
@@ -815,9 +965,29 @@ pub fn merge_openspec_tasks_with_revision(
     default_reviewer: Option<&str>,
     current_revision: u32,
 ) -> bool {
+    merge_openspec_tasks_with_revision_ex(
+        md_tasks,
+        overlay,
+        default_reviewer,
+        current_revision,
+        false,
+    )
+    .changed
+}
+
+/// 将 `tasks.md` 作为事实主干双向同步，并返回变更标记、新拦截入 `Review` 及需还原 `[ ]` 的任务 key 列表
+pub fn merge_openspec_tasks_with_revision_ex(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+    current_revision: u32,
+    external_code_review: bool,
+) -> MergeTasksOutcome {
     let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
     let mut old_by_norm: HashMap<String, String> = HashMap::new();
     let mut changed = false;
+    let mut newly_intercepted = Vec::new();
+    let mut revert_done_keys = Vec::new();
     for t in overlay.tasks.drain(..) {
         if t.key.starts_with("STAGE-") {
             changed = true;
@@ -843,42 +1013,106 @@ pub fn merge_openspec_tasks_with_revision(
             prev.key = md.task_key.clone();
             prev.group = md.group.clone();
             prev.title = md.text.clone();
+            let is_manual = is_manual_acceptance_task(&prev);
+            if is_manual && prev.reviewer.is_some() {
+                prev.reviewer = None;
+                prev.review_delivered = false;
+                changed = true;
+            }
+            if is_manual
+                && prev.status == SwarmTaskStatus::Doing
+                && prev
+                    .assignee
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty() && !is_human_actor(a))
+            {
+                prev.status = SwarmTaskStatus::Todo;
+                prev.assignee = None;
+                prev.reviewer = None;
+                prev.review_delivered = false;
+                prev.stop_hook_hint = false;
+                prev.updated_at = now;
+                changed = true;
+            }
             if md.done && prev.status != SwarmTaskStatus::Done {
-                let effective_rev = prev
+                let clean_assignee = prev
+                    .assignee
+                    .as_deref()
+                    .map(|a| a.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let clean_prev_reviewer = prev
                     .reviewer
                     .as_deref()
-                    .or(default_reviewer)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let has_independent_rev =
-                    effective_rev.is_some_and(|r| prev.assignee.as_deref() != Some(r));
-                if has_independent_rev
-                    && prev.review_rounds == 0
-                    && prev.status != SwarmTaskStatus::Review
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if !is_manual
+                    && clean_assignee.is_some()
+                    && clean_prev_reviewer == clean_assignee
                 {
+                    prev.reviewer = None;
+                    prev.review_delivered = false;
+                    changed = true;
+                }
+                let clean_default_rev = default_reviewer
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty());
+                let effective_rev = if is_manual {
+                    None
+                } else {
+                    prev.reviewer
+                        .as_deref()
+                        .map(|r| r.trim().trim_start_matches('@'))
+                        .filter(|s| !s.is_empty())
+                        .or(clean_default_rev)
+                };
+                let independent_rev =
+                    effective_rev.filter(|r| clean_assignee.as_deref() != Some(*r));
+                let has_review_gate =
+                    !is_manual && (external_code_review || independent_rev.is_some());
+                if !is_manual && prev.status == SwarmTaskStatus::Review {
+                    if prev.reviewer.is_none() && independent_rev.is_some() {
+                        prev.reviewer = independent_rev.map(str::to_string);
+                        changed = true;
+                    }
+                    if prev.stop_hook_hint {
+                        prev.stop_hook_hint = false;
+                        changed = true;
+                    }
+                    revert_done_keys.push(prev.key.clone());
+                } else if has_review_gate {
                     prev.status = SwarmTaskStatus::Review;
-                    prev.reviewer = effective_rev.map(str::to_string);
+                    prev.reviewer = independent_rev.map(str::to_string);
+                    prev.review_delivered = false;
+                    prev.stop_hook_hint = false;
+                    prev.updated_at = now;
                     prev.history.push(FlowTaskEvent {
                         timestamp: now,
                         actor: "tasks.md".to_string(),
                         kind: "md_checked_pending_review".to_string(),
                         note: "检测到 tasks.md 已勾选，等待独立审查确认".to_string(),
                     });
+                    newly_intercepted.push(prev.key.clone());
+                    revert_done_keys.push(prev.key.clone());
+                    changed = true;
                 } else {
                     prev.status = SwarmTaskStatus::Done;
+                    prev.review_delivered = false;
+                    prev.stop_hook_hint = false;
+                    prev.updated_at = now;
+                    changed = true;
                 }
-                prev.stop_hook_hint = false;
-                prev.updated_at = now;
-                changed = true;
             } else if !md.done && prev.status == SwarmTaskStatus::Done {
                 prev.status = SwarmTaskStatus::Todo;
+                prev.review_delivered = false;
                 prev.updated_at = now;
                 changed = true;
             }
             prev
         } else {
             changed = true;
-            FlowTask {
+            let mut t = FlowTask {
                 key: md.task_key.clone(),
                 group: md.group.clone(),
                 title: md.text.clone(),
@@ -888,7 +1122,7 @@ pub fn merge_openspec_tasks_with_revision(
                     SwarmTaskStatus::Todo
                 },
                 assignee: None,
-                reviewer: default_reviewer.map(str::to_string),
+                reviewer: None,
                 depends_on: Vec::new(),
                 note: String::new(),
                 review_rounds: 0,
@@ -899,10 +1133,27 @@ pub fn merge_openspec_tasks_with_revision(
                 stale: false,
                 findings: Vec::new(),
                 escalated: false,
+                review_delivered: false,
+            };
+            if !is_manual_acceptance_task(&t)
+                && let Some(rev) = default_reviewer
+                    .map(|r| r.trim().trim_start_matches('@'))
+                    .filter(|s| !s.is_empty())
+            {
+                t.reviewer = Some(rev.to_string());
             }
+            t
         };
         if task.reviewer.is_none()
+            && !is_manual_acceptance_task(&task)
             && let Some(rev) = default_reviewer
+                .map(|r| r.trim().trim_start_matches('@'))
+                .filter(|s| !s.is_empty())
+            && task
+                .assignee
+                .as_deref()
+                .map(|a| a.trim().trim_start_matches('@'))
+                != Some(rev)
         {
             task.reviewer = Some(rev.to_string());
         }
@@ -913,7 +1164,11 @@ pub fn merge_openspec_tasks_with_revision(
         changed = true;
     }
     overlay.tasks = next_tasks;
-    changed
+    MergeTasksOutcome {
+        changed,
+        newly_intercepted,
+        revert_done_keys,
+    }
 }
 
 /// 判断任务是否被未完成的前置依赖阻塞
@@ -952,7 +1207,26 @@ pub fn has_stale_or_drifted_state(overlay: &FlowRuntimeOverlay) -> bool {
     overlay.tasks.iter().any(|t| t.stale) || is_proposal_design_drifted(overlay)
 }
 
-/// 查找下一个未阻塞的 Todo 任务（存在 stale 任务时阻断自动续派，优先匹配同一实现者或未指派的任务）
+fn contains_manual_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("[人工")
+        || lower.contains("【人工")
+        || lower.contains("[手动")
+        || lower.contains("【手动")
+        || lower.contains("[manual")
+}
+
+/// 判断任务是否为需人工验收的任务（标题或分组包含 `[人工`/`【人工`/`[手动`/`【手动`/`[manual` 等标记，不区分大小写）
+pub fn is_manual_acceptance_task(task: &FlowTask) -> bool {
+    contains_manual_tag(&task.title) || contains_manual_tag(&task.group)
+}
+
+/// 判断操作者是否为人工角色（`user` / `human`，兼容空白与 `@` 前缀）
+pub fn is_human_actor(actor: &str) -> bool {
+    matches!(actor.trim().trim_start_matches('@'), "user" | "human")
+}
+
+/// 查找下一个未阻塞的 Todo 任务（存在 stale 任务时阻断自动续派，排除 `[人工验收]` 任务，优先匹配同一实现者或未指派的任务）
 pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>) -> Option<String> {
     if tasks.iter().any(|t| t.stale) {
         return None;
@@ -961,6 +1235,7 @@ pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>)
         && let Some(t) = tasks.iter().find(|t| {
             !t.stale
                 && t.status == SwarmTaskStatus::Todo
+                && !is_manual_acceptance_task(t)
                 && !is_task_blocked(t, tasks)
                 && t.assignee.as_deref() == Some(pref)
         })
@@ -969,7 +1244,12 @@ pub fn unblocked_next_todo(tasks: &[FlowTask], preferred_assignee: Option<&str>)
     }
     tasks
         .iter()
-        .find(|t| !t.stale && t.status == SwarmTaskStatus::Todo && !is_task_blocked(t, tasks))
+        .find(|t| {
+            !t.stale
+                && t.status == SwarmTaskStatus::Todo
+                && !is_manual_acceptance_task(t)
+                && !is_task_blocked(t, tasks)
+        })
         .map(|t| t.key.clone())
 }
 
@@ -1113,6 +1393,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         };
         assert!(check_claim_conflict(&doing_task, "claude-1").is_some());
         assert!(check_claim_conflict(&doing_task, "codex-1").is_none());
@@ -1138,6 +1419,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
         overlay.tasks.push(FlowTask {
             key: "STAGE-critic".to_string(),
@@ -1156,6 +1438,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
 
         let md = vec![mk_md("1.1", "1.1 真实任务", false)];
@@ -1185,6 +1468,7 @@ mod tests {
             stale: false,
             findings: Vec::new(),
             escalated: false,
+            review_delivered: false,
         });
         assert!(merge_openspec_tasks(&[], &mut overlay, None));
         assert!(overlay.tasks.is_empty());
@@ -1414,5 +1698,423 @@ mod tests {
         assert_eq!(loaded, routes);
 
         let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn legacy_v2_models_deserialize_with_defaults() {
+        let legacy_overlay = r#"{
+            "next_scratch_id": 2,
+            "tasks": []
+        }"#;
+        let overlay: FlowRuntimeOverlay = serde_json::from_str(legacy_overlay).unwrap();
+        assert_eq!(overlay.design_revision, 0);
+        assert_eq!(overlay.design_docs_sha256, None);
+        assert_eq!(overlay.tasks_synced_design_rev, 0);
+        assert_eq!(overlay.design_critic_dispatched_design_rev, None);
+        assert_eq!(overlay.design_critic_reviewed_design_rev, None);
+        assert!(overlay.deliveries.is_empty());
+
+        let legacy_verdict = r#"{
+            "version": 3,
+            "outcome": "pass",
+            "at": 1700000000
+        }"#;
+        let verdict: CriticVerdict = serde_json::from_str(legacy_verdict).unwrap();
+        assert_eq!(verdict.version, 3);
+        assert_eq!(verdict.design_revision, 0);
+        assert_eq!(verdict.outcome, CriticOutcome::Pass);
+
+        let legacy_amend = r#"{
+            "revision": 1,
+            "timestamp": 1700000000,
+            "actor": "user",
+            "reason": "补充异常分支"
+        }"#;
+        let amend: SpecAmendment = serde_json::from_str(legacy_amend).unwrap();
+        assert!(amend.source_bug_ids.is_empty());
+
+        let legacy_bug = r#"{
+            "id": 7,
+            "title": "按钮无响应",
+            "created_at": 1700000000,
+            "doc_path": "bugs/BUG-7.md"
+        }"#;
+        let bug: BugRecord = serde_json::from_str(legacy_bug).unwrap();
+        assert_eq!(bug.id, 7);
+        assert_eq!(bug.req_change_source, None);
+        assert_eq!(bug.req_change_status, None);
+        assert_eq!(bug.req_external_note, None);
+        assert_eq!(bug.linked_proposal_version, None);
+        assert_eq!(bug.linked_amendment_rev, None);
+
+        let minimal_delivery = r#"{
+            "id": "deliv-1-1",
+            "timestamp": 1700000010,
+            "scope": "design",
+            "repo_name": "arbiter"
+        }"#;
+        let delivery: DeliveryRecord = serde_json::from_str(minimal_delivery).unwrap();
+        assert_eq!(delivery.proposal_version, 0);
+        assert_eq!(delivery.design_revision, 0);
+        assert_eq!(delivery.branch, "");
+        assert_eq!(delivery.commit_sha, None);
+        assert_eq!(delivery.commit_subject, "");
+        assert!(delivery.files.is_empty());
+        assert!(delivery.included_task_keys.is_empty());
+        assert!(delivery.included_bug_ids.is_empty());
+        assert!(!delivery.pushed);
+
+        let src: BugReqChangeSource = serde_json::from_str("\"developer_amend\"").unwrap();
+        assert_eq!(src, BugReqChangeSource::DeveloperAmend);
+        let src2: BugReqChangeSource = serde_json::from_str("\"external_pm_update\"").unwrap();
+        assert_eq!(src2, BugReqChangeSource::ExternalPmUpdate);
+
+        let st1: BugReqChangeStatus = serde_json::from_str("\"local_amending\"").unwrap();
+        assert_eq!(st1, BugReqChangeStatus::LocalAmending);
+        let st2: BugReqChangeStatus = serde_json::from_str("\"external_pending\"").unwrap();
+        assert_eq!(st2, BugReqChangeStatus::ExternalPending);
+        let st3: BugReqChangeStatus = serde_json::from_str("\"proposal_synced\"").unwrap();
+        assert_eq!(st3, BugReqChangeStatus::ProposalSynced);
+    }
+
+    #[test]
+    fn bug_stage_covers_all_branches() {
+        let mk_task = |key: &str, status: SwarmTaskStatus| FlowTask {
+            key: key.to_string(),
+            group: "1. Bug".to_string(),
+            title: "修复缺陷".to_string(),
+            status,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+            review_delivered: false,
+        };
+        let mk_bug = || BugRecord {
+            id: 1,
+            title: "demo".to_string(),
+            severity: BugSeverity::P1,
+            related_task: None,
+            reporter: "tester".to_string(),
+            created_at: 100,
+            attachments: Vec::new(),
+            doc_path: "bugs/BUG-1.md".to_string(),
+            triage: None,
+            revision_pending: false,
+            revision_dispatched_at: None,
+            fix_task_key: None,
+            closed_at: None,
+            close_reason: None,
+            history: Vec::new(),
+            req_change_source: None,
+            req_change_status: None,
+            req_external_note: None,
+            linked_proposal_version: None,
+            linked_amendment_rev: None,
+        };
+        let mk_triage = |kind: BugKind, confirmed: bool| BugTriage {
+            kind,
+            reason: "reason".to_string(),
+            suggested_by: "agy-1".to_string(),
+            confirmed,
+            confirmed_at: confirmed.then_some(101),
+        };
+
+        let tasks = vec![
+            mk_task("B-1", SwarmTaskStatus::Doing),
+            mk_task("B-2", SwarmTaskStatus::Review),
+        ];
+
+        // 1. 已关闭（优先级最高）
+        let mut bug = mk_bug();
+        bug.closed_at = Some(200);
+        assert_eq!(bug_stage(&bug, &tasks), "已关闭");
+
+        // 2. 待归因（无 triage 或未确认）
+        let bug = mk_bug();
+        assert_eq!(bug_stage(&bug, &tasks), "待归因");
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Impl, false));
+        assert_eq!(bug_stage(&bug, &tasks), "待归因");
+
+        // 3. Impl：修复中 / 待验证
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Impl, true));
+        bug.fix_task_key = Some("B-1".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "修复中");
+        bug.fix_task_key = Some("B-2".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "待验证");
+
+        // 4. Design：修订中
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Design, true));
+        bug.revision_pending = true;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        // 5. Requirement：待分流 / LocalAmending / ExternalPending / ProposalSynced
+        let mut bug = mk_bug();
+        bug.triage = Some(mk_triage(BugKind::Requirement, true));
+        assert_eq!(bug_stage(&bug, &tasks), "待分流");
+
+        bug.req_change_status = Some(BugReqChangeStatus::ExternalPending);
+        assert_eq!(bug_stage(&bug, &tasks), "等产品改需求");
+
+        bug.req_change_status = Some(BugReqChangeStatus::LocalAmending);
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        bug.req_change_status = Some(BugReqChangeStatus::ProposalSynced);
+        bug.fix_task_key = None;
+        bug.revision_pending = false;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+
+        bug.fix_task_key = Some("B-1".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "修复中");
+
+        bug.fix_task_key = Some("B-2".to_string());
+        assert_eq!(bug_stage(&bug, &tasks), "待验证");
+
+        bug.revision_pending = true;
+        assert_eq!(bug_stage(&bug, &tasks), "修订中");
+    }
+
+    #[test]
+    fn manual_acceptance_and_human_actor_helpers() {
+        let mk_task = |key: &str, group: &str, title: &str| FlowTask {
+            key: key.to_string(),
+            group: group.to_string(),
+            title: title.to_string(),
+            status: SwarmTaskStatus::Todo,
+            assignee: None,
+            reviewer: None,
+            depends_on: Vec::new(),
+            note: String::new(),
+            review_rounds: 0,
+            updated_at: 0,
+            history: Vec::new(),
+            stop_hook_hint: false,
+            revision: 1,
+            stale: false,
+            findings: Vec::new(),
+            escalated: false,
+            review_delivered: false,
+        };
+
+        assert!(is_manual_acceptance_task(&mk_task(
+            "1.1",
+            "1. Core",
+            "1.1 [人工验收] 冒烟验证"
+        )));
+        assert!(is_manual_acceptance_task(&mk_task(
+            "1.2",
+            "2. [人工验收] 发布前检查",
+            "1.2 核对配置"
+        )));
+        assert!(!is_manual_acceptance_task(&mk_task(
+            "1.3",
+            "1. Core",
+            "1.3 实现逻辑"
+        )));
+
+        assert!(is_human_actor("user"));
+        assert!(is_human_actor("@user"));
+        assert!(is_human_actor(" human "));
+        assert!(is_human_actor("@human"));
+        assert!(!is_human_actor("agy-1"));
+        assert!(!is_human_actor("@codex-2"));
+        assert!(!is_human_actor(""));
+    }
+
+    #[test]
+    fn unblocked_next_todo_excludes_manual_acceptance_tasks() {
+        let mk_task =
+            |key: &str, group: &str, title: &str, assignee: Option<&str>, deps: Vec<&str>| {
+                FlowTask {
+                    key: key.to_string(),
+                    group: group.to_string(),
+                    title: title.to_string(),
+                    status: SwarmTaskStatus::Todo,
+                    assignee: assignee.map(str::to_string),
+                    reviewer: None,
+                    depends_on: deps.into_iter().map(str::to_string).collect(),
+                    note: String::new(),
+                    review_rounds: 0,
+                    updated_at: 0,
+                    history: Vec::new(),
+                    stop_hook_hint: false,
+                    revision: 1,
+                    stale: false,
+                    findings: Vec::new(),
+                    escalated: false,
+                    review_delivered: false,
+                }
+            };
+
+        // 1. 前置就绪的 [人工验收] 任务应被跳过，选中后续自动任务；preferred_assignee 匹配 [人工验收] 时也不应选中
+        let tasks = vec![
+            mk_task("1.1", "1. Core", "1.1 [人工验收] 人工核验", Some("agy-1"), vec![]),
+            mk_task("1.2", "1. Core", "1.2 自动实现", Some("agy-2"), vec![]),
+        ];
+        assert_eq!(
+            unblocked_next_todo(&tasks, Some("agy-1")).as_deref(),
+            Some("1.2")
+        );
+        assert_eq!(unblocked_next_todo(&tasks, None).as_deref(), Some("1.2"));
+
+        // 2. 仅剩 [人工验收] 任务时返回 None
+        let only_manual = vec![
+            mk_task("2.1", "2. [人工验收]", "2.1 核对页面", Some("agy-1"), vec![]),
+            mk_task("2.2", "1. Core", "2.2 [人工验收] 回归", None, vec![]),
+        ];
+        assert_eq!(unblocked_next_todo(&only_manual, Some("agy-1")), None);
+        assert_eq!(unblocked_next_todo(&only_manual, None), None);
+
+        // 3. [人工验收] 任务未 Done 且作为前置依赖阻塞后续任务时返回 None
+        let blocked_by_manual = vec![
+            mk_task("3.1", "1. Core", "3.1 [人工验收] 确认上线条件", None, vec![]),
+            mk_task("3.2", "1. Core", "3.2 自动后续任务", Some("agy-1"), vec!["3.1"]),
+        ];
+        assert_eq!(unblocked_next_todo(&blocked_by_manual, Some("agy-1")), None);
+        assert_eq!(unblocked_next_todo(&blocked_by_manual, None), None);
+    }
+
+    #[test]
+    fn v3_flow_config_and_overlay_deserialize_with_safe_defaults() {
+        let cfg: WorkspaceFlowConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.auto_critic_replan);
+        assert!(!cfg.external_code_review);
+
+        let overlay: FlowRuntimeOverlay = serde_json::from_str("{}").unwrap();
+        assert_eq!(overlay.auto_critic_last_key, None);
+        assert_eq!(overlay.auto_replan_last_key, None);
+        assert_eq!(overlay.auto_critic_replan_rounds, 0);
+        assert_eq!(overlay.pending_auto_critic_key, None);
+
+        let task: FlowTask = serde_json::from_str(r#"{"key":"1.1","title":"demo"}"#).unwrap();
+        assert!(!task.review_delivered);
+
+        let tag = code_review_phase_tag("change-a");
+        assert_eq!(tag, "code_review:change-a");
+        assert!(is_code_review_phase_tag(Some(&tag), "change-a"));
+        assert!(!is_code_review_phase_tag(Some(&tag), "change-b"));
+        assert!(!is_code_review_phase_tag(Some("critic"), "change-a"));
+        assert_eq!(StageSlot::from_tag(&tag), None);
+    }
+
+    #[test]
+    fn merge_openspec_tasks_clears_manual_reviewer_and_marks_checked_done() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md_init = vec![
+            mk_md("1.1", "1.1 [人工验收] 人工验证", false),
+            mk_md("1.2", "1.2 研发任务", false),
+        ];
+        assert!(merge_openspec_tasks(&md_init, &mut overlay, Some("rev-1")));
+        let t1 = overlay.tasks.iter().find(|t| t.key == "1.1").unwrap();
+        let t2 = overlay.tasks.iter().find(|t| t.key == "1.2").unwrap();
+        assert_eq!(t1.reviewer, None);
+        assert_eq!(t2.reviewer.as_deref(), Some("rev-1"));
+
+        // 即使历史任务曾带脏 reviewer，人工验收勾选 [x] 时也直接 Done 且清除 reviewer
+        overlay.tasks[0].reviewer = Some("dirty-rev".to_string());
+        let md_checked = vec![
+            mk_md("1.1", "1.1 [人工验收] 人工验证", true),
+            mk_md("1.2", "1.2 研发任务", true),
+        ];
+        assert!(merge_openspec_tasks(&md_checked, &mut overlay, None));
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Done);
+        assert_eq!(overlay.tasks[0].reviewer, None);
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Review);
+    }
+
+    #[test]
+    fn validate_snapshot_deserializes_legacy_json_without_docs_sha256() {
+        let legacy_json = r#"{"ok":true,"report":"ok","fingerprint":12345,"at":1700000000,"source":"ui"}"#;
+        let snap: ValidateSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert!(snap.ok);
+        assert_eq!(snap.fingerprint, 12345);
+        assert_eq!(snap.docs_sha256, None);
+
+        let with_sha_json = r#"{"ok":false,"report":"err","fingerprint":99,"docs_sha256":"abc123","at":1700000001,"source":"ctl"}"#;
+        let snap2: ValidateSnapshot = serde_json::from_str(with_sha_json).unwrap();
+        assert!(!snap2.ok);
+        assert_eq!(snap2.docs_sha256.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn merge_openspec_tasks_ex_intercepts_rework_is_idempotent_and_resets_review_delivered() {
+        let mut overlay = FlowRuntimeOverlay::default();
+        let md_init = vec![
+            mk_md("1.1", "1.1 返工任务", false),
+            mk_md("1.2", "1.2 自审冲突任务", false),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", false),
+        ];
+        assert_eq!(
+            merge_openspec_tasks_with_revision_ex(&md_init, &mut overlay, None, 2, false),
+            MergeTasksOutcome {
+                changed: true,
+                newly_intercepted: vec![],
+                revert_done_keys: vec![],
+            }
+        );
+        overlay.tasks[0].status = SwarmTaskStatus::Doing;
+        overlay.tasks[0].assignee = Some("@impl-1".to_string());
+        overlay.tasks[0].review_rounds = 2;
+        overlay.tasks[0].review_delivered = true;
+        overlay.tasks[1].status = SwarmTaskStatus::Doing;
+        overlay.tasks[1].assignee = Some("@rev-1".to_string());
+        overlay.tasks[1].review_delivered = true;
+
+        // 1. 返工轮 (review_rounds >= 1) 勾选 [x] 存在合规独立审查人 rev-1 时拦截进 Review；
+        //    与 assignee 冲突的 1.2 及人工验收 1.3 直达 Done 且清零 review_delivered
+        let md_checked = vec![
+            mk_md("1.1", "1.1 返工任务", true),
+            mk_md("1.2", "1.2 自审冲突任务", true),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", true),
+        ];
+        let outcome =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(outcome.changed);
+        assert_eq!(outcome.newly_intercepted, vec!["1.1".to_string()]);
+        assert_eq!(outcome.revert_done_keys, vec!["1.1".to_string()]);
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
+        assert_eq!(overlay.tasks[0].reviewer.as_deref(), Some("rev-1"));
+        assert!(!overlay.tasks[0].review_delivered);
+        assert_eq!(overlay.tasks[0].history.len(), 1);
+        assert_eq!(overlay.tasks[0].history[0].kind, "md_checked_pending_review");
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Done);
+        assert!(!overlay.tasks[1].review_delivered);
+        assert_eq!(overlay.tasks[2].status, SwarmTaskStatus::Done);
+        assert_eq!(overlay.tasks[2].reviewer, None);
+
+        // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false，但仍纳入 revert_done_keys
+        overlay.tasks[0].review_delivered = true;
+        let outcome_2 =
+            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(!outcome_2.changed);
+        assert!(outcome_2.newly_intercepted.is_empty());
+        assert_eq!(outcome_2.revert_done_keys, vec!["1.1".to_string()]);
+        assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
+        assert!(overlay.tasks[0].review_delivered);
+        assert_eq!(overlay.tasks[0].history.len(), 1);
+
+        // 3. Done -> Todo 回退分支同步清零 review_delivered
+        overlay.tasks[1].review_delivered = true;
+        let md_unchecked = vec![
+            mk_md("1.1", "1.1 返工任务", true),
+            mk_md("1.2", "1.2 自审冲突任务", false),
+            mk_md("1.3", "1.3 [人工验收] 手动确认", true),
+        ];
+        let outcome_3 =
+            merge_openspec_tasks_with_revision_ex(&md_unchecked, &mut overlay, Some("rev-1"), 2, false);
+        assert!(outcome_3.changed);
+        assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Todo);
+        assert!(!overlay.tasks[1].review_delivered);
     }
 }

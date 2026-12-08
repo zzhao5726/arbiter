@@ -41,6 +41,8 @@ impl FileChangeKind {
 pub struct ChangedFile {
     pub rel_path: String,
     pub kind: FileChangeKind,
+    #[serde(default)]
+    pub orig_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +230,23 @@ pub fn resolve_workspace_repo_targets(
     targets
 }
 
+/// 扫描单个仓库完整 Git 状态（供后台异步刷新单仓或 MainDirect 需求总仓使用）
+pub fn scan_single_repo_status(
+    repo_dir: &Path,
+    repo_name: &str,
+    is_spec_hub: bool,
+) -> Result<RepoGitStatus> {
+    let _ = is_spec_hub;
+    let is_worktree = repo_dir.join(".git").is_file();
+    collect_single_repo_status(
+        repo_name.to_string(),
+        repo_dir.to_path_buf(),
+        String::new(),
+        is_worktree,
+        String::new(),
+    )
+}
+
 fn collect_single_repo_status(
     name: String,
     dir: PathBuf,
@@ -351,14 +370,24 @@ pub fn collect_workspace_diffs(
     Ok(diffs_from_statuses(&statuses))
 }
 
-pub(crate) fn run_git_raw(repo_dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("git")
-        .arg("-c")
+pub(crate) fn run_git_raw_with_index(
+    repo_dir: &Path,
+    index_path: Option<&Path>,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
         .arg("core.quotepath=false")
         .arg("-C")
-        .arg(repo_dir)
-        .args(args)
-        .output()
+        .arg(repo_dir);
+    if let Some(idx) = index_path {
+        cmd.env("GIT_INDEX_FILE", idx);
+    }
+    cmd.args(args).output()
+}
+
+pub(crate) fn run_git_raw(repo_dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    run_git_raw_with_index(repo_dir, None, args)
 }
 
 pub(crate) fn combine_output(out: &std::process::Output) -> String {
@@ -379,23 +408,74 @@ pub(crate) fn first_line_or(text: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-fn has_origin_remote(repo_dir: &Path) -> bool {
-    run_git_raw(repo_dir, &["remote"])
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.trim() == "origin")
-        })
+/// 判断仓库是否配置了至少一个远端（优先复用 `list_repo_remotes` 兼容非 `origin` 远端名）
+pub fn has_origin_remote(repo_dir: &Path) -> bool {
+    list_repo_remotes(repo_dir).is_ok_and(|remotes| !remotes.is_empty())
 }
 
-fn has_upstream(repo_dir: &Path) -> bool {
+/// 判断当前分支是否配置了上游跟踪分支（`@{upstream}`）
+pub fn has_upstream(repo_dir: &Path) -> bool {
     run_git_raw(
         repo_dir,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     )
     .is_ok_and(|o| o.status.success())
+}
+
+/// 获取 `HEAD` 短哈希（无 `HEAD` 或非仓库返回 `None`）
+pub fn head_short_sha(repo_dir: &Path) -> Option<String> {
+    let out = run_git_raw(repo_dir, &["rev-parse", "--short", "HEAD"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+/// 无 `@{upstream}` 时以 `<base_branch>..HEAD` 回退统计未推送本地提交数
+pub fn count_unpushed_commits_fallback(repo_dir: &Path, base_branch: &str) -> usize {
+    if has_upstream(repo_dir) {
+        return 0;
+    }
+    let base = base_branch.trim();
+    if base.is_empty() || base.starts_with('-') {
+        return 0;
+    }
+    let resolved_base = if run_git_raw(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")],
+    )
+    .is_ok_and(|o| o.status.success())
+    {
+        base.to_string()
+    } else if !base.contains('/')
+        && run_git_raw(
+            repo_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("origin/{base}^{{commit}}"),
+            ],
+        )
+        .is_ok_and(|o| o.status.success())
+    {
+        format!("origin/{base}")
+    } else {
+        return 0;
+    };
+
+    let range = format!("{resolved_base}..HEAD");
+    let Ok(out) = run_git_raw(repo_dir, &["rev-list", "--count", &range]) else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0)
 }
 
 pub(crate) fn ref_exists(repo_dir: &Path, full_ref: &str) -> bool {
@@ -463,7 +543,17 @@ fn list_unpushed_files(repo_dir: &Path) -> Vec<ChangedFile> {
         } else {
             FileChangeKind::Modified
         };
-        files.push(ChangedFile { rel_path, kind });
+        let orig_path = if (code.starts_with('R') || code.starts_with('C')) && parts.len() >= 3 {
+            let orig = parts[1].trim();
+            (!orig.is_empty()).then(|| orig.to_string())
+        } else {
+            None
+        };
+        files.push(ChangedFile {
+            rel_path,
+            kind,
+            orig_path,
+        });
     }
     files
 }
@@ -492,26 +582,35 @@ fn scan_repo_status(repo_dir: &Path) -> Result<Vec<ChangedFile>> {
         }
         let xy = std::str::from_utf8(&entry[..2]).unwrap_or("  ");
         let rel_path = String::from_utf8_lossy(&entry[3..]).to_string();
-        // `git status -z` 中 R / C 状态在新路径之后会紧跟一条旧路径，需跳过
-        if xy.starts_with('R') || xy.starts_with('C') {
-            let _ = entries.next();
-        }
+        // `git status -z` 中 R / C 状态在新路径之后会紧跟一条旧路径，保留至 orig_path
+        let orig_path = if xy.contains('R') || xy.contains('C') {
+            entries
+                .next()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
 
         let kind = if matches!(xy, "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD") {
             FileChangeKind::Conflicted
         } else if xy == "??" {
             FileChangeKind::Untracked
+        } else if xy.contains('R') || xy.contains('C') {
+            FileChangeKind::Renamed
         } else if xy.contains('D') {
             FileChangeKind::Deleted
         } else if xy.contains('A') {
             FileChangeKind::Added
-        } else if xy.contains('R') {
-            FileChangeKind::Renamed
         } else {
             FileChangeKind::Modified
         };
 
-        files.push(ChangedFile { rel_path, kind });
+        files.push(ChangedFile {
+            rel_path,
+            kind,
+            orig_path,
+        });
     }
     Ok(files)
 }
@@ -1026,6 +1125,166 @@ pub fn commit_repo_changes(repo_dir: &Path, message: &str) -> Result<String> {
     commit_selected_changes(repo_dir, message, None)
 }
 
+static PARTIAL_INDEX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct TempIndexGuard {
+    path: PathBuf,
+}
+
+impl TempIndexGuard {
+    fn new(git_dir: &Path) -> Self {
+        let seq = PARTIAL_INDEX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = git_dir.join(format!("arbiter-partial-index-{pid}-{seq}"));
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        Self { path }
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let lock_path = PathBuf::from(format!("{}.lock", self.path.display()));
+        let _ = fs::remove_file(lock_path);
+    }
+}
+
+fn resolve_git_dir(repo_dir: &Path) -> Result<PathBuf> {
+    let out = run_git_raw(repo_dir, &["rev-parse", "--git-dir"])
+        .with_context(|| format!("解析 Git 目录失败: {}", repo_dir.display()))?;
+    if !out.status.success() {
+        bail!("当前目录不是有效的 Git 仓库: {}", combine_output(&out));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        bail!("无法解析 Git 目录路径");
+    }
+    let p = PathBuf::from(&raw);
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        repo_dir.join(p)
+    })
+}
+
+fn expand_partial_commit_paths(repo_dir: &Path, paths: &[String]) -> Result<Vec<String>> {
+    let status_files = scan_repo_status(repo_dir)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut expanded = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && seen.insert(p.clone()) {
+            expanded.push(p);
+        }
+    };
+
+    for raw in paths {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Some(f) = status_files.iter().find(|f| f.rel_path == *raw) {
+            if let Some(orig) = &f.orig_path {
+                push_unique(orig.clone());
+            }
+            push_unique(f.rel_path.clone());
+        } else if let Some(f) = status_files
+            .iter()
+            .find(|f| f.orig_path.as_deref() == Some(raw.as_str()))
+        {
+            if let Some(orig) = &f.orig_path {
+                push_unique(orig.clone());
+            }
+            push_unique(f.rel_path.clone());
+        } else {
+            push_unique(raw.clone());
+        }
+    }
+    Ok(expanded)
+}
+
+fn commit_selected_paths_isolated(
+    repo_dir: &Path,
+    msg: &str,
+    paths: &[String],
+) -> Result<String> {
+    if paths.is_empty() {
+        bail!("请至少勾选 1 个要提交的文件");
+    }
+
+    let git_dir = resolve_git_dir(repo_dir)?;
+    for state_file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if git_dir.join(state_file).exists() {
+            bail!("当前仓库存在未完成的 {state_file} 操作，不支持部分路径提交，请先完成或中止当前操作");
+        }
+    }
+
+    let expanded_paths = expand_partial_commit_paths(repo_dir, paths)?;
+    if expanded_paths.is_empty() {
+        bail!("请至少勾选 1 个要提交的文件");
+    }
+
+    let temp_index = TempIndexGuard::new(&git_dir);
+    let idx_path = temp_index.path.as_path();
+
+    let has_head = run_git_raw(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .is_ok_and(|o| o.status.success());
+    if has_head {
+        let rt_out = run_git_raw_with_index(repo_dir, Some(idx_path), &["read-tree", "HEAD"])
+            .with_context(|| format!("构建临时索引失败: {}", repo_dir.display()))?;
+        if !rt_out.status.success() {
+            bail!("构建临时索引失败: {}", combine_output(&rt_out));
+        }
+    }
+
+    let mut add_args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 3);
+    add_args.push("add");
+    add_args.push("-A");
+    add_args.push("--");
+    for p in &expanded_paths {
+        add_args.push(p.as_str());
+    }
+    let add_out = run_git_raw_with_index(repo_dir, Some(idx_path), &add_args)
+        .with_context(|| format!("执行部分 git add 失败: {}", repo_dir.display()))?;
+    if !add_out.status.success() {
+        bail!("git add 指定文件失败: {}", combine_output(&add_out));
+    }
+
+    let diff_out =
+        run_git_raw_with_index(repo_dir, Some(idx_path), &["diff", "--cached", "--quiet"])
+            .with_context(|| format!("检查临时索引变更失败: {}", repo_dir.display()))?;
+    match diff_out.status.code() {
+        Some(1) => {}
+        Some(0) => bail!("所选文件没有可提交的变更"),
+        _ => bail!("检查临时索引变更失败: {}", combine_output(&diff_out)),
+    }
+
+    let commit_out = run_git_raw_with_index(repo_dir, Some(idx_path), &["commit", "-m", msg])
+        .with_context(|| format!("执行 git commit 失败: {}", repo_dir.display()))?;
+    let raw = combine_output(&commit_out);
+    if !commit_out.status.success() {
+        bail!("git commit 失败: {raw}");
+    }
+
+    // 提交成功后同步真实索引中已提交路径的 HEAD 状态，保留未勾选的既有暂存文件
+    let mut reset_args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 3);
+    reset_args.push("reset");
+    reset_args.push("HEAD");
+    reset_args.push("--");
+    for p in &expanded_paths {
+        reset_args.push(p.as_str());
+    }
+    let reset_out = run_git_raw(repo_dir, &reset_args)
+        .with_context(|| format!("同步真实索引失败: {}", repo_dir.display()))?;
+    if !reset_out.status.success() {
+        for p in &expanded_paths {
+            let _ = run_git_raw(repo_dir, &["reset", "HEAD", "--", p.as_str()]);
+        }
+    }
+
+    Ok(first_line_or(&raw, "提交成功"))
+}
+
 /// 支持部分勾选文件暂存并提交（selected_paths 为 None 时提交全部变更）
 pub fn commit_selected_changes(
     repo_dir: &Path,
@@ -1044,34 +1303,16 @@ pub fn commit_selected_changes(
             if !add_out.status.success() {
                 bail!("git add 失败: {}", combine_output(&add_out));
             }
+            let commit_out = run_git_raw(repo_dir, &["commit", "-m", msg])
+                .with_context(|| format!("执行 git commit 失败: {}", repo_dir.display()))?;
+            let raw = combine_output(&commit_out);
+            if !commit_out.status.success() {
+                bail!("git commit 失败: {raw}");
+            }
+            Ok(first_line_or(&raw, "提交成功"))
         }
-        Some(paths) => {
-            if paths.is_empty() {
-                bail!("请至少勾选 1 个要提交的文件");
-            }
-            let _ = run_git_raw(repo_dir, &["reset", "HEAD", "--", "."]);
-            let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 3);
-            add_args.push("add");
-            add_args.push("-A");
-            add_args.push("--");
-            for p in paths {
-                add_args.push(p.as_str());
-            }
-            let add_out = run_git_raw(repo_dir, &add_args)
-                .with_context(|| format!("执行部分 git add 失败: {}", repo_dir.display()))?;
-            if !add_out.status.success() {
-                bail!("git add 指定文件失败: {}", combine_output(&add_out));
-            }
-        }
+        Some(paths) => commit_selected_paths_isolated(repo_dir, msg, paths),
     }
-
-    let commit_out = run_git_raw(repo_dir, &["commit", "-m", msg])
-        .with_context(|| format!("执行 git commit 失败: {}", repo_dir.display()))?;
-    let raw = combine_output(&commit_out);
-    if !commit_out.status.success() {
-        bail!("git commit 失败: {raw}");
-    }
-    Ok(first_line_or(&raw, "提交成功"))
 }
 
 /// 检查仓库是否存在可弹出的 Stash 记录
@@ -1402,21 +1643,32 @@ pub fn list_commit_files(repo_dir: &Path, commit_hash: &str) -> Result<Vec<Chang
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.split('\t');
-        let Some(status) = parts.next() else { continue };
-        let path_part = parts.next_back().unwrap_or("").trim();
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let status = parts[0];
+        let path_part = parts.last().copied().unwrap_or("").trim();
         if path_part.is_empty() {
             continue;
         }
         let kind = match status.chars().next().unwrap_or('M') {
             'A' => FileChangeKind::Added,
             'D' => FileChangeKind::Deleted,
-            'R' => FileChangeKind::Renamed,
+            'R' | 'C' => FileChangeKind::Renamed,
             _ => FileChangeKind::Modified,
+        };
+        let orig_path = if (status.starts_with('R') || status.starts_with('C')) && parts.len() >= 3
+        {
+            let orig = parts[1].trim();
+            (!orig.is_empty()).then(|| orig.to_string())
+        } else {
+            None
         };
         files.push(ChangedFile {
             rel_path: path_part.to_string(),
             kind,
+            orig_path,
         });
     }
     Ok(files)
@@ -1536,5 +1788,277 @@ mod tests {
             PathBuf::from("/tmp/root/.worktrees/feat/svc-b")
         );
         assert_eq!(targets[1].base_branch, "master");
+    }
+
+    struct TempGitRepo {
+        dir: PathBuf,
+    }
+
+    impl TempGitRepo {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("arbiter-git-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let repo = Self { dir };
+            repo.git(&["init", "-b", "main"]);
+            repo.git(&["config", "user.name", "Arbiter Test"]);
+            repo.git(&["config", "user.email", "arbiter@example.com"]);
+            repo
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = run_git_raw(&self.dir, args).unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                combine_output(&out)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let p = self.dir.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, content).unwrap();
+        }
+
+        fn partial_index_leftovers(&self) -> Vec<String> {
+            let git_dir = resolve_git_dir(&self.dir).unwrap();
+            fs::read_dir(git_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.starts_with("arbiter-partial-index-"))
+                .collect()
+        }
+    }
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn partial_commit_preserves_other_staged_files() {
+        let repo = TempGitRepo::new();
+        repo.write("A.txt", "a1\n");
+        repo.write("B.txt", "b1\n");
+        repo.git(&["add", "A.txt", "B.txt"]);
+        repo.git(&["commit", "-m", "init"]);
+
+        // 预置已暂存 A.txt + 工作区修改 B.txt + 未跟踪 C.txt
+        repo.write("A.txt", "a2-staged\n");
+        repo.git(&["add", "A.txt"]);
+        repo.write("B.txt", "b2-worktree\n");
+        repo.write("C.txt", "c1-untracked\n");
+
+        let selected = vec!["B.txt".to_string(), "C.txt".to_string()];
+        commit_selected_changes(repo.path(), "feat: partial B and C", Some(&selected)).unwrap();
+
+        let committed_files: Vec<String> = repo
+            .git(&["show", "--name-only", "--pretty=format:", "HEAD"])
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(committed_files, vec!["B.txt", "C.txt"]);
+
+        let still_staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(still_staged.trim(), "A.txt");
+        assert!(repo.partial_index_leftovers().is_empty());
+    }
+
+    #[test]
+    fn partial_commit_on_unborn_branch_preserves_unselected_staged_file() {
+        let repo = TempGitRepo::new();
+        repo.write("A.txt", "a1-staged\n");
+        repo.git(&["add", "A.txt"]);
+        repo.write("B.txt", "b1\n");
+
+        let selected = vec!["B.txt".to_string()];
+        commit_selected_changes(repo.path(), "init B only", Some(&selected)).unwrap();
+
+        assert!(head_short_sha(repo.path()).is_some());
+        let committed_files = repo.git(&["show", "--name-only", "--pretty=format:", "HEAD"]);
+        assert_eq!(committed_files.trim(), "B.txt");
+
+        let still_staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(still_staged.trim(), "A.txt");
+        assert!(repo.partial_index_leftovers().is_empty());
+    }
+
+    #[test]
+    fn partial_commit_handles_renamed_file_with_orig_path() {
+        let repo = TempGitRepo::new();
+        repo.write("old_name.txt", "rename-content\n");
+        repo.write("other.txt", "other-1\n");
+        repo.git(&["add", "old_name.txt", "other.txt"]);
+        repo.git(&["commit", "-m", "base"]);
+
+        repo.git(&["mv", "old_name.txt", "new_name.txt"]);
+        repo.write("other.txt", "other-2-staged\n");
+        repo.git(&["add", "other.txt"]);
+
+        let scanned = scan_repo_status(repo.path()).unwrap();
+        let renamed = scanned
+            .iter()
+            .find(|f| f.rel_path == "new_name.txt")
+            .expect("should detect renamed file");
+        assert_eq!(renamed.kind, FileChangeKind::Renamed);
+        assert_eq!(renamed.orig_path.as_deref(), Some("old_name.txt"));
+
+        let selected = vec!["new_name.txt".to_string()];
+        commit_selected_changes(repo.path(), "refactor: rename file", Some(&selected)).unwrap();
+
+        let name_status = repo.git(&["show", "--name-status", "--pretty=format:", "HEAD"]);
+        assert!(name_status.contains("R100\told_name.txt\tnew_name.txt"));
+
+        let still_staged = repo.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(still_staged.trim(), "other.txt");
+        assert!(repo.partial_index_leftovers().is_empty());
+    }
+
+    #[test]
+    fn partial_commit_rejects_merge_cherry_pick_revert_and_empty_selection() {
+        let repo = TempGitRepo::new();
+        repo.write("A.txt", "a1\n");
+        repo.git(&["add", "A.txt"]);
+        repo.git(&["commit", "-m", "init"]);
+        repo.write("A.txt", "a2\n");
+
+        let empty: Vec<String> = Vec::new();
+        let empty_err = commit_selected_changes(repo.path(), "empty", Some(&empty)).unwrap_err();
+        assert!(empty_err.to_string().contains("至少勾选"));
+
+        let git_dir = resolve_git_dir(repo.path()).unwrap();
+        let head_sha = repo.git(&["rev-parse", "HEAD"]);
+        for state_file in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+            let marker = git_dir.join(state_file);
+            fs::write(&marker, head_sha.trim()).unwrap();
+            let err = commit_selected_changes(
+                repo.path(),
+                "should fail",
+                Some(&["A.txt".to_string()]),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(state_file),
+                "expected error mentioning {state_file}, got: {err}"
+            );
+            fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    #[test]
+    fn partial_commit_failure_leaves_real_index_intact_and_cleans_temp_index() {
+        let repo = TempGitRepo::new();
+        repo.write("A.txt", "a1\n");
+        repo.write("B.txt", "b1\n");
+        repo.git(&["add", "A.txt", "B.txt"]);
+        repo.git(&["commit", "-m", "init"]);
+
+        repo.write("A.txt", "a2-staged\n");
+        repo.git(&["add", "A.txt"]);
+
+        // 1) 无有效变更报错且清理临时索引
+        let no_change_err =
+            commit_selected_changes(repo.path(), "noop", Some(&["B.txt".to_string()])).unwrap_err();
+        assert!(no_change_err.to_string().contains("没有可提交的变更"));
+        assert!(repo.partial_index_leftovers().is_empty());
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]).trim(), "A.txt");
+
+        // 2) pre-commit hook 失败时真实索引不破坏且无临时索引残留
+        repo.write("B.txt", "b2-modified\n");
+        let git_dir = resolve_git_dir(repo.path()).unwrap();
+        let hook_path = git_dir.join("hooks").join("pre-commit");
+        fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+        fs::write(&hook_path, "#!/bin/sh\necho 'hook blocked' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        let hook_err = commit_selected_changes(
+            repo.path(),
+            "blocked by hook",
+            Some(&["B.txt".to_string()]),
+        )
+        .unwrap_err();
+        assert!(hook_err.to_string().contains("hook blocked"));
+        assert!(repo.partial_index_leftovers().is_empty());
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]).trim(), "A.txt");
+        assert_eq!(
+            repo.git(&["status", "--porcelain"]),
+            "M  A.txt\n M B.txt\n"
+        );
+    }
+
+    #[test]
+    fn git_remote_upstream_sha_and_unpushed_fallback_helpers() {
+        let repo = TempGitRepo::new();
+        assert_eq!(head_short_sha(repo.path()), None);
+        assert!(!has_origin_remote(repo.path()));
+        assert!(!has_upstream(repo.path()));
+        assert_eq!(count_unpushed_commits_fallback(repo.path(), "main"), 0);
+
+        repo.write("README.md", "hello\n");
+        repo.git(&["add", "README.md"]);
+        repo.git(&["commit", "-m", "init"]);
+
+        let sha = head_short_sha(repo.path()).expect("HEAD should exist");
+        assert!(!sha.is_empty());
+
+        // 兼容非 origin 远端名（如 upstream）
+        let bare = std::env::temp_dir().join(format!("arbiter-git-bare-{}", Uuid::new_v4()));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_out = Command::new("git")
+            .arg("init")
+            .arg("--bare")
+            .arg(&bare)
+            .output()
+            .unwrap();
+        assert!(bare_out.status.success());
+
+        repo.git(&["remote", "add", "upstream", bare.to_str().unwrap()]);
+        assert!(has_origin_remote(repo.path()));
+        assert!(!has_upstream(repo.path()));
+
+        // 新建分支无 @{upstream} 时回退计算 base_branch..HEAD 提交数
+        repo.git(&["checkout", "-b", "feat/ux"]);
+        repo.write("f1.txt", "1\n");
+        repo.git(&["add", "f1.txt"]);
+        repo.git(&["commit", "-m", "c1"]);
+        repo.write("f2.txt", "2\n");
+        repo.git(&["add", "f2.txt"]);
+        repo.git(&["commit", "-m", "c2"]);
+
+        assert_eq!(count_unpushed_commits_fallback(repo.path(), "main"), 2);
+        assert_eq!(count_unpushed_commits_fallback(repo.path(), ""), 0);
+        assert_eq!(
+            count_unpushed_commits_fallback(repo.path(), "nonexistent-branch"),
+            0
+        );
+
+        let status = scan_single_repo_status(repo.path(), "arbiter", true).unwrap();
+        assert_eq!(status.repo_name, "arbiter");
+        assert_eq!(status.branch, "feat/ux");
+        assert!(!status.is_worktree);
+
+        // 推送并建立 @{upstream} 后，has_upstream 为 true，fallback 退回 0
+        repo.git(&["push", "-u", "upstream", "feat/ux"]);
+        assert!(has_upstream(repo.path()));
+        assert_eq!(count_unpushed_commits_fallback(repo.path(), "main"), 0);
+
+        let _ = fs::remove_dir_all(&bare);
     }
 }
