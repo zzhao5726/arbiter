@@ -2,19 +2,49 @@
 set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
-  echo "用法: $0 <platform_name> <rust_target> <version_tag>" >&2
+  echo "用法: $0 <platform_name> <rust_target> <version_tag> [standard|test]" >&2
   exit 1
 fi
 
 PLATFORM="$1"
 TARGET="$2"
 TAG="$3"
+RAW_VARIANT="${4:-${ARBITER_APP_VARIANT:-}}"
+if [[ -z "${RAW_VARIANT}" ]]; then
+  if [[ "${TAG}" == *"-test."* ]]; then
+    RAW_VARIANT="test"
+  else
+    RAW_VARIANT="standard"
+  fi
+fi
+VARIANT="$(printf '%s' "${RAW_VARIANT}" | tr '[:upper:]' '[:lower:]')"
+case "${VARIANT}" in
+  standard|test) ;;
+  *)
+    echo "错误: 不支持的应用风味 '${RAW_VARIANT}'，仅支持 standard 或 test" >&2
+    exit 1
+    ;;
+esac
+
 VERSION="${TAG#v}"
 BUNDLE_VERSION="${VERSION%%-*}"
+DEB_VERSION="${VERSION/-/~}"
+
+if [[ "${VARIANT}" == "test" ]]; then
+  ASSET_PREFIX="arbiter-test"
+  APP_DISPLAY_NAME="Arbiter Test"
+  APP_BUNDLE_NAME="Arbiter Test.app"
+  APP_BUNDLE_ID="io.github.arbiter.desktop.test"
+else
+  ASSET_PREFIX="arbiter"
+  APP_DISPLAY_NAME="Arbiter"
+  APP_BUNDLE_NAME="Arbiter.app"
+  APP_BUNDLE_ID="io.github.arbiter.desktop"
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${ROOT_DIR}/target/${TARGET}/release"
-STAGE_DIR="${ROOT_DIR}/dist/stage-${PLATFORM}"
+STAGE_DIR="${ROOT_DIR}/dist/stage-${VARIANT}-${PLATFORM}"
 OUT_DIR="${ROOT_DIR}/dist/out"
 
 rm -rf "${STAGE_DIR}"
@@ -28,6 +58,14 @@ else
   echo "错误: 未找到可用的 Python 解释器" >&2
   exit 1
 fi
+
+run_gen_icon() {
+  if [[ "${VARIANT}" == "test" ]]; then
+    "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" --badge test "$@"
+  else
+    "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" "$@"
+  fi
+}
 
 write_sha256() {
   local file_path="$1"
@@ -45,7 +83,7 @@ write_sha256() {
 
 case "${PLATFORM}" in
   macos-*)
-    APP_DIR="${STAGE_DIR}/Arbiter.app"
+    APP_DIR="${STAGE_DIR}/${APP_BUNDLE_NAME}"
     CONTENTS="${APP_DIR}/Contents"
     ICONSET_DIR="${STAGE_DIR}/Arbiter.iconset"
     BASE_PNG="${STAGE_DIR}/icon-1024.png"
@@ -54,9 +92,10 @@ case "${PLATFORM}" in
     mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources" "${ICONSET_DIR}"
     cp "${BIN_DIR}/arbiter" "${CONTENTS}/MacOS/arbiter"
     cp "${BIN_DIR}/arbiter-ctl" "${CONTENTS}/MacOS/arbiter-ctl"
-    chmod +x "${CONTENTS}/MacOS/arbiter" "${CONTENTS}/MacOS/arbiter-ctl"
+    cp "${BIN_DIR}/arbiter-pty-host" "${CONTENTS}/MacOS/arbiter-pty-host"
+    chmod +x "${CONTENTS}/MacOS/arbiter" "${CONTENTS}/MacOS/arbiter-ctl" "${CONTENTS}/MacOS/arbiter-pty-host"
 
-    "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" "${BASE_PNG}" 1024
+    run_gen_icon "${BASE_PNG}" 1024
     sips -z 16 16     "${BASE_PNG}" --out "${ICONSET_DIR}/icon_16x16.png" >/dev/null
     sips -z 32 32     "${BASE_PNG}" --out "${ICONSET_DIR}/icon_16x16@2x.png" >/dev/null
     sips -z 32 32     "${BASE_PNG}" --out "${ICONSET_DIR}/icon_32x32.png" >/dev/null
@@ -77,17 +116,17 @@ case "${PLATFORM}" in
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Arbiter</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>arbiter</string>
   <key>CFBundleIconFile</key>
   <string>Arbiter.icns</string>
   <key>CFBundleIdentifier</key>
-  <string>io.github.arbiter.desktop</string>
+  <string>${APP_BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Arbiter</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -106,22 +145,22 @@ PLIST
 
     DMG_STAGE="${STAGE_DIR}/dmg"
     mkdir -p "${DMG_STAGE}"
-    cp -R "${APP_DIR}" "${DMG_STAGE}/Arbiter.app"
+    cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_BUNDLE_NAME}"
     ln -s /Applications "${DMG_STAGE}/Applications"
 
-    DMG_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.dmg"
+    DMG_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.dmg"
     rm -f "${DMG_PATH}"
     hdiutil create \
-      -volname "Arbiter ${TAG}" \
+      -volname "${APP_DISPLAY_NAME} ${TAG}" \
       -srcfolder "${DMG_STAGE}" \
       -ov \
       -format UDZO \
       "${DMG_PATH}" >/dev/null
     write_sha256 "${DMG_PATH}"
 
-    TAR_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.tar.gz"
+    TAR_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
     rm -f "${TAR_PATH}"
-    tar -C "${STAGE_DIR}" -czf "${TAR_PATH}" "Arbiter.app"
+    tar -C "${STAGE_DIR}" -czf "${TAR_PATH}" "${APP_BUNDLE_NAME}"
     write_sha256 "${TAR_PATH}"
     ;;
 
@@ -133,79 +172,143 @@ PLIST
       "${DEB_ROOT}/usr/share/applications" \
       "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
 
-    cp "${BIN_DIR}/arbiter" "${DEB_ROOT}/usr/bin/arbiter"
-    cp "${BIN_DIR}/arbiter-ctl" "${DEB_ROOT}/usr/bin/arbiter-ctl"
-    chmod 755 "${DEB_ROOT}/usr/bin/arbiter" "${DEB_ROOT}/usr/bin/arbiter-ctl"
+    if [[ "${VARIANT}" == "test" ]]; then
+      DEB_PKG_NAME="arbiter-test"
+      DEB_ICON_NAME="arbiter-test"
+      DEB_DESKTOP_NAME="Arbiter Test"
+      DEB_WM_CLASS="arbiter-test"
+      DEB_EXEC="/usr/bin/arbiter-test %f"
+      DEB_DESC="Ultra-lightweight native multi-CLI agent collaboration workbench (Test channel)"
 
-    "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" \
-      "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/arbiter.png" 256
+      mkdir -p "${DEB_ROOT}/opt/arbiter-test"
+      cp "${BIN_DIR}/arbiter" "${DEB_ROOT}/opt/arbiter-test/arbiter"
+      cp "${BIN_DIR}/arbiter-ctl" "${DEB_ROOT}/opt/arbiter-test/arbiter-ctl"
+      cp "${BIN_DIR}/arbiter-pty-host" "${DEB_ROOT}/opt/arbiter-test/arbiter-pty-host"
+      chmod 755 \
+        "${DEB_ROOT}/opt/arbiter-test/arbiter" \
+        "${DEB_ROOT}/opt/arbiter-test/arbiter-ctl" \
+        "${DEB_ROOT}/opt/arbiter-test/arbiter-pty-host"
+      ln -s /opt/arbiter-test/arbiter "${DEB_ROOT}/usr/bin/arbiter-test"
+    else
+      DEB_PKG_NAME="arbiter"
+      DEB_ICON_NAME="arbiter"
+      DEB_DESKTOP_NAME="Arbiter"
+      DEB_WM_CLASS="arbiter"
+      DEB_EXEC="/usr/bin/arbiter %f"
+      DEB_DESC="Ultra-lightweight native multi-CLI agent collaboration workbench"
 
-    cat > "${DEB_ROOT}/usr/share/applications/arbiter.desktop" <<DESKTOP
+      cp "${BIN_DIR}/arbiter" "${DEB_ROOT}/usr/bin/arbiter"
+      cp "${BIN_DIR}/arbiter-ctl" "${DEB_ROOT}/usr/bin/arbiter-ctl"
+      cp "${BIN_DIR}/arbiter-pty-host" "${DEB_ROOT}/usr/bin/arbiter-pty-host"
+      chmod 755 \
+        "${DEB_ROOT}/usr/bin/arbiter" \
+        "${DEB_ROOT}/usr/bin/arbiter-ctl" \
+        "${DEB_ROOT}/usr/bin/arbiter-pty-host"
+    fi
+
+    run_gen_icon \
+      "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/${DEB_ICON_NAME}.png" 256
+
+    cat > "${DEB_ROOT}/usr/share/applications/${DEB_ICON_NAME}.desktop" <<DESKTOP
 [Desktop Entry]
-Name=Arbiter
+Name=${DEB_DESKTOP_NAME}
 Comment=Lightweight native multi-CLI agent workbench
-Exec=/usr/bin/arbiter %f
-Icon=arbiter
+Exec=${DEB_EXEC}
+Icon=${DEB_ICON_NAME}
 Terminal=false
 Type=Application
 Categories=Development;IDE;
-StartupWMClass=arbiter
+StartupWMClass=${DEB_WM_CLASS}
 DESKTOP
 
     cat > "${DEB_ROOT}/DEBIAN/control" <<CONTROL
-Package: arbiter
-Version: ${VERSION}
+Package: ${DEB_PKG_NAME}
+Version: ${DEB_VERSION}
 Section: devel
 Priority: optional
 Architecture: amd64
 Maintainer: Arbiter <noreply@github.com>
-Description: Ultra-lightweight native multi-CLI agent collaboration workbench
+Description: ${DEB_DESC}
 CONTROL
 
-    DEB_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.deb"
+    DEB_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.deb"
     dpkg-deb --build --root-owner-group "${DEB_ROOT}" "${DEB_PATH}"
     write_sha256 "${DEB_PATH}"
 
     TAR_STAGE="${STAGE_DIR}/tar"
     mkdir -p "${TAR_STAGE}"
-    cp "${BIN_DIR}/arbiter" "${TAR_STAGE}/arbiter"
-    cp "${BIN_DIR}/arbiter-ctl" "${TAR_STAGE}/arbiter-ctl"
-    chmod +x "${TAR_STAGE}/arbiter" "${TAR_STAGE}/arbiter-ctl"
-    TAR_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.tar.gz"
+    if [[ "${VARIANT}" == "test" ]]; then
+      mkdir -p "${TAR_STAGE}/opt/arbiter-test" "${TAR_STAGE}/usr/bin"
+      cp "${BIN_DIR}/arbiter" "${TAR_STAGE}/opt/arbiter-test/arbiter"
+      cp "${BIN_DIR}/arbiter-ctl" "${TAR_STAGE}/opt/arbiter-test/arbiter-ctl"
+      cp "${BIN_DIR}/arbiter-pty-host" "${TAR_STAGE}/opt/arbiter-test/arbiter-pty-host"
+      chmod 755 \
+        "${TAR_STAGE}/opt/arbiter-test/arbiter" \
+        "${TAR_STAGE}/opt/arbiter-test/arbiter-ctl" \
+        "${TAR_STAGE}/opt/arbiter-test/arbiter-pty-host"
+      ln -s /opt/arbiter-test/arbiter "${TAR_STAGE}/usr/bin/arbiter-test"
+    else
+      cp "${BIN_DIR}/arbiter" "${TAR_STAGE}/arbiter"
+      cp "${BIN_DIR}/arbiter-ctl" "${TAR_STAGE}/arbiter-ctl"
+      cp "${BIN_DIR}/arbiter-pty-host" "${TAR_STAGE}/arbiter-pty-host"
+      chmod 755 "${TAR_STAGE}/arbiter" "${TAR_STAGE}/arbiter-ctl" "${TAR_STAGE}/arbiter-pty-host"
+    fi
+    TAR_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
     rm -f "${TAR_PATH}"
     tar -C "${TAR_STAGE}" -czf "${TAR_PATH}" .
     write_sha256 "${TAR_PATH}"
     ;;
 
   windows-x86_64)
+    if [[ "${VARIANT}" == "test" ]]; then
+      WIN_MAIN_EXE="ArbiterTest.exe"
+      WIN_ICO_NAME="arbiter-test.ico"
+      WIN_INSTALL_DIR_NAME="Arbiter Test"
+      WIN_SM_DIR="Arbiter Test"
+      WIN_LNK_NAME="Arbiter Test.lnk"
+      WIN_UNINST_LNK_NAME="Uninstall Arbiter Test.lnk"
+      NSI_NAME="Arbiter Test ${TAG}"
+      NSI_SECTION="Arbiter Test"
+    else
+      WIN_MAIN_EXE="Arbiter.exe"
+      WIN_ICO_NAME="arbiter.ico"
+      WIN_INSTALL_DIR_NAME="Arbiter"
+      WIN_SM_DIR="Arbiter"
+      WIN_LNK_NAME="Arbiter.lnk"
+      WIN_UNINST_LNK_NAME="Uninstall Arbiter.lnk"
+      NSI_NAME="Arbiter ${TAG}"
+      NSI_SECTION="Arbiter"
+    fi
+
     WIN_STAGE="${STAGE_DIR}/win"
     mkdir -p "${WIN_STAGE}"
-    cp "${BIN_DIR}/arbiter.exe" "${WIN_STAGE}/Arbiter.exe"
+    cp "${BIN_DIR}/arbiter.exe" "${WIN_STAGE}/${WIN_MAIN_EXE}"
     cp "${BIN_DIR}/arbiter-ctl.exe" "${WIN_STAGE}/arbiter-ctl.exe"
+    cp "${BIN_DIR}/arbiter-pty-host.exe" "${WIN_STAGE}/arbiter-pty-host.exe"
     (
       cd "${WIN_STAGE}"
-      "${PYTHON_BIN}" "${ROOT_DIR}/scripts/gen_icon.py" "arbiter.ico"
+      run_gen_icon "${WIN_ICO_NAME}"
     )
 
-    ZIP_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}.zip"
-    rm -f "${ZIP_PATH}" "${STAGE_DIR}/arbiter.zip"
+    ZIP_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.zip"
+    rm -f "${ZIP_PATH}" "${STAGE_DIR}/${ASSET_PREFIX}.zip"
     if command -v 7z >/dev/null 2>&1; then
       (
         cd "${WIN_STAGE}"
-        7z a -tzip "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter.ico" >/dev/null
+        7z a -tzip "../${ASSET_PREFIX}.zip" "${WIN_MAIN_EXE}" "arbiter-ctl.exe" "arbiter-pty-host.exe" "${WIN_ICO_NAME}" >/dev/null
       )
     elif command -v zip >/dev/null 2>&1; then
       (
         cd "${WIN_STAGE}"
-        zip -q "../arbiter.zip" "Arbiter.exe" "arbiter-ctl.exe" "arbiter.ico"
+        zip -q "../${ASSET_PREFIX}.zip" "${WIN_MAIN_EXE}" "arbiter-ctl.exe" "arbiter-pty-host.exe" "${WIN_ICO_NAME}"
       )
     else
       (
         cd "${WIN_STAGE}"
-        "${PYTHON_BIN}" -c "import zipfile; zf = zipfile.ZipFile('../arbiter.zip', 'w', zipfile.ZIP_DEFLATED); [zf.write(f, f) for f in ('Arbiter.exe', 'arbiter-ctl.exe', 'arbiter.ico')]; zf.close()"
+        "${PYTHON_BIN}" -c "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); [zf.write(f, f) for f in sys.argv[2:]]; zf.close()" "../${ASSET_PREFIX}.zip" "${WIN_MAIN_EXE}" "arbiter-ctl.exe" "arbiter-pty-host.exe" "${WIN_ICO_NAME}"
       )
     fi
-    mv -f "${STAGE_DIR}/arbiter.zip" "${ZIP_PATH}"
+    mv -f "${STAGE_DIR}/${ASSET_PREFIX}.zip" "${ZIP_PATH}"
     write_sha256 "${ZIP_PATH}"
 
     MAKENSIS_BIN=""
@@ -228,12 +331,12 @@ CONTROL
     fi
 
     if [[ -n "${MAKENSIS_BIN}" ]]; then
-      SETUP_PATH="${OUT_DIR}/arbiter-${TAG}-${PLATFORM}-setup.exe"
+      SETUP_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}-setup.exe"
       cat > "${STAGE_DIR}/installer.nsi" <<NSI
 Unicode True
-Name "Arbiter ${TAG}"
-OutFile "arbiter-setup.exe"
-InstallDir "\$LOCALAPPDATA\\Programs\\Arbiter"
+Name "${NSI_NAME}"
+OutFile "${ASSET_PREFIX}-setup.exe"
+InstallDir "\$LOCALAPPDATA\\Programs\\${WIN_INSTALL_DIR_NAME}"
 RequestExecutionLevel user
 
 Page directory
@@ -241,27 +344,29 @@ Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
-Section "Arbiter"
+Section "${NSI_SECTION}"
   SetOutPath "\$INSTDIR"
-  File "win\\Arbiter.exe"
+  File "win\\${WIN_MAIN_EXE}"
   File "win\\arbiter-ctl.exe"
-  File "win\\arbiter.ico"
+  File "win\\arbiter-pty-host.exe"
+  File "win\\${WIN_ICO_NAME}"
   WriteUninstaller "\$INSTDIR\\Uninstall.exe"
 
-  CreateDirectory "\$SMPROGRAMS\\Arbiter"
-  CreateShortcut "\$SMPROGRAMS\\Arbiter\\Arbiter.lnk" "\$INSTDIR\\Arbiter.exe" "" "\$INSTDIR\\arbiter.ico" 0
-  CreateShortcut "\$SMPROGRAMS\\Arbiter\\Uninstall Arbiter.lnk" "\$INSTDIR\\Uninstall.exe"
-  CreateShortcut "\$DESKTOP\\Arbiter.lnk" "\$INSTDIR\\Arbiter.exe" "" "\$INSTDIR\\arbiter.ico" 0
+  CreateDirectory "\$SMPROGRAMS\\${WIN_SM_DIR}"
+  CreateShortcut "\$SMPROGRAMS\\${WIN_SM_DIR}\\${WIN_LNK_NAME}" "\$INSTDIR\\${WIN_MAIN_EXE}" "" "\$INSTDIR\\${WIN_ICO_NAME}" 0
+  CreateShortcut "\$SMPROGRAMS\\${WIN_SM_DIR}\\${WIN_UNINST_LNK_NAME}" "\$INSTDIR\\Uninstall.exe"
+  CreateShortcut "\$DESKTOP\\${WIN_LNK_NAME}" "\$INSTDIR\\${WIN_MAIN_EXE}" "" "\$INSTDIR\\${WIN_ICO_NAME}" 0
 SectionEnd
 
 Section "Uninstall"
-  Delete "\$DESKTOP\\Arbiter.lnk"
-  Delete "\$SMPROGRAMS\\Arbiter\\Arbiter.lnk"
-  Delete "\$SMPROGRAMS\\Arbiter\\Uninstall Arbiter.lnk"
-  RMDir "\$SMPROGRAMS\\Arbiter"
-  Delete "\$INSTDIR\\Arbiter.exe"
+  Delete "\$DESKTOP\\${WIN_LNK_NAME}"
+  Delete "\$SMPROGRAMS\\${WIN_SM_DIR}\\${WIN_LNK_NAME}"
+  Delete "\$SMPROGRAMS\\${WIN_SM_DIR}\\${WIN_UNINST_LNK_NAME}"
+  RMDir "\$SMPROGRAMS\\${WIN_SM_DIR}"
+  Delete "\$INSTDIR\\${WIN_MAIN_EXE}"
   Delete "\$INSTDIR\\arbiter-ctl.exe"
-  Delete "\$INSTDIR\\arbiter.ico"
+  Delete "\$INSTDIR\\arbiter-pty-host.exe"
+  Delete "\$INSTDIR\\${WIN_ICO_NAME}"
   Delete "\$INSTDIR\\Uninstall.exe"
   RMDir "\$INSTDIR"
 SectionEnd
@@ -270,7 +375,7 @@ NSI
         cd "${STAGE_DIR}"
         MSYS_NO_PATHCONV=1 "${MAKENSIS_BIN}" "installer.nsi"
       )
-      mv -f "${STAGE_DIR}/arbiter-setup.exe" "${SETUP_PATH}"
+      mv -f "${STAGE_DIR}/${ASSET_PREFIX}-setup.exe" "${SETUP_PATH}"
       test -f "${SETUP_PATH}"
       write_sha256 "${SETUP_PATH}"
     else

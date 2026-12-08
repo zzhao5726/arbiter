@@ -148,6 +148,13 @@ pub fn create_spec_worktree_workspace(
     Ok(ws)
 }
 
+/// 子仓库挂载结果报告（含实际挂载列表与复用基准提示）
+#[derive(Debug, Clone, Default)]
+pub struct MountSubReposReport {
+    pub mounted: Vec<MountedSubRepo>,
+    pub warnings: Vec<String>,
+}
+
 /// 向 Worktree 工作区动态挂载 1~N 个子仓库
 pub fn add_sub_repos(
     project: &RootProject,
@@ -155,6 +162,16 @@ pub fn add_sub_repos(
     repo_queries: &[String],
     base_override: Option<&str>,
 ) -> Result<Vec<MountedSubRepo>> {
+    add_sub_repos_with_report(project, workspace, repo_queries, base_override).map(|r| r.mounted)
+}
+
+/// 向 Worktree 工作区动态挂载 1~N 个子仓库并返回挂载报告
+pub fn add_sub_repos_with_report(
+    project: &RootProject,
+    workspace: &mut Workspace,
+    repo_queries: &[String],
+    base_override: Option<&str>,
+) -> Result<MountSubReposReport> {
     let plans: Vec<RepoMountPlan> = repo_queries
         .iter()
         .map(|q| RepoMountPlan {
@@ -169,7 +186,7 @@ pub fn add_sub_repos(
             origin_override: None,
         })
         .collect();
-    add_sub_repos_ex(project, workspace, &plans)
+    add_sub_repos_ex_with_report(project, workspace, &plans)
 }
 
 /// 按挂载计划向 Worktree 工作区挂载 1~N 个仓库（支持按仓模板分支名与外部 SpecHub 仓）
@@ -178,6 +195,15 @@ pub fn add_sub_repos_ex(
     workspace: &mut Workspace,
     plans: &[RepoMountPlan],
 ) -> Result<Vec<MountedSubRepo>> {
+    add_sub_repos_ex_with_report(project, workspace, plans).map(|r| r.mounted)
+}
+
+/// 按挂载计划向 Worktree 工作区挂载 1~N 个仓库并返回完整挂载报告（含复用基准提示）
+pub fn add_sub_repos_ex_with_report(
+    project: &RootProject,
+    workspace: &mut Workspace,
+    plans: &[RepoMountPlan],
+) -> Result<MountSubReposReport> {
     let container_dir = match &workspace.kind {
         WorkspaceKind::Physical {
             path,
@@ -202,6 +228,7 @@ pub fn add_sub_repos_ex(
         .unwrap_or_else(|| (workspace.name.clone(), None, None, Vec::new()));
 
     let mut added = Vec::new();
+    let mut warnings = Vec::new();
     let mut plan_flags: Vec<(String, bool, Option<String>)> = Vec::new();
 
     for plan in plans {
@@ -250,8 +277,26 @@ pub fn add_sub_repos_ex(
 
         plan_flags.push((repo_name.clone(), plan.is_spec_hub, change_slug.clone()));
 
+        let explicit_base = plan
+            .base_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (prev_base_branch, prev_base_origin) = prev_mounted
+            .iter()
+            .find(|p| p.repo_name == repo_name)
+            .filter(|p| p.base_branch.is_some())
+            .map(|p| (p.base_branch.clone(), p.base_origin.clone()))
+            .unwrap_or((None, None));
+
         let dst_dir = container_dir.join(&repo_name);
         if dst_dir.exists() {
+            if let Some(base) = explicit_base.as_deref() {
+                warnings.push(format!(
+                    "子仓库 {repo_name} 复用已有本地分支，未应用新建基准 {base}；请在归档步骤 2 确认目标分支"
+                ));
+            }
             let actual_branch = run_git_capture(&dst_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
                 .unwrap_or_else(|| branch_name.clone());
             added.push(MountedSubRepo {
@@ -261,17 +306,11 @@ pub fn add_sub_repos_ex(
                 branch: actual_branch,
                 is_spec_hub: plan.is_spec_hub,
                 spec_change_slug: change_slug.clone(),
+                base_branch: prev_base_branch,
+                base_origin: prev_base_origin,
             });
             continue;
         }
-
-        let base_branch = plan
-            .base_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(default_base);
 
         let local_branch_ref = format!("refs/heads/{branch_name}");
         let local_exists = run_git_capture(
@@ -280,36 +319,55 @@ pub fn add_sub_repos_ex(
         )
         .is_some();
 
-        let output = if local_exists {
-            Command::new("git")
+        let (recorded_base_branch, recorded_base_origin) = if local_exists {
+            let output = Command::new("git")
                 .arg("-C")
                 .arg(&origin_path)
                 .args(["worktree", "add"])
                 .arg(&dst_dir)
                 .arg(&branch_name)
                 .output()
+                .with_context(|| format!("执行 git worktree add 失败: {}", origin_path.display()))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "挂载子仓库 {} 失败 (origin={}, branch={}): {}",
+                    repo_name,
+                    origin_path.display(),
+                    branch_name,
+                    stderr.trim()
+                );
+            }
+            if let Some(base) = explicit_base.as_deref() {
+                warnings.push(format!(
+                    "子仓库 {repo_name} 复用已有本地分支，未应用新建基准 {base}；请在归档步骤 2 确认目标分支"
+                ));
+            }
+            (prev_base_branch, prev_base_origin)
         } else {
-            Command::new("git")
+            let raw_base = explicit_base.unwrap_or(default_base);
+            let resolved = crate::resolve_worktree_base_ref(&origin_path, &raw_base)?;
+            let output = Command::new("git")
                 .arg("-C")
                 .arg(&origin_path)
                 .args(["worktree", "add", "-b", &branch_name])
                 .arg(&dst_dir)
-                .arg(&base_branch)
+                .arg(&resolved.git_ref)
                 .output()
-        }
-        .with_context(|| format!("执行 git worktree add 失败: {}", origin_path.display()))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "挂载子仓库 {} 失败 (origin={}, branch={}, base={}): {}",
-                repo_name,
-                origin_path.display(),
-                branch_name,
-                base_branch,
-                stderr.trim()
-            );
-        }
+                .with_context(|| format!("执行 git worktree add 失败: {}", origin_path.display()))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "挂载子仓库 {} 失败 (origin={}, branch={}, base={}): {}",
+                    repo_name,
+                    origin_path.display(),
+                    branch_name,
+                    resolved.git_ref,
+                    stderr.trim()
+                );
+            }
+            (resolved.short_branch, resolved.origin)
+        };
 
         added.push(MountedSubRepo {
             repo_name,
@@ -318,6 +376,8 @@ pub fn add_sub_repos_ex(
             branch: branch_name,
             is_spec_hub: plan.is_spec_hub,
             spec_change_slug: change_slug.clone(),
+            base_branch: recorded_base_branch,
+            base_origin: recorded_base_origin,
         });
     }
 
@@ -332,6 +392,10 @@ pub fn add_sub_repos_ex(
             if r.spec_change_slug.is_none() {
                 r.spec_change_slug = slug_opt.clone();
             }
+        }
+        if let Some(added_repo) = added.iter().find(|a| a.repo_name == r.repo_name) {
+            r.base_branch = added_repo.base_branch.clone();
+            r.base_origin = added_repo.base_origin.clone();
         }
     }
     if let Some(spec) = workspace.worktree_spec_mut() {
@@ -358,7 +422,10 @@ pub fn add_sub_repos_ex(
         spec.mounted_repos = refreshed;
     }
 
-    Ok(added)
+    Ok(MountSubReposReport {
+        mounted: added,
+        warnings,
+    })
 }
 
 /// Worktree 清理后的本地分支处理明细
@@ -395,15 +462,37 @@ fn is_ancestor_of(origin_repo_path: &Path, branch_ref: &str, target_ref: &str) -
         .is_ok_and(|s| s.success())
 }
 
+fn is_protected_branch_name(
+    origin_repo_path: &Path,
+    branch_name: &str,
+    protected_base: Option<&str>,
+) -> bool {
+    if matches!(
+        branch_name,
+        "main" | "master" | "develop" | "dev" | "preview" | "beta"
+    ) {
+        return true;
+    }
+    if let Some(base) = protected_base.map(str::trim).filter(|s| !s.is_empty()) {
+        if base == branch_name
+            || crate::normalize_branch_short_name(base, Some(origin_repo_path)) == branch_name
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn cleanup_worktree_local_branch(
     origin_repo_path: &Path,
     branch: &str,
+    protected_base: Option<&str>,
     force: bool,
 ) -> Option<Result<(), String>> {
     let name = branch.trim();
     if name.is_empty()
         || name == "HEAD"
-        || matches!(name, "main" | "master" | "develop" | "dev")
+        || is_protected_branch_name(origin_repo_path, name, protected_base)
         || !origin_repo_path.exists()
     {
         return None;
@@ -518,12 +607,14 @@ fn cleanup_repo_local_branches_batch(
     origin_repo_path: &Path,
     actual_branch: &str,
     recorded_branch: &str,
+    protected_base: Option<&str>,
     force: bool,
 ) -> Vec<(String, Result<(), String>)> {
     collect_repo_local_branches_to_cleanup(actual_branch, recorded_branch)
         .into_iter()
         .filter_map(|br| {
-            cleanup_worktree_local_branch(origin_repo_path, &br, force).map(|res| (br, res))
+            cleanup_worktree_local_branch(origin_repo_path, &br, protected_base, force)
+                .map(|res| (br, res))
         })
         .collect()
 }
@@ -754,6 +845,7 @@ fn remove_sub_repo_ex_with_options(
             &target.origin_repo_path,
             &actual_branch,
             &target.branch,
+            target.base_branch.as_deref(),
             force,
         )
     } else if is_standalone_repo {
@@ -817,6 +909,7 @@ fn remove_sub_repo_ex_with_options(
             &target.origin_repo_path,
             &actual_branch,
             &target.branch,
+            target.base_branch.as_deref(),
             force,
         )
     };
@@ -830,6 +923,10 @@ fn remove_sub_repo_ex_with_options(
         if let Some(old) = prev_mounted.iter().find(|p| p.repo_name == r.repo_name) {
             r.is_spec_hub = old.is_spec_hub;
             r.spec_change_slug = old.spec_change_slug.clone();
+            if r.base_branch.is_none() {
+                r.base_branch = old.base_branch.clone();
+                r.base_origin = old.base_origin.clone();
+            }
         }
     }
     if let Some(spec) = workspace.worktree_spec_mut() {

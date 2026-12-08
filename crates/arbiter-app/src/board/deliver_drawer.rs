@@ -3,17 +3,19 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use arbiter_plugin::sync_proposal_to_target_repos;
+use arbiter_git::RepoBranchCatalog;
+use arbiter_plugin::{ArchiveBaseProbeResult, sync_proposal_to_target_repos};
 use arbiter_swarm::{
     FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask,
     SwarmTaskStatus,
 };
-use arbiter_workspace::{ProjectId, WorkspaceId};
+use arbiter_workspace::{BaseRefOrigin, ProjectId, WorkspaceId, normalize_branch_short_name};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,17 +24,26 @@ use gpui_kit::*;
 use crate::board::subbar::{self, SubbarItem};
 use crate::modals::render_modern_checkbox;
 use crate::state::{
-    ArbiterApp, ArchiveConfirmStep, CodeSubMode, DeliverDrawerTab, DeliverRepoSummary,
-    DeliverScope, MainTab, SpecCollabMode, build_incremental_commit_msg, is_manual_acceptance_task,
-    match_file_for_deliver_scope,
+    ArbiterApp, ArchiveBaseSource, ArchiveConfirmStep, CodeSubMode, DeliverDrawerTab,
+    DeliverRepoSummary, DeliverScope, MainTab, SpecCollabMode, build_incremental_commit_msg,
+    is_manual_acceptance_task, match_file_for_deliver_scope,
 };
 use crate::ui_tokens::{self, UiTokens};
+
+struct ArchiveBasePickerEntry {
+    search_input: Entity<InputState>,
+    active_popover: std::rc::Rc<RefCell<Option<gpui::WeakEntity<PopoverState>>>>,
+    target_repo: std::rc::Rc<RefCell<(String, PathBuf)>>,
+}
 
 thread_local! {
     static LAST_DRAWER_WS_ID: Cell<Option<WorkspaceId>> = const { Cell::new(None) };
     static INITIALIZED_DELIVER_DRAWER_WS: RefCell<HashSet<WorkspaceId>> = RefCell::new(HashSet::new());
     static USER_CLEARED_FILES_WS: RefCell<HashSet<WorkspaceId>> = RefCell::new(HashSet::new());
     static TIMELINE_EXPANDED: Cell<bool> = const { Cell::new(false) };
+    static ARCHIVE_BASE_PICKERS: RefCell<std::collections::HashMap<(gpui::WindowId, String), ArchiveBasePickerEntry>> = RefCell::new(std::collections::HashMap::new());
+    static ARCHIVE_BRANCH_CATALOGS: RefCell<std::collections::HashMap<PathBuf, RepoBranchCatalog>> = RefCell::new(std::collections::HashMap::new());
+    static ARCHIVE_BRANCH_LOADING: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -153,6 +164,11 @@ fn ensure_drawer_initial_state(app: &mut ArbiterApp, ws_id: WorkspaceId) {
     });
     let first_init = INITIALIZED_DELIVER_DRAWER_WS.with(|set| set.borrow_mut().insert(ws_id));
     if ws_changed || first_init {
+        if ws_changed {
+            ARCHIVE_BASE_PICKERS.with(|m| m.borrow_mut().clear());
+            ARCHIVE_BRANCH_CATALOGS.with(|m| m.borrow_mut().clear());
+            ARCHIVE_BRANCH_LOADING.with(|m| m.borrow_mut().clear());
+        }
         USER_CLEARED_FILES_WS.with(|set| set.borrow_mut().remove(&ws_id));
         let default_scope = app
             .board_prev_sub_view_before_deliver
@@ -334,7 +350,7 @@ pub(crate) fn render_deliver_view(
             render_stage_deliver_tab(app, &proj, &ws, &tokens, &theme, window, cx)
         }
         DeliverDrawerTab::Archive => {
-            render_archive_tab(app, &proj, &ws, &tokens, &theme, cx)
+            render_archive_tab(app, &proj, &ws, &tokens, &theme, window, cx)
         }
     };
 
@@ -1987,12 +2003,728 @@ fn render_delivery_timeline_fold(
     box_col.child(list).into_any_element()
 }
 
+fn trigger_load_archive_branch_catalog(
+    repo_path: PathBuf,
+    app_weak: gpui::WeakEntity<ArbiterApp>,
+    popover_slot: std::rc::Rc<RefCell<Option<gpui::WeakEntity<PopoverState>>>>,
+    cx: &mut Context<ArbiterApp>,
+) {
+    let already_loading = ARCHIVE_BRANCH_LOADING.with(|s| !s.borrow_mut().insert(repo_path.clone()));
+    if already_loading {
+        return;
+    }
+    cx.spawn(async move |_, cx| {
+        let p_scan = repo_path.clone();
+        let res = cx
+            .background_executor()
+            .spawn(async move { arbiter_git::list_repo_branches_all(&p_scan) })
+            .await;
+        ARCHIVE_BRANCH_LOADING.with(|s| {
+            s.borrow_mut().remove(&repo_path);
+        });
+        if let Ok(catalog) = res {
+            ARCHIVE_BRANCH_CATALOGS.with(|m| {
+                m.borrow_mut().insert(repo_path, catalog);
+            });
+        }
+        let _ = cx.update(|cx| {
+            if let Some(pop) = popover_slot.borrow().as_ref().and_then(|w| w.upgrade()) {
+                pop.update(cx, |_, cx| cx.notify());
+            }
+            if let Some(ent) = app_weak.upgrade() {
+                ent.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
+}
+
+fn parse_archive_target_input(
+    raw: &str,
+    catalog: Option<&RepoBranchCatalog>,
+) -> Option<(Option<BaseRefOrigin>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(short) = trimmed.strip_prefix("refs/heads/") {
+        let s = short.trim();
+        return (!s.is_empty()).then(|| (Some(BaseRefOrigin::Local), s.to_string()));
+    }
+    let mut remotes: Vec<String> = catalog
+        .map(|c| c.remotes.clone())
+        .unwrap_or_default();
+    for fallback in ["origin", "upstream"] {
+        if !remotes.iter().any(|r| r == fallback) {
+            remotes.push(fallback.to_string());
+        }
+    }
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    if let Some(rest) = trimmed.strip_prefix("refs/remotes/") {
+        for r in &remotes {
+            if let Some(short) = rest.strip_prefix(r.as_str()).and_then(|s| s.strip_prefix('/')) {
+                let s = short.trim();
+                if !s.is_empty() {
+                    return Some((Some(BaseRefOrigin::Remote { remote: r.clone() }), s.to_string()));
+                }
+            }
+        }
+        if let Some((r, s)) = rest.split_once('/')
+            && !r.trim().is_empty()
+            && !s.trim().is_empty()
+        {
+            return Some((
+                Some(BaseRefOrigin::Remote {
+                    remote: r.trim().to_string(),
+                }),
+                s.trim().to_string(),
+            ));
+        }
+    }
+    if let Some(short) = trimmed.strip_prefix("local/") {
+        let s = short.trim();
+        return (!s.is_empty()).then(|| (Some(BaseRefOrigin::Local), s.to_string()));
+    }
+    for r in &remotes {
+        if let Some(short) = trimmed.strip_prefix(r.as_str()).and_then(|s| s.strip_prefix('/')) {
+            let s = short.trim();
+            if !s.is_empty() {
+                return Some((Some(BaseRefOrigin::Remote { remote: r.clone() }), s.to_string()));
+            }
+        }
+    }
+    Some((None, trimmed.to_string()))
+}
+
+fn infer_effective_origin_from_probe(
+    origin: &Option<BaseRefOrigin>,
+    branch: &str,
+    probe: Option<&ArchiveBaseProbeResult>,
+) -> Option<BaseRefOrigin> {
+    if let Some(o) = origin {
+        return Some(o.clone());
+    }
+    if branch.starts_with("local/") {
+        return Some(BaseRefOrigin::Local);
+    }
+    if let Some(ArchiveBaseProbeResult::Valid { base_ref, .. }) = probe {
+        if base_ref.starts_with("refs/heads/") {
+            return Some(BaseRefOrigin::Local);
+        }
+        if let Some(rest) = base_ref.strip_prefix("refs/remotes/") {
+            let rem = if !branch.is_empty() {
+                rest.strip_suffix(&format!("/{branch}"))
+                    .or_else(|| rest.split('/').next())
+            } else {
+                rest.split('/').next()
+            };
+            if let Some(remote) = rem.filter(|r| !r.is_empty()) {
+                return Some(BaseRefOrigin::Remote {
+                    remote: remote.to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn format_archive_target_summary(
+    origin: &Option<BaseRefOrigin>,
+    branch: &str,
+    is_overridden: bool,
+    source: ArchiveBaseSource,
+    probe: Option<&ArchiveBaseProbeResult>,
+    is_git_repo: bool,
+) -> (String, &'static str, &'static str) {
+    let source_label = if is_overridden {
+        "手动改选"
+    } else {
+        source.label()
+    };
+    if !is_git_repo || matches!(probe, Some(ArchiveBaseProbeResult::NonGitLocal)) {
+        return ("本地目录".to_string(), "非 Git 本地归档", source_label);
+    }
+    let resolved_origin = infer_effective_origin_from_probe(origin, branch, probe);
+    let (target_display, mode_label) = match resolved_origin {
+        Some(BaseRefOrigin::Local) => {
+            let short = branch.strip_prefix("local/").unwrap_or(branch);
+            let display = if short.is_empty() {
+                "local/<未指定>".to_string()
+            } else {
+                format!("local/{short}")
+            };
+            (display, "纯本地分支")
+        }
+        Some(BaseRefOrigin::Remote { remote }) => {
+            let display = if branch.is_empty() {
+                format!("{remote}/<未指定>")
+            } else {
+                format!("{remote}/{branch}")
+            };
+            let mode = if remote == "origin" {
+                "推送 origin 后提 PR/MR"
+            } else {
+                "Fork 推送 origin 后提上游 PR"
+            };
+            (display, mode)
+        }
+        None => (
+            if branch.trim().is_empty() {
+                "待解析目标分支".to_string()
+            } else {
+                branch.to_string()
+            },
+            "待核验分支来源",
+        ),
+    };
+    (target_display, mode_label, source_label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_archive_base_picker(
+    ws_id: WorkspaceId,
+    repo_name: String,
+    repo_path: PathBuf,
+    display_target: String,
+    effective_origin: Option<BaseRefOrigin>,
+    effective_branch: String,
+    is_overridden: bool,
+    disabled: bool,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let win_id = window.window_handle().window_id();
+    let picker_key = (win_id, format!("{ws_id}:{repo_name}"));
+    let popover_id = SharedString::from(format!("drawer-archive-base-picker-{repo_name}"));
+    let app_weak = cx.weak_entity();
+
+    let (search_input, popover_slot, target_repo_slot) = ARCHIVE_BASE_PICKERS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(existing) = map.get(&picker_key) {
+            *existing.target_repo.borrow_mut() = (repo_name.clone(), repo_path.clone());
+            return (
+                existing.search_input.clone(),
+                existing.active_popover.clone(),
+                existing.target_repo.clone(),
+            );
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("过滤或输入 remote/branch、local/branch...")
+        });
+        let popover_slot: std::rc::Rc<RefCell<Option<gpui::WeakEntity<PopoverState>>>> =
+            std::rc::Rc::new(RefCell::new(None));
+        let target_repo = std::rc::Rc::new(RefCell::new((repo_name.clone(), repo_path.clone())));
+        let popover_cb = popover_slot.clone();
+        let target_cb = target_repo.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this: &mut ArbiterApp, input_ent, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if let Some(pop_weak) = popover_cb.borrow().as_ref().and_then(|w| w.upgrade()) {
+                        pop_weak.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let raw = input_ent.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        return;
+                    }
+                    let (rn, rp) = target_cb.borrow().clone();
+                    let catalog = ARCHIVE_BRANCH_CATALOGS.with(|c| c.borrow().get(&rp).cloned());
+                    if let Some((origin, branch)) = parse_archive_target_input(&raw, catalog.as_ref()) {
+                        if let Some(pop_weak) =
+                            popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
+                        {
+                            pop_weak.update(cx, |pop_state, cx| pop_state.dismiss(window, cx));
+                        }
+                        this.set_archive_repo_target_base(rn, rp, branch, origin, cx);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        map.insert(
+            picker_key,
+            ArchiveBasePickerEntry {
+                search_input: input.clone(),
+                active_popover: popover_slot.clone(),
+                target_repo: target_repo.clone(),
+            },
+        );
+        (input, popover_slot, target_repo)
+    });
+    let _ = target_repo_slot;
+
+    let search_focus_handle = search_input.read(cx).focus_handle(cx);
+    let input_for_open = search_input.clone();
+    let weak_for_open = app_weak.clone();
+    let rpath_for_open = repo_path.clone();
+    let popover_for_open = popover_slot.clone();
+
+    let input_for_content = search_input.clone();
+    let weak_for_content = app_weak;
+    let rname_for_content = repo_name.clone();
+    let rpath_for_content = repo_path;
+    let popover_for_content = popover_slot;
+    let id_for_content = popover_id.clone();
+
+    let trigger_btn = Button::new(SharedString::from(format!("drawer-archive-base-btn-{repo_name}")))
+        .with_size(Size::XSmall)
+        .label(format!("{display_target} ▾"))
+        .tooltip("点击改选当前仓的归档目标基准分支")
+        .disabled(disabled);
+    let trigger_btn = if is_overridden {
+        trigger_btn.secondary()
+    } else {
+        trigger_btn.ghost()
+    };
+
+    div()
+        .id(SharedString::from(format!("drawer-archive-base-wrap-{repo_name}")))
+        .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            Popover::new(popover_id)
+                .anchor(Anchor::TopRight)
+                .p_2()
+                .w(px(320.))
+                .track_focus(&search_focus_handle)
+                .trigger(trigger_btn)
+                .on_open_change(move |open, window, cx| {
+                    if *open {
+                        input_for_open.update(cx, |input, cx| {
+                            input.set_value("", window, cx);
+                            input.focus(window, cx);
+                        });
+                        if let Some(ent) = weak_for_open.upgrade() {
+                            let rpath_bg = rpath_for_open.clone();
+                            let weak_bg = weak_for_open.clone();
+                            let pop_bg = popover_for_open.clone();
+                            ent.update(cx, |_, cx| {
+                                trigger_load_archive_branch_catalog(rpath_bg, weak_bg, pop_bg, cx);
+                            });
+                        }
+                    } else {
+                        *popover_for_open.borrow_mut() = None;
+                    }
+                })
+                .content(move |_, _, cx| {
+                    *popover_for_content.borrow_mut() = Some(cx.entity().downgrade());
+                    let theme = cx.theme().clone();
+                    let tokens = UiTokens::from_theme(&theme);
+                    let raw_query = input_for_content.read(cx).value().to_string();
+                    let trimmed_query = raw_query.trim().to_string();
+                    let query_terms: Vec<String> = trimmed_query
+                        .split_whitespace()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    let matches_query = |candidate: &str| -> bool {
+                        if query_terms.is_empty() {
+                            return true;
+                        }
+                        let lower = candidate.to_ascii_lowercase();
+                        query_terms.iter().all(|t| lower.contains(t.as_str()))
+                    };
+
+                    let catalog = ARCHIVE_BRANCH_CATALOGS
+                        .with(|c| c.borrow().get(&rpath_for_content).cloned());
+                    let is_loading = ARCHIVE_BRANCH_LOADING
+                        .with(|s| s.borrow().contains(&rpath_for_content));
+
+                    let input_apply = input_for_content.clone();
+                    let weak_apply = weak_for_content.clone();
+                    let rname_apply = rname_for_content.clone();
+                    let rpath_apply = rpath_for_content.clone();
+                    let cat_apply = catalog.clone();
+
+                    let search_bar = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .pb_1()
+                        .child(div().flex_1().min_w(px(0.)).child(Input::new(&input_for_content).small()))
+                        .child(
+                            Button::new(SharedString::from(format!("{id_for_content}-apply")))
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .label("应用")
+                                .disabled(trimmed_query.is_empty())
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    let raw = input_apply.read(cx).value().trim().to_string();
+                                    if let Some((origin, branch)) =
+                                        parse_archive_target_input(&raw, cat_apply.as_ref())
+                                    {
+                                        state.dismiss(window, cx);
+                                        if let Some(ent) = weak_apply.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                this.set_archive_repo_target_base(
+                                                    rname_apply.clone(),
+                                                    rpath_apply.clone(),
+                                                    branch,
+                                                    origin,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                })),
+                        );
+
+                    let mut list_col = v_flex()
+                        .id(SharedString::from(format!("{id_for_content}-scroll")))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .gap(px(2.));
+
+                    if is_overridden {
+                        let weak_reset = weak_for_content.clone();
+                        let rname_reset = rname_for_content.clone();
+                        let rpath_reset = rpath_for_content.clone();
+                        list_col = list_col.child(
+                            h_flex()
+                                .id(SharedString::from(format!("{id_for_content}-reset")))
+                                .h(px(24.))
+                                .flex_shrink_0()
+                                .px_2()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tokens.row_hover))
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .child("恢复默认目标基准")
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    if let Some(ent) = weak_reset.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.reset_archive_repo_target_base(
+                                                &rname_reset,
+                                                rpath_reset.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })),
+                        );
+                    }
+
+                    if !trimmed_query.is_empty()
+                        && let Some((parsed_origin, parsed_branch)) =
+                            parse_archive_target_input(&trimmed_query, catalog.as_ref())
+                    {
+                        let weak_custom = weak_for_content.clone();
+                        let rname_custom = rname_for_content.clone();
+                        let rpath_custom = rpath_for_content.clone();
+                        let custom_label = match &parsed_origin {
+                            Some(BaseRefOrigin::Local) => {
+                                format!("按输入设置: local/{parsed_branch}")
+                            }
+                            Some(BaseRefOrigin::Remote { remote }) => {
+                                format!("按输入设置: {remote}/{parsed_branch}")
+                            }
+                            None => format!("按输入设置: {parsed_branch}"),
+                        };
+                        list_col = list_col.child(
+                            h_flex()
+                                .id(SharedString::from(format!("{id_for_content}-custom")))
+                                .h(px(24.))
+                                .flex_shrink_0()
+                                .px_2()
+                                .items_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tokens.row_hover))
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(tokens.info.fg)
+                                .child(custom_label)
+                                .on_click(cx.listener(move |state, _, window, cx| {
+                                    state.dismiss(window, cx);
+                                    if let Some(ent) = weak_custom.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.set_archive_repo_target_base(
+                                                rname_custom.clone(),
+                                                rpath_custom.clone(),
+                                                parsed_branch.clone(),
+                                                parsed_origin.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })),
+                        );
+                    }
+
+                    if is_loading && catalog.is_none() {
+                        list_col = list_col.child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("正在加载全部分支..."),
+                        );
+                    } else if let Some(cat) = catalog {
+                        let mut any_rendered = false;
+                        for group in &cat.remote_branches {
+                            let prefix = format!("{}/", group.remote);
+                            let filtered: Vec<String> = group
+                                .branches
+                                .iter()
+                                .filter_map(|raw| {
+                                    let short = raw.strip_prefix(&prefix).unwrap_or(raw.as_str());
+                                    let full = format!("{}/{}", group.remote, short);
+                                    matches_query(&full).then(|| short.to_string())
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                continue;
+                            }
+                            any_rendered = true;
+                            let group_hint = if group.remote == "origin" {
+                                format!("远端 · {} (推送 origin 提 PR)", group.remote)
+                            } else {
+                                format!("远端 · {} (Fork 推送 origin 后提上游 PR)", group.remote)
+                            };
+                            list_col = list_col.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child(group_hint),
+                            );
+                            for (idx, short) in filtered.into_iter().enumerate() {
+                                let full_disp = format!("{}/{}", group.remote, short);
+                                let is_cur = effective_origin
+                                    .as_ref()
+                                    .is_some_and(|o| matches!(o, BaseRefOrigin::Remote { remote } if remote == &group.remote))
+                                    && effective_branch == short;
+                                let weak_pick = weak_for_content.clone();
+                                let rname_pick = rname_for_content.clone();
+                                let rpath_pick = rpath_for_content.clone();
+                                let remote_pick = group.remote.clone();
+                                let short_pick = short.clone();
+                                let tip_str = full_disp.clone();
+                                list_col = list_col.child(
+                                    h_flex()
+                                        .id(SharedString::from(format!(
+                                            "{id_for_content}-rem-{}-{idx}",
+                                            group.remote
+                                        )))
+                                        .h(px(24.))
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .bg(if is_cur {
+                                            tokens.row_active
+                                        } else {
+                                            theme.transparent
+                                        })
+                                        .hover(|s| {
+                                            if is_cur {
+                                                s.bg(tokens.row_active)
+                                            } else {
+                                                s.bg(tokens.row_hover)
+                                            }
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip_str.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(is_cur, |el| {
+                                                    el.child(
+                                                        Icon::new(LucideIcon::Check)
+                                                            .size(px(11.))
+                                                            .text_color(theme.primary),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(if is_cur {
+                                                    theme.primary
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .child(full_disp),
+                                        )
+                                        .on_click(cx.listener(move |state, _, window, cx| {
+                                            state.dismiss(window, cx);
+                                            if let Some(ent) = weak_pick.upgrade() {
+                                                ent.update(cx, |this, cx| {
+                                                    this.set_archive_repo_target_base(
+                                                        rname_pick.clone(),
+                                                        rpath_pick.clone(),
+                                                        short_pick.clone(),
+                                                        Some(BaseRefOrigin::Remote {
+                                                            remote: remote_pick.clone(),
+                                                        }),
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })),
+                                );
+                            }
+                        }
+
+                        let filtered_locals: Vec<String> = cat
+                            .local_branches
+                            .iter()
+                            .filter(|b| {
+                                let label = format!("local/{b}");
+                                matches_query(&label) || matches_query(b)
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered_locals.is_empty() {
+                            any_rendered = true;
+                            list_col = list_col.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.muted_foreground)
+                                    .child("本地分支 · local/<branch> (仅本地合并，不推远端 PR)"),
+                            );
+                            for (idx, br) in filtered_locals.into_iter().enumerate() {
+                                let disp = format!("local/{br}");
+                                let is_cur = matches!(effective_origin, Some(BaseRefOrigin::Local))
+                                    && effective_branch == br;
+                                let weak_pick = weak_for_content.clone();
+                                let rname_pick = rname_for_content.clone();
+                                let rpath_pick = rpath_for_content.clone();
+                                let br_pick = br.clone();
+                                let tip_str = disp.clone();
+                                list_col = list_col.child(
+                                    h_flex()
+                                        .id(SharedString::from(format!("{id_for_content}-loc-{idx}")))
+                                        .h(px(24.))
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .bg(if is_cur {
+                                            tokens.row_active
+                                        } else {
+                                            theme.transparent
+                                        })
+                                        .hover(|s| {
+                                            if is_cur {
+                                                s.bg(tokens.row_active)
+                                            } else {
+                                                s.bg(tokens.row_hover)
+                                            }
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip_str.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(is_cur, |el| {
+                                                    el.child(
+                                                        Icon::new(LucideIcon::Check)
+                                                            .size(px(11.))
+                                                            .text_color(theme.primary),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .truncate()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(if is_cur {
+                                                    theme.primary
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .child(disp),
+                                        )
+                                        .on_click(cx.listener(move |state, _, window, cx| {
+                                            state.dismiss(window, cx);
+                                            if let Some(ent) = weak_pick.upgrade() {
+                                                ent.update(cx, |this, cx| {
+                                                    this.set_archive_repo_target_base(
+                                                        rname_pick.clone(),
+                                                        rpath_pick.clone(),
+                                                        br_pick.clone(),
+                                                        Some(BaseRefOrigin::Local),
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })),
+                                );
+                            }
+                        }
+
+                        if !any_rendered && trimmed_query.is_empty() {
+                            list_col = list_col.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("暂无可选分支，可直接在上方输入分支名"),
+                            );
+                        }
+                    }
+
+                    v_flex()
+                        .gap_1()
+                        .child(search_bar)
+                        .child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("支持 remote/branch、local/branch 或短名（回车应用）"),
+                        )
+                        .child(list_col)
+                }),
+        )
+        .into_any_element()
+}
+
 fn render_archive_tab(
     app: &mut ArbiterApp,
     proj: &arbiter_workspace::RootProject,
     ws: &arbiter_workspace::Workspace,
     tokens: &UiTokens,
     theme: &Theme,
+    window: &mut Window,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let ws_id = ws.id;
@@ -2314,27 +3046,145 @@ fn render_archive_tab(
         .gap_3();
 
     // 第 2 步：OpenSpec 归档 & 知识沉淀
-    let archive_targets: Vec<(String, PathBuf, String, bool)> = rows
+    let mut all_archive_rows = rows.clone();
+    if let Some(sr) = spec_root.as_ref()
+        && !all_archive_rows.iter().any(|r| same_path(&r.repo_path, sr))
+        && !(ws_is_wt && same_path(sr, ws.effective_dir(proj)))
+        && (proj
+            .spec_hub
+            .as_ref()
+            .is_some_and(|h| same_path(&h.path, sr))
+            || sr.join("openspec").is_dir())
+    {
+        let hub_name = proj
+            .spec_hub
+            .as_ref()
+            .and_then(|h| h.repo_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| sr.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .unwrap_or_else(|| "spec-hub".to_string());
+        let is_git = sr.join(".git").exists();
+        let (def_origin, def_branch, base_source) = if !is_git {
+            (None, String::new(), ArchiveBaseSource::NonGitLocal)
+        } else if let Some(cfg_b) = proj
+            .repo_base_branches
+            .get(&hub_name)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            (None, cfg_b.to_string(), ArchiveBaseSource::ProjectConfig)
+        } else if let Some((o, b)) = app.cached_archive_auto_bases.get(sr) {
+            (o.clone(), b.clone(), ArchiveBaseSource::AutoDetected)
+        } else {
+            (None, String::new(), ArchiveBaseSource::AutoDetected)
+        };
+        let (eff_o, eff_b) = app
+            .archive_target_base_overrides
+            .get(&hub_name)
+            .cloned()
+            .unwrap_or_else(|| (def_origin.clone(), def_branch.clone()));
+        let probe = app
+            .cached_archive_base_probes
+            .get(&(sr.clone(), eff_o, eff_b))
+            .cloned()
+            .or_else(|| (!is_git).then_some(ArchiveBaseProbeResult::NonGitLocal));
+        all_archive_rows.push(DeliverRepoSummary {
+            repo_name: hub_name,
+            repo_path: sr.clone(),
+            branch: String::new(),
+            is_spec_hub: true,
+            is_main_direct_spec_hub: false,
+            dirty_cnt: 0,
+            ahead: 0,
+            unpushed_fallback: 0,
+            behind: 0,
+            changed_files: Vec::new(),
+            spec_change_dir_name: slug.clone(),
+            recommended_for_scope: false,
+            default_archive_base_branch: def_branch,
+            default_archive_base_origin: def_origin,
+            base_branch_source: base_source,
+            archive_base_probe: probe,
+        });
+    }
+
+    struct ArchiveRepoRowView {
+        summary: DeliverRepoSummary,
+        effective_origin: Option<BaseRefOrigin>,
+        effective_branch: String,
+        is_overridden: bool,
+        is_git_repo: bool,
+        is_probe_busy: bool,
+        probe: Option<ArchiveBaseProbeResult>,
+    }
+
+    let mut archive_repo_views: Vec<ArchiveRepoRowView> = Vec::with_capacity(all_archive_rows.len());
+    let mut any_probe_busy = false;
+    let mut invalid_target_reasons: Vec<String> = Vec::new();
+    for r in &all_archive_rows {
+        let (effective_origin, effective_branch, is_overridden) =
+            app.effective_archive_target_for_repo(r);
+        let is_git_repo = r.repo_path.join(".git").exists();
+        let is_probe_busy =
+            app.is_archive_probe_busy(&r.repo_path, &effective_origin, &effective_branch);
+        let probe = app
+            .cached_archive_base_probes
+            .get(&(
+                r.repo_path.clone(),
+                effective_origin.clone(),
+                effective_branch.clone(),
+            ))
+            .cloned()
+            .or_else(|| r.archive_base_probe.clone());
+        if is_probe_busy {
+            any_probe_busy = true;
+        } else if let Some(ArchiveBaseProbeResult::InvalidTarget { target, reason }) = &probe {
+            invalid_target_reasons.push(format!("{} ({target}): {reason}", r.repo_name));
+        }
+        archive_repo_views.push(ArchiveRepoRowView {
+            summary: r.clone(),
+            effective_origin,
+            effective_branch,
+            is_overridden,
+            is_git_repo,
+            is_probe_busy,
+            probe,
+        });
+    }
+    let has_invalid_target = !invalid_target_reasons.is_empty();
+
+    let archive_targets: Vec<(String, PathBuf, String, bool, bool, bool)> = archive_repo_views
         .iter()
-        .filter_map(|r| {
-            r.spec_change_dir_name.as_ref().map(|dir_name| {
+        .filter_map(|v| {
+            v.summary.spec_change_dir_name.as_ref().map(|dir_name| {
+                let row_invalid = matches!(
+                    v.probe,
+                    Some(ArchiveBaseProbeResult::InvalidTarget { .. })
+                );
                 (
-                    r.repo_name.clone(),
-                    r.repo_path.clone(),
+                    v.summary.repo_name.clone(),
+                    v.summary.repo_path.clone(),
                     dir_name.clone(),
-                    r.is_spec_hub,
+                    v.summary.is_spec_hub,
+                    v.is_probe_busy,
+                    row_invalid,
                 )
             })
         })
         .collect();
 
-    let archive_btn_disabled = !has_active_change || busy_arch;
+    let archive_btn_disabled =
+        !has_active_change || busy_arch || any_probe_busy || has_invalid_target;
     let mut step2 = v_flex()
         .p_3()
         .gap_2()
         .rounded(px(ui_tokens::RADIUS_LG))
         .border_1()
-        .border_color(tokens.border_default)
+        .border_color(if has_invalid_target {
+            tokens.danger.border
+        } else {
+            tokens.border_default
+        })
         .bg(tokens.surface_elevated)
         .child(
             h_flex()
@@ -2368,6 +3218,8 @@ fn render_archive_tab(
                         .icon(LucideIcon::Archive)
                         .label(if busy_arch {
                             "归档中..."
+                        } else if any_probe_busy {
+                            "核验中..."
                         } else if is_multi_spec_archive {
                             "顺序归档"
                         } else {
@@ -2375,6 +3227,10 @@ fn render_archive_tab(
                         })
                         .tooltip(if !has_active_change {
                             "当前工作区未绑定活跃变更或处于 Scratch 模式，不可执行归档"
+                        } else if any_probe_busy {
+                            "正在后台核验归档目标基准分支，请稍候..."
+                        } else if has_invalid_target {
+                            "存在无效的归档目标分支，请先改选有效分支或恢复默认"
                         } else if is_multi_spec_archive {
                             "按「业务子仓 → 总仓」顺序归档并沉淀知识文档"
                         } else {
@@ -2382,7 +3238,11 @@ fn render_archive_tab(
                         })
                         .disabled(archive_btn_disabled)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if has_active_change && !busy_arch {
+                            if has_active_change
+                                && !busy_arch
+                                && !any_probe_busy
+                                && !has_invalid_target
+                            {
                                 this.ship_archive_workspace_specs(cx);
                             }
                         })),
@@ -2397,33 +3257,276 @@ fn render_archive_tab(
                 } else if is_multi_spec_archive {
                     "按「业务子仓 → 需求总仓 (SpecHub)」顺序归档、沉淀 openspec/knowledge/ 并生成 openspec-archive/ 分支。"
                 } else {
-                    "自动合并主分支、沉淀 openspec/knowledge/ 知识文档并生成 openspec-archive/ 归档分支。"
+                    "自动合并目标基准分支、沉淀 openspec/knowledge/ 知识文档并生成 openspec-archive/ 归档分支。"
                 }),
         );
 
-    if !archive_targets.is_empty() {
-        let mut pills = h_flex().gap_1().items_center().flex_wrap();
-        for (rname, _, dir_name, is_hub) in &archive_targets {
-            let lbl = if *is_hub {
-                format!("{rname} (总仓)")
-            } else if slug.as_deref() != Some(dir_name.as_str()) {
-                format!("{rname} · {dir_name}")
-            } else {
-                rname.clone()
-            };
-            pills = pills.child(
-                div()
-                    .px_1p5()
-                    .py(px(1.))
-                    .rounded(px(ui_tokens::RADIUS_SM))
-                    .bg(theme.secondary)
-                    .font_family("Menlo")
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(lbl),
+    if has_invalid_target {
+        step2 = step2.child(
+            div()
+                .p_2()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .border_1()
+                .border_color(tokens.danger.border)
+                .bg(tokens.danger.bg)
+                .text_xs()
+                .text_color(tokens.danger.fg)
+                .child(format!(
+                    "目标分支无效（阻断归档）：{}。请点击对应仓库右侧改选有效目标分支或恢复默认。",
+                    invalid_target_reasons.join("；")
+                )),
+        );
+    } else if any_probe_busy {
+        step2 = step2.child(
+            div()
+                .p_2()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .border_1()
+                .border_color(tokens.info.border)
+                .bg(tokens.info.bg)
+                .text_xs()
+                .text_color(tokens.info.fg)
+                .child("正在核验目标分支与领先提交数，核验完成前已暂禁归档操作…"),
+        );
+    }
+
+    if !archive_repo_views.is_empty() {
+        let mut repo_list = v_flex().gap_1p5();
+        for view in &archive_repo_views {
+            let r = &view.summary;
+            let has_change_dir = r.spec_change_dir_name.is_some();
+            let (target_display, mode_label, source_label) = format_archive_target_summary(
+                &view.effective_origin,
+                &view.effective_branch,
+                view.is_overridden,
+                r.base_branch_source,
+                view.probe.as_ref(),
+                view.is_git_repo,
             );
+            let needs_base_confirm = ws_is_wt
+                && view.is_git_repo
+                && !view.is_overridden
+                && r.base_branch_source != ArchiveBaseSource::WorktreeBase;
+            let is_row_invalid = !view.is_probe_busy
+                && matches!(view.probe, Some(ArchiveBaseProbeResult::InvalidTarget { .. }));
+
+            let mut status_pills = h_flex().gap_1().items_center().flex_wrap();
+            if view.is_probe_busy {
+                status_pills = status_pills
+                    .child(ui_tokens::status_pill("正在核验目标分支…", &tokens.info));
+            } else {
+                match &view.probe {
+                    Some(ArchiveBaseProbeResult::NonGitLocal) => {
+                        status_pills = status_pills
+                            .child(ui_tokens::status_pill("本地归档（非 Git）", &tokens.info));
+                        if has_change_dir {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("含变更目录", &tokens.success));
+                        }
+                    }
+                    Some(ArchiveBaseProbeResult::InvalidTarget { .. }) => {
+                        status_pills = status_pills.child(ui_tokens::status_pill(
+                            "目标分支无效（阻断归档）",
+                            &tokens.danger,
+                        ));
+                        if has_change_dir {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("含变更目录", &tokens.warning));
+                        }
+                    }
+                    Some(ArchiveBaseProbeResult::Valid { ahead_count, .. }) => {
+                        if has_change_dir {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("含变更目录", &tokens.success));
+                        }
+                        if *ahead_count > 0 {
+                            status_pills = status_pills.child(ui_tokens::status_pill(
+                                format!("领先 {ahead_count} 提交"),
+                                &tokens.success,
+                            ));
+                        } else if !has_change_dir {
+                            status_pills = status_pills.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(ui_tokens::RADIUS_SM))
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("无领先提交（跳过）"),
+                            );
+                        }
+                    }
+                    None => {
+                        if !view.is_git_repo {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("本地归档（非 Git）", &tokens.info));
+                        } else if app.diff_scan_inflight {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("正在核验目标分支…", &tokens.info));
+                        } else if has_change_dir {
+                            status_pills = status_pills
+                                .child(ui_tokens::status_pill("含变更目录", &tokens.success));
+                        } else {
+                            status_pills = status_pills.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(ui_tokens::RADIUS_SM))
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("待核验"),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let title_str = if r.is_spec_hub {
+                format!("{} (总仓)", r.repo_name)
+            } else {
+                r.repo_name.clone()
+            };
+
+            let mut card = v_flex()
+                .p_2()
+                .gap_1()
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .border_1()
+                .border_color(if is_row_invalid {
+                    tokens.danger.border
+                } else if needs_base_confirm {
+                    tokens.warning.border
+                } else {
+                    tokens.border_subtle
+                })
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text_primary)
+                                        .child(title_str),
+                                )
+                                .when(!r.branch.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(ui_tokens::RADIUS_SM))
+                                            .bg(theme.secondary)
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(tokens.text_secondary)
+                                            .child(r.branch.clone()),
+                                    )
+                                })
+                                .child(status_pills),
+                        )
+                        .when(view.is_git_repo, |el| {
+                            let rn_reset = r.repo_name.clone();
+                            let rp_reset = r.repo_path.clone();
+                            el.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(render_archive_base_picker(
+                                        ws_id,
+                                        r.repo_name.clone(),
+                                        r.repo_path.clone(),
+                                        target_display.clone(),
+                                        view.effective_origin.clone(),
+                                        view.effective_branch.clone(),
+                                        view.is_overridden,
+                                        busy_arch,
+                                        window,
+                                        cx,
+                                    ))
+                                    .when(view.is_overridden, |el2| {
+                                        el2.child(
+                                            Button::new(SharedString::from(format!(
+                                                "drawer-archive-reset-base-{}",
+                                                r.repo_name
+                                            )))
+                                            .ghost()
+                                            .with_size(Size::XSmall)
+                                            .label("恢复默认")
+                                            .disabled(busy_arch)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.reset_archive_repo_target_base(
+                                                    &rn_reset,
+                                                    rp_reset.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(tokens.text_secondary)
+                                .child(format!("-> {target_display}（{mode_label}）· {source_label}")),
+                        )
+                        .when_some(r.spec_change_dir_name.clone(), |el, dir_name| {
+                            el.child(
+                                div()
+                                    .px_1()
+                                    .py(px(1.))
+                                    .rounded(px(ui_tokens::RADIUS_SM))
+                                    .bg(theme.secondary)
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("changes/{dir_name}")),
+                            )
+                        }),
+                );
+
+            if !view.is_probe_busy
+                && let Some(ArchiveBaseProbeResult::InvalidTarget { target, reason }) = &view.probe
+            {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.danger.fg)
+                        .child(format!("阻断原因：目标 {target} 无效 — {reason}")),
+                );
+            } else if needs_base_confirm {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.warning.fg)
+                        .child(format!(
+                            "确认提示：未记录建树基准（可能为复用已有本地分支或存量工作区），当前按「{}」推导目标分支，请确认无误或点击右侧改选。",
+                            r.base_branch_source.label()
+                        )),
+                );
+            }
+
+            repo_list = repo_list.child(card);
         }
-        step2 = step2.child(pills);
+        step2 = step2.child(repo_list);
     }
 
     if archive_targets.len() > 1 && has_active_change {
@@ -2433,7 +3536,7 @@ fn render_archive_tab(
                 .text_color(theme.muted_foreground)
                 .child("单仓补归档:"),
         );
-        for (rname, rpath, dir_name, is_hub) in &archive_targets {
+        for (rname, rpath, dir_name, is_hub, row_busy, row_invalid) in &archive_targets {
             if *is_hub {
                 continue;
             }
@@ -2450,7 +3553,7 @@ fn render_archive_tab(
                     } else {
                         format!("归档 {rname}")
                     })
-                    .disabled(repo_busy || busy_arch)
+                    .disabled(repo_busy || busy_arch || *row_busy || *row_invalid)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ship_archive_repo_spec(rn_c.clone(), rp_c.clone(), dir_c.clone(), cx);
                     })),
@@ -2627,9 +3730,9 @@ fn render_archive_tab(
                                     "跳过 Specs 归档"
                                 })
                                 .tooltip("--skip-specs")
-                                .disabled(busy_arch)
+                                .disabled(busy_arch || any_probe_busy || has_invalid_target)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !busy_arch {
+                                    if !busy_arch && !any_probe_busy && !has_invalid_target {
                                         this.ship_archive_workspace_specs_ex(true, cx);
                                     }
                                 })),
@@ -2782,18 +3885,47 @@ fn render_archive_tab(
 
     // 第 4 步：Worktree 与分支清理（仅 Worktree 工作区显示）
     if ws_is_wt {
+        let mounted_repos = ws.worktree_spec().map(|s| s.mounted_repos.as_slice());
         let branch_cleanup_previews: Vec<String> = rows
             .iter()
-            .filter(|r| {
-                !r.branch.is_empty()
-                    && !matches!(
-                        r.branch.as_str(),
-                        "main" | "master" | "develop" | "dev" | "HEAD"
-                    )
-            })
-            .map(|r| {
-                let orig = r.branch.strip_prefix("openspec-archive/").unwrap_or(&r.branch);
-                format!("{} ({}、openspec-archive/{})", r.repo_name, orig, orig)
+            .filter_map(|r| {
+                let branch = r.branch.trim();
+                if branch.is_empty() {
+                    return None;
+                }
+                let mounted_base = mounted_repos.and_then(|list| {
+                    list.iter()
+                        .find(|m| m.repo_name == r.repo_name)
+                        .and_then(|m| m.base_branch.as_deref())
+                });
+                let is_protected_name = |name: &str| -> bool {
+                    if matches!(
+                        name,
+                        "main" | "master" | "develop" | "dev" | "preview" | "beta" | "HEAD"
+                    ) {
+                        return true;
+                    }
+                    if mounted_base
+                        .is_some_and(|b| b == name || normalize_branch_short_name(b, None) == name)
+                    {
+                        return true;
+                    }
+                    let def_short =
+                        normalize_branch_short_name(&r.default_archive_base_branch, None);
+                    !def_short.is_empty() && def_short == name
+                };
+                if is_protected_name(branch) {
+                    return None;
+                }
+                let orig = branch.strip_prefix("openspec-archive/").unwrap_or(branch);
+                if branch.starts_with("openspec-archive/") && is_protected_name(orig) {
+                    Some(format!("{} ({branch})", r.repo_name))
+                } else {
+                    Some(format!(
+                        "{} ({orig}、openspec-archive/{orig})",
+                        r.repo_name
+                    ))
+                }
             })
             .collect();
 

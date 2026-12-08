@@ -8,8 +8,9 @@ members = [
     "crates/arbiter-swarm",
     "crates/arbiter-ctl",
     "crates/arbiter-app",
+    "crates/arbiter-pty-host",
 ]
-default-members = ["crates/arbiter-app", "crates/arbiter-ctl"]
+default-members = ["crates/arbiter-app", "crates/arbiter-ctl", "crates/arbiter-pty-host"]
 
 [workspace.package]
 version = "0.2.0"
@@ -21,6 +22,7 @@ arbiter-git = { path = "crates/arbiter-git" }
 arbiter-index = { path = "crates/arbiter-index" }
 arbiter-plugin = { path = "crates/arbiter-plugin" }
 arbiter-swarm = { path = "crates/arbiter-swarm" }
+arbiter-pty-host = { path = "crates/arbiter-pty-host" }
 
 gpui-kit = { version = "0.11.0", features = [
     "tree-sitter-java",

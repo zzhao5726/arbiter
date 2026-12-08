@@ -1,0 +1,1180 @@
+name: Build Release Artifacts
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != '' && format('Build Test PR #{0} [{1}] (test)', inputs.pr_number, inputs.expected_head_sha) || format('Build Release Artifacts ({0})', github.ref_name) }}
+
+on:
+  push:
+    branches:
+      - "**"
+      - "!beta"
+      - "!openspec-archive/**"
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "发布通道：preview（预览版）、stable（正式版转正/发布）或 test（特性/Fork PR 测试版）"
+        type: choice
+        default: preview
+        options:
+          - preview
+          - stable
+          - test
+      bump:
+        description: "正式版递增级别（仅 channel=stable 且未开启 legacy_beta_bridge 生效）"
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      from_tag:
+        description: "转正来源预览版 Tag（仅 channel=stable；留空取 origin/preview 最新提交）"
+        required: false
+        default: ""
+      legacy_beta_bridge:
+        description: "是否为当前最新已公开正式版补发同核 -beta.1 桥接包（仅 main + channel=stable）"
+        type: boolean
+        required: false
+        default: false
+      pr_number:
+        description: "受控 Fork PR 提测编号（仅 main + channel=test，需与 expected_head_sha 成对提供）"
+        required: false
+        default: ""
+      expected_head_sha:
+        description: "审阅确认的 Fork PR 40 位头提交 SHA（防 TOCTOU）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Compute Release Build Plan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_build: ${{ steps.bot_guard.outputs.is_bot == 'true' && 'false' || steps.plan.outputs.should_build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      channel: ${{ steps.plan.outputs.channel }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      make_latest: ${{ steps.plan.outputs.make_latest }}
+      artifact_flavor: ${{ steps.plan.outputs.artifact_flavor }}
+      source_kind: ${{ steps.plan.outputs.source_kind }}
+      source_ref: ${{ steps.plan.outputs.source_ref }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+      source_branch: ${{ steps.plan.outputs.source_branch }}
+      pr_number: ${{ steps.plan.outputs.pr_number }}
+      slug: ${{ steps.plan.outputs.slug }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      prev_stable: ${{ steps.plan.outputs.prev_stable }}
+      sync_main: ${{ steps.plan.outputs.sync_main }}
+      build_concurrency_base: ${{ steps.plan.outputs.build_concurrency_base }}
+
+    steps:
+      - name: Deduplicate release app bot pushes immediately
+        id: bot_guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          BOT_LOGIN: ${{ vars.RELEASE_APP_BOT_LOGIN }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && -n "${BOT_LOGIN}" && "${SENDER_LOGIN}" == "${BOT_LOGIN}" && "${SENDER_TYPE}" == "Bot" ]]; then
+            echo "Detected push triggered by release app bot (${SENDER_LOGIN}), skipping build."
+            echo "is_bot=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_bot=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository history (read-only)
+        if: steps.bot_guard.outputs.is_bot != 'true'
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute release plan and validate admission
+        id: plan
+        if: steps.bot_guard.outputs.is_bot != 'true'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          ACTOR: ${{ github.actor }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+          INPUT_FROM_TAG: ${{ github.event.inputs.from_tag }}
+          INPUT_LEGACY_BETA_BRIDGE: ${{ github.event.inputs.legacy_beta_bridge }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
+          INPUT_EXPECTED_HEAD_SHA: ${{ github.event.inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          STABLE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          PREVIEW_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$")
+          TEST_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-test\.((?:br|pr)-[a-z0-9-]+-[0-9a-f]{6})\.(\d+)$")
+          BETA_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-beta\.(\d+)$")
+          ZERO_SHA = "0" * 40
+
+
+          def git(*args, check=True):
+              res = subprocess.run(["git", *args], text=True, capture_output=True)
+              if check and res.returncode != 0:
+                  raise RuntimeError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
+              return res
+
+
+          def rev_commit(ref):
+              return git("rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+
+
+          def is_ancestor(anc, desc):
+              res = git("merge-base", "--is-ancestor", f"{anc}^{{commit}}", f"{desc}^{{commit}}", check=False)
+              return res.returncode == 0
+
+
+          def remote_ref_exists(ref):
+              return git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+
+
+          def write_outputs(data):
+              out_file = os.environ["GITHUB_OUTPUT"]
+              with open(out_file, "a", encoding="utf-8") as fp:
+                  for k, v in data.items():
+                      fp.write(f"{k}={v}\n")
+              for k, v in data.items():
+                  print(f"{k}={v}")
+
+
+          def abort(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+
+          def skip(reason):
+              print(f"Skipping build: {reason}")
+              write_outputs({
+                  "should_build": "false",
+                  "tag": "",
+                  "channel": "",
+                  "prerelease": "false",
+                  "make_latest": "false",
+                  "artifact_flavor": "standard",
+                  "source_kind": "",
+                  "source_ref": "",
+                  "head_sha": "",
+                  "source_branch": "",
+                  "pr_number": "",
+                  "slug": "",
+                  "prev_tag": "",
+                  "prev_stable": "",
+                  "sync_main": "false",
+                  "build_concurrency_base": "",
+              })
+              sys.exit(0)
+
+
+          class CrossHostAuthStripRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  old_p = urllib.parse.urlsplit(req.full_url)
+                  new_p = urllib.parse.urlsplit(new_req.full_url)
+                  old_key = (old_p.scheme.lower(), (old_p.hostname or "").lower(), old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                  new_key = (new_p.scheme.lower(), (new_p.hostname or "").lower(), new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+                  if old_key != new_key:
+                      strip = {"authorization", "accept", "x-github-api-version"}
+                      for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [key for key in hdr_map if key.lower() in strip]:
+                              del hdr_map[k]
+                  return new_req
+
+
+          _HTTP_OPENER = urllib.request.build_opener(CrossHostAuthStripRedirectHandler())
+
+
+          def gh_api(path_or_url):
+              repo = os.environ["GITHUB_REPOSITORY"]
+              token = os.environ["GITHUB_TOKEN"]
+              url = path_or_url if path_or_url.startswith("http") else f"https://api.github.com/repos/{repo}{path_or_url}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "arbiter-release-build",
+                  },
+              )
+              try:
+                  with _HTTP_OPENER.open(req, timeout=30) as resp:
+                      body = json.loads(resp.read().decode("utf-8"))
+                      link = resp.headers.get("Link", "")
+                      next_url = None
+                      for part in link.split(","):
+                          m = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                          if m:
+                              next_url = m.group(1)
+                              break
+                      return body, next_url
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"GitHub API {url} returned HTTP {exc.code}: {err_body}")
+
+
+          def fetch_all_releases():
+              releases = []
+              next_url = "/releases?per_page=100"
+              while next_url:
+                  page, next_url = gh_api(next_url)
+                  if isinstance(page, list):
+                      releases.extend(page)
+                  else:
+                      break
+              return releases
+
+
+          def parse_cargo_core():
+              with open("Cargo.toml", "r", encoding="utf-8") as fp:
+                  for line in fp:
+                      m = re.match(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', line.strip())
+                      if m:
+                          return tuple(int(x) for x in m.groups())
+              abort("无法从 Cargo.toml 解析三段版本号")
+
+
+          def bump_core(core, kind):
+              maj, min_, pat = core
+              if kind == "major":
+                  return (maj + 1, 0, 0)
+              if kind == "minor":
+                  return (maj, min_ + 1, 0)
+              return (maj, min_, pat + 1)
+
+
+          def fmt_core(core):
+              return f"{core[0]}.{core[1]}.{core[2]}"
+
+
+          def sanitize_test_slug(kind: str, key: str) -> str:
+              assert kind in ("branch", "pr")
+              fp = hashlib.sha256(f"{kind}:{key}".encode("utf-8")).hexdigest()[:6]
+              if kind == "pr":
+                  pr_num = re.sub(r"[^0-9]+", "", str(key))
+                  assert pr_num
+                  return f"pr-{pr_num}-{fp}"
+              raw = key.strip().lower()
+              label = re.sub(r"[^a-z0-9]+", "-", raw).strip("-") or "main"
+              label = label[:18].rstrip("-") or "main"
+              return f"br-{label}-{fp}"
+
+
+          def is_doc_path(p: str) -> bool:
+              p_norm = p.strip().lstrip("./")
+              if not p_norm:
+                  return True
+              return (
+                  p_norm.startswith("openspec/")
+                  or p_norm.startswith("docs/")
+                  or p_norm.lower().endswith(".md")
+              )
+
+
+          def is_pure_docs_push(before_sha: str, target_sha: str) -> bool:
+              if before_sha and before_sha != ZERO_SHA:
+                  has_before = git("cat-file", "-e", f"{before_sha}^{{commit}}", check=False).returncode == 0
+                  if has_before and is_ancestor(before_sha, target_sha):
+                      files = [f for f in git("diff", "--name-only", f"{before_sha}..{target_sha}").stdout.splitlines() if f.strip()]
+                      return bool(files) and all(is_doc_path(f) for f in files)
+              base_ref = None
+              for cand in ("refs/remotes/origin/preview", "refs/remotes/origin/main"):
+                  if remote_ref_exists(cand):
+                      mb = git("merge-base", cand, target_sha, check=False)
+                      if mb.returncode == 0 and mb.stdout.strip() and mb.stdout.strip() != target_sha:
+                          base_ref = mb.stdout.strip()
+                          break
+              if base_ref:
+                  files = [f for f in git("diff", "--name-only", f"{base_ref}..{target_sha}").stdout.splitlines() if f.strip()]
+                  return bool(files) and all(is_doc_path(f) for f in files)
+              files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", target_sha).stdout.splitlines() if f.strip()]
+              return bool(files) and all(is_doc_path(f) for f in files)
+
+
+          git("fetch", "origin", "--tags", "--force", check=True)
+          git("fetch", "origin", "main", "--quiet", check=False)
+          git("fetch", "origin", "preview", "--quiet", check=False)
+
+          remote_tag_names = set()
+          for line in git("ls-remote", "--tags", "origin").stdout.splitlines():
+              parts = line.strip().split("\t")
+              if len(parts) == 2 and parts[1].startswith("refs/tags/") and not parts[1].endswith("^{}"):
+                  remote_tag_names.add(parts[1][len("refs/tags/"):])
+
+          local_tags = {t.strip() for t in git("tag", "-l").stdout.splitlines() if t.strip()}
+          all_tag_names = sorted(remote_tag_names | local_tags)
+
+          def tag_exists(tag_name):
+              return tag_name in remote_tag_names or git("rev-parse", "-q", "--verify", f"refs/tags/{tag_name}", check=False).returncode == 0
+
+          all_releases = fetch_all_releases()
+          published_stables = []
+          published_previews = []
+          published_stable_commits = {}
+          published_preview_commits = {}
+          published_tag_set = set()
+
+          for rel in all_releases:
+              if rel.get("draft"):
+                  continue
+              t = (rel.get("tag_name") or "").strip()
+              if not t:
+                  continue
+              published_tag_set.add(t)
+              ms = STABLE_RE.match(t)
+              if ms and not rel.get("prerelease"):
+                  core = tuple(int(x) for x in ms.groups())
+                  published_stables.append((core, t))
+                  if tag_exists(t):
+                      published_stable_commits[rev_commit(f"refs/tags/{t}")] = t
+                  continue
+              mp = PREVIEW_RE.match(t)
+              if mp:
+                  nums = tuple(int(x) for x in mp.groups())
+                  published_previews.append((nums[:3], nums[3], t))
+                  if tag_exists(t):
+                      published_preview_commits[rev_commit(f"refs/tags/{t}")] = t
+
+          published_stables.sort(key=lambda x: x[0])
+          published_previews.sort(key=lambda x: (x[0], x[1]))
+
+          all_preview_tags = []
+          all_test_tags = []
+          for t in all_tag_names:
+              mp = PREVIEW_RE.match(t)
+              if mp:
+                  nums = tuple(int(x) for x in mp.groups())
+                  all_preview_tags.append((nums[:3], nums[3], t))
+                  continue
+              mt = TEST_RE.match(t)
+              if mt:
+                  core = tuple(int(x) for x in mt.groups()[:3])
+                  sl = mt.group(4)
+                  seq = int(mt.group(5))
+                  all_test_tags.append((core, sl, seq, t))
+
+          all_preview_tags.sort(key=lambda x: (x[0], x[1]))
+          all_test_tags.sort(key=lambda x: (x[0], x[2]))
+
+          latest_stable = published_stables[-1] if published_stables else None
+          prev_stable_tag = latest_stable[1] if latest_stable else ""
+          cargo_core = parse_cargo_core()
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          before_sha = (os.environ.get("BEFORE_SHA") or "").strip()
+          actor = os.environ["ACTOR"]
+          run_number = int(os.environ.get("RUN_NUMBER") or "1")
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          sync_main = "false"
+          source_kind = ""
+          source_branch = ""
+          pr_number_out = ""
+          slug_out = ""
+          artifact_flavor = "standard"
+
+          def next_unoccupied_stable_core(start_core):
+              c = start_core
+              while tag_exists(f"v{fmt_core(c)}"):
+                  c = bump_core(c, "patch")
+              return c
+
+          def next_preview_core():
+              if not latest_stable:
+                  abort("仓库尚无任何已公开正式版，禁止构建预览版")
+              base = cargo_core if cargo_core > latest_stable[0] else bump_core(latest_stable[0], "patch")
+              return next_unoccupied_stable_core(base)
+
+          def next_test_core():
+              if not latest_stable:
+                  return cargo_core
+              base = cargo_core if cargo_core > latest_stable[0] else bump_core(latest_stable[0], "patch")
+              return base
+
+          if ref_type == "tag":
+              tag = ref_name
+              if TEST_RE.match(tag) or "-test." in tag:
+                  abort(f"禁止通过 push.tags 手工推送测试版 Tag: {tag}")
+              if BETA_RE.match(tag) or "-beta." in tag:
+                  abort(f"禁止通过 push.tags 手工推送 -beta Tag: {tag}（迁移桥接仅限 main workflow_dispatch）")
+
+              ann = git("for-each-ref", f"refs/tags/{tag}", "--format=%(contents)").stdout
+              if "Published-By: release-publish" in ann:
+                  skip(f"Tag {tag} 含 Published-By: release-publish 去重标记")
+
+              source_ref = rev_commit(f"refs/tags/{tag}")
+              head_sha = source_ref
+              source_kind = "tag"
+
+              mp = PREVIEW_RE.match(tag)
+              ms = STABLE_RE.match(tag)
+              if mp:
+                  if not latest_stable:
+                      abort("仓库尚无任何已公开正式版，禁止发布预览版")
+                  nums = tuple(int(x) for x in mp.groups())
+                  core, prev_n = nums[:3], nums[3]
+                  if tag in published_tag_set:
+                      skip(f"预览版 {tag} 已公开")
+                  if not remote_ref_exists("refs/remotes/origin/preview") or not is_ancestor(source_ref, "refs/remotes/origin/preview"):
+                      abort(f"预览版 Tag {tag} 必须是 origin/preview 的祖先提交")
+                  if not is_ancestor(f"refs/tags/{latest_stable[1]}", source_ref):
+                      abort(f"预览版 {tag} 必须包含最新已公开正式版 {latest_stable[1]}（请先执行 git merge --no-ff origin/main）")
+                  if source_ref in published_preview_commits and published_preview_commits[source_ref] != tag:
+                      abort(f"提交 {source_ref} 已发布预览版 {published_preview_commits[source_ref]}，禁止同提交换号重发")
+                  prior_previews = [p for p in published_previews if p[0] == core and p[1] < prev_n and p[2] != tag]
+                  if prior_previews and not is_ancestor(f"refs/tags/{prior_previews[-1][2]}", source_ref):
+                      abort(f"预览版 {tag} 必须包含同线前一预览版 {prior_previews[-1][2]}")
+                  channel = "preview"
+                  prerelease = "true"
+                  make_latest = "false"
+                  build_concurrency_base = "arbiter-build-preview"
+              elif ms:
+                  core = tuple(int(x) for x in ms.groups())
+                  if tag in published_tag_set:
+                      skip(f"正式版 {tag} 已公开")
+                  if not is_ancestor(source_ref, "refs/remotes/origin/main"):
+                      abort(f"正式版 Tag {tag} 必须是 origin/main 的祖先提交")
+                  if source_ref in published_stable_commits and published_stable_commits[source_ref] != tag:
+                      abort(f"提交 {source_ref} 已发布正式版 {published_stable_commits[source_ref]}，禁止同提交换号重发")
+                  other_stables = [s for s in published_stables if s[1] != tag]
+                  prev_s = other_stables[-1] if other_stables else None
+                  prev_stable_tag = prev_s[1] if prev_s else ""
+                  if prev_s:
+                      if core <= prev_s[0]:
+                          abort(f"正式版 {tag} 必须高于最新已公开正式版 {prev_s[1]}")
+                      if not is_ancestor(f"refs/tags/{prev_s[1]}", source_ref):
+                          abort(f"正式版 {tag} 必须包含最新已公开正式版 {prev_s[1]}")
+                  channel = "stable"
+                  prerelease = "false"
+                  make_latest = "true"
+                  build_concurrency_base = "arbiter-build-stable"
+              else:
+                  abort(f"非法 Tag 格式: {tag}（仅支持 vX.Y.Z 或 vX.Y.Z-preview.N）")
+
+          elif event_name == "workflow_dispatch":
+              in_channel = (os.environ.get("INPUT_CHANNEL") or "preview").strip()
+              in_bump = (os.environ.get("INPUT_BUMP") or "patch").strip()
+              in_from = (os.environ.get("INPUT_FROM_TAG") or "").strip()
+              if in_from and not in_from.startswith("v"):
+                  in_from = f"v{in_from}"
+              in_bridge = (os.environ.get("INPUT_LEGACY_BETA_BRIDGE") or "false").strip().lower() == "true"
+              in_pr = (os.environ.get("INPUT_PR_NUMBER") or "").strip()
+              in_sha = (os.environ.get("INPUT_EXPECTED_HEAD_SHA") or "").strip().lower()
+
+              if in_bridge:
+                  if ref_name != "main":
+                      abort("legacy_beta_bridge 仅允许从受保护 main 分支触发")
+                  if in_channel != "stable":
+                      abort("legacy_beta_bridge=true 必须配合 channel=stable 使用")
+                  if not latest_stable:
+                      abort("仓库尚无任何已公开正式版，无法动态生成同核 -beta.1 桥接包")
+                  target_stable_tag = latest_stable[1]
+                  tag = f"{target_stable_tag}-beta.1"
+                  if tag_exists(tag) or tag in published_tag_set:
+                      abort(f"桥接 Tag {tag} 已存在，禁止重复发布")
+                  source_ref = rev_commit(f"refs/tags/{target_stable_tag}")
+                  head_sha = rev_commit("HEAD")
+                  channel = "legacy_beta_bridge"
+                  prerelease = "true"
+                  make_latest = "false"
+                  source_kind = "dispatch"
+                  source_branch = "main"
+                  build_concurrency_base = "arbiter-build-stable"
+
+              elif in_channel == "test":
+                  if in_pr or in_sha:
+                      if not (in_pr and in_sha):
+                          abort("pr_number 与 expected_head_sha 必须成对提供")
+                      if ref_name != "main":
+                          abort("Fork PR 受控提测仅允许从受保护 main 分支触发")
+                      if not re.fullmatch(r"\d+", in_pr):
+                          abort(f"非法 pr_number: {in_pr}")
+                      if not re.fullmatch(r"[0-9a-f]{40}", in_sha):
+                          abort(f"非法 expected_head_sha（需 40 位 hex）: {in_sha}")
+                      perm_data, _ = gh_api(f"/collaborators/{actor}/permission")
+                      perm = (perm_data.get("permission") or "").lower()
+                      if perm not in ("write", "maintain", "admin"):
+                          abort(f"触发者 {actor} 权限为 {perm}，仅 write/maintain/admin 维护者可受控提测 Fork PR")
+                      pr_data, _ = gh_api(f"/pulls/{in_pr}")
+                      if pr_data.get("state") != "open":
+                          abort(f"PR #{in_pr} 当前状态为 {pr_data.get('state')}，仅允许提测 open 状态 PR")
+                      base_ref = ((pr_data.get("base") or {}).get("ref") or "").strip()
+                      if base_ref not in ("preview", "main"):
+                          abort(f"PR #{in_pr} 目标分支为 {base_ref}，仅允许基分支为 preview 或 main")
+                      actual_head_sha = ((pr_data.get("head") or {}).get("sha") or "").strip().lower()
+                      if actual_head_sha != in_sha:
+                          abort(f"防 TOCTOU 拦截：PR #{in_pr} 当前 head.sha={actual_head_sha} 与审阅确认的 expected_head_sha={in_sha} 不一致")
+                      git("fetch", "origin", f"+refs/pull/{in_pr}/head:refs/remotes/origin/pr-heads/{in_pr}", check=True)
+                      fetched_sha = rev_commit(f"refs/remotes/origin/pr-heads/{in_pr}").lower()
+                      if fetched_sha != in_sha:
+                          abort(f"PR #{in_pr} 拉取提交 {fetched_sha} 与 {in_sha} 不一致")
+
+                      slug_out = sanitize_test_slug("pr", in_pr)
+                      pr_number_out = in_pr
+                      source_kind = "pr"
+                      source_ref = in_sha
+                      head_sha = in_sha
+                      core = next_test_core()
+                      existing_ms = [m for (c, sl, m, _) in all_test_tags if c == core and sl == slug_out]
+                      next_m = max([run_number] + [m + 1 for m in existing_ms])
+                      tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                      while tag_exists(tag):
+                          next_m += 1
+                          tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                      channel = "test"
+                      artifact_flavor = "test"
+                      prerelease = "true"
+                      make_latest = "false"
+                      build_concurrency_base = f"arbiter-build-test-{slug_out}"
+                  else:
+                      if ref_name in ("main", "preview", "beta") or ref_name.startswith("openspec-archive/"):
+                          abort(f"分支 {ref_name} 禁止未带 pr_number 触发 channel=test")
+                      slug_out = sanitize_test_slug("branch", ref_name)
+                      source_kind = "branch"
+                      source_branch = ref_name
+                      source_ref = rev_commit("HEAD")
+                      head_sha = source_ref
+                      core = next_test_core()
+                      existing_ms = [m for (c, sl, m, _) in all_test_tags if c == core and sl == slug_out]
+                      next_m = max([run_number] + [m + 1 for m in existing_ms])
+                      tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                      while tag_exists(tag):
+                          next_m += 1
+                          tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                      channel = "test"
+                      artifact_flavor = "test"
+                      prerelease = "true"
+                      make_latest = "false"
+                      build_concurrency_base = f"arbiter-build-test-{slug_out}"
+
+              elif in_channel == "preview":
+                  if ref_name not in ("preview", "main"):
+                      abort("channel=preview 仅允许从 preview 或 main 分支触发")
+                  if not latest_stable:
+                      abort("仓库尚无任何已公开正式版，禁止构建预览版")
+                  source_ref = rev_commit("HEAD")
+                  head_sha = source_ref
+                  if source_ref == rev_commit(f"refs/tags/{latest_stable[1]}"):
+                      abort(f"当前提交与最新已公开正式版 {latest_stable[1]} 相同，拒绝空发预览版")
+                  if not is_ancestor(f"refs/tags/{latest_stable[1]}", source_ref):
+                      abort(f"当前提交未包含最新已公开正式版 {latest_stable[1]}，请先执行 git merge --no-ff origin/main")
+                  if source_ref in published_preview_commits:
+                      abort(f"提交 {source_ref} 已发布预览版 {published_preview_commits[source_ref]}，禁止换号重发")
+                  core = next_preview_core()
+                  priors = [p for p in all_preview_tags if p[0] == core]
+                  pub_priors = [p for p in published_previews if p[0] == core]
+                  if pub_priors and not is_ancestor(f"refs/tags/{pub_priors[-1][2]}", source_ref):
+                      abort(f"当前提交未包含同线前一已公开预览版 {pub_priors[-1][2]}")
+                  next_n = (priors[-1][1] + 1) if priors else 1
+                  tag = f"v{fmt_core(core)}-preview.{next_n}"
+                  while tag_exists(tag):
+                      next_n += 1
+                      tag = f"v{fmt_core(core)}-preview.{next_n}"
+                  channel = "preview"
+                  prerelease = "true"
+                  make_latest = "false"
+                  source_kind = "dispatch"
+                  source_branch = ref_name
+                  build_concurrency_base = "arbiter-build-preview"
+
+              elif in_channel == "stable":
+                  if ref_name != "main":
+                      abort("channel=stable 仅允许从受保护 main 分支触发")
+                  head_sha = rev_commit("HEAD")
+                  if not latest_stable:
+                      next_core = next_unoccupied_stable_core(cargo_core)
+                      tag = f"v{fmt_core(next_core)}"
+                      source_ref = head_sha
+                      sync_main = "false"
+                  else:
+                      if not remote_ref_exists("refs/remotes/origin/preview"):
+                          abort("远端尚无 origin/preview 分支，无法从 preview 转正正式版")
+                      if in_from:
+                          if not PREVIEW_RE.match(in_from):
+                              abort(f"from_tag 格式必须为 vX.Y.Z-preview.N，当前: {in_from}")
+                          if not tag_exists(in_from):
+                              abort(f"指定的 from_tag {in_from} 不存在")
+                          if not is_ancestor(f"refs/tags/{in_from}", "refs/remotes/origin/preview"):
+                              abort(f"from_tag {in_from} 不是 origin/preview 的祖先提交")
+                          source_ref = rev_commit(f"refs/tags/{in_from}")
+                      else:
+                          source_ref = rev_commit("refs/remotes/origin/preview")
+                      if source_ref == rev_commit(f"refs/tags/{latest_stable[1]}"):
+                          abort(f"目标提交与最新已公开正式版 {latest_stable[1]} 相同，拒绝空转正")
+                      if not is_ancestor(f"refs/tags/{latest_stable[1]}", source_ref):
+                          abort(f"目标提交不包含最新已公开正式版 {latest_stable[1]}")
+                      if not is_ancestor("refs/remotes/origin/main", source_ref):
+                          abort("目标提交不包含当前 origin/main，请先合入 main 到 preview（git merge --no-ff origin/main）后再转正")
+                      if source_ref in published_stable_commits:
+                          abort(f"目标提交已存在已公开正式版 {published_stable_commits[source_ref]}，禁止同提交换号重发")
+                      next_core = next_unoccupied_stable_core(bump_core(latest_stable[0], in_bump))
+                      tag = f"v{fmt_core(next_core)}"
+                      sync_main = "true"
+                  channel = "stable"
+                  prerelease = "false"
+                  make_latest = "true"
+                  source_kind = "dispatch"
+                  source_branch = "main"
+                  build_concurrency_base = "arbiter-build-stable"
+              else:
+                  abort(f"未知 channel 参数: {in_channel}")
+
+          else:
+              commit_msg = git("log", "-1", "--pretty=%B").stdout
+              if "[skip release]" in commit_msg:
+                  skip("Commit 请求了 [skip release]")
+
+              source_ref = rev_commit("HEAD")
+              head_sha = source_ref
+
+              if ref_name == "main":
+                  if source_ref in published_stable_commits:
+                      skip(f"main HEAD 已存在已公开正式版 {published_stable_commits[source_ref]}")
+                  if is_pure_docs_push(before_sha, source_ref):
+                      skip("main 推送仅包含文档/OpenSpec 变更")
+                  if not latest_stable:
+                      next_core = next_unoccupied_stable_core(cargo_core)
+                      tag = f"v{fmt_core(next_core)}"
+                  else:
+                      if not is_ancestor(f"refs/tags/{latest_stable[1]}", source_ref):
+                          abort(f"main HEAD 不包含最新已公开正式版 {latest_stable[1]}")
+                      if cargo_core > latest_stable[0] and not tag_exists(f"v{fmt_core(cargo_core)}"):
+                          next_core = cargo_core
+                      else:
+                          next_core = next_unoccupied_stable_core(bump_core(latest_stable[0], "patch"))
+                      tag = f"v{fmt_core(next_core)}"
+                  channel = "stable"
+                  prerelease = "false"
+                  make_latest = "true"
+                  source_kind = "branch"
+                  source_branch = "main"
+                  build_concurrency_base = "arbiter-build-stable"
+
+              elif ref_name == "preview":
+                  if not latest_stable:
+                      abort("仓库尚无任何已公开正式版，禁止在 preview 分支发预览版")
+                  if source_ref == rev_commit(f"refs/tags/{latest_stable[1]}"):
+                      skip(f"preview HEAD 与最新已公开正式版 {latest_stable[1]} 相同，跳过空发")
+                  if source_ref in published_preview_commits:
+                      skip(f"preview HEAD 已存在已公开预览版 {published_preview_commits[source_ref]}")
+                  if is_pure_docs_push(before_sha, source_ref):
+                      skip("preview 推送仅包含文档/OpenSpec 变更")
+                  if not is_ancestor(f"refs/tags/{latest_stable[1]}", source_ref):
+                      abort(f"preview 分支提交不包含最新已公开正式版 {latest_stable[1]}，请先执行 git merge --no-ff origin/main 保留祖先合入回流 PR")
+                  core = next_preview_core()
+                  priors = [p for p in all_preview_tags if p[0] == core]
+                  pub_priors = [p for p in published_previews if p[0] == core]
+                  if pub_priors and not is_ancestor(f"refs/tags/{pub_priors[-1][2]}", source_ref):
+                      abort(f"preview 分支提交不包含同线前一已公开预览版 {pub_priors[-1][2]}")
+                  next_n = (priors[-1][1] + 1) if priors else 1
+                  tag = f"v{fmt_core(core)}-preview.{next_n}"
+                  while tag_exists(tag):
+                      next_n += 1
+                      tag = f"v{fmt_core(core)}-preview.{next_n}"
+                  channel = "preview"
+                  prerelease = "true"
+                  make_latest = "false"
+                  source_kind = "branch"
+                  source_branch = "preview"
+                  build_concurrency_base = "arbiter-build-preview"
+
+              else:
+                  if ref_name == "beta" or ref_name.startswith("openspec-archive/"):
+                      skip(f"排除分支 {ref_name}")
+                  if is_pure_docs_push(before_sha, source_ref):
+                      skip("特性分支推送仅包含文档/OpenSpec 变更")
+                  if is_ancestor(source_ref, "refs/remotes/origin/main") or (
+                      remote_ref_exists("refs/remotes/origin/preview") and is_ancestor(source_ref, "refs/remotes/origin/preview")
+                  ):
+                      skip(f"分支 {ref_name} HEAD 已被 main 或 preview 包含")
+                  slug_out = sanitize_test_slug("branch", ref_name)
+                  for (_, sl, _, existing_t) in all_test_tags:
+                      if sl == slug_out and tag_exists(existing_t) and rev_commit(f"refs/tags/{existing_t}") == source_ref:
+                          skip(f"提交 {source_ref} 已存在同线测试版 Tag {existing_t}")
+                  core = next_test_core()
+                  existing_ms = [m for (c, sl, m, _) in all_test_tags if c == core and sl == slug_out]
+                  next_m = max([run_number] + [m + 1 for m in existing_ms])
+                  tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                  while tag_exists(tag):
+                      next_m += 1
+                      tag = f"v{fmt_core(core)}-test.{slug_out}.{next_m}"
+                  channel = "test"
+                  artifact_flavor = "test"
+                  prerelease = "true"
+                  make_latest = "false"
+                  source_kind = "branch"
+                  source_branch = ref_name
+                  build_concurrency_base = f"arbiter-build-test-{slug_out}"
+
+          sortable_all = []
+          for c, t in published_stables:
+              sortable_all.append(((c, 2, 0), t))
+          for c, pn, t in published_previews:
+              sortable_all.append(((c, 1, pn), t))
+          sortable_all.sort(key=lambda x: x[0])
+
+          cur_ms = STABLE_RE.match(tag)
+          cur_mp = PREVIEW_RE.match(tag)
+          cur_mb = BETA_RE.match(tag)
+          cur_mt = TEST_RE.match(tag)
+          if cur_ms:
+              cur_key = (tuple(int(x) for x in cur_ms.groups()), 2, 0)
+          elif cur_mp:
+              nums = tuple(int(x) for x in cur_mp.groups())
+              cur_key = (nums[:3], 1, nums[3])
+          elif cur_mb:
+              nums = tuple(int(x) for x in cur_mb.groups())
+              cur_key = (nums[:3], 1, nums[3])
+          elif cur_mt:
+              nums = tuple(int(x) for x in cur_mt.groups()[:3])
+              cur_key = (nums, 0, int(cur_mt.group(5)))
+          else:
+              cur_key = ((0, 0, 0), 0, 0)
+
+          earlier = [t for k, t in sortable_all if t != tag and k < cur_key]
+          prev_tag = earlier[-1] if earlier else ""
+
+          write_outputs({
+              "should_build": "true",
+              "tag": tag,
+              "channel": channel,
+              "prerelease": prerelease,
+              "make_latest": make_latest,
+              "artifact_flavor": artifact_flavor,
+              "source_kind": source_kind,
+              "source_ref": source_ref,
+              "head_sha": head_sha,
+              "source_branch": source_branch,
+              "pr_number": pr_number_out,
+              "slug": slug_out,
+              "prev_tag": prev_tag,
+              "prev_stable": prev_stable_tag,
+              "sync_main": sync_main,
+              "build_concurrency_base": build_concurrency_base,
+          })
+          PY
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ needs.prepare.outputs.build_concurrency_base }}-${{ matrix.name }}
+      cancel-in-progress: ${{ needs.prepare.outputs.channel == 'test' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            check_target: aarch64-apple-darwin
+            ext: ""
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+            check_target: x86_64-unknown-linux-gnu
+            ext: ""
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            check_target: x86_64-pc-windows-msvc
+            ext: ".exe"
+
+    steps:
+      - name: Checkout target source commit (read-only)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.source_kind == 'pr' && format('refs/pull/{0}/head', needs.prepare.outputs.pr_number) || needs.prepare.outputs.source_ref }}
+          persist-credentials: false
+
+      - name: Verify checked-out commit matches planned source_ref
+        shell: bash
+        env:
+          EXPECTED_SOURCE_REF: ${{ needs.prepare.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          if [[ "${actual_sha}" != "${EXPECTED_SOURCE_REF}" ]]; then
+            echo "::error::Checked-out commit ${actual_sha} does not match expected source_ref ${EXPECTED_SOURCE_REF}" >&2
+            exit 1
+          fi
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libasound2-dev
+
+      - name: Install Windows NSIS bundler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $findMakensis = {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd -and (Test-Path $cmd.Source)) {
+              return $cmd.Source
+            }
+            foreach ($dir in @(
+              "C:\Program Files (x86)\NSIS",
+              "C:\Program Files\NSIS",
+              "C:\ProgramData\chocolatey\lib"
+            )) {
+              if (Test-Path $dir) {
+                $hit = Get-ChildItem -Path $dir -Filter "makensis.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hit) {
+                  return $hit.FullName
+                }
+              }
+            }
+            return $null
+          }
+
+          $exe = & $findMakensis
+          if (-not $exe) {
+            choco install nsis.portable -y --no-progress
+            $exe = & $findMakensis
+          }
+          if (-not $exe) {
+            Write-Error "makensis.exe not found after installing nsis.portable"
+            exit 1
+          }
+
+          & $exe /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $binDir = Split-Path -Parent $exe
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MAKENSIS_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}-${{ needs.prepare.outputs.artifact_flavor }}
+
+      - name: Build all 8 crates in release mode
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ARTIFACT_FLAVOR: ${{ needs.prepare.outputs.artifact_flavor }}
+        run: |
+          set -euo pipefail
+          export ARBITER_BUILD_VERSION="${RELEASE_TAG#v}"
+          export ARBITER_APP_VARIANT="${ARTIFACT_FLAVOR}"
+          if [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+            REAL_CC="$(xcrun --find clang)"
+            REAL_CXX="$(xcrun --find clang++)"
+            WRAP_DIR="${RUNNER_TEMP}/arbiter.xctoolchain/usr/bin"
+            mkdir -p "${WRAP_DIR}"
+            for pair in "clang:${REAL_CC}" "clang++:${REAL_CXX}"; do
+              name="${pair%%:*}"
+              real="${pair#*:}"
+              {
+                echo '#!/usr/bin/env bash'
+                echo 'unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH'
+                echo 'args=()'
+                echo 'while [[ $# -gt 0 ]]; do'
+                if [[ "${SDK_PATH}" != /Library/Developer/CommandLineTools/* ]]; then
+                  echo '  if [[ ( "$1" == "-isystem" || "$1" == "-I" ) && $# -ge 2 && "$2" == /Library/Developer/CommandLineTools/* ]]; then shift 2; continue; fi'
+                  echo '  if [[ "$1" == -isystem/Library/Developer/CommandLineTools/* || "$1" == -I/Library/Developer/CommandLineTools/* ]]; then shift; continue; fi'
+                fi
+                echo '  args+=("$1")'
+                echo '  shift'
+                echo 'done'
+                printf 'exec %q ${args[@]+"${args[@]}"}\n' "${real}"
+              } > "${WRAP_DIR}/${name}"
+              chmod +x "${WRAP_DIR}/${name}"
+            done
+            export SDKROOT="${SDK_PATH}"
+            export CC="${WRAP_DIR}/clang"
+            export CXX="${WRAP_DIR}/clang++"
+            export MACOSX_DEPLOYMENT_TARGET="13.0"
+          fi
+          IFS=',' read -ra TARGET_LIST <<< "${{ matrix.targets }}"
+          for tgt in "${TARGET_LIST[@]}"; do
+            echo "=== Building target: ${tgt} (version=${ARBITER_BUILD_VERSION}, flavor=${ARBITER_APP_VARIANT}) ==="
+            cargo build --release --locked --workspace --target "${tgt}"
+          done
+
+      - name: Run CLI version and self-check smoke test
+        shell: bash
+        env:
+          ARBITER_HOME: ${{ runner.temp }}/release-self-check
+        run: |
+          set -euo pipefail
+          rm -rf "$ARBITER_HOME"
+          ./target/${{ matrix.check_target }}/release/arbiter${{ matrix.ext }} --version
+          ./target/${{ matrix.check_target }}/release/arbiter-ctl${{ matrix.ext }} --version
+          ./target/${{ matrix.check_target }}/release/arbiter-pty-host${{ matrix.ext }} --version
+          ./target/${{ matrix.check_target }}/release/arbiter-ctl${{ matrix.ext }} --help
+          ./target/${{ matrix.check_target }}/release/arbiter${{ matrix.ext }} --self-check .
+          rm -rf "$ARBITER_HOME" || true
+
+      - name: Package desktop application bundles & SHA256
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ARTIFACT_FLAVOR: ${{ needs.prepare.outputs.artifact_flavor }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.name }}" == "macos" ]]; then
+            bash scripts/package-app.sh "macos-arm64" "aarch64-apple-darwin" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
+            bash scripts/package-app.sh "macos-x86_64" "x86_64-apple-darwin" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
+          else
+            bash scripts/package-app.sh "${{ matrix.name }}" "${{ matrix.check_target }}" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
+          fi
+
+      - name: Generate platform manifest and SHA256SUMS
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+          ARTIFACT_FLAVOR: ${{ needs.prepare.outputs.artifact_flavor }}
+          SOURCE_KIND: ${{ needs.prepare.outputs.source_kind }}
+          SOURCE_REF: ${{ needs.prepare.outputs.source_ref }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          SOURCE_BRANCH: ${{ needs.prepare.outputs.source_branch }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          SLUG: ${{ needs.prepare.outputs.slug }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+          PREV_STABLE: ${{ needs.prepare.outputs.prev_stable }}
+          SYNC_MAIN: ${{ needs.prepare.outputs.sync_main }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          out_dir = Path("dist/out")
+          matrix_name = os.environ["MATRIX_NAME"]
+          files = []
+          sum_lines = []
+
+          for p in sorted(out_dir.iterdir()):
+              if not p.is_file():
+                  continue
+              if p.name.endswith(".sha256") or p.name.startswith("build-manifest") or p.name.startswith("SHA256SUMS"):
+                  continue
+              data = p.read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              size = len(data)
+              files.append({"name": p.name, "sha256": digest, "size": size})
+              sum_lines.append(f"{digest}  {p.name}")
+
+          if not files:
+              raise RuntimeError("No packaged release files found in dist/out")
+
+          (out_dir / f"SHA256SUMS-{matrix_name}.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+          manifest = {
+              "matrix": matrix_name,
+              "tag": os.environ["TAG"],
+              "channel": os.environ["CHANNEL"],
+              "prerelease": os.environ["PRERELEASE"] == "true",
+              "make_latest": os.environ["MAKE_LATEST"] == "true",
+              "artifact_flavor": os.environ["ARTIFACT_FLAVOR"],
+              "source_kind": os.environ["SOURCE_KIND"],
+              "source_sha": os.environ["SOURCE_REF"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "source_branch": os.environ["SOURCE_BRANCH"],
+              "pr_number": os.environ["PR_NUMBER"],
+              "slug": os.environ["SLUG"],
+              "prev_tag": os.environ["PREV_TAG"],
+              "prev_stable": os.environ["PREV_STABLE"],
+              "sync_main": os.environ["SYNC_MAIN"] == "true",
+              "build_run_id": os.environ["RUN_ID"],
+              "build_run_number": os.environ["RUN_NUMBER"],
+              "files": files,
+          }
+          (out_dir / f"build-manifest-{matrix_name}.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  finalize:
+    name: Assemble Combined Checksums & Build Manifest
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: assembled
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Verify platform manifests and emit unified SHA256SUMS.txt & build-manifest.json
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MAKE_LATEST: ${{ needs.prepare.outputs.make_latest }}
+          ARTIFACT_FLAVOR: ${{ needs.prepare.outputs.artifact_flavor }}
+          SOURCE_KIND: ${{ needs.prepare.outputs.source_kind }}
+          SOURCE_REF: ${{ needs.prepare.outputs.source_ref }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          SOURCE_BRANCH: ${{ needs.prepare.outputs.source_branch }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          SLUG: ${{ needs.prepare.outputs.slug }}
+          PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+          PREV_STABLE: ${{ needs.prepare.outputs.prev_stable }}
+          SYNC_MAIN: ${{ needs.prepare.outputs.sync_main }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("assembled")
+          out_dir = Path("manifest-out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          all_files = []
+          seen_names = set()
+          expected_identity = {
+              "tag": os.environ["TAG"],
+              "channel": os.environ["CHANNEL"],
+              "prerelease": os.environ["PRERELEASE"] == "true",
+              "make_latest": os.environ["MAKE_LATEST"] == "true",
+              "artifact_flavor": os.environ["ARTIFACT_FLAVOR"],
+              "source_kind": os.environ["SOURCE_KIND"],
+              "source_sha": os.environ["SOURCE_REF"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "source_branch": os.environ["SOURCE_BRANCH"],
+              "pr_number": os.environ["PR_NUMBER"],
+              "slug": os.environ["SLUG"],
+              "prev_tag": os.environ["PREV_TAG"],
+              "prev_stable": os.environ["PREV_STABLE"],
+              "sync_main": os.environ["SYNC_MAIN"] == "true",
+              "build_run_id": os.environ["RUN_ID"],
+              "build_run_number": os.environ["RUN_NUMBER"],
+          }
+
+          manifest_paths = sorted(root.glob("build-manifest-*.json"))
+          if len(manifest_paths) != 3:
+              raise RuntimeError(f"Expected 3 platform manifests, found {len(manifest_paths)}")
+
+          for mp in manifest_paths:
+              data = json.loads(mp.read_text(encoding="utf-8"))
+              for k, v in expected_identity.items():
+                  if data.get(k) != v:
+                      raise RuntimeError(f"Identity mismatch in {mp.name} field {k}: {data.get(k)!r} != {v!r}")
+              for entry in data.get("files", []):
+                  name = entry["name"]
+                  if name in seen_names:
+                      raise RuntimeError(f"Duplicate artifact filename: {name}")
+                  seen_names.add(name)
+                  fp = root / name
+                  if not fp.is_file():
+                      raise RuntimeError(f"Missing artifact file: {name}")
+                  raw = fp.read_bytes()
+                  actual_sha = hashlib.sha256(raw).hexdigest()
+                  actual_size = len(raw)
+                  if actual_sha != entry["sha256"] or actual_size != entry["size"]:
+                      raise RuntimeError(f"Checksum/size mismatch for {name}")
+                  all_files.append({"name": name, "sha256": actual_sha, "size": actual_size})
+
+          all_files.sort(key=lambda x: x["name"])
+          (out_dir / "SHA256SUMS.txt").write_text(
+              "\n".join(f"{f['sha256']}  {f['name']}" for f in all_files) + "\n",
+              encoding="utf-8",
+          )
+          combined = dict(expected_identity)
+          combined["files"] = all_files
+          (out_dir / "build-manifest.json").write_text(
+              json.dumps(combined, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload combined manifest and checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-manifest
+          path: manifest-out/*
+          if-no-files-found: error

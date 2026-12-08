@@ -14,7 +14,6 @@ use serde_json::Value;
 use crate::provider::{
     CliProvider, collect_search_paths, collect_shell_env, resolve_executable_in_env,
 };
-use crate::sessions::user_home_dir;
 
 /// 模型缓存默认过期时间（秒）
 pub const DEFAULT_MODEL_CACHE_TTL_SECS: i64 = 600;
@@ -73,29 +72,22 @@ fn current_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn model_cache_path() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("ARBITER_HOME")
-        && !custom.is_empty()
-    {
-        return Some(PathBuf::from(custom).join("model-cache.json"));
-    }
-    user_home_dir().map(|home| home.join(".arbiter").join("model-cache.json"))
+fn model_cache_path() -> PathBuf {
+    arbiter_workspace::arbiter_home().join("model-cache.json")
 }
 
-/// 从 ~/.arbiter/model-cache.json 加载模型探测缓存
+/// 从模型缓存文件加载模型探测缓存
 pub fn load_model_cache() -> ModelCache {
-    let Some(path) = model_cache_path() else {
-        return ModelCache::default();
-    };
+    let path = model_cache_path();
     let Ok(raw) = fs::read_to_string(path) else {
         return ModelCache::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-/// 将模型探测缓存持久化至 ~/.arbiter/model-cache.json
+/// 将模型探测缓存持久化至模型缓存文件
 pub fn save_model_cache(cache: &ModelCache) -> Result<()> {
-    let path = model_cache_path().context("无法定位 ~/.arbiter/model-cache.json 路径")?;
+    let path = model_cache_path();
     let parent = path.parent().context("无法定位模型缓存父目录")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("创建缓存目录失败: {}", parent.display()))?;
@@ -504,10 +496,19 @@ fn probe_codex_models(
         }
     });
 
-    let init_req = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"arbiter\",\"version\":\"",
-        env!("CARGO_PKG_VERSION"),
-        "\"}}}\n"
+    let init_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "arbiter",
+                    "version": arbiter_workspace::CURRENT_VERSION,
+                }
+            }
+        })
     );
     if let Err(e) = stdin
         .write_all(init_req.as_bytes())

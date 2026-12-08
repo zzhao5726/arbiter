@@ -13,7 +13,8 @@ pub use models::{
     load_model_cache, save_model_cache,
 };
 pub use openspec::{
-    CandidateRepoInfo, DESIGN_DOCS_FINGERPRINT_PREFIX, GitRemoteProbeResult,
+    ArchiveBaseProbeResult, CandidateRepoInfo, DESIGN_DOCS_FINGERPRINT_PREFIX,
+    GitRemoteProbeResult,
     LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX, OpenSpecArtifactFileMeta, OpenSpecArtifactItem,
     OpenSpecArtifactStatus, OpenSpecChangeSummary, OpenSpecCliConfig, OpenSpecCliStatus,
     OpenSpecStoreEntry, OpenSpecTaskItem, OpenSpecWorkspaceSnapshot, ParallelApplyTask,
@@ -45,8 +46,10 @@ pub use openspec::{
     prepare_openspec_plan_bundle_dispatch, prepare_openspec_plan_bundle_dispatch_with_scope,
     prepare_openspec_proposal_finalize_dispatch, prepare_openspec_stage_dispatch,
     prepare_openspec_stage_dispatch_ex, prepare_openspec_stage_dispatch_ex_with_scope,
-    prepare_openspec_task_dispatch, probe_openspec_cli_status, probe_spec_repo_remote_proposal,
-    render_bug_regression_case, repo_has_commits_ahead_of_default, resolve_openspec_install_cmd,
+    prepare_openspec_task_dispatch, probe_openspec_cli_status, probe_repo_commits_ahead_of_base,
+    probe_spec_repo_remote_proposal,
+    render_bug_regression_case, repo_has_commits_ahead_of_default,
+    resolve_archive_target_base_branch, resolve_openspec_install_cmd,
     resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd, resolve_subrepo_change_dir,
     safe_ff_pull_spec_repo, save_openspec_cli_config, scan_pending_hub_changes,
     scan_pending_hub_changes_ex, scan_unmerged_branch_changes_for_root, scan_worktree_spec_units,

@@ -12,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
+use arbiter_workspace::{BaseRefOrigin, normalize_branch_short_name};
+
 use crate::provider::{
     collect_search_paths, extract_clean_version, is_remote_version_newer, resolve_executable_in_env,
 };
@@ -2880,27 +2882,6 @@ pub fn prepare_openspec_parallel_apply_dispatch(
     )
 }
 
-fn local_arbiter_home() -> PathBuf {
-    if let Some(custom) = std::env::var_os("ARBITER_HOME")
-        && !custom.is_empty()
-    {
-        return PathBuf::from(custom);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("arbiter");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            return PathBuf::from(profile).join(".arbiter");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".arbiter");
-    }
-    std::env::temp_dir().join(".arbiter")
-}
-
 fn resolve_dispatch_prompt_dir(spec_root: Option<&Path>) -> PathBuf {
     if let Some(p) = spec_root
         && p.file_name().is_some_and(|n| n == "prompts")
@@ -2908,7 +2889,7 @@ fn resolve_dispatch_prompt_dir(spec_root: Option<&Path>) -> PathBuf {
     {
         return p.to_path_buf();
     }
-    local_arbiter_home().join("prompts")
+    arbiter_workspace::arbiter_home().join("prompts")
 }
 
 fn resolve_effective_spec_root(spec_root: Option<&Path>) -> Option<&Path> {
@@ -3855,8 +3836,16 @@ pub struct RepoArchiveTarget {
     pub skip_specs: bool,
 }
 
+/// 归档基准分支探测结果（区分 Git 有效基准、非 Git 本地目录与无效目标）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveBaseProbeResult {
+    Valid { base_ref: String, ahead_count: usize },
+    NonGitLocal,
+    InvalidTarget { target: String, reason: String },
+}
+
 /// 单仓带分支归档、知识沉淀与自动 MR 的执行输入
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoArchiveBranchInput {
     pub repo_name: String,
     pub repo_path: PathBuf,
@@ -3867,6 +3856,10 @@ pub struct RepoArchiveBranchInput {
     pub hub_proposal_path: Option<PathBuf>,
     pub is_spec_hub: bool,
     pub skip_specs: bool,
+    #[serde(default)]
+    pub target_base_branch: Option<String>,
+    #[serde(default)]
+    pub target_base_origin: Option<BaseRefOrigin>,
 }
 
 #[derive(Debug, Clone)]
@@ -4165,20 +4158,324 @@ pub fn archive_openspec_workspace_plan(targets: &[RepoArchiveTarget]) -> Workspa
     })
 }
 
-/// 判断仓库当前 HEAD 是否领先于默认主分支（用于识别未独立建立变更目录但参与编码的子仓）
-pub fn repo_has_commits_ahead_of_default(repo_path: &Path) -> bool {
+fn git_commit_ref_sha(repo_dir: &Path, full_ref: &str) -> Option<String> {
+    let target = format!("{full_ref}^{{commit}}");
+    git_stdout_lines(repo_dir, &["rev-parse", "--verify", "--quiet", &target])
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+fn list_sorted_git_remotes(repo_dir: &Path) -> Vec<String> {
+    let mut remotes = git_stdout_lines(repo_dir, &["remote"]);
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    remotes.dedup();
+    remotes
+}
+
+fn split_remote_branch_prefix(raw: &str, remotes: &[String]) -> Option<(String, String)> {
+    for remote in remotes {
+        if let Some(short) = raw
+            .strip_prefix(remote.as_str())
+            .and_then(|s| s.strip_prefix('/'))
+            && !short.is_empty()
+        {
+            return Some((remote.clone(), short.to_string()));
+        }
+    }
+    None
+}
+
+fn ensure_remote_branch_synced(
+    repo_path: &Path,
+    remote: &str,
+    branch_short: &str,
+) -> std::result::Result<String, String> {
+    let heads_ref = format!("refs/heads/{branch_short}");
+    let ls_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["ls-remote", "--exit-code", "--heads", remote, &heads_ref])
+        .output()
+        .map_err(|e| format!("执行 git ls-remote {remote} 失败: {e}"))?;
+    if !ls_out.status.success() {
+        let detail = combine_cmd_output(&ls_out);
+        if ls_out.status.code() == Some(2) || detail.is_empty() {
+            return Err(format!(
+                "远端 {remote} 不存在分支 {heads_ref}（或仅存在同名 Tag）"
+            ));
+        }
+        return Err(format!("查询远端 {remote} 分支 {heads_ref} 失败: {detail}"));
+    }
+
+    let stdout = String::from_utf8_lossy(&ls_out.stdout);
+    let Some(remote_sha) = stdout.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let sha = parts.next()?;
+        let ref_name = parts.next()?;
+        (ref_name == heads_ref).then(|| sha.to_string())
+    }) else {
+        return Err(format!(
+            "远端 {remote} 未返回精确分支引用 {heads_ref}（可能仅存在同名 Tag）"
+        ));
+    };
+
+    let tracking_ref = format!("refs/remotes/{remote}/{branch_short}");
+    let local_sha = git_commit_ref_sha(repo_path, &tracking_ref);
+    if local_sha.as_deref() != Some(remote_sha.as_str()) {
+        let refspec = format!("+{heads_ref}:{tracking_ref}");
+        let fetch_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["fetch", remote, &refspec])
+            .output()
+            .map_err(|e| format!("执行 git fetch {remote} 失败: {e}"))?;
+        if !fetch_out.status.success() {
+            return Err(format!(
+                "拉取远端基准分支 {remote}/{branch_short} 失败: {}",
+                combine_cmd_output(&fetch_out)
+            ));
+        }
+    }
+
+    if git_commit_ref_sha(repo_path, &tracking_ref).is_none() {
+        return Err(format!("远端跟踪引用 {tracking_ref} 无有效提交"));
+    }
+    Ok(tracking_ref)
+}
+
+/// 统一解析归档目标基准分支的来源类型与规范化短名
+pub fn resolve_archive_target_base_branch(
+    repo_path: &Path,
+    target_base: Option<&str>,
+    target_origin: Option<&BaseRefOrigin>,
+) -> (Option<BaseRefOrigin>, String) {
+    let is_git = repo_path.join(".git").exists();
+    if let Some(raw) = target_base.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(origin) = target_origin {
+            let short = match origin {
+                BaseRefOrigin::Local => {
+                    let stripped = raw.strip_prefix("local/").unwrap_or(raw);
+                    normalize_branch_short_name(stripped, is_git.then_some(repo_path))
+                }
+                BaseRefOrigin::Remote { remote } => {
+                    let prefix = format!("{remote}/");
+                    let stripped = raw.strip_prefix(&prefix).unwrap_or(raw);
+                    normalize_branch_short_name(stripped, is_git.then_some(repo_path))
+                }
+            };
+            return (Some(origin.clone()), short);
+        }
+
+        if let Some(short) = raw.strip_prefix("refs/heads/") {
+            return (Some(BaseRefOrigin::Local), short.to_string());
+        }
+        if let Some(rest) = raw.strip_prefix("refs/remotes/") {
+            let remotes = if is_git {
+                list_sorted_git_remotes(repo_path)
+            } else {
+                Vec::new()
+            };
+            if let Some((remote, short)) = split_remote_branch_prefix(rest, &remotes) {
+                return (Some(BaseRefOrigin::Remote { remote }), short);
+            }
+            if let Some((remote, short)) = rest.split_once('/')
+                && !remote.is_empty()
+                && !short.is_empty()
+            {
+                return (
+                    Some(BaseRefOrigin::Remote {
+                        remote: remote.to_string(),
+                    }),
+                    short.to_string(),
+                );
+            }
+            return (None, rest.to_string());
+        }
+        if let Some(short) = raw.strip_prefix("local/") {
+            return (Some(BaseRefOrigin::Local), short.to_string());
+        }
+
+        let mut remotes = if is_git {
+            list_sorted_git_remotes(repo_path)
+        } else {
+            Vec::new()
+        };
+        for fallback in ["origin", "upstream"] {
+            if !remotes.iter().any(|r| r == fallback) {
+                remotes.push(fallback.to_string());
+            }
+        }
+        remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        if let Some((remote, short)) = split_remote_branch_prefix(raw, &remotes) {
+            return (Some(BaseRefOrigin::Remote { remote }), short);
+        }
+
+        if !is_git {
+            return (Some(BaseRefOrigin::Local), raw.to_string());
+        }
+        let origin_ref = format!("refs/remotes/origin/{raw}");
+        if git_commit_ref_sha(repo_path, &origin_ref).is_some() {
+            return (
+                Some(BaseRefOrigin::Remote {
+                    remote: "origin".to_string(),
+                }),
+                raw.to_string(),
+            );
+        }
+        let local_ref = format!("refs/heads/{raw}");
+        if git_commit_ref_sha(repo_path, &local_ref).is_some() {
+            return (Some(BaseRefOrigin::Local), raw.to_string());
+        }
+        let actual_remotes = list_sorted_git_remotes(repo_path);
+        let mut matched_others = Vec::new();
+        for r in &actual_remotes {
+            if r == "origin" {
+                continue;
+            }
+            let r_ref = format!("refs/remotes/{r}/{raw}");
+            if git_commit_ref_sha(repo_path, &r_ref).is_some() {
+                matched_others.push(r.clone());
+            }
+        }
+        if matched_others.len() == 1 {
+            return (
+                Some(BaseRefOrigin::Remote {
+                    remote: matched_others.into_iter().next().unwrap(),
+                }),
+                raw.to_string(),
+            );
+        }
+        if actual_remotes.iter().any(|r| r == "origin") {
+            return (
+                Some(BaseRefOrigin::Remote {
+                    remote: "origin".to_string(),
+                }),
+                raw.to_string(),
+            );
+        }
+        return (Some(BaseRefOrigin::Local), raw.to_string());
+    }
+
+    if !is_git {
+        return (Some(BaseRefOrigin::Local), "local".to_string());
+    }
+    let fallback = resolve_git_main_base_ref(repo_path);
+    if fallback == "HEAD" {
+        return (None, "HEAD".to_string());
+    }
+    let remotes = list_sorted_git_remotes(repo_path);
+    if let Some((remote, short)) = split_remote_branch_prefix(&fallback, &remotes) {
+        return (Some(BaseRefOrigin::Remote { remote }), short);
+    }
+    if let Some(short) = fallback.strip_prefix("origin/") {
+        return (
+            Some(BaseRefOrigin::Remote {
+                remote: "origin".to_string(),
+            }),
+            short.to_string(),
+        );
+    }
+    (Some(BaseRefOrigin::Local), fallback)
+}
+
+/// 精确探测仓库相对目标基准分支的领先提交数（支持非 Git 放行、纯本地分支与远端权威 SHA 核验）
+pub fn probe_repo_commits_ahead_of_base(
+    repo_path: &Path,
+    target_base: Option<&str>,
+    target_origin: Option<&BaseRefOrigin>,
+    verify_remote_heads: bool,
+) -> ArchiveBaseProbeResult {
     if !repo_path.join(".git").exists() {
-        return false;
+        return ArchiveBaseProbeResult::NonGitLocal;
     }
-    let base_ref = resolve_git_main_base_ref(repo_path);
-    if base_ref == "HEAD" {
-        return false;
+
+    let (resolved_origin, target_short) =
+        resolve_archive_target_base_branch(repo_path, target_base, target_origin);
+    if target_short.is_empty() {
+        return ArchiveBaseProbeResult::InvalidTarget {
+            target: target_base.unwrap_or_default().to_string(),
+            reason: "目标基准分支名称为空".to_string(),
+        };
     }
+
+    let base_ref = match resolved_origin {
+        None => {
+            if target_short == "HEAD" && target_base.is_none_or(|s| s.trim().is_empty()) {
+                return if git_commit_ref_sha(repo_path, "HEAD").is_some() {
+                    ArchiveBaseProbeResult::Valid {
+                        base_ref: "HEAD".to_string(),
+                        ahead_count: 0,
+                    }
+                } else {
+                    ArchiveBaseProbeResult::InvalidTarget {
+                        target: "HEAD".to_string(),
+                        reason: "仓库尚无有效 HEAD 提交".to_string(),
+                    }
+                };
+            }
+            return ArchiveBaseProbeResult::InvalidTarget {
+                target: target_short,
+                reason: "无法解析目标基准分支来源".to_string(),
+            };
+        }
+        Some(BaseRefOrigin::Local) => {
+            let local_ref = format!("refs/heads/{target_short}");
+            if git_commit_ref_sha(repo_path, &local_ref).is_none() {
+                return ArchiveBaseProbeResult::InvalidTarget {
+                    target: format!("local/{target_short}"),
+                    reason: format!("本地分支 {local_ref} 不存在"),
+                };
+            }
+            local_ref
+        }
+        Some(BaseRefOrigin::Remote { remote }) => {
+            let display_target = format!("{remote}/{target_short}");
+            if verify_remote_heads {
+                match ensure_remote_branch_synced(repo_path, &remote, &target_short) {
+                    Ok(remote_ref) => remote_ref,
+                    Err(reason) => {
+                        return ArchiveBaseProbeResult::InvalidTarget {
+                            target: display_target,
+                            reason,
+                        };
+                    }
+                }
+            } else {
+                let remote_ref = format!("refs/remotes/{remote}/{target_short}");
+                if git_commit_ref_sha(repo_path, &remote_ref).is_none() {
+                    return ArchiveBaseProbeResult::InvalidTarget {
+                        target: display_target,
+                        reason: format!("本地跟踪引用 {remote_ref} 不存在"),
+                    };
+                }
+                remote_ref
+            }
+        }
+    };
+
     let range = format!("{base_ref}..HEAD");
-    git_stdout_lines(repo_path, &["rev-list", "--count", &range])
+    match git_stdout_lines(repo_path, &["rev-list", "--count", &range])
         .first()
         .and_then(|s| s.parse::<usize>().ok())
-        .is_some_and(|cnt| cnt > 0)
+    {
+        Some(ahead_count) => ArchiveBaseProbeResult::Valid {
+            base_ref,
+            ahead_count,
+        },
+        None => ArchiveBaseProbeResult::InvalidTarget {
+            target: base_ref.clone(),
+            reason: format!("计算 {range} 领先提交数失败"),
+        },
+    }
+}
+
+/// 判断仓库当前 HEAD 是否领先于默认主分支（用于识别未独立建立变更目录但参与编码的子仓）
+pub fn repo_has_commits_ahead_of_default(repo_path: &Path) -> bool {
+    matches!(
+        probe_repo_commits_ahead_of_base(repo_path, None, None, false),
+        ArchiveBaseProbeResult::Valid { ahead_count, .. } if ahead_count > 0
+    )
 }
 
 /// 按「全部业务子仓 -> 需求总仓 (SpecHub)」顺序创建归档分支、沉淀规范知识、推送并自动创建 MR；
@@ -4321,60 +4618,94 @@ pub fn archive_openspec_repo_with_branch_and_mr(
         }
     }
 
-    let base_ref = resolve_git_main_base_ref(&input.repo_path);
-    let default_short = base_ref
-        .strip_prefix("origin/")
-        .unwrap_or(&base_ref)
-        .to_string();
-    let origin_url = git_stdout_lines(&input.repo_path, &["remote", "get-url", "origin"])
-        .into_iter()
-        .next();
-
-    // 2. 拉取主分支与当前分支，并将远端更新及主分支合并到当前分支防冲突
-    if origin_url.is_some() {
-        run_git_raw_with_output(&input.repo_path, &["fetch", "origin", &default_short])
-            .with_context(|| format!("拉取主分支 {default_short} 失败"))?;
-
-        let fetch_cur = Command::new("git")
-            .arg("-C")
-            .arg(&input.repo_path)
-            .args(["fetch", "origin", &orig_branch])
-            .output();
-        if let Ok(out) = fetch_cur
-            && out.status.success()
-        {
-            let remote_cur = format!("refs/remotes/origin/{orig_branch}");
-            if git_ref_exists(&input.repo_path, &remote_cur) {
-                let merge_cur = Command::new("git")
-                    .arg("-C")
-                    .arg(&input.repo_path)
-                    .args(["merge", "--no-edit", &format!("origin/{orig_branch}")])
-                    .output()
-                    .context("执行 git merge 当前远端分支失败")?;
-                if !merge_cur.status.success() {
-                    let raw = combine_cmd_output(&merge_cur);
-                    let _ = Command::new("git")
-                        .arg("-C")
-                        .arg(&input.repo_path)
-                        .args(["merge", "--abort"])
-                        .output();
-                    bail!(
-                        "同步当前远端分支 origin/{orig_branch} 失败或发生冲突，已自动中止合并:\n{raw}"
-                    );
-                }
-            }
-        }
+    let (target_origin, default_short) = resolve_archive_target_base_branch(
+        &input.repo_path,
+        input.target_base_branch.as_deref(),
+        input.target_base_origin.as_ref(),
+    );
+    if default_short.is_empty() {
+        bail!("仓库 {} 目标基准分支名称为空", input.repo_name);
     }
 
-    let main_ref = {
-        let remote_main = format!("refs/remotes/origin/{default_short}");
-        if git_ref_exists(&input.repo_path, &remote_main) {
-            format!("origin/{default_short}")
-        } else {
-            default_short.clone()
-        }
+    // 2. 解耦读基准核验与可写推送远端：
+    //    - Local: 仅校验并合并 refs/heads/<target>，严禁 fetch/merge/push 至 origin
+    //    - Remote: 先 ls-remote --heads 校验并精确 fetch 目标远端，推送仅走可写 origin
+    let (main_ref, push_remote_info): (String, Option<(&'static str, String)>) =
+        match &target_origin {
+            Some(BaseRefOrigin::Local) => {
+                let local_ref = format!("refs/heads/{default_short}");
+                if git_commit_ref_sha(&input.repo_path, &local_ref).is_none() {
+                    bail!("仓库 {} 本地基准分支 {} 不存在", input.repo_name, local_ref);
+                }
+                (local_ref, None)
+            }
+            Some(BaseRefOrigin::Remote { remote }) => {
+                let remote_ref = ensure_remote_branch_synced(
+                    &input.repo_path,
+                    remote,
+                    &default_short,
+                )
+                .map_err(|reason| anyhow::anyhow!("仓库 {} {reason}", input.repo_name))?;
+                let origin_url =
+                    git_stdout_lines(&input.repo_path, &["remote", "get-url", "origin"])
+                        .into_iter()
+                        .next()
+                        .filter(|s| !s.is_empty());
+                if let Some(url) = origin_url.as_deref() {
+                    if remote == "origin" || orig_branch != default_short {
+                        let fetch_cur = Command::new("git")
+                            .arg("-C")
+                            .arg(&input.repo_path)
+                            .args(["fetch", "origin", &orig_branch])
+                            .output();
+                        if let Ok(out) = fetch_cur
+                            && out.status.success()
+                        {
+                            let remote_cur = format!("refs/remotes/origin/{orig_branch}");
+                            if git_ref_exists(&input.repo_path, &remote_cur) {
+                                let merge_cur = Command::new("git")
+                                    .arg("-C")
+                                    .arg(&input.repo_path)
+                                    .args(["merge", "--no-edit", &format!("origin/{orig_branch}")])
+                                    .output()
+                                    .context("执行 git merge 当前远端分支失败")?;
+                                if !merge_cur.status.success() {
+                                    let raw = combine_cmd_output(&merge_cur);
+                                    let _ = Command::new("git")
+                                        .arg("-C")
+                                        .arg(&input.repo_path)
+                                        .args(["merge", "--abort"])
+                                        .output();
+                                    bail!(
+                                        "同步当前远端分支 origin/{orig_branch} 失败或发生冲突，已自动中止合并:\n{raw}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (remote_ref, Some(("origin", url.to_string())))
+                } else {
+                    (remote_ref, None)
+                }
+            }
+            None => {
+                if default_short != "HEAD" {
+                    bail!(
+                        "仓库 {} 目标基准分支来源无效: {}",
+                        input.repo_name,
+                        default_short
+                    );
+                }
+                ("HEAD".to_string(), None)
+            }
+        };
+
+    let should_merge_base = match &target_origin {
+        Some(BaseRefOrigin::Local) => orig_branch != default_short,
+        Some(BaseRefOrigin::Remote { .. }) => true,
+        None => false,
     };
-    if orig_branch != default_short && git_ref_exists(&input.repo_path, &main_ref) {
+    if should_merge_base && git_ref_exists(&input.repo_path, &main_ref) {
         let merge_main = Command::new("git")
             .arg("-C")
             .arg(&input.repo_path)
@@ -4412,7 +4743,10 @@ pub fn archive_openspec_repo_with_branch_and_mr(
         &archive_branch,
         &default_short,
         &main_ref,
-        origin_url.as_deref(),
+        target_origin.as_ref(),
+        push_remote_info
+            .as_ref()
+            .map(|(remote, url)| (*remote, url.as_str())),
     );
 
     match work_res {
@@ -4943,7 +5277,8 @@ fn archive_and_push_on_branch(
     archive_branch: &str,
     default_short: &str,
     main_ref: &str,
-    origin_url: Option<&str>,
+    target_origin: Option<&BaseRefOrigin>,
+    push_remote_info: Option<(&str, &str)>,
 ) -> Result<(Option<String>, Option<String>, String)> {
     let ctx = collect_archive_knowledge_context(input, Some(main_ref), orig_branch, archive_branch);
     let mut msg_parts = Vec::new();
@@ -5000,32 +5335,51 @@ fn archive_and_push_on_branch(
     }
 
     let mut mr_url = None;
-    if let Some(url) = origin_url {
-        let (mr, push_note) = push_and_create_mr(
-            &input.repo_path,
-            url,
-            orig_branch,
-            archive_branch,
-            default_short,
-            &ctx.change_key,
-            &knowledge_rel,
-        )?;
-        mr_url = mr;
-        if !push_note.is_empty() {
-            msg_parts.push(push_note);
+    match target_origin {
+        Some(BaseRefOrigin::Local) => {
+            msg_parts.push(format!(
+                "纯本地基准归档（基准 local/{default_short}）：已创建本地归档分支 {archive_branch} 并完成提交，未推送远端 PR/MR"
+            ));
         }
-    } else {
-        msg_parts.push(format!(
-            "未配置 origin 远端，已创建本地归档分支 {archive_branch}"
-        ));
+        Some(BaseRefOrigin::Remote { remote }) => {
+            if let Some((push_remote, push_url)) = push_remote_info {
+                let (mr, push_note) = push_and_create_mr(
+                    &input.repo_path,
+                    remote,
+                    push_remote,
+                    push_url,
+                    orig_branch,
+                    archive_branch,
+                    default_short,
+                    &ctx.change_key,
+                    &knowledge_rel,
+                )?;
+                mr_url = mr;
+                if !push_note.is_empty() {
+                    msg_parts.push(push_note);
+                }
+            } else {
+                msg_parts.push(format!(
+                    "未配置可写远端 origin（目标基准 {remote}/{default_short}），已创建本地归档分支 {archive_branch}"
+                ));
+            }
+        }
+        None => {
+            msg_parts.push(format!(
+                "未检测到远端基准分支，已创建本地归档分支 {archive_branch}"
+            ));
+        }
     }
 
     Ok((Some(knowledge_rel), mr_url, msg_parts.join("\n")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_and_create_mr(
     repo_path: &Path,
-    origin_url: &str,
+    target_remote: &str,
+    push_remote: &str,
+    push_url: &str,
     orig_branch: &str,
     archive_branch: &str,
     default_short: &str,
@@ -5043,7 +5397,93 @@ fn push_and_create_mr(
         "OpenSpec 自动归档与知识沉淀（来源分支: {orig_branch}，沉淀文档: {knowledge_rel}），请开发确认后合并至 {default_short}。"
     ));
 
-    if !origin_url.to_ascii_lowercase().contains("github.com") {
+    if target_remote != push_remote {
+        // 跨 Fork 协同：严禁向只读上游 remote 推送，仅推送至可写 push_remote (origin)
+        run_git_raw_with_output(repo_path, &["push", "-u", push_remote, archive_branch])?;
+        let target_url = git_stdout_lines(repo_path, &["remote", "get-url", target_remote])
+            .into_iter()
+            .next()
+            .filter(|s| !s.is_empty());
+        let is_github = target_url
+            .as_deref()
+            .unwrap_or(push_url)
+            .to_ascii_lowercase()
+            .contains("github.com");
+
+        if is_github {
+            let upstream_slug = target_url.as_deref().and_then(parse_github_repo_slug);
+            let fork_owner = parse_github_repo_slug(push_url).and_then(|slug| {
+                slug.split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+            if let (Some(up_slug), Some(owner)) = (upstream_slug, fork_owner) {
+                let head_ref = format!("{owner}:{archive_branch}");
+                if let Some(gh_bin) = resolve_executable_in_env("gh")
+                    && let Ok(pr_out) = Command::new(gh_bin)
+                        .current_dir(repo_path)
+                        .args([
+                            "pr",
+                            "create",
+                            "--repo",
+                            &up_slug,
+                            "--base",
+                            default_short,
+                            "--head",
+                            &head_ref,
+                            "--title",
+                            &mr_title,
+                            "--body",
+                            &mr_desc,
+                        ])
+                        .output()
+                    && pr_out.status.success()
+                {
+                    let out_txt = combine_cmd_output(&pr_out);
+                    let url = extract_mr_url_from_output(&out_txt);
+                    return Ok((
+                        url,
+                        format!(
+                            "已推送归档分支 {archive_branch} 至 {push_remote}，并向上游 {up_slug} 创建 PR"
+                        ),
+                    ));
+                }
+                let compare_url = format!(
+                    "https://github.com/{up_slug}/compare/{default_short}...{head_ref}?expand=1"
+                );
+                return Ok((
+                    Some(compare_url),
+                    format!(
+                        "已推送归档分支 {archive_branch} 至 {push_remote}（可点击跨 Fork 链接向上游 {target_remote}/{default_short} 创建 PR）"
+                    ),
+                ));
+            }
+            return Ok((
+                None,
+                format!(
+                    "已推送归档分支 {archive_branch} 至 {push_remote}（未能解析跨 Fork 仓库信息，请手动向 {target_remote}/{default_short} 创建 PR）"
+                ),
+            ));
+        }
+
+        let mr_guide_url = target_url
+            .as_deref()
+            .and_then(parse_gitlab_web_base_url)
+            .map(|web| {
+                format!(
+                    "{web}/-/merge_requests/new?merge_request[source_branch]={archive_branch}&merge_request[target_branch]={default_short}"
+                )
+            });
+        return Ok((
+            mr_guide_url,
+            format!(
+                "已推送归档分支 {archive_branch} 至 {push_remote}（跨 Fork 场景未向 {push_remote} 误建 MR，亦未推送至只读 {target_remote}；请向上游 {target_remote}/{default_short} 创建 MR）"
+            ),
+        ));
+    }
+
+    if !push_url.to_ascii_lowercase().contains("github.com") {
         let o_target = format!("merge_request.target={default_short}");
         let o_title = format!("merge_request.title={mr_title}");
         let o_desc = format!("merge_request.description={mr_desc}");
@@ -5053,7 +5493,7 @@ fn push_and_create_mr(
             .args([
                 "push",
                 "-u",
-                "origin",
+                push_remote,
                 archive_branch,
                 "-o",
                 "merge_request.create",
@@ -5081,7 +5521,7 @@ fn push_and_create_mr(
             || lower.contains("unrecognized")
             || lower.contains("does not support")
         {
-            run_git_raw_with_output(repo_path, &["push", "-u", "origin", archive_branch])?;
+            run_git_raw_with_output(repo_path, &["push", "-u", push_remote, archive_branch])?;
             return Ok((
                 None,
                 format!(
@@ -5092,34 +5532,40 @@ fn push_and_create_mr(
         bail!("推送归档分支 {archive_branch} 并创建 MR 失败:\n{combined}");
     }
 
-    run_git_raw_with_output(repo_path, &["push", "-u", "origin", archive_branch])?;
-    if let Some(gh_bin) = resolve_executable_in_env("gh")
-        && let Ok(pr_out) = Command::new(gh_bin)
+    run_git_raw_with_output(repo_path, &["push", "-u", push_remote, archive_branch])?;
+    let push_slug = parse_github_repo_slug(push_url);
+    if let Some(gh_bin) = resolve_executable_in_env("gh") {
+        let mut args: Vec<&str> = vec!["pr", "create"];
+        if let Some(slug) = push_slug.as_deref() {
+            args.push("--repo");
+            args.push(slug);
+        }
+        args.extend([
+            "--base",
+            default_short,
+            "--head",
+            archive_branch,
+            "--title",
+            &mr_title,
+            "--body",
+            &mr_desc,
+        ]);
+        if let Ok(pr_out) = Command::new(gh_bin)
             .current_dir(repo_path)
-            .args([
-                "pr",
-                "create",
-                "--base",
-                default_short,
-                "--head",
-                archive_branch,
-                "--title",
-                &mr_title,
-                "--body",
-                &mr_desc,
-            ])
+            .args(&args)
             .output()
-        && pr_out.status.success()
-    {
-        let out_txt = combine_cmd_output(&pr_out);
-        let url = extract_mr_url_from_output(&out_txt);
-        return Ok((
-            url,
-            format!("已推送归档分支 {archive_branch} 并创建 PR"),
-        ));
+            && pr_out.status.success()
+        {
+            let out_txt = combine_cmd_output(&pr_out);
+            let url = extract_mr_url_from_output(&out_txt);
+            return Ok((
+                url,
+                format!("已推送归档分支 {archive_branch} 并创建 PR"),
+            ));
+        }
     }
 
-    let compare_url = parse_github_compare_url(origin_url, default_short, archive_branch);
+    let compare_url = parse_github_compare_url(push_url, default_short, archive_branch);
     Ok((
         compare_url,
         format!("已推送归档分支 {archive_branch}（可点击链接创建 Pull Request）"),
@@ -5140,25 +5586,74 @@ fn extract_mr_url_from_output(text: &str) -> Option<String> {
     None
 }
 
+fn parse_github_repo_slug(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let pos = lower.find("github.com")?;
+    let after = &trimmed[pos + "github.com".len()..];
+    let slug = after
+        .strip_prefix(':')
+        .or_else(|| after.strip_prefix('/'))?
+        .trim_matches('/');
+    if slug.split('/').filter(|s| !s.is_empty()).count() >= 2 {
+        Some(slug.to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_github_compare_url(
     origin_url: &str,
     default_short: &str,
     archive_branch: &str,
 ) -> Option<String> {
-    let trimmed = origin_url.trim().trim_end_matches(".git");
-    let slug = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(pos) = trimmed.find("github.com/") {
-        &trimmed[pos + "github.com/".len()..]
-    } else {
-        return None;
-    };
-    if slug.is_empty() {
-        return None;
-    }
+    let slug = parse_github_repo_slug(origin_url)?;
     Some(format!(
         "https://github.com/{slug}/compare/{default_short}...{archive_branch}?expand=1"
     ))
+}
+
+fn parse_gitlab_web_base_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let scheme = if trimmed.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let host_and_path = rest.rsplit_once('@').map(|(_, after)| after).unwrap_or(rest);
+        if host_and_path.contains('/') {
+            return Some(format!("{scheme}://{host_and_path}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let host_and_path = rest.rsplit_once('@').map(|(_, after)| after).unwrap_or(rest);
+        let (host_port, path) = host_and_path.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        if !host.is_empty() && !path.is_empty() {
+            return Some(format!("https://{host}/{path}"));
+        }
+        return None;
+    }
+    if let Some((user_host, path)) = trimmed.split_once(':')
+        && !user_host.contains('/')
+        && !path.is_empty()
+    {
+        let host = user_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(user_host);
+        if !host.is_empty() {
+            return Some(format!("https://{host}/{path}"));
+        }
+    }
+    None
 }
 
 fn collect_fingerprint_dir_files(change_dir: &Path, files: &mut Vec<PathBuf>) {
@@ -5735,13 +6230,18 @@ fn resolve_git_main_base_ref(repo_dir: &Path) -> String {
         git_stdout_lines(repo_dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
             .into_iter()
             .next()
-        && git_ref_exists(repo_dir, &origin_head)
+        && git_commit_ref_sha(repo_dir, &format!("refs/remotes/{origin_head}")).is_some()
     {
         return origin_head;
     }
-    for cand in ["origin/master", "origin/main", "master", "main"] {
-        if git_ref_exists(repo_dir, cand) {
-            return cand.to_string();
+    for (full_ref, display) in [
+        ("refs/remotes/origin/master", "origin/master"),
+        ("refs/remotes/origin/main", "origin/main"),
+        ("refs/heads/master", "master"),
+        ("refs/heads/main", "main"),
+    ] {
+        if git_commit_ref_sha(repo_dir, full_ref).is_some() {
+            return display.to_string();
         }
     }
     "HEAD".to_string()

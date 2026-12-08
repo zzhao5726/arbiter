@@ -219,6 +219,22 @@ impl WorktreeSpec {
     }
 }
 
+/// Worktree 基准分支的来源类型（区分远端追踪引用与纯本地分支）
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BaseRefOrigin {
+    Remote { remote: String },
+    Local,
+}
+
+/// 解析后的 Worktree 建树基准与归档持久化元信息
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWorktreeBase {
+    pub git_ref: String,
+    pub short_branch: Option<String>,
+    pub origin: Option<BaseRefOrigin>,
+}
+
 /// Worktree 容器中已挂载的单个子仓库
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountedSubRepo {
@@ -230,6 +246,28 @@ pub struct MountedSubRepo {
     pub is_spec_hub: bool,
     #[serde(default)]
     pub spec_change_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_origin: Option<BaseRefOrigin>,
+}
+
+impl MountedSubRepo {
+    /// 将记录的基准分支与来源解析为可用于 Git 的引用表达式
+    pub fn resolved_base_git_ref(&self) -> Option<String> {
+        let branch = self
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(match &self.base_origin {
+            Some(BaseRefOrigin::Remote { remote }) => {
+                format!("refs/remotes/{remote}/{branch}")
+            }
+            Some(BaseRefOrigin::Local) => format!("refs/heads/{branch}"),
+            None => branch.to_string(),
+        })
+    }
 }
 
 /// 持久化注册表

@@ -149,7 +149,9 @@ impl TerminalView {
         focus_handle: FocusHandle,
         app: WeakEntity<ArbiterApp>,
     ) -> Self {
-        let initial_layout_epoch = term.snapshot_arc().layout_epoch;
+        let snap = term.snapshot_arc();
+        let initial_layout_epoch = snap.layout_epoch;
+        let initial_pty_size = (snap.cols as u16, snap.rows as u16);
         Self {
             ws_id,
             agent_name: term.agent_name.clone(),
@@ -160,7 +162,7 @@ impl TerminalView {
             ime_preedit: None,
             ime_selected_utf16: 0..0,
             ime_cursor_bounds: None,
-            last_pty_size: (120, 36),
+            last_pty_size: initial_pty_size,
             cell_metrics: (7.8, TERMINAL_LINE_HEIGHT, TERMINAL_PAD_X, TERMINAL_PAD_Y),
             last_bounds: None,
             sel_anchor: None,
@@ -192,6 +194,29 @@ impl TerminalView {
             search_last_revision: 0,
             search_last_layout_epoch: initial_layout_epoch,
         }
+    }
+
+    /// 替换为新的托管终端实例，重置尺寸与布局纪元并清理旧终端交互状态
+    pub fn rebind_terminal(&mut self, term: Arc<ManagedTerminal>, cx: &mut Context<Self>) {
+        self.agent_name = term.agent_name.clone();
+        self.term = term;
+        // 重置尺寸与布局纪元，强制下一帧 prepaint 向 Host 补发 ResizeTerminal
+        self.last_pty_size = (0, 0);
+        self.last_layout_epoch = 0;
+        self.search_last_layout_epoch = 0;
+        // 清理旧终端残留的选区、悬停、搜索与右键菜单状态
+        self.sel_anchor = None;
+        self.sel_head = None;
+        self.selection_active = false;
+        self.is_selecting = false;
+        self.hovered_link = None;
+        self.last_hover_probe = None;
+        self.search_matches.clear();
+        self.search_current_idx = 0;
+        self.search_error = None;
+        self.search_last_revision = 0;
+        self.context_menu_pos = None;
+        cx.notify();
     }
 
     pub fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {

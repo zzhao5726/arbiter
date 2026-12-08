@@ -200,7 +200,11 @@ impl SingleActiveLsp {
             java_home_env = Some(eff_jdk.home);
             if !owned_args.iter().any(|a| a == "-data") {
                 owned_args.push("-data".to_string());
-                owned_args.push(jdtls_workspace_data_dir(root).to_string_lossy().to_string());
+                owned_args.push(
+                    jdtls_workspace_data_dir(&home_dir, root)
+                        .to_string_lossy()
+                        .to_string(),
+                );
             }
             init_timeout = LSP_JDTLS_INIT_TIMEOUT;
         } else if !spawn_bin.is_absolute()
@@ -714,14 +718,15 @@ fn user_home_dir() -> PathBuf {
 }
 
 fn default_arbiter_home() -> PathBuf {
-    user_home_dir().join(".arbiter")
+    arbiter_workspace::arbiter_home()
 }
 
-fn jdtls_workspace_data_dir(root: &Path) -> PathBuf {
+fn jdtls_workspace_data_dir(arbiter_home: &Path, root: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
-    std::env::temp_dir()
-        .join("arbiter-jdtls")
+    arbiter_home
+        .join("cache")
+        .join("jdtls-data")
         .join(format!("{:016x}", hasher.finish()))
 }
 

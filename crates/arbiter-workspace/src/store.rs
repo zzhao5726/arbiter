@@ -1,17 +1,66 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::arbiter_home;
 use crate::model::{
-    BranchNamingConfig, DEFAULT_WORKSPACE_NAME, RootProject, SpecHubConfig, Workspace,
-    WorkspaceKind, WorkspaceRegistry,
+    BaseRefOrigin, BranchNamingConfig, DEFAULT_WORKSPACE_NAME, RootProject, SpecHubConfig,
+    Workspace, WorkspaceKind, WorkspaceRegistry,
 };
 use crate::scanner::{discover_project, preserve_mounted_repo_metadata, refresh_project};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorktreeBaseEntry {
+    branch: String,
+    #[serde(default)]
+    origin: Option<BaseRefOrigin>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum WorktreeBaseEntryCompat {
+    Plain(String),
+    Object {
+        branch: String,
+        #[serde(default)]
+        origin: Option<BaseRefOrigin>,
+        #[serde(default)]
+        remote: Option<String>,
+    },
+}
+
+impl WorktreeBaseEntryCompat {
+    fn into_branch_and_origin(self) -> (Option<String>, Option<BaseRefOrigin>) {
+        match self {
+            WorktreeBaseEntryCompat::Plain(branch) => {
+                let clean = branch.trim().to_string();
+                ((!clean.is_empty()).then_some(clean), None)
+            }
+            WorktreeBaseEntryCompat::Object {
+                branch,
+                origin,
+                remote,
+            } => {
+                let clean = branch.trim().to_string();
+                if clean.is_empty() {
+                    return (None, None);
+                }
+                let resolved_origin = origin.or_else(|| {
+                    remote
+                        .map(|r| r.trim().to_string())
+                        .filter(|r| !r.is_empty())
+                        .map(|remote| BaseRefOrigin::Remote { remote })
+                });
+                (Some(clean), resolved_origin)
+            }
+        }
+    }
+}
 
 /// 本地 projects.json 注册表管理器
 pub struct ProjectStore {
@@ -59,7 +108,20 @@ impl ProjectStore {
                 cleaned = true;
             }
         }
+        let bases_path = home.join("worktree-bases.json");
+        let bases_map: HashMap<String, HashMap<String, WorktreeBaseEntryCompat>> =
+            if bases_path.exists() {
+                fs::read_to_string(&bases_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+
+        let mut has_any_base = false;
         for ws in &mut registry.workspaces {
+            let ws_key = ws.id.to_string();
             if let WorkspaceKind::Physical {
                 path,
                 worktree_spec,
@@ -67,9 +129,23 @@ impl ProjectStore {
             {
                 strip_if_changed(path, &mut cleaned);
                 if let Some(spec) = worktree_spec {
+                    let repo_bases = bases_map.get(&ws_key);
                     for repo in &mut spec.mounted_repos {
                         strip_if_changed(&mut repo.origin_repo_path, &mut cleaned);
                         strip_if_changed(&mut repo.worktree_path, &mut cleaned);
+                        if repo.base_branch.is_none()
+                            && let Some(entry) = repo_bases.and_then(|m| m.get(&repo.repo_name))
+                        {
+                            let (branch_opt, origin_opt) = entry.clone().into_branch_and_origin();
+                            if let Some(branch) = branch_opt {
+                                repo.base_branch = Some(branch);
+                                repo.base_origin = origin_opt;
+                                cleaned = true;
+                            }
+                        }
+                        if repo.base_branch.is_some() {
+                            has_any_base = true;
+                        }
                     }
                 }
             }
@@ -84,8 +160,55 @@ impl ProjectStore {
         }
         if cleaned {
             let _ = store.save();
+        } else if !bases_path.exists() && has_any_base {
+            let _ = store.save_worktree_bases();
         }
         Ok(store)
+    }
+
+    fn worktree_bases_path(&self) -> PathBuf {
+        self.registry_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("worktree-bases.json")
+    }
+
+    fn save_worktree_bases(&self) -> Result<()> {
+        let mut map: BTreeMap<String, BTreeMap<String, WorktreeBaseEntry>> = BTreeMap::new();
+        for ws in &self.registry.workspaces {
+            let Some(spec) = ws.worktree_spec() else {
+                continue;
+            };
+            let mut repo_map: BTreeMap<String, WorktreeBaseEntry> = BTreeMap::new();
+            for repo in &spec.mounted_repos {
+                if let Some(branch) = repo
+                    .base_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    repo_map.insert(
+                        repo.repo_name.clone(),
+                        WorktreeBaseEntry {
+                            branch: branch.to_string(),
+                            origin: repo.base_origin.clone(),
+                        },
+                    );
+                }
+            }
+            if !repo_map.is_empty() {
+                map.insert(ws.id.to_string(), repo_map);
+            }
+        }
+        let bytes =
+            serde_json::to_vec_pretty(&map).context("序列化 worktree-bases.json 失败")?;
+        crate::atomic_write_bytes(&self.worktree_bases_path(), &bytes, false).with_context(|| {
+            format!(
+                "写入伴生基准文件失败: {}",
+                self.worktree_bases_path().display()
+            )
+        })?;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -96,6 +219,7 @@ impl ProjectStore {
             .context("序列化 WorkspaceRegistry 失败")?;
         fs::write(&self.registry_path, raw)
             .with_context(|| format!("写入注册表失败: {}", self.registry_path.display()))?;
+        self.save_worktree_bases()?;
         Ok(())
     }
 
@@ -575,6 +699,28 @@ impl ProjectStore {
         branch_naming: BranchNamingConfig,
         commit_template: Option<String>,
     ) -> Result<()> {
+        let existing_bases = self
+            .get_project(project_id)
+            .map(|p| p.repo_base_branches.clone())
+            .unwrap_or_default();
+        self.update_project_spec_settings_with_bases(
+            project_id,
+            spec_hub,
+            branch_naming,
+            commit_template,
+            existing_bases,
+        )
+    }
+
+    /// 更新根项目的协同与 OpenSpec 规范配置（含各仓默认基准分支覆盖）
+    pub fn update_project_spec_settings_with_bases(
+        &mut self,
+        project_id: Uuid,
+        spec_hub: Option<SpecHubConfig>,
+        branch_naming: BranchNamingConfig,
+        commit_template: Option<String>,
+        repo_base_branches: HashMap<String, String>,
+    ) -> Result<()> {
         let proj = self
             .registry
             .projects
@@ -586,6 +732,14 @@ impl ProjectStore {
         proj.commit_template = commit_template
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        proj.repo_base_branches = repo_base_branches
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                let val = v.trim().to_string();
+                (!key.is_empty() && !val.is_empty()).then_some((key, val))
+            })
+            .collect();
         self.save()
     }
 }
@@ -672,6 +826,8 @@ mod tests {
                                 branch: "feat/demo".to_string(),
                                 is_spec_hub: false,
                                 spec_change_slug: None,
+                                base_branch: None,
+                                base_origin: None,
                             },
                             MountedSubRepo {
                                 repo_name: "spec-hub".to_string(),
@@ -680,6 +836,8 @@ mod tests {
                                 branch: "feat/demo".to_string(),
                                 is_spec_hub: true,
                                 spec_change_slug: None,
+                                base_branch: None,
+                                base_origin: None,
                             },
                         ],
                     }),

@@ -24,13 +24,17 @@ pub use flow::{
     unblocked_next_todo,
 };
 pub use hub::{
-    PendingCodeReviewRequest, RepoTopologyEvent, SavedTerminalEntry, SwarmHub,
-    WorkspaceAggregatedState, WorkspaceSessionRecord,
+    BusyTerminalSummary, PendingCodeReviewRequest, PendingMessage, PersistedWorkspaceInbox,
+    RepoTopologyEvent, SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState,
+    WorkspaceSessionRecord,
 };
-pub use ipc_server::{IpcServer, send_ipc_request};
+pub use ipc_server::{
+    ActiveIpcRecord, IPC_ACTIVE_VERSION, IpcServer, send_ipc_request,
+    send_ipc_request_with_discovery,
+};
 pub use protocol::{
-    AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
-    SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
+    AgentRole, AgentState, IPC_ERR_AUTH_INVALID, IpcRequest, IpcRequestEnvelope, IpcResponse,
+    PeerInfo, SwarmTask, SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 pub use terminal::{
     DEFAULT_SCROLLBACK_LINES, ManagedTerminal, TerminalCursorShape, TerminalRow,

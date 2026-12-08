@@ -7,6 +7,7 @@ edition.workspace = true
 alacritty_terminal.workspace = true
 anyhow.workspace = true
 arbiter-plugin.workspace = true
+arbiter-pty-host.workspace = true
 arbiter-workspace.workspace = true
 portable-pty.workspace = true
 regex.workspace = true

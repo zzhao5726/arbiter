@@ -610,9 +610,9 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
 "#;
     #[cfg(target_os = "windows")]
     let (start_cmd, pre_cmd, stop_cmd) = (
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-session-start) else (echo {})",
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-pre-invocation) else (echo {})",
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-stop) else (echo {})",
+        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-session-start || echo {}) else (echo {})",
+        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-pre-invocation || echo {}) else (echo {})",
+        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-stop || echo {}) else (echo {})",
     );
     #[cfg(not(target_os = "windows"))]
     let (start_cmd, pre_cmd, stop_cmd) = (

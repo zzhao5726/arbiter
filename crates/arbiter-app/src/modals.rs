@@ -7,8 +7,10 @@ use arbiter_plugin::{
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
-use arbiter_swarm::{FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
-use arbiter_workspace::{BranchNamingConfig, SpecHubMode, normalize_user_path};
+use arbiter_swarm::{AgentState, FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
+use arbiter_workspace::{
+    BranchNamingConfig, SpecHubMode, app_display_name, is_test_flavor, normalize_user_path,
+};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,14 +27,15 @@ use gpui_kit::*;
 use crate::board::subbar::render_board_session_selector;
 use crate::state::{
     ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, DiscoveryEditorViewMode,
-    ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode, PendingDeleteBranchTarget,
-    PendingRepoRemoveConfirm, RenameTarget, RichBriefTarget, compose_brief_with_attachments,
-    is_image_preview_file, provider_supports_model_flag, resolve_markdown_image_source,
+    ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode,
+    PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm, RenameTarget,
+    RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
+    provider_supports_model_flag, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
-    CURRENT_VERSION, DEFAULT_GITHUB_REPO, ReleaseChannel, current_actual_channel,
-    format_bytes_human, format_speed_human,
+    CURRENT_VERSION, DEFAULT_GITHUB_REPO, InstallOutcome, ReleaseChannel, current_actual_channel,
+    current_test_slug, format_bytes_human, format_speed_human,
 };
 
 /// 现代 14x14px 圆角复选框（替代粗糙的 `[✓]` / `☑` 文本字符）
@@ -143,6 +146,7 @@ pub fn render_modal_overlay(
         && !app.show_updater_modal
         && !app.show_about_modal
         && !app.show_unsaved_exit_modal
+        && !app.show_busy_exit_modal
         && app.attachment_image_preview.is_none()
     {
         return None;
@@ -150,6 +154,8 @@ pub fn render_modal_overlay(
 
     let card: Option<AnyElement> = if app.show_unsaved_exit_modal {
         Some(render_unsaved_exit_modal(app, cx))
+    } else if app.show_busy_exit_modal {
+        Some(render_busy_exit_modal(app, cx))
     } else if let Some(prompt) = app.force_delete_ws_confirm.clone() {
         Some(render_force_delete_ws_modal(app, &prompt, cx))
     } else if let Some(confirm) = app.pending_repo_remove_confirm.clone() {
@@ -236,6 +242,7 @@ pub fn render_modal_overlay(
                             this.cancel_pending_repo_remove(cx);
                         } else {
                             this.close_all_modals();
+                            this.cancel_pending_exit();
                             this.batch_merge_summary = None;
                         }
                         cx.notify();
@@ -3534,7 +3541,8 @@ fn render_project_spec_settings_modal(
                                 .text_color(theme.foreground)
                                 .child("需求总仓（可选 · 跨仓集中存 proposal.md）"),
                         )
-                        .child(
+                        .child({
+                            let repos_for_menu = repos_list.clone();
                             Button::new("modal-spec-hub-picker")
                                 .secondary()
                                 .with_size(Size::XSmall)
@@ -3585,10 +3593,10 @@ fn render_project_spec_settings_modal(
                                             },
                                         ));
                                     }
-                                    if !repos_list.is_empty() {
+                                    if !repos_for_menu.is_empty() {
                                         menu = menu.separator();
                                     }
-                                    for r in &repos_list {
+                                    for r in &repos_for_menu {
                                         let rname = r.name.clone();
                                         let rpath = r.abs_path.display().to_string();
                                         let lbl = if dir_has_openspec(&r.abs_path) {
@@ -3614,8 +3622,8 @@ fn render_project_spec_settings_modal(
                                         ));
                                     }
                                     menu
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 .child(
                     div()
@@ -3888,6 +3896,105 @@ fn render_project_spec_settings_modal(
                             .text_color(warn_color)
                             .child("已包含 {change_id}：新建绑定 OpenSpec 的工作区时将强制要求填写需求单号。"),
                     )
+                }),
+        )
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded_md()
+                .bg(ui_tokens::card_surface_bg(&theme))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("各仓默认基准分支（可选）"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("共 {} 个子仓", repos_list.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("留空自动探测（如 preview / main / upstream/release/v2）；建树与归档均按此默认基准解析。"),
+                )
+                .child(if repos_list.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("当前项目未发现 Git 子仓库")
+                        .into_any_element()
+                } else {
+                    let mut repo_rows = v_flex()
+                        .id("modal-spec-repo-base-scroll")
+                        .gap_1p5()
+                        .max_h(px(150.))
+                        .overflow_y_scroll();
+                    for r in &repos_list {
+                        let input_opt = app.spec_settings_repo_base_inputs.get(&r.name).cloned();
+                        let fallback_val = app
+                            .spec_settings_repo_base_branches
+                            .get(&r.name)
+                            .cloned()
+                            .unwrap_or_default();
+                        repo_rows = repo_rows.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(160.))
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(r.name.clone()),
+                                )
+                                .child(if let Some(input_ent) = input_opt {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(Input::new(&input_ent).small())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(if fallback_val.is_empty() {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .child(if fallback_val.is_empty() {
+                                            "自动探测".to_string()
+                                        } else {
+                                            fallback_val
+                                        })
+                                        .into_any_element()
+                                }),
+                        );
+                    }
+                    repo_rows.into_any_element()
                 }),
         )
         .child(
@@ -6241,7 +6348,7 @@ fn render_about_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> Any
                                 .text_lg()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme.foreground)
-                                .child("Arbiter"),
+                                .child(app_display_name()),
                         )
                         .child(
                             div()
@@ -6310,100 +6417,475 @@ fn render_about_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> Any
         .into_any_element()
 }
 
-/// GitHub Release 更新检查与覆盖升级弹窗
-fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let (w, h) = app.box_size("updater", 640.0, 520.0);
+#[derive(Clone, Copy)]
+enum ProbeContinueTarget {
+    ReleaseUpdate,
+    TestReleaseList,
+}
 
-    let busy = app.updater_busy.is_some();
-    let active_channel = app.updater_config.channel;
-    let mut summary_box = v_flex().flex_shrink_0().gap_1p5();
+/// 公共探测截断提示横幅（展示截断原因、已跳过候选数量与续探测按钮）
+fn render_probe_truncated_banner(
+    btn_id: &'static str,
+    skipped_incomplete_count: usize,
+    truncation_reason: Option<&str>,
+    busy: bool,
+    target: ProbeContinueTarget,
+    theme: &Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> Div {
+    let warn_color = ui_tokens::semantic_warning(theme);
+    let reason = truncation_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("本次探测已达上限，可能还有更早版本");
+    let msg = if skipped_incomplete_count > 0
+        && !reason.contains(&skipped_incomplete_count.to_string())
+    {
+        format!("{reason}（已跳过 {skipped_incomplete_count} 个不完整/缺少本平台资产的候选版本）")
+    } else {
+        reason.to_string()
+    };
 
-    summary_box = summary_box.child(
-        h_flex()
-            .justify_between()
-            .items_center()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .bg(theme.background)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("发布通道"),
-                    )
-                    .child(
-                        ui_tokens::segmented_bar(&theme)
-                            .child({
-                                let selected = active_channel == ReleaseChannel::Stable;
-                                div()
-                                    .id("modal-updater-channel-stable")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .text_xs()
-                                    .when(selected, |el| {
-                                        el.bg(theme.background)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .shadow_xs()
-                                    })
-                                    .when(!selected, |el| el.text_color(theme.muted_foreground))
-                                    .when(!busy, |el| {
-                                        el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                            this.switch_update_channel_async(
-                                                ReleaseChannel::Stable,
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .when(busy && !selected, |el| el.opacity(0.5))
-                                    .child("正式版")
-                            })
-                            .child({
-                                let selected = active_channel == ReleaseChannel::Beta;
-                                div()
-                                    .id("modal-updater-channel-beta")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .text_xs()
-                                    .when(selected, |el| {
-                                        el.bg(theme.background)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .shadow_xs()
-                                    })
-                                    .when(!selected, |el| el.text_color(theme.muted_foreground))
-                                    .when(!busy, |el| {
-                                        el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                            this.switch_update_channel_async(
-                                                ReleaseChannel::Beta,
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .when(busy && !selected, |el| el.opacity(0.5))
-                                    .child("测试版")
-                            }),
-                    ),
-            )
-            .child(
+    h_flex()
+        .p_2()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .rounded_sm()
+        .bg(ui_tokens::banner_warning_bg(theme))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .size(px(13.))
+                        .text_color(warn_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .text_color(warn_color)
+                        .child(msg),
+                ),
+        )
+        .child(
+            Button::new(btn_id)
+                .secondary()
+                .with_size(Size::XSmall)
+                .disabled(busy)
+                .icon(LucideIcon::RefreshCw)
+                .label("继续探测更早版本")
+                .on_click(cx.listener(move |this, _, _, cx| match target {
+                    ProbeContinueTarget::ReleaseUpdate => this.continue_probe_update_async(cx),
+                    ProbeContinueTarget::TestReleaseList => {
+                        this.continue_probe_test_releases_async(cx);
+                    }
+                })),
+        )
+}
+
+/// 公共手工安装交付卡片（Linux / Windows 降级包：展示提示、安装命令复制与打开目录）
+fn render_manual_package_card(
+    id_prefix: &'static str,
+    title: &str,
+    pkg_path: PathBuf,
+    install_cmd: String,
+    hint: String,
+    theme: &Theme,
+    cx: &mut Context<ArbiterApp>,
+) -> Div {
+    let success_color = ui_tokens::semantic_success(theme);
+    let open_dir = pkg_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| pkg_path.clone());
+    let has_cmd = !install_cmd.trim().is_empty();
+    let cmd_for_copy = install_cmd.clone();
+
+    v_flex()
+        .p_2p5()
+        .gap_1p5()
+        .rounded_md()
+        .bg(theme.primary.opacity(0.08))
+        .border_1()
+        .border_color(theme.primary.opacity(0.28))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::Download)
+                                .size(px(13.))
+                                .text_color(success_color),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title.to_string()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .when(has_cmd, |el| {
+                            el.child(
+                                Button::new(SharedString::from(format!("{id_prefix}-copy-cmd")))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Copy)
+                                    .label("复制安装命令")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_text_to_clipboard(
+                                            cmd_for_copy.clone(),
+                                            "安装命令",
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("{id_prefix}-open-dir")))
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::FolderOpen)
+                                .label("打开所在目录")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_path_in_os(&open_dir, cx);
+                                })),
+                        ),
+                ),
+        )
+        .when(!hint.trim().is_empty(), |el| {
+            el.child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("正式版与测试版共享数据目录，仅允许向前升级切换，禁止降级"),
-            ),
-    );
+                    .child(hint),
+            )
+        })
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .truncate()
+                .child(format!("安装包路径: {}", pkg_path.display())),
+        )
+        .when(has_cmd, |el| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(install_cmd),
+            )
+        })
+}
+
+/// GitHub Release 更新检查与覆盖升级弹窗
+fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let (w, h) = app.box_size("updater", 640.0, 540.0);
+
+    let busy = app.updater_busy.is_some();
+    let test_flavor = is_test_flavor();
+    let active_channel = app.updater_config.channel;
+    let mut summary_box = v_flex().flex_shrink_0().gap_1p5();
+
+    if test_flavor {
+        let tracked_slug = app
+            .updater_config
+            .tracked_test_slug
+            .clone()
+            .or_else(current_test_slug);
+        let tracked_label = tracked_slug
+            .as_deref()
+            .unwrap_or("未指定")
+            .to_string();
+        let test_items = app
+            .updater_test_releases
+            .as_ref()
+            .map(|r| r.items.clone())
+            .unwrap_or_default();
+        let test_loading = app.updater_test_releases_loading;
+        let app_weak = cx.weak_entity();
+        let tracked_for_menu = tracked_slug.clone();
+
+        summary_box = summary_box.child(
+            v_flex()
+                .gap_1p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::Info)
+                                .size(px(13.))
+                                .text_color(ui_tokens::semantic_info(&theme)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("当前为独立测试版，使用隔离数据目录 ~/.arbiter-test/，不覆盖正式版"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("当前跟踪需求线"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.primary.opacity(0.12))
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary)
+                                        .child(tracked_label.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("modal-updater-test-slug-picker")
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .disabled(busy)
+                                        .label(format!("{tracked_label} ▾"))
+                                        .dropdown_menu(move |mut menu, _, _| {
+                                            if test_loading && test_items.is_empty() {
+                                                return menu.item(
+                                                    PopupMenuItem::new("正在加载需求测试线...")
+                                                        .disabled(true),
+                                                );
+                                            }
+                                            if test_items.is_empty() {
+                                                return menu.item(
+                                                    PopupMenuItem::new("暂无可选需求测试线")
+                                                        .disabled(true),
+                                                );
+                                            }
+                                            for item in &test_items {
+                                                let slug = item.slug.clone();
+                                                let is_cur = tracked_for_menu.as_deref()
+                                                    == Some(slug.as_str());
+                                                let prefix = if is_cur { "✓ " } else { "" };
+                                                let item_label = if !item.detail_hydrated {
+                                                    format!(
+                                                        "{prefix}{} ({} · 待探测)",
+                                                        item.slug, item.latest_tag
+                                                    )
+                                                } else if item.matched_asset.is_none() {
+                                                    format!(
+                                                        "{prefix}{} ({} · 无当前平台包)",
+                                                        item.slug, item.latest_tag
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{prefix}{} ({})",
+                                                        item.slug, item.latest_tag
+                                                    )
+                                                };
+                                                let w = app_weak.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(item_label)
+                                                        .disabled(
+                                                            item.detail_hydrated
+                                                                && item.matched_asset.is_none(),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            if let Some(ent) = w.upgrade() {
+                                                                ent.update(cx, |this, cx| {
+                                                                    this.switch_tracked_test_slug_async(
+                                                                        slug.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                )
+                                .child(
+                                    Button::new("modal-updater-test-refresh")
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .disabled(test_loading || busy)
+                                        .icon(LucideIcon::RefreshCw)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_test_releases_async(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        );
+
+        if let Some(err) = &app.updater_test_releases_error {
+            summary_box = summary_box.child(
+                h_flex()
+                    .p_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(ui_tokens::banner_danger_bg(&theme))
+                    .child(
+                        Icon::new(LucideIcon::TriangleAlert)
+                            .size(px(13.))
+                            .text_color(ui_tokens::semantic_danger(&theme)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(ui_tokens::semantic_danger(&theme))
+                            .child(err.clone()),
+                    ),
+            );
+        }
+
+        if let Some(test_list) = &app.updater_test_releases
+            && test_list.probe_truncated
+        {
+            summary_box = summary_box.child(render_probe_truncated_banner(
+                "modal-updater-test-continue-probe",
+                test_list.skipped_incomplete_count,
+                test_list.truncation_reason.as_deref(),
+                busy || test_loading,
+                ProbeContinueTarget::TestReleaseList,
+                &theme,
+                cx,
+            ));
+        }
+    } else {
+        summary_box = summary_box.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child("发布通道"),
+                        )
+                        .child(
+                            ui_tokens::segmented_bar(&theme)
+                                .child({
+                                    let selected = active_channel == ReleaseChannel::Stable;
+                                    div()
+                                        .id("modal-updater-channel-stable")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .when(selected, |el| {
+                                            el.bg(theme.background)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .shadow_xs()
+                                        })
+                                        .when(!selected, |el| el.text_color(theme.muted_foreground))
+                                        .when(!busy, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                                this.switch_update_channel_async(
+                                                    ReleaseChannel::Stable,
+                                                    cx,
+                                                );
+                                            }))
+                                        })
+                                        .when(busy && !selected, |el| el.opacity(0.5))
+                                        .child("正式版")
+                                })
+                                .child({
+                                    let selected = active_channel == ReleaseChannel::Preview;
+                                    div()
+                                        .id("modal-updater-channel-preview")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .when(selected, |el| {
+                                            el.bg(theme.background)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .shadow_xs()
+                                        })
+                                        .when(!selected, |el| el.text_color(theme.muted_foreground))
+                                        .when(!busy, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                                this.switch_update_channel_async(
+                                                    ReleaseChannel::Preview,
+                                                    cx,
+                                                );
+                                            }))
+                                        })
+                                        .when(busy && !selected, |el| el.opacity(0.5))
+                                        .child("预览版")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("正式版与预览版共享 ~/.arbiter/ 数据目录，仅允许向前升级切换，禁止降级"),
+                ),
+        );
+    }
 
     if let Some(switch_err) = &app.updater_channel_switch_error {
         summary_box = summary_box.child(
@@ -6552,12 +7034,47 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         Some(Ok(rel)) => {
             if let Some(hint) = &rel.empty_repo_hint {
                 fallback_msg = Some((false, hint.clone()));
+                if rel.probe_truncated {
+                    summary_box = summary_box.child(render_probe_truncated_banner(
+                        "modal-updater-continue-probe",
+                        rel.skipped_incomplete_count,
+                        rel.truncation_reason.as_deref(),
+                        busy,
+                        ProbeContinueTarget::ReleaseUpdate,
+                        &theme,
+                        cx,
+                    ));
+                }
+            } else if rel.probe_truncated && !rel.has_update {
+                summary_box = summary_box.child(render_probe_truncated_banner(
+                    "modal-updater-continue-probe",
+                    rel.skipped_incomplete_count,
+                    rel.truncation_reason.as_deref(),
+                    busy,
+                    ProbeContinueTarget::ReleaseUpdate,
+                    &theme,
+                    cx,
+                ));
+                fallback_msg = Some((
+                    false,
+                    "本轮探测在找到完整可用版本前已暂停，可点击「继续探测更早版本」向更早历史版本继续搜索。".to_string(),
+                ));
             } else {
                 let is_ready_for_this = app.updater_installed_app.is_some()
                     && app.updater_ready_tag.as_deref() == Some(rel.latest_tag.as_str());
+                let is_manual_ready = matches!(
+                    &app.updater_install_outcome,
+                    Some(InstallOutcome::ManualPackageReady { .. })
+                );
                 let ch_label = rel.channel.label();
                 let (status_icon, status_line, status_color): (LucideIcon, String, Hsla) =
-                    if is_ready_for_this {
+                    if is_ready_for_this && is_manual_ready {
+                        (
+                            LucideIcon::Download,
+                            format!("{} {} 安装包已下载（待手工完成）", ch_label, rel.latest_tag),
+                            ui_tokens::semantic_success(&theme),
+                        )
+                    } else if is_ready_for_this {
                         (
                             LucideIcon::CircleCheck,
                             format!(
@@ -6623,6 +7140,27 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             )
                         }),
                 );
+                if rel.probe_truncated {
+                    summary_box = summary_box.child(render_probe_truncated_banner(
+                        "modal-updater-continue-probe",
+                        rel.skipped_incomplete_count,
+                        rel.truncation_reason.as_deref(),
+                        busy,
+                        ProbeContinueTarget::ReleaseUpdate,
+                        &theme,
+                        cx,
+                    ));
+                } else if rel.skipped_incomplete_count > 0 {
+                    summary_box = summary_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "已跳过 {} 个不完整或缺少本平台资产的候选版本",
+                                rel.skipped_incomplete_count
+                            )),
+                    );
+                }
                 if let Some(reason) = &rel.blocked_reason {
                     summary_box = summary_box.child(
                         h_flex()
@@ -6686,10 +7224,27 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         }
     }
 
+    if let Some(InstallOutcome::ManualPackageReady {
+        pkg_path,
+        install_cmd,
+        hint,
+    }) = app.updater_install_outcome.clone()
+    {
+        summary_box = summary_box.child(render_manual_package_card(
+            "modal-updater-manual",
+            "已下载安装包（待手工完成）",
+            pkg_path,
+            install_cmd,
+            hint,
+            &theme,
+            cx,
+        ));
+    }
+
     let content_area: AnyElement = if let Some(md_notes) = notes_body {
         v_flex()
             .flex_1()
-            .min_h(px(160.))
+            .min_h(px(90.))
             .overflow_hidden()
             .rounded_md()
             .bg(theme.background)
@@ -6713,7 +7268,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         let (is_err, msg) = fallback_msg.unwrap_or((false, String::new()));
         div()
             .flex_1()
-            .min_h(px(120.))
+            .min_h(px(90.))
             .p_3()
             .rounded_md()
             .bg(theme.background)
@@ -6733,6 +7288,277 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                     .child(msg),
             )
             .into_any_element()
+    };
+
+    let side_by_side_card: Option<AnyElement> = if !test_flavor {
+        let expanded = app.updater_test_panel_expanded;
+        let test_loading = app.updater_test_releases_loading;
+        let mut card = v_flex()
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .px_2p5()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .id("modal-updater-test-panel-toggle")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_updater_test_panel(cx);
+                            }))
+                            .child(
+                                Icon::new(if expanded {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronRight
+                                })
+                                .size(px(13.))
+                                .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("安装需求测试版"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child("旁路安装独立 Arbiter Test（~/.arbiter-test/，不改写本体通道）"),
+                            ),
+                    )
+                    .when(expanded, |el| {
+                        el.child(
+                            Button::new("modal-updater-test-list-refresh")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .disabled(test_loading || busy)
+                                .icon(LucideIcon::RefreshCw)
+                                .label("刷新")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_test_releases_async(cx);
+                                })),
+                        )
+                    }),
+            );
+
+        if expanded {
+            let mut body = v_flex()
+                .px_2p5()
+                .pb_2p5()
+                .gap_1p5()
+                .border_t_1()
+                .border_color(theme.border)
+                .pt_2();
+
+            if test_loading {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("正在加载需求测试版列表..."),
+                );
+            }
+            if let Some(err) = &app.updater_test_releases_error {
+                body = body.child(
+                    div()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(ui_tokens::banner_danger_bg(&theme))
+                        .text_xs()
+                        .text_color(ui_tokens::semantic_danger(&theme))
+                        .child(err.clone()),
+                );
+            }
+            if let Some(test_list) = &app.updater_test_releases {
+                if test_list.probe_truncated {
+                    body = body.child(render_probe_truncated_banner(
+                        "modal-updater-sbs-continue-probe",
+                        test_list.skipped_incomplete_count,
+                        test_list.truncation_reason.as_deref(),
+                        busy || test_loading,
+                        ProbeContinueTarget::TestReleaseList,
+                        &theme,
+                        cx,
+                    ));
+                }
+                if test_list.items.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("暂无可用的需求测试版"),
+                    );
+                } else {
+                    let mut list_box = v_flex()
+                        .id("modal-updater-test-list-scroll")
+                        .gap_1()
+                        .max_h(px(130.))
+                        .overflow_y_scroll();
+                    for (idx, item) in test_list.items.iter().enumerate() {
+                        let slug_for_install = item.slug.clone();
+                        let can_sbs_install =
+                            !busy && (item.matched_asset.is_some() || !item.detail_hydrated);
+                        let install_label = if item.matched_asset.is_some() {
+                            "下载安装"
+                        } else if !item.detail_hydrated {
+                            "探测并安装"
+                        } else {
+                            "无匹配包"
+                        };
+                        list_box = list_box.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded_sm()
+                                .bg(ui_tokens::card_surface_bg(&theme))
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(item.slug.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.primary.opacity(0.1))
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(theme.primary)
+                                                .child(item.latest_tag.clone()),
+                                        )
+                                        .when(!item.published_at.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(item.published_at.clone()),
+                                            )
+                                        })
+                                        .when(
+                                            !item.detail_hydrated && item.published_at.is_empty(),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("待探测"),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "modal-updater-test-install-{idx}"
+                                    )))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .disabled(!can_sbs_install)
+                                    .icon(LucideIcon::Download)
+                                    .label(install_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.install_side_by_side_test_release_async(
+                                            slug_for_install.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        );
+                    }
+                    body = body.child(list_box);
+                }
+            }
+            if app.updater_side_by_side_app.is_some() {
+                let sbs_tag = app
+                    .updater_side_by_side_tag
+                    .as_deref()
+                    .unwrap_or("Arbiter Test");
+                body = body.child(
+                    h_flex()
+                        .p_2()
+                        .gap_2()
+                        .justify_between()
+                        .items_center()
+                        .rounded_sm()
+                        .bg(theme.primary.opacity(0.08))
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.28))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Icon::new(LucideIcon::CircleCheck)
+                                        .size(px(13.))
+                                        .text_color(ui_tokens::semantic_success(&theme)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(format!("已旁路安装 {sbs_tag}")),
+                                ),
+                        )
+                        .child(
+                            Button::new("modal-updater-launch-sbs")
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Play)
+                                .label("立即启动 Arbiter Test")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.launch_side_by_side_test_app_action(cx);
+                                })),
+                        ),
+                );
+            }
+            if let Some((pkg_path, install_cmd, hint)) = app.updater_side_by_side_manual.clone() {
+                body = body.child(render_manual_package_card(
+                    "modal-updater-sbs-manual",
+                    "已下载测试版安装包（待手工完成）",
+                    pkg_path,
+                    install_cmd,
+                    hint,
+                    &theme,
+                    cx,
+                ));
+            }
+            card = card.child(body);
+        }
+        Some(card.into_any_element())
+    } else {
+        None
     };
 
     let is_ready_for_latest = app.updater_installed_app.is_some()
@@ -6770,10 +7596,15 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     };
     let releases_url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases");
 
+    let footer_outcome = app.updater_install_outcome.clone();
+    let footer_installed_app = app.updater_installed_app.clone();
+    let footer_installed_replaced = app.updater_installed_replaced;
+
     v_flex()
         .id("modal-updater-card")
         .relative()
         .occlude()
+        .overflow_hidden()
         .w(px(w))
         .h(px(h))
         .p_5()
@@ -6794,7 +7625,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(format!(
-                            "检查更新 (v{CURRENT_VERSION} · {})",
+                            "检查更新 · {} (v{CURRENT_VERSION} · {})",
+                            app_display_name(),
                             current_actual_channel().label()
                         )),
                 )
@@ -6870,6 +7702,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         )
         .child(summary_box)
         .child(content_area)
+        .when_some(side_by_side_card, |el, card| el.child(card))
         .child(
             h_flex()
                 .gap_2()
@@ -6955,38 +7788,57 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     })),
                             )
                         })
-                        .when_some(app.updater_installed_app.clone(), |el, inst_path| {
-                            if app.updater_installed_replaced {
+                        .when(
+                            matches!(
+                                &footer_outcome,
+                                Some(
+                                    InstallOutcome::ReplacedReadyToRelaunch { .. }
+                                        | InstallOutcome::WindowsRelaunchReady { .. }
+                                )
+                            ) || (footer_outcome.is_none()
+                                && footer_installed_app.is_some()
+                                && footer_installed_replaced),
+                            |el| {
                                 el.child(
                                     Button::new("modal-updater-relaunch")
                                         .primary()
                                         .with_size(Size::Small)
                                         .icon(LucideIcon::RefreshCw)
-                                        .label("立即重启")
+                                        .label("立即重启完成更新")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.relaunch_updated_app_action(cx);
                                         })),
                                 )
-                            } else {
+                            },
+                        )
+                        .when_some(
+                            match &footer_outcome {
+                                Some(InstallOutcome::ManualPackageReady { pkg_path, .. }) => {
+                                    Some(pkg_path.clone())
+                                }
+                                None if !footer_installed_replaced => footer_installed_app.clone(),
+                                _ => None,
+                            },
+                            |el, inst_path| {
                                 el.child(
                                     Button::new("modal-updater-open-pkg-dir")
                                         .primary()
                                         .with_size(Size::Small)
                                         .icon(LucideIcon::FolderOpen)
-                                        .label("打开安装包目录")
+                                        .label("打开所在目录")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let dir = inst_path.parent().unwrap_or(&inst_path);
                                             this.open_path_in_os(dir, cx);
                                         })),
                                 )
-                            }
-                        }),
+                            },
+                        ),
                 ),
         )
         .child(render_box_resize_grip(
             "updater",
-            (640.0, 520.0),
-            (480.0, 360.0),
+            (640.0, 540.0),
+            (480.0, 380.0),
             &theme,
             cx,
         ))
@@ -8801,6 +9653,11 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
     let theme = cx.theme().clone();
     let unsaved = app.collect_all_unsaved_files(cx);
     let any_busy_term = app.hub.any_busy();
+    let is_relaunch = matches!(
+        app.pending_exit_intent,
+        Some(PendingExitIntent::UpdateRelaunch { .. })
+    );
+    let pty_host_active = app.hub.is_pty_host_active();
     let warn = ui_tokens::semantic_warning(&theme);
     let danger = ui_tokens::semantic_danger(&theme);
 
@@ -8839,11 +9696,47 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
         );
     }
 
+    let title_text = if is_relaunch {
+        "重启更新前存在未保存的文件修改"
+    } else {
+        "退出前存在未保存的文件修改"
+    };
+    let desc_text = if is_relaunch {
+        format!(
+            "以下 {} 个文件仍有未保存到磁盘的修改，是否在重启更新前保存？",
+            unsaved.len()
+        )
+    } else {
+        format!(
+            "以下 {} 个文件仍有未保存到磁盘的修改，是否在退出前保存？",
+            unsaved.len()
+        )
+    };
+    let busy_hint_text = if is_relaunch {
+        if pty_host_active {
+            "提示：当前同时有运行中或等待审批的 CLI 终端，重启后后台无损保活并自动续接。"
+        } else {
+            "提示：PTY Host 未启用，当前为本地直连模式，继续重启更新将终止运行中的 CLI 终端。"
+        }
+    } else {
+        "提示：当前同时有运行中或等待审批的 CLI 终端，确认文件处理后下一步将确认终端处理方式。"
+    };
+    let discard_label = if is_relaunch {
+        "不保存直接重启更新"
+    } else {
+        "不保存直接退出"
+    };
+    let save_label = if is_relaunch {
+        "保存全部并重启更新"
+    } else {
+        "保存全部并退出"
+    };
+
     v_flex()
         .id("modal-unsaved-exit-card")
         .relative()
         .occlude()
-        .w(px(500.))
+        .w(px(520.))
         .p_5()
         .gap_3()
         .rounded_xl()
@@ -8866,17 +9759,14 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("存在未保存的文件修改"),
+                        .child(title_text),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "以下 {} 个文件仍有未保存到磁盘的修改，是否在退出前保存？",
-                    unsaved.len()
-                )),
+                .child(desc_text),
         )
         .child(list_box)
         .when(any_busy_term, |el| {
@@ -8888,7 +9778,7 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                     .bg(ui_tokens::banner_warning_bg(&theme))
                     .text_xs()
                     .text_color(warn)
-                    .child("提示：当前同时有运行中的 CLI 终端，确认退出将一并终止它们。"),
+                    .child(busy_hint_text),
             )
         })
         .child(
@@ -8902,7 +9792,7 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .with_size(Size::Small)
                         .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_unsaved_exit_modal = false;
+                            this.cancel_pending_exit();
                             cx.notify();
                         })),
                 )
@@ -8910,13 +9800,11 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                     Button::new("unsaved-exit-discard")
                         .danger()
                         .with_size(Size::Small)
-                        .label("不保存直接退出")
+                        .label(discard_label)
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.unsaved_exit_resolved = true;
                             this.show_unsaved_exit_modal = false;
-                            this.force_quit_confirmed = true;
-                            this.lsp.shutdown_all_detached();
-                            this.hub.shutdown_all();
-                            cx.quit();
+                            this.continue_pending_exit(cx);
                         })),
                 )
                 .child(
@@ -8924,21 +9812,22 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                         .primary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::SaveAll)
-                        .label("保存全部并退出")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .label(save_label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             match this.save_every_unsaved_file_across_workspaces(cx) {
                                 Ok(_) => {
+                                    this.unsaved_exit_resolved = true;
                                     this.show_unsaved_exit_modal = false;
-                                    this.force_quit_confirmed = true;
-                                    this.lsp.shutdown_all_detached();
-                                    this.hub.shutdown_all();
-                                    cx.quit();
+                                    this.continue_pending_exit(cx);
                                 }
                                 Err(err) => {
-                                    this.show_unsaved_exit_modal = false;
+                                    this.cancel_pending_exit();
                                     this.set_notice(
                                         true,
-                                        format!("保存失败，已取消退出: {err}"),
+                                        format!(
+                                            "保存失败，已取消{}: {err}",
+                                            if is_relaunch { "重启更新" } else { "退出" }
+                                        ),
                                         cx,
                                     );
                                 }
@@ -8947,6 +9836,186 @@ fn render_unsaved_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>)
                 ),
         )
         .when(false, |el| el.border_color(danger))
+        .into_any_element()
+}
+
+/// 手动退出存在运行中或待审批终端时的二选一确认弹窗
+fn render_busy_exit_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let busy_items = app.hub.busy_terminals_summary();
+    let pty_host_active = app.hub.is_pty_host_active();
+    let warn = ui_tokens::semantic_warning(&theme);
+
+    let mut list_box = v_flex()
+        .id("busy-exit-list")
+        .max_h(px(240.))
+        .overflow_y_scroll()
+        .p_2()
+        .gap_1p5()
+        .rounded_md()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border);
+
+    for item in &busy_items {
+        let state_color = ui_tokens::agent_state_color(item.state, &theme);
+        let state_label = match item.state {
+            AgentState::WaitingApproval => "待审批",
+            AgentState::Busy => "运行中",
+            AgentState::Starting => "启动中",
+            AgentState::Idle => "空闲",
+            AgentState::Exited => "已退出",
+        };
+        list_box = list_box.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(theme.popover)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(state_color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(item.workspace_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(item.display_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("@{}", item.agent_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(state_color.opacity(0.14))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(state_color)
+                        .child(state_label),
+                ),
+        );
+    }
+
+    v_flex()
+        .id("modal-busy-exit-card")
+        .relative()
+        .occlude()
+        .w(px(560.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(warn.opacity(0.45))
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .size(px(18.))
+                        .text_color(warn),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("存在运行中或待审批的 CLI 终端"),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "以下 {} 个跨工作区终端仍在执行任务或等待审批，请选择退出时的处理方式：",
+                    busy_items.len()
+                )),
+        )
+        .child(list_box)
+        .when(!pty_host_active, |el| {
+            el.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ui_tokens::banner_warning_bg(&theme))
+                    .text_xs()
+                    .text_color(warn)
+                    .child("提示：PTY Host 未启用，当前为本地直连模式，无法后台保活，仅可终止全部终端并退出。"),
+            )
+        })
+        .child(
+            h_flex()
+                .pt_1()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("busy-exit-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_pending_exit();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("busy-exit-kill-all")
+                        .danger()
+                        .with_size(Size::Small)
+                        .label("终止全部终端并退出")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirmed_exit_policy = Some(ExitTerminalPolicy::KillAll);
+                            this.show_busy_exit_modal = false;
+                            this.continue_pending_exit(cx);
+                        })),
+                )
+                .child(
+                    Button::new("busy-exit-keep-alive")
+                        .primary()
+                        .with_size(Size::Small)
+                        .disabled(!pty_host_active)
+                        .label("后台保活（下次打开续接）")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.hub.is_pty_host_active() {
+                                return;
+                            }
+                            this.confirmed_exit_policy = Some(ExitTerminalPolicy::KeepAliveDetach);
+                            this.show_busy_exit_modal = false;
+                            this.continue_pending_exit(cx);
+                        })),
+                ),
+        )
         .into_any_element()
 }
 

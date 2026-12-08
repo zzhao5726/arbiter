@@ -42,21 +42,19 @@ use arbiter_index::{
     set_extra_search_paths, validate_jdk_home, validate_jdtls_bin,
 };
 use arbiter_plugin::{
-    AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult, NativeCliSession,
-    OpenSpecChangeSummary, OpenSpecCliConfig, OpenSpecCliStatus, OpenSpecStoreEntry,
-    OpenSpecWorkspaceSnapshot, ParallelApplyTask, PendingHubChange, PluginHost,
+    ArchiveBaseProbeResult, AgentQuotaCard, CliProvider, CliVersionStatus, GitRemoteProbeResult,
+    NativeCliSession, OpenSpecChangeSummary, OpenSpecCliConfig, OpenSpecCliStatus,
+    OpenSpecStoreEntry, OpenSpecWorkspaceSnapshot, ParallelApplyTask, PendingHubChange, PluginHost,
     PluginRenderContext, PromptInjectionConfig, RepoArchiveBranchInput, RepoSpecUnit, UiNode,
     UsageModalTab, UsageRange, UsageSnapshot, WorkspaceArchiveReport,
     archive_openspec_repo_with_branch_and_mr, archive_openspec_workspace_with_branches,
-    build_terminal_resume_shell_cmd, builtin_shell_provider,
-    collect_local_token_usage, collect_search_paths,
-    compute_design_docs_sha256, compute_proposal_line_diff, compute_sha256_hex,
-    compute_validate_docs_sha256, create_openspec_change_ex,
+    build_terminal_resume_shell_cmd, builtin_shell_provider, collect_local_token_usage,
+    collect_search_paths, compute_design_docs_sha256, compute_proposal_line_diff,
+    compute_sha256_hex, compute_validate_docs_sha256, create_openspec_change_ex,
     default_model_flag_for_bin, delete_native_session, detect_native_default_model,
-    dir_has_openspec, discover_native_sessions,
-    extract_chinese_proposal_title, extract_proposal_title_from_file, find_subrepo_change_dir,
-    init_openspec_repo, init_unqueried_agent_cards, is_legacy_design_docs_fingerprint,
-    list_openspec_change_summaries,
+    dir_has_openspec, discover_native_sessions, extract_chinese_proposal_title,
+    extract_proposal_title_from_file, find_subrepo_change_dir, init_openspec_repo,
+    init_unqueried_agent_cards, is_legacy_design_docs_fingerprint, list_openspec_change_summaries,
     list_openspec_stores, load_cached_cli_version_statuses, load_openspec_cli_config,
     load_openspec_workspace_with_change_id, native_session_exists, parse_proposal_version_header,
     precheck_plan_repos, prepare_openspec_amend_explore_dispatch_with_prompt_dir,
@@ -66,19 +64,17 @@ use arbiter_plugin::{
     prepare_openspec_plan_bundle_dispatch_with_scope,
     prepare_openspec_proposal_finalize_dispatch,
     prepare_openspec_stage_dispatch_ex_with_scope, CandidateRepoInfo, RepoScopeDispatchContext,
-    resolve_subrepo_change_dir,
     probe_and_check_cli_updates, probe_openspec_cli_status, probe_provider_version,
-    probe_spec_repo_remote_proposal, query_session_title, query_single_agent_native_quota,
-    refresh_env_probe_disk, rename_native_session, repo_has_commits_ahead_of_default,
-    resolve_effective_uninstall_cmd,
+    probe_repo_commits_ahead_of_base, probe_spec_repo_remote_proposal, query_session_title,
+    query_single_agent_native_quota, refresh_env_probe_disk, rename_native_session,
+    resolve_archive_target_base_branch, resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_executable_in_env, resolve_openspec_install_cmd,
-    resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd, run_provider_shell_cmd_only,
-    run_provider_shell_task, safe_ff_pull_spec_repo, save_openspec_cli_config,
-    scan_pending_hub_changes_ex, scan_unmerged_branch_changes_for_root,
-    scan_worktree_spec_units_ex, suggest_change_slug,
-    sync_proposal_from_git_ref, sync_proposal_to_target_repos,
-    amend_explore_summary_file_path, RepoValidateTarget, validate_openspec_workspace_ex,
-    workspace_session_match_score,
+    resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd, resolve_subrepo_change_dir,
+    run_provider_shell_cmd_only, run_provider_shell_task, safe_ff_pull_spec_repo,
+    save_openspec_cli_config, scan_pending_hub_changes_ex,
+    scan_unmerged_branch_changes_for_root, scan_worktree_spec_units_ex, suggest_change_slug,
+    sync_proposal_from_git_ref, sync_proposal_to_target_repos, amend_explore_summary_file_path,
+    RepoValidateTarget, validate_openspec_workspace_ex, workspace_session_match_score,
 };
 use arbiter_swarm::{
     AgentRole, AgentState, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
@@ -92,11 +88,13 @@ use arbiter_swarm::{
 };
 pub(crate) use arbiter_swarm::{is_human_actor, is_manual_acceptance_task};
 use arbiter_workspace::{
-    BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError, RemoveSubRepoOptions,
-    RepoMountPlan, RepoRemoveReadiness, RootProject, SpecHubConfig, SpecHubMode, Workspace,
-    WorkspaceId, WorkspaceKind, add_sub_repos, add_sub_repos_ex, arbiter_home,
+    BaseRefOrigin, BranchNamingConfig, ProjectId, ProjectStore, RemoveGuardError,
+    RemoveSubRepoOptions, RepoMountPlan, RepoRemoveReadiness, RootProject, SpecHubConfig,
+    SpecHubMode, Workspace, WorkspaceId, WorkspaceKind, arbiter_home,
     create_spec_worktree_workspace, delete_worktree_workspace_with_report,
-    inspect_repo_remove_readiness, normalize_user_path, remove_sub_repo_with_options,
+    inspect_repo_remove_readiness, is_test_flavor, normalize_branch_short_name,
+    normalize_user_path, remove_sub_repo_with_options,
+    worktree_ops::{add_sub_repos_ex_with_report, add_sub_repos_with_report},
 };
 use gpui_kit::component::input::{
     EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, InputState, Position,
@@ -112,8 +110,12 @@ use crate::search_replace::{
 use crate::self_check::sync_arbiter_ctl_binary;
 use crate::terminal_view::TerminalView;
 use crate::updater::{
-    ReleaseChannel, ReleaseCheckResult, UpdateDownloadProgress, UpdaterConfig, check_latest_release,
-    current_actual_channel, download_and_install_release, load_updater_config, relaunch_app,
+    InstallMode, InstallOutcome, ParsedReleaseKind, PendingInstallIntent, ReleaseChannel,
+    ReleaseCheckResult, TestReleaseListResult, UpdateDownloadProgress, UpdaterConfig,
+    check_latest_release, check_latest_release_with_cursor, check_latest_test_release,
+    clear_pending_install_intent, current_actual_channel, current_test_slug,
+    download_and_install_release_with_mode, launch_installed_app, list_test_releases,
+    load_updater_config, parse_release_tag, relaunch_app, save_pending_install_intent,
     save_updater_config,
 };
 
@@ -168,6 +170,20 @@ pub enum OpenFileKind {
     Text,
     Image { byte_size: u64 },
     Binary { byte_size: u64 },
+}
+
+/// 待确认的统一退出/更新重启意图
+#[derive(Clone, Debug)]
+pub enum PendingExitIntent {
+    ManualQuit,
+    UpdateRelaunch { target_app: PathBuf },
+}
+
+/// 手动退出时针对活跃终端的处理策略
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitTerminalPolicy {
+    KeepAliveDetach,
+    KillAll,
 }
 
 pub fn is_image_preview_file(path: &Path) -> bool {
@@ -492,6 +508,30 @@ fn clear_transient_board_context_pure(
     *create_task_assignee = None;
 }
 
+/// 归档单仓目标基准分支的解析来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveBaseSource {
+    /// Worktree 挂载记录中的显式基准分支
+    WorktreeBase,
+    /// 根项目配置 `repo_base_branches` 中的仓级默认基准
+    ProjectConfig,
+    /// 由仓本地/远端分支自动推导
+    AutoDetected,
+    /// 非 Git 本地目录（如本地 OpenSpec 文档目录）
+    NonGitLocal,
+}
+
+impl ArchiveBaseSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorktreeBase => "Worktree 基准",
+            Self::ProjectConfig => "项目配置",
+            Self::AutoDetected => "自动推导",
+            Self::NonGitLocal => "非 Git 本地目录",
+        }
+    }
+}
+
 /// 阶段交付弹窗与顶栏角标复用的单仓变动摘要
 #[derive(Debug, Clone)]
 pub struct DeliverRepoSummary {
@@ -507,6 +547,10 @@ pub struct DeliverRepoSummary {
     pub changed_files: Vec<String>,
     pub spec_change_dir_name: Option<String>,
     pub recommended_for_scope: bool,
+    pub default_archive_base_branch: String,
+    pub default_archive_base_origin: Option<BaseRefOrigin>,
+    pub base_branch_source: ArchiveBaseSource,
+    pub archive_base_probe: Option<ArchiveBaseProbeResult>,
 }
 
 /// 阶段交付单仓执行分支分类（避免纯推送场景误走空 commit）
@@ -2024,6 +2068,8 @@ pub struct ArbiterApp {
     pub spec_settings_hub_branch_tpl_input: Entity<InputState>,
     pub spec_settings_code_branch_tpl_input: Entity<InputState>,
     pub spec_settings_commit_tpl_input: Entity<InputState>,
+    pub spec_settings_repo_base_branches: HashMap<String, String>,
+    pub spec_settings_repo_base_inputs: HashMap<String, Entity<InputState>>,
 
     // OpenSpec CLI 核心引擎生命周期管理
     pub openspec_cli_status: Option<OpenSpecCliStatus>,
@@ -2180,6 +2226,11 @@ pub struct ArbiterApp {
     pub cached_spec_root_has_remote: bool,
     pub cached_repo_unpushed_counts: HashMap<String, usize>,
     pub cached_mounted_biz_repos_with_remote: Vec<PathBuf>,
+    pub archive_target_base_overrides: HashMap<String, (Option<BaseRefOrigin>, String)>,
+    pub cached_archive_base_probes:
+        HashMap<(PathBuf, Option<BaseRefOrigin>, String), ArchiveBaseProbeResult>,
+    pub busy_archive_ahead_recompute: HashSet<(PathBuf, Option<BaseRefOrigin>, String)>,
+    pub cached_archive_auto_bases: HashMap<PathBuf, (Option<BaseRefOrigin>, String)>,
     pub tasks_checks_expanded: bool,
     pub stage_history_expanded: bool,
     pub stage_action_menu_open: bool,
@@ -2444,13 +2495,28 @@ pub struct ArbiterApp {
     pub updater_ready_tag: Option<String>,
     pub updater_auto_downloaded_tag: Option<String>,
     pub updater_channel_switch_error: Option<String>,
+    pub updater_probe_cursor: usize,
+    pub updater_result_test_slug: Option<String>,
+    pub updater_pending_switch_target: Option<(ReleaseChannel, Option<String>)>,
+    pub updater_install_outcome: Option<InstallOutcome>,
+    pub updater_pending_install_intent: Option<PendingInstallIntent>,
+    pub updater_side_by_side_app: Option<PathBuf>,
+    pub updater_side_by_side_tag: Option<String>,
+    pub updater_side_by_side_manual: Option<(PathBuf, String, String)>,
+    pub updater_test_releases: Option<TestReleaseListResult>,
+    pub updater_test_releases_loading: bool,
+    pub updater_test_releases_error: Option<String>,
+    pub updater_test_panel_expanded: bool,
 
     // 悬浮 Toast 与关闭确认
     pub status_banner: Option<(bool, String)>,
     pub notice_seq: u64,
-    pub pending_force_close: bool,
+    pub pending_exit_intent: Option<PendingExitIntent>,
+    pub confirmed_exit_policy: Option<ExitTerminalPolicy>,
+    pub unsaved_exit_resolved: bool,
+    pub exit_finalized: bool,
     pub show_unsaved_exit_modal: bool,
-    pub force_quit_confirmed: bool,
+    pub show_busy_exit_modal: bool,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -2491,10 +2557,28 @@ impl ArbiterApp {
         let hub = SwarmHub::new(home.clone(), ctl_bin_dir);
         hub.attach_project_store(store.clone());
 
-        let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
         let plugin_host =
             Arc::new(PluginHost::load_from_home(&home).expect("初始化 Arbiter 插件宿主失败"));
         set_extra_search_paths(collect_search_paths());
+        let approval_patterns: HashMap<String, Vec<String>> = plugin_host
+            .providers()
+            .into_iter()
+            .filter(|p| !p.approval_patterns.is_empty())
+            .map(|p| (p.id, p.approval_patterns))
+            .collect();
+        hub.set_provider_approval_patterns(approval_patterns);
+
+        match crate::self_check::sync_pty_host_binary(&home) {
+            Ok(path) => hub.set_pty_host_binary(path),
+            Err(err) => {
+                eprintln!(
+                    "[arbiter] 同步 arbiter-pty-host 二进制失败，将平滑降级为本地直连模式: {err:#}"
+                );
+            }
+        }
+        hub.attach_all_live_host_terminals();
+
+        let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
         let selected_provider_id = plugin_host
             .available_providers()
             .first()
@@ -2801,11 +2885,27 @@ impl ArbiterApp {
             rail_sessions_expanded.insert(ws_id, true);
         }
         let mut updater_config = load_updater_config();
-        if current_actual_channel() == ReleaseChannel::Beta
+        let actual_channel = current_actual_channel();
+        if actual_channel == ReleaseChannel::Preview
             && updater_config.channel == ReleaseChannel::Stable
         {
-            updater_config.channel = ReleaseChannel::Beta;
+            updater_config.channel = ReleaseChannel::Preview;
             let _ = save_updater_config(&updater_config);
+        } else if is_test_flavor() {
+            let mut changed = false;
+            if updater_config.channel != ReleaseChannel::Test {
+                updater_config.channel = ReleaseChannel::Test;
+                changed = true;
+            }
+            if updater_config.tracked_test_slug.is_none()
+                && let Some(slug) = current_test_slug()
+            {
+                updater_config.tracked_test_slug = Some(slug);
+                changed = true;
+            }
+            if changed {
+                let _ = save_updater_config(&updater_config);
+            }
         }
         let editor_auto_save = load_editor_auto_save(&home);
         let terminal_font_size = load_terminal_prefs().font_size;
@@ -3426,6 +3526,8 @@ impl ArbiterApp {
             spec_settings_hub_branch_tpl_input,
             spec_settings_code_branch_tpl_input,
             spec_settings_commit_tpl_input,
+            spec_settings_repo_base_branches: HashMap::new(),
+            spec_settings_repo_base_inputs: HashMap::new(),
             openspec_cli_status: None,
             openspec_cli_config,
             openspec_cli_checking: false,
@@ -3560,6 +3662,10 @@ impl ArbiterApp {
             cached_spec_root_has_remote: false,
             cached_repo_unpushed_counts: HashMap::new(),
             cached_mounted_biz_repos_with_remote: Vec::new(),
+            archive_target_base_overrides: HashMap::new(),
+            cached_archive_base_probes: HashMap::new(),
+            busy_archive_ahead_recompute: HashSet::new(),
+            cached_archive_auto_bases: HashMap::new(),
             tasks_checks_expanded: false,
             stage_history_expanded: false,
             stage_action_menu_open: false,
@@ -3813,11 +3919,26 @@ impl ArbiterApp {
             updater_ready_tag: None,
             updater_auto_downloaded_tag: None,
             updater_channel_switch_error: None,
+            updater_probe_cursor: 0,
+            updater_result_test_slug: None,
+            updater_pending_switch_target: None,
+            updater_install_outcome: None,
+            updater_pending_install_intent: None,
+            updater_side_by_side_app: None,
+            updater_side_by_side_tag: None,
+            updater_side_by_side_manual: None,
+            updater_test_releases: None,
+            updater_test_releases_loading: false,
+            updater_test_releases_error: None,
+            updater_test_panel_expanded: false,
             status_banner: None,
             notice_seq: 0,
-            pending_force_close: false,
+            pending_exit_intent: None,
+            confirmed_exit_policy: None,
+            unsaved_exit_resolved: false,
+            exit_finalized: false,
             show_unsaved_exit_modal: false,
-            force_quit_confirmed: false,
+            show_busy_exit_modal: false,
             _subscriptions: subscriptions,
         };
 
@@ -4408,7 +4529,7 @@ impl ArbiterApp {
                 .timer(Duration::from_millis(delay_ms))
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.notice_seq == seq && !app.pending_force_close {
+                if app.notice_seq == seq && app.pending_exit_intent.is_none() {
                     app.status_banner = None;
                     cx.notify();
                 }
@@ -4420,7 +4541,6 @@ impl ArbiterApp {
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         self.status_banner = None;
-        self.pending_force_close = false;
         cx.notify();
     }
 
@@ -4535,37 +4655,115 @@ impl ArbiterApp {
         }
     }
 
-    /// 窗口关闭确认：存在未保存文件时弹出保存确认框；存在 Busy/WaitingApproval 终端时拦截一次提示确认；退出前清理合并租约
-    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.force_quit_confirmed {
-            if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
-                let _ = cleanup_merge_lease(lease);
-            }
-            self.lsp.shutdown_all_detached();
-            self.hub.shutdown_all();
-            return true;
+    /// 退出或重启前清理当前活跃合并租约
+    fn cleanup_active_merge_lease(&self) {
+        if let Some(lease) = self
+            .merge_resolver
+            .as_ref()
+            .and_then(|r| r.session.lease.as_ref())
+        {
+            let _ = cleanup_merge_lease(lease);
         }
-        if !self.collect_all_unsaved_files(cx).is_empty() {
+    }
+
+    /// 取消当前待确认的退出或更新重启意图并关闭对应弹窗
+    pub fn cancel_pending_exit(&mut self) {
+        if matches!(
+            self.pending_exit_intent,
+            Some(PendingExitIntent::UpdateRelaunch { .. })
+        ) && self.updater_pending_install_intent.is_some()
+        {
+            clear_pending_install_intent();
+        }
+        self.pending_exit_intent = None;
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.show_unsaved_exit_modal = false;
+        self.show_busy_exit_modal = false;
+    }
+
+    /// 统一推进退出与更新重启状态机（依次完成未保存检查、活跃终端策略确认与收尾）
+    pub fn continue_pending_exit(&mut self, cx: &mut Context<Self>) {
+        if self.exit_finalized {
+            cx.quit();
+            return;
+        }
+        let Some(intent) = self.pending_exit_intent.clone() else {
+            return;
+        };
+        if !self.unsaved_exit_resolved && !self.collect_all_unsaved_files(cx).is_empty() {
             self.close_all_modals();
             self.show_unsaved_exit_modal = true;
             cx.notify();
-            return false;
+            return;
         }
-        if self.pending_force_close || !self.hub.any_busy() {
-            if let Some(lease) = self.merge_resolver.as_ref().and_then(|r| r.session.lease.as_ref()) {
-                let _ = cleanup_merge_lease(lease);
+        match intent {
+            PendingExitIntent::UpdateRelaunch { target_app } => {
+                if target_app.as_os_str().is_empty() || !target_app.exists() {
+                    clear_pending_install_intent();
+                    self.cancel_pending_exit();
+                    self.set_notice(true, "未找到待更新重启的目标安装包或应用路径", cx);
+                    return;
+                }
+                self.cleanup_active_merge_lease();
+                self.hub.detach_all();
+                match relaunch_app(&target_app) {
+                    Err(e) => {
+                        clear_pending_install_intent();
+                        self.cancel_pending_exit();
+                        self.hub.recover_after_failed_detach();
+                        self.set_notice(true, format!("重启新版失败，已恢复当前会话: {e:#}"), cx);
+                        cx.notify();
+                    }
+                    Ok(()) => {
+                        self.lsp.shutdown_all_detached();
+                        self.exit_finalized = true;
+                        cx.quit();
+                    }
+                }
             }
-            self.lsp.shutdown_all_detached();
-            self.hub.shutdown_all();
+            PendingExitIntent::ManualQuit => match self.confirmed_exit_policy {
+                Some(ExitTerminalPolicy::KeepAliveDetach) => {
+                    self.cleanup_active_merge_lease();
+                    self.hub.detach_all();
+                    self.lsp.shutdown_all_detached();
+                    self.exit_finalized = true;
+                    cx.quit();
+                }
+                Some(ExitTerminalPolicy::KillAll) => {
+                    self.cleanup_active_merge_lease();
+                    self.hub.kill_all();
+                    self.lsp.shutdown_all_detached();
+                    self.exit_finalized = true;
+                    cx.quit();
+                }
+                None => {
+                    if self.hub.busy_terminals_summary().is_empty() {
+                        self.cleanup_active_merge_lease();
+                        self.hub.kill_all();
+                        self.lsp.shutdown_all_detached();
+                        self.exit_finalized = true;
+                        cx.quit();
+                    } else {
+                        self.close_all_modals();
+                        self.show_busy_exit_modal = true;
+                        cx.notify();
+                    }
+                }
+            },
+        }
+    }
+
+    /// 窗口关闭确认：由统一退出状态机依次校验未保存文件与活跃/待审批 CLI 终端处理策略
+    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.exit_finalized {
             return true;
         }
-        self.pending_force_close = true;
-        self.status_banner = Some((
-            true,
-            "当前仍有运行中或等待审批的 CLI 终端：再次点击窗口关闭按钮可强制终止并退出".to_string(),
-        ));
-        cx.notify();
-        false
+        self.pending_exit_intent = Some(PendingExitIntent::ManualQuit);
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.continue_pending_exit(cx);
+        self.exit_finalized
     }
 
     /// 统一切换并持久化工作区当前激活终端焦点（并更新跨工作区记忆缓存）
@@ -4654,9 +4852,7 @@ impl ArbiterApp {
         self.inline_create = None;
         self.inline_create_sub = None;
         self.expanded_ro_ref.clear();
-        if self.hub.workspace_terminals(workspace_id).is_empty() {
-            self.restore_saved_terminals_for(workspace_id, true, cx);
-        }
+        self.restore_saved_terminals_for(workspace_id, true, cx);
 
         let terms = self.hub.workspace_terminals(workspace_id);
         if ws_changed {
@@ -4922,11 +5118,10 @@ impl ArbiterApp {
         if let Some(existing) = self.terminal_views.get(&key).cloned() {
             if !Arc::ptr_eq(&existing.read(cx).term, term) {
                 existing.update(cx, |tv, cx| {
-                    tv.term = term.clone();
+                    tv.rebind_terminal(term.clone(), cx);
                     tv.focus_handle = fh.clone();
                     tv.app = app_weak.clone();
                     tv.set_font_size(font_size, cx);
-                    cx.notify();
                 });
             }
             return existing;
@@ -5115,6 +5310,7 @@ impl ArbiterApp {
             || self.show_cli_edit_modal
             || self.force_delete_ws_confirm.is_some()
             || self.show_unsaved_exit_modal
+            || self.show_busy_exit_modal
             || !self.pending_rail_delete_sessions.is_empty()
             || self.show_sessions_modal
             || self.show_usage_modal
@@ -5185,6 +5381,7 @@ impl ArbiterApp {
             self.current_file = None;
             self.diff_groups.clear();
             self.current_diff = None;
+            self.clear_transient_board_context();
         }
         self.set_notice(false, "已从列表移除该项目（本地文件未删除）", cx);
     }
@@ -5580,6 +5777,7 @@ impl ArbiterApp {
                                 app.deliver_drawer_tab = DeliverDrawerTab::default();
                                 app.archive_modal_confirm_step = ArchiveConfirmStep::default();
                                 app.archive_irreversible_executed = false;
+                                app.clear_transient_board_context();
                                 cx.notify();
                             }
                         }
@@ -6332,6 +6530,12 @@ impl ArbiterApp {
                 {
                     self.breadcrumbs = Default::default();
                 }
+                self.cached_archive_base_probes
+                    .retain(|(p, _, _), _| !path_matches_any_removed_root(p, removed_paths));
+                self.busy_archive_ahead_recompute
+                    .retain(|(p, _, _)| !path_matches_any_removed_root(p, removed_paths));
+                self.cached_archive_auto_bases
+                    .retain(|p, _| !path_matches_any_removed_root(p, removed_paths));
             }
         }
 
@@ -6408,7 +6612,7 @@ impl ArbiterApp {
                         (ws, proj)
                     };
 
-                    let added = add_sub_repos(&proj, &mut ws, &repos_bg, None)?;
+                    let report = add_sub_repos_with_report(&proj, &mut ws, &repos_bg, None)?;
                     let updated_spec = ws.worktree_spec().cloned();
                     {
                         let Ok(mut s) = store.lock() else {
@@ -6428,9 +6632,10 @@ impl ArbiterApp {
                         }
                         s.update_workspace(latest_ws)?;
                     }
-                    Ok::<Vec<String>, anyhow::Error>(
-                        added.into_iter().map(|r| r.repo_name).collect(),
-                    )
+                    Ok::<(Vec<String>, Vec<String>), anyhow::Error>((
+                        report.mounted.into_iter().map(|r| r.repo_name).collect(),
+                        report.warnings,
+                    ))
                 })
                 .await;
 
@@ -6445,7 +6650,7 @@ impl ArbiterApp {
                     app.busy_repo_ops.remove(&(ws_id, name.clone()));
                 }
                 match res {
-                    Ok(added_names) => {
+                    Ok((added_names, warnings)) => {
                         if let Some(sid) = suggestion_id.as_deref() {
                             let _ = app.hub.update_repo_scope_suggestion_status(
                                 ws_id,
@@ -6463,7 +6668,15 @@ impl ArbiterApp {
                         } else {
                             added_names.join("、")
                         };
-                        app.set_notice(false, format!("已挂载子仓库 {joined} 到当前 Worktree"), cx);
+                        let notice = if warnings.is_empty() {
+                            format!("已挂载子仓库 {joined} 到当前 Worktree")
+                        } else {
+                            format!(
+                                "已挂载子仓库 {joined} 到当前 Worktree（提示：{}）",
+                                warnings.join("；")
+                            )
+                        };
+                        app.set_notice(false, notice, cx);
 
                         if let Some(plan) = after_plan_bundle {
                             if !app.is_ws_repo_op_busy(ws_id) {
@@ -8164,6 +8377,7 @@ impl ArbiterApp {
         self.show_updater_modal = false;
         self.show_about_modal = false;
         self.show_unsaved_exit_modal = false;
+        self.show_busy_exit_modal = false;
         self.lsp_toolbar_menu_open = false;
         self.symbol_search = None;
         self.breadcrumbs.open_dropdown_idx = None;
@@ -8385,6 +8599,22 @@ impl ArbiterApp {
         let commit_str = proj.commit_template.clone().unwrap_or_default();
         self.spec_settings_commit_tpl_input
             .update(cx, |i, cx| i.set_value(&commit_str, window, cx));
+        self.spec_settings_repo_base_branches = proj.repo_base_branches.clone();
+        self.spec_settings_repo_base_inputs.clear();
+        for r in &proj.discovered_repos {
+            let initial = proj
+                .repo_base_branches
+                .get(&r.name)
+                .map(String::as_str)
+                .unwrap_or("")
+                .to_string();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则自动探测"));
+            if !initial.is_empty() {
+                input.update(cx, |i, cx| i.set_value(&initial, window, cx));
+            }
+            self.spec_settings_repo_base_inputs
+                .insert(r.name.clone(), input);
+        }
         self.show_project_spec_settings = true;
         cx.notify();
     }
@@ -8457,17 +8687,43 @@ impl ArbiterApp {
             .trim()
             .to_string();
         let commit_template = (!commit_raw.is_empty()).then_some(commit_raw);
+        let mut repo_base_branches: HashMap<String, String> = HashMap::new();
+        for (repo_name, val) in &self.spec_settings_repo_base_branches {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                repo_base_branches.insert(repo_name.clone(), trimmed);
+            }
+        }
+        for (repo_name, input) in &self.spec_settings_repo_base_inputs {
+            let trimmed = input.read(cx).value().trim().to_string();
+            if trimmed.is_empty() {
+                repo_base_branches.remove(repo_name);
+            } else {
+                repo_base_branches.insert(repo_name.clone(), trimmed);
+            }
+        }
 
         let res = self
             .store
             .lock()
             .map_err(|e| anyhow::anyhow!("Store 锁异常: {e}"))
-            .and_then(|mut s| s.update_project_spec_settings(pid, spec_hub, branch_naming, commit_template));
+            .and_then(|mut s| {
+                s.update_project_spec_settings_with_bases(
+                    pid,
+                    spec_hub,
+                    branch_naming,
+                    commit_template,
+                    repo_base_branches,
+                )
+            });
         match res {
             Ok(()) => {
                 self.show_project_spec_settings = false;
+                self.cached_archive_base_probes.clear();
+                self.cached_archive_auto_bases.clear();
                 self.refresh_rail_spec_overview(cx);
                 self.refresh_openspec_snapshot(cx);
+                self.refresh_diffs(cx);
                 self.set_notice(false, "已保存项目协同与规范配置", cx);
             }
             Err(e) => self.set_notice(true, format!("保存项目配置失败: {e:#}"), cx),
@@ -12528,13 +12784,15 @@ impl ArbiterApp {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.hub.workspace_terminals(ws_id).is_empty() {
+        if self.hub.is_workspace_restored(ws_id) {
             return;
         }
         let saved = self.hub.load_saved_terminals(ws_id);
         if saved.is_empty() {
+            self.hub.mark_workspace_restored(ws_id);
             return;
         }
+        let existing_terms = self.hub.workspace_terminals(ws_id);
         let all_ws_ids = self.all_workspace_ids();
         let claimed_owners = self.hub.all_claimed_session_owners(&all_ws_ids);
         let cur_record_sids: HashSet<(String, String)> = self
@@ -12563,6 +12821,18 @@ impl ArbiterApp {
         let mut preferred_active: Option<String> = None;
 
         for entry in saved {
+            if let Some(matched) = existing_terms.iter().find(|t| {
+                entry
+                    .host_terminal_id
+                    .is_some_and(|hid| t.host_terminal_id() == Some(hid))
+                    || t.agent_name == entry.agent_name
+            }) {
+                if entry.is_active {
+                    preferred_active = Some(matched.agent_name.clone());
+                }
+                continue;
+            }
+
             let Some(provider) = self.plugin_host.find_provider(&entry.provider_id) else {
                 continue;
             };
@@ -12594,6 +12864,7 @@ impl ArbiterApp {
                 ok_count += 1;
             }
         }
+        self.hub.mark_workspace_restored(ws_id);
         if skipped_dup {
             self.hub.persist_workspace_terminals(ws_id);
         }
@@ -12649,6 +12920,7 @@ impl ArbiterApp {
             auto_titled: existing.auto_titled(),
             is_active: true,
             created_at_unix: existing.created_at_unix,
+            host_terminal_id: None,
         };
         match self
             .hub
@@ -14775,7 +15047,7 @@ impl ArbiterApp {
         let clean_branch_bg = clean_branch.clone();
         let change_bg = change.clone();
         cx.spawn(async move |this, cx| {
-            let res: anyhow::Result<(PathBuf, Option<Workspace>)> = cx
+            let res: anyhow::Result<(PathBuf, Option<Workspace>, Vec<String>)> = cx
                 .background_executor()
                 .spawn(async move {
                     let mut ws_clone = ws;
@@ -14807,7 +15079,7 @@ impl ArbiterApp {
                                     }
                                 }
                             }
-                            return Ok((m_path, Some(ws_clone)));
+                            return Ok((m_path, Some(ws_clone), Vec::new()));
                         }
 
                         if same_normalized_path(&root, &hub_cfg.path) && hub_cfg.path.join(".git").exists()
@@ -14834,7 +15106,8 @@ impl ArbiterApp {
                                     Some(hub_cfg.path.clone())
                                 },
                             };
-                            add_sub_repos_ex(&project, &mut ws_clone, &[plan])?;
+                            let report =
+                                add_sub_repos_ex_with_report(&project, &mut ws_clone, &[plan])?;
                             let mounted_path = ws_clone
                                 .worktree_spec()
                                 .and_then(|s| {
@@ -14857,7 +15130,7 @@ impl ArbiterApp {
                                     }
                                 }
                             }
-                            return Ok((mounted_path, Some(ws_clone)));
+                            return Ok((mounted_path, Some(ws_clone), report.warnings));
                         }
                     }
 
@@ -14874,14 +15147,14 @@ impl ArbiterApp {
                                 }
                             }
                         }
-                        return Ok((root, Some(ws_clone)));
+                        return Ok((root, Some(ws_clone), Vec::new()));
                     }
-                    Ok((root, None))
+                    Ok((root, None, Vec::new()))
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| match res {
-                Ok((target_root, ws_updated_opt)) => {
+                Ok((target_root, ws_updated_opt, warnings)) => {
                     if let Some(ws_updated) = ws_updated_opt {
                         if let Ok(mut store) = app.store.lock() {
                             let _ = store.update_workspace(ws_updated);
@@ -14892,11 +15165,15 @@ impl ArbiterApp {
                         app.refresh_diffs(cx);
                         app.refresh_rail_spec_overview(cx);
                         app.switch_flow_to_change(target_root, None, change.clone(), cx);
-                        app.set_notice(
-                            false,
-                            format!("已从分支 {clean_branch} 获取并切换变更: {change}"),
-                            cx,
-                        );
+                        let notice = if warnings.is_empty() {
+                            format!("已从分支 {clean_branch} 获取并切换变更: {change}")
+                        } else {
+                            format!(
+                                "已从分支 {clean_branch} 获取并切换变更: {change}；注意：{}",
+                                warnings.join("；")
+                            )
+                        };
+                        app.set_notice(false, notice, cx);
                     }
                 }
                 Err(e) => {
@@ -19964,6 +20241,10 @@ impl ArbiterApp {
             &mut self.create_task_assignee,
         );
         self.cached_mounted_biz_repos_with_remote.clear();
+        self.archive_target_base_overrides.clear();
+        self.cached_archive_base_probes.clear();
+        self.busy_archive_ahead_recompute.clear();
+        self.cached_archive_auto_bases.clear();
     }
 
     fn consume_pending_amend_input_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -21256,6 +21537,213 @@ impl ArbiterApp {
     }
 
     /// 收集当前工作区全部仓库变动摘要，并按 `DeliverScope` 计算推荐预选标记（100% 只读内存缓存）
+    fn resolve_default_archive_base_for_summary(
+        &self,
+        repo_name: &str,
+        repo_path: &Path,
+        mounted: Option<&arbiter_workspace::MountedSubRepo>,
+        proj: Option<&RootProject>,
+        fallback_branch: &str,
+    ) -> (Option<BaseRefOrigin>, String, ArchiveBaseSource) {
+        if let Some(m) = mounted
+            && let Some(base_branch) = m
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return (
+                m.base_origin.clone(),
+                base_branch.to_string(),
+                ArchiveBaseSource::WorktreeBase,
+            );
+        }
+        if let Some(cfg_branch) = proj
+            .and_then(|p| p.repo_base_branches.get(repo_name))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return (
+                None,
+                cfg_branch.to_string(),
+                ArchiveBaseSource::ProjectConfig,
+            );
+        }
+        if !repo_path.join(".git").exists() {
+            return (None, String::new(), ArchiveBaseSource::NonGitLocal);
+        }
+        if let Some((origin, branch)) = self.cached_archive_auto_bases.get(repo_path) {
+            return (origin.clone(), branch.clone(), ArchiveBaseSource::AutoDetected);
+        }
+        (
+            None,
+            fallback_branch.to_string(),
+            ArchiveBaseSource::AutoDetected,
+        )
+    }
+
+    fn resolve_archive_probe_for_summary(
+        &self,
+        repo_name: &str,
+        repo_path: &Path,
+        default_origin: &Option<BaseRefOrigin>,
+        default_branch: &str,
+    ) -> Option<ArchiveBaseProbeResult> {
+        let (eff_origin, eff_branch) = self
+            .archive_target_base_overrides
+            .get(repo_name)
+            .cloned()
+            .unwrap_or_else(|| (default_origin.clone(), default_branch.to_string()));
+        self.cached_archive_base_probes
+            .get(&(repo_path.to_path_buf(), eff_origin, eff_branch))
+            .cloned()
+            .or_else(|| (!repo_path.join(".git").exists()).then_some(ArchiveBaseProbeResult::NonGitLocal))
+    }
+
+    fn resolve_repo_effective_archive_target(
+        &self,
+        repo_name: &str,
+        mounted: Option<&arbiter_workspace::MountedSubRepo>,
+        proj: Option<&RootProject>,
+    ) -> (Option<BaseRefOrigin>, Option<String>, bool) {
+        if let Some((origin, branch)) = self.archive_target_base_overrides.get(repo_name) {
+            return (
+                origin.clone(),
+                (!branch.trim().is_empty()).then(|| branch.clone()),
+                true,
+            );
+        }
+        if let Some(m) = mounted
+            && let Some(base_branch) = m
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return (m.base_origin.clone(), Some(base_branch.to_string()), true);
+        }
+        if let Some(cfg_branch) = proj
+            .and_then(|p| p.repo_base_branches.get(repo_name))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return (None, Some(cfg_branch.to_string()), true);
+        }
+        (None, None, false)
+    }
+
+    pub fn effective_archive_target_for_repo(
+        &self,
+        summary: &DeliverRepoSummary,
+    ) -> (Option<BaseRefOrigin>, String, bool) {
+        if let Some((origin, branch)) = self.archive_target_base_overrides.get(&summary.repo_name) {
+            return (origin.clone(), branch.clone(), true);
+        }
+        (
+            summary.default_archive_base_origin.clone(),
+            summary.default_archive_base_branch.clone(),
+            false,
+        )
+    }
+
+    pub fn is_archive_probe_busy(
+        &self,
+        repo_path: &Path,
+        origin: &Option<BaseRefOrigin>,
+        branch: &str,
+    ) -> bool {
+        self.busy_archive_ahead_recompute.contains(&(
+            repo_path.to_path_buf(),
+            origin.clone(),
+            branch.to_string(),
+        ))
+    }
+
+    /// 改选归档抽屉单仓目标基准分支，并立即异步校验与重算 ahead commits
+    pub fn set_archive_repo_target_base(
+        &mut self,
+        repo_name: String,
+        repo_path: PathBuf,
+        base_branch: String,
+        base_origin: Option<BaseRefOrigin>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_branch_short_name(&base_branch, Some(&repo_path));
+        if normalized.is_empty() {
+            self.reset_archive_repo_target_base(&repo_name, repo_path, cx);
+            return;
+        }
+        self.archive_target_base_overrides
+            .insert(repo_name, (base_origin.clone(), normalized.clone()));
+        self.recompute_archive_repo_probe_async(repo_path, base_origin, normalized, cx);
+    }
+
+    /// 恢复归档抽屉单仓目标基准分支为默认值，并刷新探测缓存
+    pub fn reset_archive_repo_target_base(
+        &mut self,
+        repo_name: &str,
+        repo_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.archive_target_base_overrides.remove(repo_name);
+        let proj = self.active_project();
+        let ws = self.active_workspace();
+        let mounted = ws.as_ref().and_then(|w| {
+            w.worktree_spec()
+                .and_then(|s| s.mounted_repos.iter().find(|r| r.repo_name == repo_name))
+        });
+        let (def_origin, def_branch, _) = self.resolve_default_archive_base_for_summary(
+            repo_name,
+            &repo_path,
+            mounted,
+            proj.as_ref(),
+            "",
+        );
+        if !def_branch.trim().is_empty() || !repo_path.join(".git").exists() {
+            self.recompute_archive_repo_probe_async(repo_path, def_origin, def_branch, cx);
+        } else {
+            self.refresh_diffs(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn recompute_archive_repo_probe_async(
+        &mut self,
+        repo_path: PathBuf,
+        target_origin: Option<BaseRefOrigin>,
+        target_base: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (repo_path.clone(), target_origin.clone(), target_base.clone());
+        self.busy_archive_ahead_recompute.insert(key.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let probe = cx
+                .background_executor()
+                .spawn({
+                    let rpath = repo_path.clone();
+                    let t_origin = target_origin.clone();
+                    let t_base = target_base.clone();
+                    async move {
+                        probe_repo_commits_ahead_of_base(
+                            &rpath,
+                            (!t_base.trim().is_empty()).then_some(t_base.as_str()),
+                            t_origin.as_ref(),
+                            true,
+                        )
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.busy_archive_ahead_recompute.remove(&key);
+                app.cached_archive_base_probes.insert(key, probe);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn collect_deliver_repo_summaries(&self, scope: DeliverScope) -> Vec<DeliverRepoSummary> {
         let Some(ws) = self.active_workspace() else {
             return Vec::new();
@@ -21321,6 +21809,21 @@ impl ArbiterApp {
                         .map(|f| f.rel_path.clone())
                         .collect();
                 }
+                let fallback_base = st.map(|s| s.base_branch.as_str()).unwrap_or("");
+                let (default_archive_base_origin, default_archive_base_branch, base_branch_source) =
+                    self.resolve_default_archive_base_for_summary(
+                        &r.repo_name,
+                        &r.worktree_path,
+                        Some(r),
+                        proj_opt.as_ref(),
+                        fallback_base,
+                    );
+                let archive_base_probe = self.resolve_archive_probe_for_summary(
+                    &r.repo_name,
+                    &r.worktree_path,
+                    &default_archive_base_origin,
+                    &default_archive_base_branch,
+                );
                 rows.push(DeliverRepoSummary {
                     repo_name: r.repo_name.clone(),
                     repo_path: r.worktree_path.clone(),
@@ -21334,6 +21837,10 @@ impl ArbiterApp {
                     changed_files,
                     spec_change_dir_name: resolve_repo_change_dir(&r.worktree_path),
                     recommended_for_scope: false,
+                    default_archive_base_branch,
+                    default_archive_base_origin,
+                    base_branch_source,
+                    archive_base_probe,
                 });
             }
             rows.sort_by_key(|r| r.is_spec_hub);
@@ -21365,6 +21872,20 @@ impl ArbiterApp {
                 }
                 let is_spec_hub =
                     hub_path.is_some_and(|hp| same_normalized_path(&st.repo_path, hp));
+                let (default_archive_base_origin, default_archive_base_branch, base_branch_source) =
+                    self.resolve_default_archive_base_for_summary(
+                        &st.repo_name,
+                        &st.repo_path,
+                        None,
+                        proj_opt.as_ref(),
+                        &st.base_branch,
+                    );
+                let archive_base_probe = self.resolve_archive_probe_for_summary(
+                    &st.repo_name,
+                    &st.repo_path,
+                    &default_archive_base_origin,
+                    &default_archive_base_branch,
+                );
                 rows.push(DeliverRepoSummary {
                     repo_name: st.repo_name.clone(),
                     repo_path: st.repo_path.clone(),
@@ -21378,6 +21899,10 @@ impl ArbiterApp {
                     changed_files,
                     spec_change_dir_name: resolve_repo_change_dir(&st.repo_path),
                     recommended_for_scope: false,
+                    default_archive_base_branch,
+                    default_archive_base_origin,
+                    base_branch_source,
+                    archive_base_probe,
                 });
             }
             for g in &self.diff_groups {
@@ -21394,6 +21919,20 @@ impl ArbiterApp {
                     .unwrap_or(0);
                 let is_spec_hub =
                     hub_path.is_some_and(|hp| same_normalized_path(&g.repo_path, hp));
+                let (default_archive_base_origin, default_archive_base_branch, base_branch_source) =
+                    self.resolve_default_archive_base_for_summary(
+                        &g.repo_name,
+                        &g.repo_path,
+                        None,
+                        proj_opt.as_ref(),
+                        "",
+                    );
+                let archive_base_probe = self.resolve_archive_probe_for_summary(
+                    &g.repo_name,
+                    &g.repo_path,
+                    &default_archive_base_origin,
+                    &default_archive_base_branch,
+                );
                 rows.push(DeliverRepoSummary {
                     repo_name: g.repo_name.clone(),
                     repo_path: g.repo_path.clone(),
@@ -21407,6 +21946,10 @@ impl ArbiterApp {
                     changed_files,
                     spec_change_dir_name: resolve_repo_change_dir(&g.repo_path),
                     recommended_for_scope: false,
+                    default_archive_base_branch,
+                    default_archive_base_origin,
+                    base_branch_source,
+                    archive_base_probe,
                 });
             }
         }
@@ -21444,6 +21987,20 @@ impl ArbiterApp {
                         .map(|f| f.rel_path.clone())
                         .collect();
                 }
+                let (default_archive_base_origin, default_archive_base_branch, base_branch_source) =
+                    self.resolve_default_archive_base_for_summary(
+                        &hub_st.repo_name,
+                        &hub_st.repo_path,
+                        None,
+                        proj_opt.as_ref(),
+                        &hub_st.base_branch,
+                    );
+                let archive_base_probe = self.resolve_archive_probe_for_summary(
+                    &hub_st.repo_name,
+                    &hub_st.repo_path,
+                    &default_archive_base_origin,
+                    &default_archive_base_branch,
+                );
                 rows.push(DeliverRepoSummary {
                     repo_name: hub_st.repo_name.clone(),
                     repo_path: hub_st.repo_path.clone(),
@@ -21458,6 +22015,10 @@ impl ArbiterApp {
                     spec_change_dir_name: resolve_repo_change_dir(&hub_st.repo_path)
                         .or_else(|| slug.clone()),
                     recommended_for_scope: false,
+                    default_archive_base_branch,
+                    default_archive_base_origin,
+                    base_branch_source,
+                    archive_base_probe,
                 });
             }
         }
@@ -21756,6 +22317,14 @@ impl ArbiterApp {
         if self.busy_git_repos.contains(&repo_name) {
             return;
         }
+        let proj_opt = self.active_project();
+        let ws_opt = self.active_workspace();
+        let mounted = ws_opt.as_ref().and_then(|w| {
+            w.worktree_spec()
+                .and_then(|s| s.mounted_repos.iter().find(|r| r.repo_name == repo_name))
+        });
+        let (eff_origin, eff_branch, _) =
+            self.resolve_repo_effective_archive_target(&repo_name, mounted, proj_opt.as_ref());
         let repo_name_bg = repo_name.clone();
         self.busy_git_repos.insert(repo_name.clone());
         cx.notify();
@@ -21773,6 +22342,8 @@ impl ArbiterApp {
                         hub_proposal_path: None,
                         is_spec_hub: false,
                         skip_specs: !has_specs,
+                        target_base_branch: eff_branch,
+                        target_base_origin: eff_origin,
                     };
                     archive_openspec_repo_with_branch_and_mr(&input)
                 })
@@ -22361,36 +22932,59 @@ impl ArbiterApp {
         };
         let flow_cfg = self.hub.workspace_flow_config(ws_id);
         let ws_opt = self.active_workspace();
+        let proj_opt = self.active_project();
         let change_id = ws_opt
             .as_ref()
             .and_then(|w| w.worktree_spec())
             .and_then(|s| s.change_id.clone())
             .or(flow_cfg.change_id);
 
-        let biz_candidates: Vec<(String, PathBuf, Option<String>, bool)> =
+        struct BizArchiveCandidate {
+            repo_name: String,
+            repo_path: PathBuf,
+            chg_dir_opt: Option<String>,
+            skip_specs: bool,
+            target_origin: Option<BaseRefOrigin>,
+            target_base: Option<String>,
+            has_explicit_target: bool,
+        }
+
+        let biz_candidates: Vec<BizArchiveCandidate> =
             if let Some(spec) = ws_opt.as_ref().and_then(|w| w.worktree_spec()) {
                 spec.business_repos()
                     .into_iter()
                     .filter_map(|r| {
+                        let (target_origin, target_base, has_explicit_target) = self
+                            .resolve_repo_effective_archive_target(
+                                &r.repo_name,
+                                Some(r),
+                                proj_opt.as_ref(),
+                            );
                         if let Some(sub_dir) =
                             find_subrepo_change_dir(&r.worktree_path, &change, change_id.as_deref())
                             && sub_dir != main_change_dir
                             && let Some(sub_chg_name) = sub_dir.file_name().and_then(|s| s.to_str())
                         {
                             let sub_has_specs = sub_dir.join("specs").is_dir();
-                            Some((
-                                r.repo_name.clone(),
-                                r.worktree_path.clone(),
-                                Some(sub_chg_name.to_string()),
-                                force_skip_specs || !sub_has_specs,
-                            ))
+                            Some(BizArchiveCandidate {
+                                repo_name: r.repo_name.clone(),
+                                repo_path: r.worktree_path.clone(),
+                                chg_dir_opt: Some(sub_chg_name.to_string()),
+                                skip_specs: force_skip_specs || !sub_has_specs,
+                                target_origin,
+                                target_base,
+                                has_explicit_target,
+                            })
                         } else if !same_normalized_path(&r.worktree_path, &root) {
-                            Some((
-                                r.repo_name.clone(),
-                                r.worktree_path.clone(),
-                                None,
-                                true,
-                            ))
+                            Some(BizArchiveCandidate {
+                                repo_name: r.repo_name.clone(),
+                                repo_path: r.worktree_path.clone(),
+                                chg_dir_opt: None,
+                                skip_specs: true,
+                                target_origin,
+                                target_base,
+                                has_explicit_target,
+                            })
                         } else {
                             None
                         }
@@ -22400,11 +22994,23 @@ impl ArbiterApp {
                 Vec::new()
             };
 
-        let hub_label = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("spec-hub")
-            .to_string();
+        let mounted_hub = ws_opt.as_ref().and_then(|w| {
+            w.worktree_spec()
+                .and_then(|s| s.mounted_repos.iter().find(|r| r.is_spec_hub))
+        });
+        let hub_label = mounted_hub
+            .map(|r| r.repo_name.clone())
+            .or_else(|| {
+                root.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "spec-hub".to_string());
+        let (hub_origin, hub_branch, _) = self.resolve_repo_effective_archive_target(
+            &hub_label,
+            mounted_hub,
+            proj_opt.as_ref(),
+        );
         let hub_has_specs = main_change_dir.join("specs").is_dir();
         let root_bg = root.clone();
         let main_change_dir_check = main_change_dir.clone();
@@ -22419,22 +23025,82 @@ impl ArbiterApp {
                 .spawn(async move {
                     let mut inputs: Vec<RepoArchiveBranchInput> = Vec::new();
                     let mut has_biz_subrepos = false;
-                    for (rname, rpath, chg_dir_opt, skip_specs) in biz_candidates {
-                        let include = chg_dir_opt.is_some()
-                            || repo_has_commits_ahead_of_default(&rpath);
+                    for cand in biz_candidates {
+                        let probe = probe_repo_commits_ahead_of_base(
+                            &cand.repo_path,
+                            cand.target_base.as_deref(),
+                            cand.target_origin.as_ref(),
+                            true,
+                        );
+                        let include = match probe {
+                            ArchiveBaseProbeResult::NonGitLocal => cand.chg_dir_opt.is_some(),
+                            ArchiveBaseProbeResult::InvalidTarget { target, reason } => {
+                                if cand.has_explicit_target || cand.chg_dir_opt.is_some() {
+                                    return WorkspaceArchiveReport {
+                                        all_ok: false,
+                                        results: vec![arbiter_plugin::RepoArchiveResult {
+                                            repo_name: cand.repo_name,
+                                            change_dir_name: cand
+                                                .chg_dir_opt
+                                                .unwrap_or_else(|| change.clone()),
+                                            is_spec_hub: false,
+                                            ok: false,
+                                            message: format!(
+                                                "目标基准分支 {target} 无效: {reason}"
+                                            ),
+                                            source_branch: None,
+                                            archive_branch: None,
+                                            knowledge_path: None,
+                                            mr_url: None,
+                                        }],
+                                    };
+                                }
+                                false
+                            }
+                            ArchiveBaseProbeResult::Valid { ahead_count: 0, .. } => {
+                                cand.chg_dir_opt.is_some()
+                            }
+                            ArchiveBaseProbeResult::Valid { .. } => true,
+                        };
                         if include {
                             has_biz_subrepos = true;
                             inputs.push(RepoArchiveBranchInput {
-                                repo_name: rname,
-                                repo_path: rpath,
-                                change_dir_name: chg_dir_opt,
+                                repo_name: cand.repo_name,
+                                repo_path: cand.repo_path,
+                                change_dir_name: cand.chg_dir_opt,
                                 change_slug: change.clone(),
                                 hub_proposal_path: hub_proposal_path.clone(),
                                 is_spec_hub: false,
-                                skip_specs,
+                                skip_specs: cand.skip_specs,
+                                target_base_branch: cand.target_base,
+                                target_base_origin: cand.target_origin,
                             });
                         }
                     }
+
+                    let hub_probe = probe_repo_commits_ahead_of_base(
+                        &root_bg,
+                        hub_branch.as_deref(),
+                        hub_origin.as_ref(),
+                        true,
+                    );
+                    if let ArchiveBaseProbeResult::InvalidTarget { target, reason } = hub_probe {
+                        return WorkspaceArchiveReport {
+                            all_ok: false,
+                            results: vec![arbiter_plugin::RepoArchiveResult {
+                                repo_name: hub_label,
+                                change_dir_name: change,
+                                is_spec_hub: has_biz_subrepos,
+                                ok: false,
+                                message: format!("目标基准分支 {target} 无效: {reason}"),
+                                source_branch: None,
+                                archive_branch: None,
+                                knowledge_path: None,
+                                mr_url: None,
+                            }],
+                        };
+                    }
+
                     inputs.push(RepoArchiveBranchInput {
                         repo_name: hub_label,
                         repo_path: root_bg,
@@ -22443,6 +23109,8 @@ impl ArbiterApp {
                         hub_proposal_path,
                         is_spec_hub: has_biz_subrepos,
                         skip_specs: force_skip_specs || !hub_has_specs,
+                        target_base_branch: hub_branch,
+                        target_base_origin: hub_origin,
                     });
                     // 修正总仓 change_slug 保持与 change_dir_name 一致
                     if let Some(last) = inputs.last_mut()
@@ -22497,6 +23165,10 @@ impl ArbiterApp {
                         cfg.active_change = None;
                         cfg.mode = FlowMode::Scratch;
                         app.hub.set_workspace_flow_config(ws_id, cfg);
+                        app.archive_target_base_overrides.clear();
+                        app.cached_archive_base_probes.clear();
+                        app.busy_archive_ahead_recompute.clear();
+                        app.cached_archive_auto_bases.clear();
                     }
                     app.refresh_openspec_snapshot(cx);
                     app.refresh_rail_spec_overview(cx);
@@ -25493,6 +26165,7 @@ impl ArbiterApp {
         let need_disk_warm = !self.ws_git_cache.contains_key(&ws_id);
         let cache_file = ws_git_cache_path(&arbiter_home(), ws_id);
         let spec_root_opt = Some(self.resolved_spec_root_for_ws(&proj, &ws));
+        let archive_overrides_snap = self.archive_target_base_overrides.clone();
 
         cx.spawn(async move |this, cx| {
             if need_disk_warm
@@ -25574,11 +26247,16 @@ impl ArbiterApp {
 
                     let mut unpushed_counts: HashMap<String, usize> = HashMap::new();
                     for st in &statuses {
+                        let base_target = if !st.base_ref.trim().is_empty() {
+                            st.base_ref.as_str()
+                        } else {
+                            st.base_branch.as_str()
+                        };
                         if st.ahead == 0
-                            && !st.base_branch.trim().is_empty()
+                            && !base_target.trim().is_empty()
                             && !has_upstream(&st.repo_path)
                         {
-                            let cnt = count_unpushed_commits_fallback(&st.repo_path, &st.base_branch);
+                            let cnt = count_unpushed_commits_fallback(&st.repo_path, base_target);
                             if cnt > 0 {
                                 unpushed_counts.insert(st.repo_name.clone(), cnt);
                             }
@@ -25588,22 +26266,117 @@ impl ArbiterApp {
                         && hub_st.ahead == 0
                         && !has_upstream(&hub_st.repo_path)
                     {
-                        let hub_base = proj
-                            .find_repo(&hub_st.repo_name)
-                            .or_else(|| {
-                                proj.discovered_repos
-                                    .iter()
-                                    .find(|r| same_normalized_path(&r.abs_path, &hub_st.repo_path))
-                            })
-                            .map(|r| proj.resolve_base_branch(r))
-                            .filter(|b| !b.trim().is_empty())
-                            .unwrap_or_else(|| hub_st.branch.clone());
+                        let hub_base = if !hub_st.base_ref.trim().is_empty() {
+                            hub_st.base_ref.clone()
+                        } else {
+                            proj.find_repo(&hub_st.repo_name)
+                                .or_else(|| {
+                                    proj.discovered_repos.iter().find(|r| {
+                                        same_normalized_path(&r.abs_path, &hub_st.repo_path)
+                                    })
+                                })
+                                .map(|r| proj.resolve_base_branch(r))
+                                .filter(|b| !b.trim().is_empty())
+                                .unwrap_or_else(|| hub_st.branch.clone())
+                        };
                         if !hub_base.trim().is_empty() {
                             let cnt = count_unpushed_commits_fallback(&hub_st.repo_path, &hub_base);
                             if cnt > 0 {
                                 unpushed_counts.insert(hub_st.repo_name.clone(), cnt);
                             }
                         }
+                    }
+
+                    // 后台探测全部挂载仓库与 SpecHub 的归档目标基准及 ahead commits（轻量模式，不强制连网）
+                    let mut archive_auto_bases: HashMap<PathBuf, (Option<BaseRefOrigin>, String)> =
+                        HashMap::new();
+                    let mut archive_probes: HashMap<
+                        (PathBuf, Option<BaseRefOrigin>, String),
+                        ArchiveBaseProbeResult,
+                    > = HashMap::new();
+                    let mut archive_candidates: Vec<(
+                        String,
+                        PathBuf,
+                        Option<(Option<BaseRefOrigin>, String)>,
+                    )> = Vec::new();
+                    if let Some(spec) = ws.worktree_spec() {
+                        for r in &spec.mounted_repos {
+                            let wt_base = r
+                                .base_branch
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|b| (r.base_origin.clone(), b.to_string()));
+                            archive_candidates.push((
+                                r.repo_name.clone(),
+                                r.worktree_path.clone(),
+                                wt_base,
+                            ));
+                        }
+                    } else {
+                        for st in &statuses {
+                            archive_candidates.push((
+                                st.repo_name.clone(),
+                                st.repo_path.clone(),
+                                None,
+                            ));
+                        }
+                        if let Some(hub_st) = main_direct_hub_status.as_ref()
+                            && !archive_candidates
+                                .iter()
+                                .any(|(_, p, _)| same_normalized_path(p, &hub_st.repo_path))
+                        {
+                            archive_candidates.push((
+                                hub_st.repo_name.clone(),
+                                hub_st.repo_path.clone(),
+                                None,
+                            ));
+                        }
+                    }
+                    if let Some(sr) = spec_root_opt.as_deref()
+                        && sr.exists()
+                        && !archive_candidates
+                            .iter()
+                            .any(|(_, p, _)| same_normalized_path(p, sr))
+                    {
+                        let hub_name = proj
+                            .spec_hub
+                            .as_ref()
+                            .and_then(|h| h.repo_name.clone())
+                            .or_else(|| {
+                                sr.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "spec-hub".to_string());
+                        archive_candidates.push((hub_name, sr.to_path_buf(), None));
+                    }
+                    for (rname, rpath, wt_base) in archive_candidates {
+                        let (def_origin, def_base) = if let Some((o, b)) = wt_base {
+                            (o, b)
+                        } else if let Some(cfg_b) = proj
+                            .repo_base_branches
+                            .get(&rname)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            (None, cfg_b.to_string())
+                        } else if rpath.join(".git").exists() {
+                            let resolved = resolve_archive_target_base_branch(&rpath, None, None);
+                            archive_auto_bases.insert(rpath.clone(), resolved.clone());
+                            resolved
+                        } else {
+                            (None, String::new())
+                        };
+                        let (eff_origin, eff_base) = archive_overrides_snap
+                            .get(&rname)
+                            .cloned()
+                            .unwrap_or((def_origin, def_base));
+                        let probe = probe_repo_commits_ahead_of_base(
+                            &rpath,
+                            (!eff_base.trim().is_empty()).then_some(eff_base.as_str()),
+                            eff_origin.as_ref(),
+                            false,
+                        );
+                        archive_probes.insert((rpath, eff_origin, eff_base), probe);
                     }
 
                     let commits = if need_commits {
@@ -25624,6 +26397,8 @@ impl ArbiterApp {
                         mounted_biz_with_remote,
                         main_direct_hub_status,
                         unpushed_counts,
+                        archive_auto_bases,
+                        archive_probes,
                     ))
                 })
                 .await;
@@ -25636,6 +26411,8 @@ impl ArbiterApp {
                 mounted_biz_with_remote,
                 main_direct_hub_status,
                 unpushed_counts,
+                archive_auto_bases,
+                archive_probes,
             )) = fetched
             {
                 let _ = this.update(cx, |app, cx| {
@@ -25654,6 +26431,8 @@ impl ArbiterApp {
                         app.cached_mounted_biz_repos_with_remote = mounted_biz_with_remote;
                         app.cached_main_direct_spec_hub_status = main_direct_hub_status;
                         app.cached_repo_unpushed_counts = unpushed_counts;
+                        app.cached_archive_auto_bases = archive_auto_bases;
+                        app.cached_archive_base_probes.extend(archive_probes);
                         if let Some(cs) = commits {
                             app.git_commits = cs;
                         }
@@ -28052,11 +28831,74 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    fn effective_updater_channel_and_slug(&self) -> (ReleaseChannel, Option<String>) {
+        if is_test_flavor() {
+            let slug = self
+                .updater_config
+                .tracked_test_slug
+                .clone()
+                .or_else(current_test_slug);
+            (ReleaseChannel::Test, slug)
+        } else {
+            let ch = match self.updater_config.channel {
+                ReleaseChannel::Test => ReleaseChannel::Stable,
+                other => other,
+            };
+            (ch, None)
+        }
+    }
+
+    fn extract_test_slug_from_tag(tag: &str) -> Option<String> {
+        let (_, rest) = tag.trim().split_once("-test.")?;
+        let (slug, _) = rest.rsplit_once('.')?;
+        (!slug.is_empty()).then(|| slug.to_string())
+    }
+
+    fn build_pending_install_intent(
+        rel: &ReleaseCheckResult,
+        fallback_slug: Option<String>,
+    ) -> PendingInstallIntent {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let target_test_slug = if rel.channel == ReleaseChannel::Test {
+            Self::extract_test_slug_from_tag(&rel.latest_tag).or(fallback_slug)
+        } else {
+            None
+        };
+        PendingInstallIntent {
+            target_tag: rel.latest_tag.clone(),
+            target_version: rel.latest_tag.trim_start_matches('v').to_string(),
+            target_channel: rel.channel,
+            target_test_slug,
+            created_at,
+        }
+    }
+
     pub fn open_updater_modal(&mut self, force_check: bool, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.show_updater_modal = true;
         if force_check || (self.updater_result.is_none() && self.updater_busy.is_none()) {
             self.check_github_update_async(!force_check, cx);
+        } else {
+            cx.notify();
+        }
+        if (is_test_flavor() || self.updater_test_panel_expanded)
+            && self.updater_test_releases.is_none()
+            && !self.updater_test_releases_loading
+        {
+            self.refresh_test_releases_async(cx);
+        }
+    }
+
+    pub fn toggle_updater_test_panel(&mut self, cx: &mut Context<Self>) {
+        self.updater_test_panel_expanded = !self.updater_test_panel_expanded;
+        if self.updater_test_panel_expanded
+            && self.updater_test_releases.is_none()
+            && !self.updater_test_releases_loading
+        {
+            self.refresh_test_releases_async(cx);
         } else {
             cx.notify();
         }
@@ -28124,28 +28966,97 @@ impl ArbiterApp {
     }
 
     pub fn check_github_update_async(&mut self, silent: bool, cx: &mut Context<Self>) {
+        self.updater_pending_switch_target = None;
+        self.check_github_update_with_cursor_internal(silent, 0, cx);
+    }
+
+    pub fn continue_probe_update_async(&mut self, cx: &mut Context<Self>) {
+        let next_cursor = self
+            .updater_result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|info| info.probe_truncated.then_some(info.next_probe_cursor).flatten())
+            .unwrap_or(self.updater_probe_cursor);
+        self.check_github_update_with_cursor_internal(false, next_cursor, cx);
+    }
+
+    fn check_github_update_with_cursor_internal(
+        &mut self,
+        silent: bool,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
         if self.updater_busy.is_some() {
             return;
         }
-        let channel = self.updater_config.channel;
+        let (channel, target_slug, is_pending_switch) =
+            if let Some((ch, slug)) = self.updater_pending_switch_target.clone() {
+                (ch, slug, true)
+            } else {
+                let (ch, slug) = self.effective_updater_channel_and_slug();
+                (ch, slug, false)
+            };
+        self.updater_probe_cursor = cursor;
         self.updater_last_check_at = Some(Instant::now());
         self.updater_channel_switch_error = None;
-        self.updater_busy = Some(format!("正在检查{}更新...", channel.label()));
+        self.updater_busy = Some(if cursor > 0 || is_pending_switch {
+            format!("正在继续探测更早的{}版本...", channel.label())
+        } else {
+            format!("正在检查{}更新...", channel.label())
+        });
         cx.notify();
 
+        let slug_bg = target_slug.clone();
+        let slug_expected = target_slug;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { check_latest_release(channel) })
+                .spawn(async move {
+                    check_latest_release_with_cursor(channel, slug_bg.as_deref(), cursor)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.updater_busy = None;
-                match res {
-                    Ok(info) => {
-                        if info.channel != app.updater_config.channel {
+                if is_pending_switch {
+                    if app.updater_pending_switch_target != Some((channel, slug_expected.clone())) {
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok(info) => {
+                            app.apply_channel_switch_probe_result(
+                                channel,
+                                slug_expected,
+                                info,
+                                true,
+                                cx,
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            let msg = format!("继续探测{}失败: {e:#}", channel.label());
+                            app.updater_channel_switch_error = Some(msg.clone());
+                            app.set_notice(true, msg, cx);
                             cx.notify();
                             return;
                         }
+                    }
+                }
+                match res {
+                    Ok(info) => {
+                        let (cur_ch, cur_slug) = app.effective_updater_channel_and_slug();
+                        let info_slug = slug_expected
+                            .clone()
+                            .or_else(|| Self::extract_test_slug_from_tag(&info.latest_tag));
+                        if info.channel != cur_ch
+                            || (cur_ch == ReleaseChannel::Test && info_slug != cur_slug)
+                        {
+                            cx.notify();
+                            return;
+                        }
+                        app.updater_probe_cursor = info.next_probe_cursor.unwrap_or(0);
+                        app.updater_result_test_slug =
+                            (cur_ch == ReleaseChannel::Test).then_some(info_slug).flatten();
                         let effective_has_update =
                             info.has_update && info.blocked_reason.is_none();
                         if effective_has_update
@@ -28156,6 +29067,8 @@ impl ArbiterApp {
                         {
                             app.updater_installed_app = None;
                             app.updater_installed_replaced = false;
+                            app.updater_install_outcome = None;
+                            app.updater_pending_install_intent = None;
                             app.updater_ready_tag = None;
                         }
 
@@ -28197,6 +29110,16 @@ impl ArbiterApp {
                                         info.latest_tag,
                                         info.current_version
                                     ),
+                                    cx,
+                                );
+                            } else if info.probe_truncated {
+                                let reason = info
+                                    .truncation_reason
+                                    .as_deref()
+                                    .unwrap_or("本次探测页数/耗时已达上限");
+                                app.set_notice(
+                                    false,
+                                    format!("{reason}，可点击「继续探测更早版本」"),
                                     cx,
                                 );
                             } else {
@@ -28252,14 +29175,316 @@ impl ArbiterApp {
         .detach();
     }
 
+    pub fn refresh_test_releases_async(&mut self, cx: &mut Context<Self>) {
+        if self.updater_test_releases_loading {
+            return;
+        }
+        self.updater_test_releases_loading = true;
+        self.updater_test_releases_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { list_test_releases() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.updater_test_releases_loading = false;
+                match res {
+                    Ok(list) => {
+                        app.updater_test_releases_error = None;
+                        app.updater_test_releases = Some(list);
+                    }
+                    Err(e) => {
+                        app.updater_test_releases_error = Some(format!("加载需求测试版失败: {e:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 批量继续探测测试发布列表中尚未水合的冷门需求线（每次最多 5 条）
+    pub fn continue_probe_test_releases_async(&mut self, cx: &mut Context<Self>) {
+        const TEST_HYDRATE_BATCH_SIZE: usize = 5;
+
+        if self.updater_test_releases_loading || self.updater_busy.is_some() {
+            return;
+        }
+        let batch: Vec<(String, usize)> = match self.updater_test_releases.as_ref() {
+            None => {
+                self.refresh_test_releases_async(cx);
+                return;
+            }
+            Some(list) if list.items.is_empty() => {
+                self.refresh_test_releases_async(cx);
+                return;
+            }
+            Some(list) => list
+                .items
+                .iter()
+                .filter(|item| !item.detail_hydrated)
+                .take(TEST_HYDRATE_BATCH_SIZE)
+                .map(|item| (item.slug.clone(), item.next_probe_offset))
+                .collect(),
+        };
+        if batch.is_empty() {
+            if let Some(list) = self.updater_test_releases.as_mut() {
+                list.probe_truncated = false;
+                list.next_probe_cursor = None;
+                list.truncation_reason = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        self.updater_test_releases_loading = true;
+        self.updater_test_releases_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let probed = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut results = Vec::with_capacity(batch.len());
+                    for (slug, offset) in batch {
+                        let res = check_latest_test_release(&slug, offset);
+                        let should_stop = match &res {
+                            Ok(info) => info.probe_truncated,
+                            Err(_) => true,
+                        };
+                        results.push((slug, res));
+                        if should_stop {
+                            break;
+                        }
+                    }
+                    results
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.updater_test_releases_loading = false;
+                let Some(list) = app.updater_test_releases.as_mut() else {
+                    cx.notify();
+                    return;
+                };
+
+                let mut hydrated_count = 0usize;
+                let mut last_trunc_reason: Option<String> = None;
+                let mut last_error: Option<String> = None;
+
+                for (slug, res) in probed {
+                    let Some(item) = list.items.iter_mut().find(|i| i.slug == slug) else {
+                        continue;
+                    };
+                    match res {
+                        Ok(info) => {
+                            if info.probe_truncated {
+                                item.next_probe_offset =
+                                    info.next_probe_cursor.unwrap_or(item.next_probe_offset);
+                                last_trunc_reason = info.truncation_reason;
+                            } else {
+                                item.detail_hydrated = true;
+                                hydrated_count += 1;
+                                if info.matched_asset.is_some() {
+                                    item.latest_tag = info.latest_tag.clone();
+                                    if let Some(parsed) = parse_release_tag(&info.latest_tag)
+                                        && let ParsedReleaseKind::Test { seq, .. } = parsed.kind
+                                    {
+                                        item.core = parsed.core;
+                                        item.seq = seq;
+                                    }
+                                    item.published_at = info.published_at;
+                                    item.body = info.body;
+                                    item.matched_asset = info.matched_asset;
+                                    item.sha256_asset = info.sha256_asset;
+                                } else {
+                                    item.matched_asset = None;
+                                    item.sha256_asset = None;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_error = Some(format!("继续探测需求测试线 {slug} 失败: {e:#}"));
+                        }
+                    }
+                }
+
+                list.items.sort_by(|a, b| {
+                    b.detail_hydrated
+                        .cmp(&a.detail_hydrated)
+                        .then_with(|| b.published_at.cmp(&a.published_at))
+                        .then_with(|| (b.core, b.seq).cmp(&(a.core, a.seq)))
+                        .then_with(|| a.slug.cmp(&b.slug))
+                });
+
+                let remaining = list.items.iter().filter(|i| !i.detail_hydrated).count();
+                if remaining == 0 && last_error.is_none() && last_trunc_reason.is_none() {
+                    list.probe_truncated = false;
+                    list.next_probe_cursor = None;
+                    list.truncation_reason = None;
+                    app.updater_test_releases_error = None;
+                    app.set_notice(false, "已完成全部需求测试线探测", cx);
+                } else {
+                    list.probe_truncated = true;
+                    if let Some(err) = last_error {
+                        app.updater_test_releases_error = Some(err.clone());
+                        app.set_notice(true, err, cx);
+                    } else {
+                        list.truncation_reason = Some(last_trunc_reason.unwrap_or_else(|| {
+                            format!(
+                                "本轮已补充探测 {hydrated_count} 条测试线，仍有 {remaining} 条较早测试线待继续探测"
+                            )
+                        }));
+                        app.set_notice(
+                            false,
+                            format!(
+                                "已补充探测 {hydrated_count} 条测试线，剩余 {remaining} 条可点击「继续探测更早版本」继续"
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_channel_switch_probe_result(
+        &mut self,
+        target_channel: ReleaseChannel,
+        target_slug: Option<String>,
+        info: ReleaseCheckResult,
+        is_continuation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.updater_probe_cursor = info.next_probe_cursor.unwrap_or(0);
+        if let Some(ref hint) = info.empty_repo_hint {
+            self.updater_pending_switch_target = None;
+            if is_continuation {
+                self.updater_result = None;
+                self.updater_result_test_slug = None;
+            }
+            self.updater_channel_switch_error = Some(hint.clone());
+            self.set_notice(true, hint.clone(), cx);
+        } else if let Some(ref reason) = info.blocked_reason {
+            self.updater_pending_switch_target = None;
+            if is_continuation {
+                self.updater_result = None;
+                self.updater_result_test_slug = None;
+            }
+            self.updater_channel_switch_error = Some(reason.clone());
+            self.set_notice(true, reason.clone(), cx);
+        } else if info.probe_truncated {
+            let reason = info
+                .truncation_reason
+                .as_deref()
+                .unwrap_or("本次探测页数或配额已达上限");
+            let msg = if let Some(ref slug) = target_slug {
+                format!(
+                    "切换需求测试线 {slug} 探测已达上限（{reason}），暂未切换分支，请点击「继续探测更早版本」继续探测"
+                )
+            } else {
+                format!(
+                    "切换{}通道探测已达上限（{reason}），暂未切换通道，请点击「继续探测更早版本」继续探测",
+                    target_channel.label()
+                )
+            };
+            self.updater_pending_switch_target = Some((target_channel, target_slug.clone()));
+            self.updater_result_test_slug = target_slug;
+            self.updater_result = Some(Ok(info));
+            self.updater_channel_switch_error = Some(msg.clone());
+            self.set_notice(true, msg, cx);
+        } else if !info.has_update {
+            self.updater_pending_switch_target = None;
+            self.updater_config.channel = target_channel;
+            self.updater_config.tracked_test_slug = if target_channel == ReleaseChannel::Test {
+                target_slug.clone()
+            } else {
+                None
+            };
+            self.updater_channel_switch_error = None;
+            let _ = save_updater_config(&self.updater_config);
+            self.updater_result_test_slug = target_slug.clone();
+            self.updater_result = Some(Ok(info));
+            let notice = if let Some(slug) = target_slug {
+                format!("已切换跟踪需求分支 {slug}（当前版本一致）")
+            } else {
+                format!("已切换为{}通道（当前版本一致）", target_channel.label())
+            };
+            self.set_notice(false, notice, cx);
+        } else if info.matched_asset.is_none() {
+            self.updater_pending_switch_target = None;
+            if is_continuation {
+                self.updater_result = None;
+                self.updater_result_test_slug = None;
+            }
+            let msg = if let Some(ref slug) = target_slug {
+                format!(
+                    "需求测试版 {} ({slug}) 未匹配到当前系统架构的安装包",
+                    info.latest_tag
+                )
+            } else {
+                format!(
+                    "{}版本 {} 未匹配到当前系统架构的安装包，已取消切换",
+                    target_channel.label(),
+                    info.latest_tag
+                )
+            };
+            self.updater_channel_switch_error = Some(msg.clone());
+            self.set_notice(true, msg, cx);
+        } else {
+            self.updater_pending_switch_target = None;
+            self.updater_session_dismissed_tag = None;
+            self.updater_last_notified_tag = None;
+            self.updater_ready_tag = None;
+            self.updater_installed_app = None;
+            self.updater_installed_replaced = false;
+            self.updater_install_outcome = None;
+            self.updater_pending_install_intent = None;
+            self.updater_auto_downloaded_tag = None;
+            self.updater_channel_switch_error = None;
+            self.updater_result_test_slug = target_slug;
+            self.updater_result = Some(Ok(info));
+            self.start_github_update_download_internal(false, true, cx);
+            return;
+        }
+        cx.notify();
+    }
+
     pub fn switch_update_channel_async(
         &mut self,
         target_channel: ReleaseChannel,
         cx: &mut Context<Self>,
     ) {
-        if target_channel == self.updater_config.channel || self.updater_busy.is_some() {
+        if is_test_flavor() {
+            let msg = "当前为需求测试版应用，请在测试通道内选择跟踪需求分支".to_string();
+            self.updater_channel_switch_error = Some(msg.clone());
+            self.set_notice(true, msg, cx);
+            cx.notify();
             return;
         }
+        if target_channel == ReleaseChannel::Test {
+            let msg = "标准版不支持直接切换为需求测试版通道，请在折叠区旁路安装测试版".to_string();
+            self.updater_channel_switch_error = Some(msg.clone());
+            self.set_notice(true, msg, cx);
+            cx.notify();
+            return;
+        }
+        if self.updater_busy.is_some() {
+            return;
+        }
+        if target_channel == self.updater_config.channel {
+            if self.updater_pending_switch_target.is_some() {
+                self.updater_pending_switch_target = None;
+                self.updater_channel_switch_error = None;
+                self.check_github_update_async(false, cx);
+            }
+            return;
+        }
+        self.updater_pending_switch_target = None;
         self.updater_channel_switch_error = None;
         self.updater_busy = Some(format!("正在校验{}通道目标版本...", target_channel.label()));
         cx.notify();
@@ -28273,58 +29498,59 @@ impl ArbiterApp {
                 app.updater_busy = None;
                 match res {
                     Ok(info) => {
-                        if let Some(ref hint) = info.empty_repo_hint {
-                            app.updater_channel_switch_error = Some(hint.clone());
-                            app.set_notice(true, hint.clone(), cx);
-                        } else if let Some(ref reason) = info.blocked_reason {
-                            app.updater_channel_switch_error = Some(reason.clone());
-                            app.set_notice(true, reason.clone(), cx);
-                        } else if !info.has_update {
-                            app.updater_config.channel = target_channel;
-                            app.updater_channel_switch_error = None;
-                            let _ = save_updater_config(&app.updater_config);
-                            app.updater_result = Some(Ok(info));
-                            app.set_notice(
-                                false,
-                                format!("已切换为{}通道（当前版本一致）", target_channel.label()),
-                                cx,
-                            );
-                        } else if info.matched_asset.is_none() {
-                            let msg = format!(
-                                "{}版本 {} 未匹配到当前系统架构的安装包，已取消切换",
-                                target_channel.label(),
-                                info.latest_tag
-                            );
-                            app.updater_channel_switch_error = Some(msg.clone());
-                            app.set_notice(true, msg, cx);
-                        } else {
-                            let prev_channel = app.updater_config.channel;
-                            app.updater_config.channel = target_channel;
-                            app.updater_config.dismissed_tag = None;
-                            app.updater_session_dismissed_tag = None;
-                            app.updater_last_notified_tag = None;
-                            app.updater_ready_tag = None;
-                            app.updater_installed_app = None;
-                            app.updater_installed_replaced = false;
-                            app.updater_auto_downloaded_tag = None;
-                            app.updater_channel_switch_error = None;
-                            let _ = save_updater_config(&app.updater_config);
-                            app.updater_result = Some(Ok(info));
-                            app.start_github_update_download_internal(
-                                false,
-                                Some(prev_channel),
-                                cx,
-                            );
-                            return;
-                        }
+                        app.apply_channel_switch_probe_result(target_channel, None, info, false, cx);
                     }
                     Err(e) => {
                         let msg = format!("校验{}通道失败: {e:#}", target_channel.label());
                         app.updater_channel_switch_error = Some(msg.clone());
                         app.set_notice(true, msg, cx);
+                        cx.notify();
                     }
                 }
-                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn switch_tracked_test_slug_async(&mut self, target_slug: String, cx: &mut Context<Self>) {
+        if !is_test_flavor() {
+            self.set_notice(true, "仅需求测试版支持切换跟踪需求分支", cx);
+            return;
+        }
+        let slug = target_slug.trim().to_string();
+        if slug.is_empty() || self.updater_busy.is_some() {
+            return;
+        }
+        self.updater_pending_switch_target = None;
+        self.updater_channel_switch_error = None;
+        self.updater_busy = Some(format!("正在校验需求测试版 {slug}..."));
+        cx.notify();
+
+        let slug_bg = slug.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_latest_test_release(&slug_bg, 0) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.updater_busy = None;
+                match res {
+                    Ok(info) => {
+                        app.apply_channel_switch_probe_result(
+                            ReleaseChannel::Test,
+                            Some(slug),
+                            info,
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("校验需求测试版 {slug} 失败: {e:#}");
+                        app.updater_channel_switch_error = Some(msg.clone());
+                        app.set_notice(true, msg, cx);
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -28335,13 +29561,13 @@ impl ArbiterApp {
     }
 
     fn start_github_update_download(&mut self, silent_bg: bool, cx: &mut Context<Self>) {
-        self.start_github_update_download_internal(silent_bg, None, cx);
+        self.start_github_update_download_internal(silent_bg, false, cx);
     }
 
     fn start_github_update_download_internal(
         &mut self,
         silent_bg: bool,
-        rollback_channel: Option<ReleaseChannel>,
+        is_channel_switch: bool,
         cx: &mut Context<Self>,
     ) {
         if self.updater_busy.is_some() {
@@ -28354,10 +29580,6 @@ impl ArbiterApp {
             return;
         };
         if let Some(ref reason) = rel.blocked_reason {
-            if let Some(prev) = rollback_channel {
-                self.updater_config.channel = prev;
-                let _ = save_updater_config(&self.updater_config);
-            }
             self.updater_channel_switch_error = Some(reason.clone());
             if !silent_bg {
                 self.set_notice(true, reason.clone(), cx);
@@ -28365,10 +29587,6 @@ impl ArbiterApp {
             return;
         }
         if rel.matched_asset.is_none() {
-            if let Some(prev) = rollback_channel {
-                self.updater_config.channel = prev;
-                let _ = save_updater_config(&self.updater_config);
-            }
             if !silent_bg {
                 self.set_notice(true, "未找到适用于当前系统架构的安装包", cx);
             }
@@ -28376,6 +29594,8 @@ impl ArbiterApp {
         }
         self.updater_installed_app = None;
         self.updater_installed_replaced = false;
+        self.updater_install_outcome = None;
+        self.updater_pending_install_intent = None;
         self.updater_ready_tag = None;
 
         let total_bytes = rel.matched_asset.as_ref().map(|a| a.size).unwrap_or(0);
@@ -28394,19 +29614,30 @@ impl ArbiterApp {
         cx.notify();
 
         let prog_arc = Arc::new(Mutex::new(init_prog));
-        let res_arc: Arc<Mutex<Option<anyhow::Result<(PathBuf, bool)>>>> =
+        let res_arc: Arc<Mutex<Option<anyhow::Result<InstallOutcome>>>> =
             Arc::new(Mutex::new(None));
         let prog_bg = prog_arc.clone();
         let res_bg = res_arc.clone();
         let tag = rel.latest_tag.clone();
+        let rel_for_intent = rel.clone();
+        let intent_slug = if rel.channel == ReleaseChannel::Test {
+            Self::extract_test_slug_from_tag(&rel.latest_tag)
+                .or_else(|| self.updater_result_test_slug.clone())
+        } else {
+            None
+        };
 
         cx.background_executor()
             .spawn(async move {
-                let res = download_and_install_release(&rel, |prog| {
-                    if let Ok(mut g) = prog_bg.lock() {
-                        *g = prog;
-                    }
-                });
+                let res = download_and_install_release_with_mode(
+                    &rel,
+                    InstallMode::ReplaceSelf,
+                    |prog| {
+                        if let Ok(mut g) = prog_bg.lock() {
+                            *g = prog;
+                        }
+                    },
+                );
                 if let Ok(mut g) = res_bg.lock() {
                     *g = Some(res);
                 }
@@ -28423,36 +29654,106 @@ impl ArbiterApp {
                         app.updater_busy = None;
                         app.updater_download_progress = None;
                         match res {
-                            Ok((path, replaced)) => {
-                                app.updater_installed_app = Some(path.clone());
-                                app.updater_installed_replaced = replaced;
+                            Ok(outcome) => {
                                 app.updater_ready_tag = Some(tag.clone());
-                                if replaced {
-                                    let notice = if silent_bg {
-                                        format!("新版本 {tag} 已在后台准备就绪，点击顶部「重启更新」即可生效")
-                                    } else {
-                                        format!("已安装 {tag}，请点击「立即重启」")
-                                    };
-                                    app.set_notice(false, notice, cx);
-                                } else {
-                                    if !silent_bg {
-                                        app.open_path_in_os(path.parent().unwrap_or(&path), cx);
+                                app.updater_install_outcome = Some(outcome.clone());
+                                match outcome {
+                                    InstallOutcome::ReplacedReadyToRelaunch { target_path } => {
+                                        app.updater_installed_app = Some(target_path);
+                                        app.updater_installed_replaced = true;
+                                        app.updater_pending_install_intent = None;
+                                        let needs_cfg_save = rel_for_intent.channel
+                                            != app.updater_config.channel
+                                            || (rel_for_intent.channel == ReleaseChannel::Test
+                                                && intent_slug
+                                                    != app.updater_config.tracked_test_slug);
+                                        if needs_cfg_save {
+                                            app.updater_config.channel = rel_for_intent.channel;
+                                            app.updater_config.tracked_test_slug =
+                                                if rel_for_intent.channel == ReleaseChannel::Test {
+                                                    intent_slug.clone()
+                                                } else {
+                                                    None
+                                                };
+                                            app.updater_config.dismissed_tag = None;
+                                            let _ = save_updater_config(&app.updater_config);
+                                        }
+                                        let notice = if silent_bg {
+                                            format!(
+                                                "新版本 {tag} 已在后台准备就绪，点击顶部「重启更新」即可生效"
+                                            )
+                                        } else {
+                                            format!("已安装 {tag}，请点击「立即重启」")
+                                        };
+                                        app.set_notice(false, notice, cx);
                                     }
-                                    let notice = if silent_bg {
-                                        format!("新版本 {tag} 安装包已在后台下载完成")
-                                    } else {
-                                        format!("已下载安装包到: {}", path.display())
-                                    };
-                                    app.set_notice(false, notice, cx);
+                                    InstallOutcome::WindowsRelaunchReady { pkg_path } => {
+                                        app.updater_installed_app = Some(pkg_path);
+                                        app.updater_installed_replaced = true;
+                                        app.updater_pending_install_intent = Some(
+                                            Self::build_pending_install_intent(
+                                                &rel_for_intent,
+                                                intent_slug.clone(),
+                                            ),
+                                        );
+                                        let notice = if silent_bg {
+                                            format!(
+                                                "新版本 {tag} 安装包已在后台就绪，点击顶部「重启更新」完成安装"
+                                            )
+                                        } else {
+                                            format!(
+                                                "已就绪 {tag} 安装包，点击「立即重启完成更新」即可安装并重启"
+                                            )
+                                        };
+                                        app.set_notice(false, notice, cx);
+                                    }
+                                    InstallOutcome::ManualPackageReady {
+                                        pkg_path,
+                                        install_cmd,
+                                        hint,
+                                    } => {
+                                        let intent = Self::build_pending_install_intent(
+                                            &rel_for_intent,
+                                            intent_slug.clone(),
+                                        );
+                                        let _ = save_pending_install_intent(&intent);
+                                        app.updater_pending_install_intent = None;
+                                        app.updater_installed_app = Some(pkg_path.clone());
+                                        app.updater_installed_replaced = false;
+                                        if !silent_bg {
+                                            app.open_path_in_os(
+                                                pkg_path.parent().unwrap_or(&pkg_path),
+                                                cx,
+                                            );
+                                        }
+                                        let notice = if silent_bg {
+                                            format!("新版本 {tag} 安装包已在后台下载完成：{hint}")
+                                        } else if install_cmd.is_empty() {
+                                            format!("已下载安装包到 {}：{hint}", pkg_path.display())
+                                        } else {
+                                            format!(
+                                                "已下载安装包到 {}；可按指引执行：{install_cmd}",
+                                                pkg_path.display()
+                                            )
+                                        };
+                                        app.set_notice(false, notice, cx);
+                                    }
+                                    InstallOutcome::SideBySideInstalled { app_path } => {
+                                        app.updater_side_by_side_app = Some(app_path);
+                                        app.updater_side_by_side_tag = Some(tag.clone());
+                                        app.set_notice(
+                                            false,
+                                            format!("已旁路安装测试版 {tag}"),
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                             Err(e) => {
-                                if let Some(prev) = rollback_channel {
-                                    app.updater_config.channel = prev;
-                                    let _ = save_updater_config(&app.updater_config);
+                                if is_channel_switch {
                                     let msg = format!(
-                                        "下载或安装失败，已回滚为{}通道: {e:#}",
-                                        prev.label()
+                                        "下载或安装失败，已保留当前{}通道: {e:#}",
+                                        app.updater_config.channel.label()
                                     );
                                     app.updater_channel_switch_error = Some(msg.clone());
                                     app.set_notice(true, msg, cx);
@@ -28481,25 +29782,177 @@ impl ArbiterApp {
         .detach();
     }
 
-    pub fn relaunch_updated_app_action(&mut self, cx: &mut Context<Self>) {
-        if !self.collect_all_unsaved_files(cx).is_empty() {
-            self.close_all_modals();
-            self.show_unsaved_exit_modal = true;
-            cx.notify();
+    /// Standard 风味旁路下载安装指定需求测试版（不修改本体 `updater_config` 与 `updater-pending.json`）
+    pub fn install_side_by_side_test_release_async(
+        &mut self,
+        slug: String,
+        cx: &mut Context<Self>,
+    ) {
+        let slug = slug.trim().to_string();
+        if slug.is_empty() || self.updater_busy.is_some() {
             return;
         }
-        let Some(target) = self.updater_installed_app.clone() else {
+        self.updater_side_by_side_app = None;
+        self.updater_side_by_side_tag = None;
+        self.updater_side_by_side_manual = None;
+        let init_prog = UpdateDownloadProgress {
+            phase: format!("正在获取需求测试版 {slug}..."),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bps: 0,
+        };
+        self.updater_busy = Some(init_prog.phase.clone());
+        self.updater_download_progress = Some(init_prog.clone());
+        cx.notify();
+
+        let prog_arc = Arc::new(Mutex::new(init_prog));
+        let res_arc: Arc<Mutex<Option<anyhow::Result<(String, InstallOutcome)>>>> =
+            Arc::new(Mutex::new(None));
+        let prog_bg = prog_arc.clone();
+        let res_bg = res_arc.clone();
+        let slug_bg = slug.clone();
+
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = (|| -> anyhow::Result<(String, InstallOutcome)> {
+                    let rel = check_latest_test_release(&slug_bg, 0)?;
+                    if let Some(ref reason) = rel.blocked_reason {
+                        anyhow::bail!("{reason}");
+                    }
+                    if let Some(ref hint) = rel.empty_repo_hint {
+                        anyhow::bail!("{hint}");
+                    }
+                    if rel.probe_truncated {
+                        let reason = rel
+                            .truncation_reason
+                            .as_deref()
+                            .unwrap_or("探测已达分页或配额上限");
+                        anyhow::bail!(
+                            "需求测试版 {slug_bg} 探测已达上限（{reason}），未能定位完整安装包，请在列表中继续探测或稍后重试"
+                        );
+                    }
+                    if rel.matched_asset.is_none() {
+                        anyhow::bail!(
+                            "需求测试版 {} ({slug_bg}) 未匹配到当前系统架构的安装包",
+                            rel.latest_tag
+                        );
+                    }
+                    let tag = rel.latest_tag.clone();
+                    let installed = download_and_install_release_with_mode(
+                        &rel,
+                        InstallMode::InstallSideBySideTest,
+                        |prog| {
+                            if let Ok(mut g) = prog_bg.lock() {
+                                *g = prog;
+                            }
+                        },
+                    )?;
+                    Ok((tag, installed))
+                })();
+                if let Ok(mut g) = res_bg.lock() {
+                    *g = Some(outcome);
+                }
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if let Some(res) = res_arc.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = this.update(cx, |app, cx| {
+                        app.updater_busy = None;
+                        app.updater_download_progress = None;
+                        match res {
+                            Ok((tag, InstallOutcome::SideBySideInstalled { app_path })) => {
+                                app.updater_side_by_side_app = Some(app_path);
+                                app.updater_side_by_side_tag = Some(tag.clone());
+                                app.updater_side_by_side_manual = None;
+                                app.set_notice(
+                                    false,
+                                    format!("已旁路安装需求测试版 {tag}，可点击「立即启动 Arbiter Test」"),
+                                    cx,
+                                );
+                            }
+                            Ok((
+                                tag,
+                                InstallOutcome::ManualPackageReady {
+                                    pkg_path,
+                                    install_cmd,
+                                    hint,
+                                },
+                            )) => {
+                                app.updater_side_by_side_app = None;
+                                app.updater_side_by_side_tag = Some(tag.clone());
+                                app.updater_side_by_side_manual =
+                                    Some((pkg_path.clone(), install_cmd, hint.clone()));
+                                app.open_path_in_os(pkg_path.parent().unwrap_or(&pkg_path), cx);
+                                app.set_notice(
+                                    false,
+                                    format!("需求测试版 {tag} 安装包已下载，{hint}"),
+                                    cx,
+                                );
+                            }
+                            Ok((tag, _)) => {
+                                app.updater_side_by_side_tag = Some(tag);
+                            }
+                            Err(e) => {
+                                app.set_notice(true, format!("旁路安装测试版失败: {e:#}"), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+                if let Ok(snap) = prog_arc.lock().map(|g| g.clone())
+                    && this
+                        .update(cx, |app, cx| {
+                            app.updater_busy = Some(snap.phase.clone());
+                            app.updater_download_progress = Some(snap);
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn launch_side_by_side_test_app_action(&mut self, cx: &mut Context<Self>) {
+        let Some(app_path) = self.updater_side_by_side_app.clone() else {
+            self.set_notice(true, "尚未就绪已安装的 Arbiter Test 应用", cx);
             return;
         };
-        match relaunch_app(&target) {
-            Ok(()) => {
-                self.force_quit_confirmed = true;
-                cx.quit();
-            }
-            Err(e) => {
-                self.set_notice(true, format!("重启新版失败: {e:#}"), cx);
-            }
+        if let Err(e) = launch_installed_app(&app_path) {
+            self.set_notice(true, format!("启动 Arbiter Test 失败: {e:#}"), cx);
+        } else {
+            self.set_notice(false, "已启动 Arbiter Test", cx);
         }
+        cx.notify();
+    }
+
+    pub fn relaunch_updated_app_action(&mut self, cx: &mut Context<Self>) {
+        let Some(target_app) = self.updater_installed_app.clone() else {
+            self.set_notice(true, "尚未就绪可用的更新重启目标", cx);
+            return;
+        };
+        if !self.updater_installed_replaced {
+            self.set_notice(true, "当前平台需按指引手动安装更新包，不支持自动重启替换", cx);
+            return;
+        }
+        if let Some(ref intent) = self.updater_pending_install_intent
+            && let Err(e) = save_pending_install_intent(intent)
+        {
+            self.set_notice(true, format!("写入待完成更新意图失败: {e:#}"), cx);
+            return;
+        }
+        self.pending_exit_intent = Some(PendingExitIntent::UpdateRelaunch { target_app });
+        self.confirmed_exit_policy = None;
+        self.unsaved_exit_resolved = false;
+        self.continue_pending_exit(cx);
     }
 
     pub fn send_diff_review_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -31562,6 +33015,7 @@ mod tests {
             is_worktree: false,
             branch: "main".to_string(),
             base_branch: "main".to_string(),
+            base_ref: "main".to_string(),
             ahead: 1,
             behind: 0,
             merging: false,
@@ -31665,6 +33119,8 @@ mod tests {
                 branch: "feat-x".to_string(),
                 is_spec_hub: false,
                 spec_change_slug: Some("feat-x".to_string()),
+                base_branch: None,
+                base_origin: None,
             }],
         }));
 
@@ -31981,6 +33437,10 @@ mod tests {
                 changed_files: vec!["openspec/changes/demo/proposal.md".to_string()],
                 spec_change_dir_name: Some("demo".to_string()),
                 recommended_for_scope: false,
+                default_archive_base_branch: String::new(),
+                default_archive_base_origin: None,
+                base_branch_source: ArchiveBaseSource::NonGitLocal,
+                archive_base_probe: Some(ArchiveBaseProbeResult::NonGitLocal),
             },
             DeliverRepoSummary {
                 repo_name: "arbiter".to_string(),
@@ -31995,6 +33455,10 @@ mod tests {
                 changed_files: Vec::new(),
                 spec_change_dir_name: Some("demo".to_string()),
                 recommended_for_scope: true,
+                default_archive_base_branch: "main".to_string(),
+                default_archive_base_origin: None,
+                base_branch_source: ArchiveBaseSource::AutoDetected,
+                archive_base_probe: None,
             },
         ];
         assert_eq!(
