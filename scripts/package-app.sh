@@ -28,7 +28,7 @@ esac
 
 VERSION="${TAG#v}"
 BUNDLE_VERSION="${VERSION%%-*}"
-DEB_VERSION="${VERSION/-/~}"
+DEB_VERSION="$(printf '%s' "${VERSION}" | sed 's/-/~/')"
 
 if [[ "${VARIANT}" == "test" ]]; then
   ASSET_PREFIX="arbiter-test"
