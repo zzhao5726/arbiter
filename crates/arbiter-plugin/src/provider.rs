@@ -65,6 +65,100 @@ pub struct ResumeSpec {
     pub new_session_id_args: Vec<String>,
 }
 
+/// 单 Provider 模型列表来源优先级策略
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSourceMode {
+    /// 用户维护条目优先，随后追加自动探测去重结果（默认）
+    #[default]
+    UserFirstWithProbe,
+    /// 仅使用用户配置的模型条目，禁止自动探测
+    UserOnly,
+}
+
+/// 结构化模型配置条目（支持自定义展示名与可选推理强度档位）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderModelEntry {
+    /// 真实传入 `--model` 的合法模型 ID
+    pub id: String,
+    /// 界面友好展示名（缺失时回退展示 `id`）
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 可选推理强度档位（如 `["low", "medium", "high", "xhigh", "max"]`）
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// 该模型默认推理强度
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+impl ProviderModelEntry {
+    /// 返回优先展示的界面名称（缺失时回退真实模型 ID）
+    pub fn display_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.id.as_str())
+    }
+}
+
+fn deserialize_provider_models<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ProviderModelEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawModelItem {
+        Id(String),
+        Entry(ProviderModelEntry),
+    }
+
+    let raw = Vec::<RawModelItem>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|item| match item {
+            RawModelItem::Id(s) => {
+                let clean = s.trim();
+                if clean.is_empty() {
+                    None
+                } else {
+                    Some(ProviderModelEntry {
+                        id: clean.to_string(),
+                        label: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                    })
+                }
+            }
+            RawModelItem::Entry(mut entry) => {
+                entry.id = entry.id.trim().to_string();
+                if entry.id.is_empty() {
+                    None
+                } else {
+                    entry.label = entry
+                        .label
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty());
+                    entry.efforts = entry
+                        .efforts
+                        .into_iter()
+                        .map(|e| e.trim().to_string())
+                        .filter(|e| !e.is_empty())
+                        .collect();
+                    entry.default_effort = entry
+                        .default_effort
+                        .map(|e| e.trim().to_string())
+                        .filter(|e| !e.is_empty());
+                    Some(entry)
+                }
+            }
+        })
+        .collect())
+}
+
 /// 声明式 CLI Provider 插件定义（对应 ~/.arbiter/providers/*.toml）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliProvider {
@@ -106,11 +200,15 @@ pub struct CliProvider {
     #[serde(default)]
     pub model_flag: Option<String>,
     #[serde(default)]
+    pub effort_flag: Option<String>,
+    #[serde(default)]
     pub models_cmd: Option<Vec<String>>,
     #[serde(default)]
     pub models_probe: Option<String>,
     #[serde(default)]
-    pub models: Vec<String>,
+    pub model_source_mode: ModelSourceMode,
+    #[serde(default, deserialize_with = "deserialize_provider_models")]
+    pub models: Vec<ProviderModelEntry>,
 }
 
 /// 判断指定 Provider 是否支持原生 Stop Hook 权威忙闲通知
@@ -152,6 +250,7 @@ pub struct WorkspacePromptContext {
     pub spec_hub_path: Option<String>,
     pub primary_repo: Option<String>,
     pub mounted_repos_summary: Vec<String>,
+    pub commit_template: Option<String>,
 }
 
 /// 终端启动拼装产物
@@ -324,6 +423,10 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             }
             if provider.model_flag.is_none() && def.model_flag.is_some() {
                 provider.model_flag = def.model_flag.clone();
+                dirty = true;
+            }
+            if provider.effort_flag.is_none() && def.effort_flag.is_some() {
+                provider.effort_flag = def.effort_flag.clone();
                 dirty = true;
             }
         }
@@ -512,8 +615,30 @@ pub fn build_collab_prompt(agent_name: &str, ws_ctx: &WorkspacePromptContext) ->
             ws_ctx.project_name, ws_ctx.workspace_name, mode_label, ws_ctx.cwd
         ));
         if !ws_ctx.root_dir.is_empty() && ws_ctx.root_dir != ws_ctx.cwd {
-            prompt.push_str(&format!("\n- 根项目目录: {}", ws_ctx.root_dir));
+            prompt.push_str(&format!(
+                "\n- 根项目目录: {}\n\
+                 - 未挂载子仓约束: 根项目目录（{}）下所有未挂载子仓天然按绝对路径只读可读，严禁创建 symlink；仅当需修改代码时才调用 `arbiter-ctl repo add <repo>` 挂载（无需上报参考仓）。",
+                ws_ctx.root_dir, ws_ctx.root_dir
+            ));
+        } else if !ws_ctx.is_virtual && !ws_ctx.root_dir.is_empty() {
+            prompt.push_str(&format!(
+                "\n- 未挂载子仓约束: 根项目目录（{}）下所有未挂载子仓天然按绝对路径只读可读，严禁创建 symlink；仅当需修改代码时才调用 `arbiter-ctl repo add <repo>` 挂载（无需上报参考仓）。",
+                ws_ctx.root_dir
+            ));
         }
+    }
+
+    prompt.push_str(
+        "\n\n[Git 提交规范]\n\
+         - 执行 `git commit` 时请使用「英文 Conventional 类型前缀 + 中文范围与中文描述」格式（例如 `feat(模块): 新增功能说明`、`fix(模块): 修复问题说明`、`chore(配置): 调整配置`）。",
+    );
+    if let Some(tpl) = ws_ctx
+        .commit_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\n- 当前项目已配置提交模板，请优先遵循：`{tpl}`"));
     }
 
     if let Some(rendered) =
@@ -666,6 +791,24 @@ pub fn default_model_flag_for_bin(bin: &str) -> Option<&'static str> {
     }
 }
 
+/// 根据内置 CLI 可执行文件名推断其支持的推理强度参数格式（未明确支持的 CLI 返回 None）
+pub fn default_effort_flag_for_bin(bin: &str) -> Option<&'static str> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = Path::new(basename)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match stem.as_str() {
+        "agy" | "claude" => Some("--effort"),
+        "codex" => Some("-c model_reasoning_effort="),
+        _ => None,
+    }
+}
+
 fn strip_model_args(default_args: &[String], flag: &str) -> Vec<String> {
     let is_model_alias = flag == "--model" || flag == "-m";
     let flag_eq = format!("{flag}=");
@@ -691,6 +834,93 @@ fn strip_model_args(default_args: &[String], flag: &str) -> Vec<String> {
     out
 }
 
+fn strip_effort_args(default_args: &[String], flag: &str) -> Vec<String> {
+    let trimmed = flag.trim();
+    if trimmed.is_empty() {
+        return default_args.to_vec();
+    }
+    let mut out = Vec::with_capacity(default_args.len());
+    let mut i = 0;
+    if let Some((prefix, rhs)) = trimmed
+        .split_once(char::is_whitespace)
+        .map(|(p, r)| (p.trim(), r.trim()))
+        .filter(|(p, r)| !p.is_empty() && r.ends_with('='))
+    {
+        let merged = format!("{prefix}{rhs}");
+        while i < default_args.len() {
+            let arg = default_args[i].trim();
+            if arg == prefix
+                && default_args
+                    .get(i + 1)
+                    .is_some_and(|next| next.trim().starts_with(rhs))
+            {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with(&merged) || arg.starts_with(rhs) {
+                i += 1;
+                continue;
+            }
+            out.push(default_args[i].clone());
+            i += 1;
+        }
+        return out;
+    }
+
+    if let Some(bare_flag) = trimmed.strip_suffix('=') {
+        while i < default_args.len() {
+            let arg = default_args[i].trim();
+            if arg == bare_flag {
+                i += if i + 1 < default_args.len() { 2 } else { 1 };
+                continue;
+            }
+            if arg.starts_with(trimmed) {
+                i += 1;
+                continue;
+            }
+            out.push(default_args[i].clone());
+            i += 1;
+        }
+        return out;
+    }
+
+    let flag_eq = format!("{trimmed}=");
+    while i < default_args.len() {
+        let arg = default_args[i].trim();
+        if arg == trimmed {
+            i += if i + 1 < default_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if arg.starts_with(&flag_eq) {
+            i += 1;
+            continue;
+        }
+        out.push(default_args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn push_effort_args(args: &mut Vec<String>, flag: &str, effort: &str) {
+    let trimmed = flag.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((prefix, rhs)) = trimmed
+        .split_once(char::is_whitespace)
+        .map(|(p, r)| (p.trim(), r.trim()))
+        .filter(|(p, r)| !p.is_empty() && r.ends_with('='))
+    {
+        args.push(prefix.to_string());
+        args.push(format!("{rhs}{effort}"));
+    } else if trimmed.ends_with('=') {
+        args.push(format!("{trimmed}{effort}"));
+    } else {
+        args.push(trimmed.to_string());
+        args.push(effort.to_string());
+    }
+}
+
 /// 根据 Provider 插件构建最终 PTY 启动参数与临时配置文件
 pub fn build_launch_command(
     provider: &CliProvider,
@@ -702,7 +932,7 @@ pub fn build_launch_command(
     new_session_id: Option<&str>,
     ws_ctx: &WorkspacePromptContext,
 ) -> Result<LaunchCommand> {
-    build_launch_command_with_model(
+    build_launch_command_with_model_and_effort(
         provider,
         agent_name,
         extra_dirs,
@@ -711,6 +941,7 @@ pub fn build_launch_command(
         resume_session_id,
         new_session_id,
         ws_ctx,
+        None,
         None,
     )
 }
@@ -728,6 +959,34 @@ pub fn build_launch_command_with_model(
     ws_ctx: &WorkspacePromptContext,
     model_override: Option<&str>,
 ) -> Result<LaunchCommand> {
+    build_launch_command_with_model_and_effort(
+        provider,
+        agent_name,
+        extra_dirs,
+        session_tmp_dir,
+        resume_continue,
+        resume_session_id,
+        new_session_id,
+        ws_ctx,
+        model_override,
+        None,
+    )
+}
+
+/// 根据 Provider 插件、可选模型与推理强度覆写构建最终 PTY 启动参数与临时配置文件
+#[allow(clippy::too_many_arguments)]
+pub fn build_launch_command_with_model_and_effort(
+    provider: &CliProvider,
+    agent_name: &str,
+    extra_dirs: &[PathBuf],
+    session_tmp_dir: &Path,
+    resume_continue: bool,
+    resume_session_id: Option<&str>,
+    new_session_id: Option<&str>,
+    ws_ctx: &WorkspacePromptContext,
+    model_override: Option<&str>,
+    effort_override: Option<&str>,
+) -> Result<LaunchCommand> {
     let clean_model = model_override.map(str::trim).filter(|s| !s.is_empty());
     let effective_model_flag = if provider.id == "shell" {
         None
@@ -739,14 +998,28 @@ pub fn build_launch_command_with_model(
             .filter(|s| !s.is_empty())
             .or_else(|| default_model_flag_for_bin(&provider.bin))
     };
-    let mut args = if let (Some(model), Some(flag)) = (clean_model, effective_model_flag) {
-        let mut deduped = strip_model_args(&provider.default_args, flag);
-        deduped.push(flag.to_string());
-        deduped.push(model.to_string());
-        deduped
+    let clean_effort = effort_override.map(str::trim).filter(|s| !s.is_empty());
+    let effective_effort_flag = if provider.id == "shell" {
+        None
     } else {
-        provider.default_args.clone()
+        provider
+            .effort_flag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_effort_flag_for_bin(&provider.bin))
     };
+
+    let mut args = provider.default_args.clone();
+    if let (Some(model), Some(flag)) = (clean_model, effective_model_flag) {
+        args = strip_model_args(&args, flag);
+        args.push(flag.to_string());
+        args.push(model.to_string());
+    }
+    if let (Some(effort), Some(flag)) = (clean_effort, effective_effort_flag) {
+        args = strip_effort_args(&args, flag);
+        push_effort_args(&mut args, flag, effort);
+    }
     let mut env = provider.env.clone();
 
     if !ws_ctx.project_name.is_empty() {
@@ -1078,6 +1351,7 @@ install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravit
 upgrade_cmd = "agy update"
 uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
 model_flag = "--model"
+effort_flag = "--effort"
 
 [prompt_injection]
 mode = "agy_plugin"
@@ -1100,6 +1374,7 @@ install_cmd = "curl -fsSL https://claude.ai/install.sh | bash"
 upgrade_cmd = "claude update"
 uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
 model_flag = "--model"
+effort_flag = "--effort"
 
 [prompt_injection]
 mode = "args"
@@ -1137,6 +1412,7 @@ install_cmd = "brew install --cask codex"
 upgrade_cmd = "codex update"
 uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
 model_flag = "--model"
+effort_flag = "-c model_reasoning_effort="
 
 [prompt_injection]
 mode = "args"
@@ -1549,8 +1825,10 @@ pub fn builtin_shell_provider() -> CliProvider {
         approval_patterns: Vec::new(),
         pre_launch_cmd: None,
         model_flag: None,
+        effort_flag: None,
         models_cmd: None,
         models_probe: None,
+        model_source_mode: ModelSourceMode::default(),
         models: Vec::new(),
     }
 }
@@ -2724,8 +3002,10 @@ mod tests {
             approval_patterns: Vec::new(),
             pre_launch_cmd: None,
             model_flag: model_flag.map(str::to_string),
+            effort_flag: None,
             models_cmd: None,
             models_probe: None,
+            model_source_mode: ModelSourceMode::default(),
             models: Vec::new(),
         }
     }

@@ -662,6 +662,7 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
         role_label: "编码".to_string(),
         role_duty: "完成当前编码任务".to_string(),
         custom_prompt: "工作区 \"自检\" 规则\n第二行".to_string(),
+        commit_template: None,
         ..Default::default()
     };
     let tmp_session_dir = home.join("self-check-session-configs");

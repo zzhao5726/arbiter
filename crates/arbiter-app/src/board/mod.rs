@@ -476,7 +476,7 @@ pub fn render_board_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Kanban,
                 "请先选择工作区",
-                "在左侧工作空间栏选择或新建一个工作区后查看看板",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -1067,7 +1067,6 @@ pub fn render_board_view(
                     .w_full()
                     .px_1p5()
                     .py_1()
-                    .justify_between()
                     .items_center()
                     .rounded(px(ui_tokens::RADIUS_SM))
                     .child(
@@ -1081,16 +1080,6 @@ pub fn render_board_view(
                                         this.toggle_external_code_review(cx);
                                     });
                                 }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(if cfg_now.external_code_review {
-                                "开启"
-                            } else {
-                                "关闭"
                             }),
                     ),
             );
@@ -1140,7 +1129,7 @@ pub fn render_board_view(
                 menu_action_row(
                     "board-overflow-new-req",
                     LucideIcon::Plus,
-                    "+ 新建需求",
+                    "新建需求",
                     None,
                     false,
                     &theme,
@@ -1407,7 +1396,7 @@ pub fn render_board_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::BookOpen,
                 "当前工作区未绑定变更",
-                "新建需求开始规划，或绑定工作区中已有的 OpenSpec 变更",
+                "",
                 &theme,
             ))
             .child(
@@ -1419,7 +1408,7 @@ pub fn render_board_view(
                             .primary()
                             .with_size(Size::Small)
                             .icon(LucideIcon::Plus)
-                            .label("+ 新建需求")
+                            .label("新建需求")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
                             })),
@@ -1474,12 +1463,6 @@ pub fn render_board_view(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(c.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("proposal 正文提及"),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_plan_precheck_candidate(ws_id, repo_name.clone(), cx);

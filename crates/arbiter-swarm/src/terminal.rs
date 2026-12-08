@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arbiter_plugin::contains_cjk;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
@@ -42,6 +44,106 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use regex::Regex;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use uuid::Uuid;
+
+const DEFAULT_CLEAR_DRAFT_SEQ: &[u8] = b"\x1b\x05\x15\x0b";
+static NEXT_COMMIT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 可取消延迟 `\r` 提交窗口令牌
+#[derive(Debug, Clone)]
+pub struct PasteCommitToken {
+    pub commit_id: u64,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+impl PasteCommitToken {
+    /// 置位取消标记，中止后台延迟 `\r` 提交
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+}
+
+/// 程序化 PTY 注入失败分类（供 `SwarmHub` 精准判定状态回滚与手动锁定）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteInjectError {
+    DraftDirtyManualCheckRequired,
+    BracketedPasteRequiredForMultiline,
+    Cancelled,
+    CancelledDraftUnclear,
+    SubmitIoUncertain(String),
+    TerminalExited,
+    IoError(String),
+}
+
+impl std::fmt::Display for PasteInjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DraftDirtyManualCheckRequired => {
+                write!(f, "终端草稿状态待人工确认，已锁定所有程序化注入")
+            }
+            Self::BracketedPasteRequiredForMultiline => {
+                write!(f, "未开启 Bracketed Paste 时严禁直写多行文本")
+            }
+            Self::Cancelled => write!(f, "延迟提交已取消且已确认草稿清除"),
+            Self::CancelledDraftUnclear => {
+                write!(f, "延迟提交已取消但未能确认草稿清除，已置手动确认锁")
+            }
+            Self::SubmitIoUncertain(e) => {
+                write!(f, "提交回车写入结果不确定（{e}），已置手动确认锁")
+            }
+            Self::TerminalExited => write!(f, "目标终端已退出"),
+            Self::IoError(e) => write!(f, "终端写入失败: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PasteInjectError {}
+
+/// 精确判定显式取消按键（仅孤立 Esc `0x1b` 或 Ctrl+C `0x03`，放行方向键等多字节序列）
+pub fn is_explicit_cancel_input(bytes: &[u8]) -> bool {
+    bytes == b"\x1b" || bytes == b"\x03"
+}
+
+struct WriteQueueLock {
+    busy: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WriteQueueLock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            busy: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<WriteQueueGuard> {
+        let mut g = self
+            .busy
+            .lock()
+            .map_err(|e| anyhow::anyhow!("终端写队列锁异常: {e}"))?;
+        while *g {
+            g = self
+                .cv
+                .wait(g)
+                .map_err(|e| anyhow::anyhow!("终端写队列等待异常: {e}"))?;
+        }
+        *g = true;
+        Ok(WriteQueueGuard { lock: Arc::clone(self) })
+    }
+}
+
+struct WriteQueueGuard {
+    lock: Arc<WriteQueueLock>,
+}
+
+impl Drop for WriteQueueGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.lock.busy.lock() {
+            *g = false;
+            self.lock.cv.notify_one();
+        }
+    }
+}
 
 use crate::protocol::AgentState;
 
@@ -153,16 +255,19 @@ impl EventListener for PtyEventListener {
         match event {
             TermEvent::Title(raw) => {
                 let clean = normalize_osc_title(&raw);
-                if let Ok(mut g) = self.title_state.lock()
-                    && g.osc_title != clean
-                {
-                    g.osc_title = clean;
-                    self.revision.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut g) = self.title_state.lock() {
+                    let keep_existing_cjk = g.osc_title.as_deref().is_some_and(contains_cjk)
+                        && !clean.as_deref().is_some_and(contains_cjk);
+                    if !keep_existing_cjk && g.osc_title != clean {
+                        g.osc_title = clean;
+                        self.revision.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             TermEvent::ResetTitle => {
                 if let Ok(mut g) = self.title_state.lock()
                     && g.osc_title.is_some()
+                    && !g.osc_title.as_deref().is_some_and(contains_cjk)
                 {
                     g.osc_title = None;
                     self.revision.fetch_add(1, Ordering::Relaxed);
@@ -212,13 +317,21 @@ impl EventListener for PtyEventListener {
 }
 
 fn normalize_osc_title(raw: &str) -> Option<String> {
-    let t = raw.trim();
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    let t = first_line
+        .trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || ('\u{2800}'..='\u{28FF}').contains(&c)
+                || matches!(c, '✳' | '✦' | '●' | '○' | '◆' | '▸' | '▶' | '⏳')
+        })
+        .trim();
     if t.is_empty() {
         return None;
     }
     let lower = t.to_ascii_lowercase();
+    let base_lower = lower.trim_end_matches(['.', '…']).trim();
     if matches!(
-        lower.as_str(),
+        base_lower,
         "zsh"
             | "bash"
             | "sh"
@@ -227,12 +340,18 @@ fn normalize_osc_title(raw: &str) -> Option<String> {
             | "powershell"
             | "agy"
             | "claude"
+            | "claude code"
             | "codex"
+            | "codex cli"
             | "gemini"
+            | "gemini cli"
             | "opencode"
+            | "opencode cli"
             | "cursor-agent"
+            | "cursor"
             | "agent"
             | "grok"
+            | "grok cli"
             | "goose"
             | "aider"
             | "copilot"
@@ -254,21 +373,19 @@ fn normalize_osc_title(raw: &str) -> Option<String> {
             | "node"
             | "antigravity"
             | "antigravity cli"
+            | "working"
+            | "thinking"
+            | "ready"
+            | "idle"
     ) {
         return None;
     }
     if t.starts_with('/') || t.starts_with("~/") || t.contains('\\') {
         return None;
     }
-    let single_line: String = t
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(64)
-        .collect();
-    (!single_line.is_empty()).then_some(single_line)
+    let single_line: String = t.chars().take(64).collect();
+    let trimmed = single_line.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 struct TermState {
@@ -287,6 +404,7 @@ struct TermState {
     waiting_user_cooldown: bool,
     first_message_sent: bool,
     has_stop_hook: bool,
+    explicit_ready: bool,
     ctrl_c_interrupt_at: Option<Instant>,
     stop_idle_at: Option<Instant>,
 }
@@ -1042,12 +1160,14 @@ fn process_live_pty_chunk(
                 guard.state = AgentState::WaitingApproval;
             } else if !has_stop_hook
                 && guard.state != AgentState::WaitingApproval
+                && guard.state != AgentState::Starting
                 && visible_change
             {
                 guard.state = AgentState::Busy;
             }
         } else if !has_stop_hook
             && guard.state != AgentState::WaitingApproval
+            && guard.state != AgentState::Starting
             && visible_change
         {
             guard.state = AgentState::Busy;
@@ -1150,7 +1270,9 @@ pub struct TerminalSpawnConfig {
     pub provider_id: String,
     pub provider_name: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub phase_tag: Option<String>,
+    pub phase_tag_migrated: bool,
     pub session_id: Option<String>,
     pub session_title: Option<String>,
     pub custom_title: Option<String>,
@@ -1231,6 +1353,7 @@ fn build_term_runtime(
         waiting_user_cooldown: false,
         first_message_sent,
         has_stop_hook,
+        explicit_ready: false,
         ctrl_c_interrupt_at: None,
         stop_idle_at: None,
     }));
@@ -1252,9 +1375,12 @@ pub struct ManagedTerminal {
     pub provider_id: String,
     pub provider_name: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     phase_tag: Mutex<Option<String>>,
+    phase_tag_migrated: AtomicBool,
     pub cwd: PathBuf,
     pub spawned_unix: u64,
+    pub spawned_at: Instant,
     /// 会话首次创建时间（秒，跨重启保持），仅用于侧栏排序，与 `spawned_unix` 解耦
     pub created_at_unix: u64,
     pub use_first_message_hint: bool,
@@ -1272,6 +1398,18 @@ pub struct ManagedTerminal {
     alive: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
+    cold_start_timed_out: Arc<AtomicBool>,
+    expects_bracketed_paste: bool,
+    ready_patterns: Vec<Regex>,
+    prompts_dir: PathBuf,
+    clear_draft_seq: Arc<Mutex<Vec<u8>>>,
+    write_queue_lock: Arc<WriteQueueLock>,
+    active_paste_commit: Arc<Mutex<Option<PasteCommitToken>>>,
+    paste_submitting: Arc<AtomicBool>,
+    marker_observed_in_grid: Arc<AtomicBool>,
+    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    draft_dirty_needs_manual_check: Arc<AtomicBool>,
+    last_inject_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl ManagedTerminal {
@@ -1336,6 +1474,8 @@ impl ManagedTerminal {
         let _writeback_thread =
             spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
         let spawned_unix = unix_now_secs();
+        let spawned_at = Instant::now();
+        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id);
 
         let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
 
@@ -1380,7 +1520,9 @@ impl ManagedTerminal {
         let clean_provider_name =
             clean_provider_display_name(&cfg.provider_id, &cfg.provider_name);
         let clean_model = clean_optional_text(cfg.model);
+        let clean_effort = clean_optional_text(cfg.effort);
         let clean_phase_tag = clean_optional_text(cfg.phase_tag);
+        let expects_bracketed_paste = cfg.provider_id != "shell";
 
         Ok(Arc::new(Self {
             workspace_id: Mutex::new(cfg.workspace_id),
@@ -1389,9 +1531,12 @@ impl ManagedTerminal {
             provider_id: cfg.provider_id,
             provider_name: clean_provider_name,
             model: clean_model,
+            effort: clean_effort,
             phase_tag: Mutex::new(clean_phase_tag),
+            phase_tag_migrated: AtomicBool::new(cfg.phase_tag_migrated),
             cwd: launch.cwd,
             spawned_unix,
+            spawned_at,
             created_at_unix: if cfg.created_at_unix == 0 {
                 spawned_unix
             } else {
@@ -1415,6 +1560,18 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            cold_start_timed_out: Arc::new(AtomicBool::new(false)),
+            expects_bracketed_paste,
+            ready_patterns: Vec::new(),
+            prompts_dir,
+            clear_draft_seq: Arc::new(Mutex::new(DEFAULT_CLEAR_DRAFT_SEQ.to_vec())),
+            write_queue_lock: WriteQueueLock::new(),
+            active_paste_commit: Arc::new(Mutex::new(None)),
+            paste_submitting: Arc::new(AtomicBool::new(false)),
+            marker_observed_in_grid: Arc::new(AtomicBool::new(false)),
+            deferred_user_inputs: Arc::new(Mutex::new(Vec::new())),
+            draft_dirty_needs_manual_check: Arc::new(AtomicBool::new(false)),
+            last_inject_at: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -1429,10 +1586,14 @@ impl ManagedTerminal {
         let clean_provider_name =
             clean_provider_display_name(&cfg.provider_id, &cfg.provider_name);
         let clean_model = clean_optional_text(cfg.model);
+        let clean_effort = clean_optional_text(cfg.effort);
         let clean_phase_tag = clean_optional_text(cfg.phase_tag);
         let clean_session_title = clean_optional_text(cfg.session_title);
         let clean_custom_title = clean_optional_text(cfg.custom_title);
         let clean_session_id = clean_optional_text(cfg.session_id);
+        let expects_bracketed_paste = cfg.provider_id != "shell";
+        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id);
+        let spawned_at = Instant::now();
 
         let now_unix = unix_now_secs();
         let initial_created_at = if cfg.created_at_unix == 0 {
@@ -1527,9 +1688,12 @@ impl ManagedTerminal {
             provider_id: cfg.provider_id,
             provider_name: clean_provider_name,
             model: clean_model,
+            effort: clean_effort,
             phase_tag: Mutex::new(clean_phase_tag),
+            phase_tag_migrated: AtomicBool::new(cfg.phase_tag_migrated),
             cwd: launch.cwd,
             spawned_unix,
+            spawned_at,
             created_at_unix,
             use_first_message_hint: cfg.use_first_message_hint,
             first_message_hint: Mutex::new(cfg.first_message_hint),
@@ -1549,6 +1713,18 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            cold_start_timed_out: Arc::new(AtomicBool::new(false)),
+            expects_bracketed_paste,
+            ready_patterns: Vec::new(),
+            prompts_dir,
+            clear_draft_seq: Arc::new(Mutex::new(DEFAULT_CLEAR_DRAFT_SEQ.to_vec())),
+            write_queue_lock: WriteQueueLock::new(),
+            active_paste_commit: Arc::new(Mutex::new(None)),
+            paste_submitting: Arc::new(AtomicBool::new(false)),
+            marker_observed_in_grid: Arc::new(AtomicBool::new(false)),
+            deferred_user_inputs: Arc::new(Mutex::new(Vec::new())),
+            draft_dirty_needs_manual_check: Arc::new(AtomicBool::new(false)),
+            last_inject_at: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -1654,6 +1830,7 @@ impl ManagedTerminal {
                 .unwrap_or(now);
             if let Ok(mut guard) = rt.state.lock() {
                 guard.last_output_at = restored_last_output_at;
+                guard.explicit_ready = effective_alive;
                 guard.state = if !effective_alive {
                     AgentState::Exited
                 } else if matches_screen_approval(&guard.term, &approval_regexes) {
@@ -1718,6 +1895,10 @@ impl ManagedTerminal {
             meta.created_at_unix
         };
 
+        let expects_bracketed_paste = meta.provider_id != "shell";
+        let prompts_dir = resolve_prompts_dir(&HashMap::new(), meta.workspace_id);
+        let spawned_at = Instant::now();
+
         Ok(Arc::new(Self {
             workspace_id: Mutex::new(meta.workspace_id),
             agent_name: meta.agent_name,
@@ -1725,9 +1906,12 @@ impl ManagedTerminal {
             provider_id: meta.provider_id,
             provider_name: clean_provider_name,
             model: clean_model,
+            effort: None,
             phase_tag: Mutex::new(clean_phase_tag),
+            phase_tag_migrated: AtomicBool::new(false),
             cwd,
             spawned_unix,
+            spawned_at,
             created_at_unix,
             use_first_message_hint: meta.use_first_message_hint,
             first_message_hint: Mutex::new(meta.first_message_hint),
@@ -1747,6 +1931,18 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            cold_start_timed_out: Arc::new(AtomicBool::new(false)),
+            expects_bracketed_paste,
+            ready_patterns: Vec::new(),
+            prompts_dir,
+            clear_draft_seq: Arc::new(Mutex::new(DEFAULT_CLEAR_DRAFT_SEQ.to_vec())),
+            write_queue_lock: WriteQueueLock::new(),
+            active_paste_commit: Arc::new(Mutex::new(None)),
+            paste_submitting: Arc::new(AtomicBool::new(false)),
+            marker_observed_in_grid: Arc::new(AtomicBool::new(false)),
+            deferred_user_inputs: Arc::new(Mutex::new(Vec::new())),
+            draft_dirty_needs_manual_check: Arc::new(AtomicBool::new(false)),
+            last_inject_at: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -1865,8 +2061,108 @@ impl ManagedTerminal {
         self.model.clone()
     }
 
+    pub fn effort(&self) -> Option<String> {
+        self.effort.clone()
+    }
+
     pub fn phase_tag(&self) -> Option<String> {
         self.phase_tag.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn phase_tag_migrated(&self) -> bool {
+        self.phase_tag_migrated.load(Ordering::Acquire)
+    }
+
+    pub fn set_phase_tag_migrated(&self, migrated: bool) -> bool {
+        let prev = self.phase_tag_migrated.swap(migrated, Ordering::AcqRel);
+        if prev != migrated {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_cold_start_timed_out(&self) -> bool {
+        self.cold_start_timed_out.load(Ordering::Acquire)
+    }
+
+    pub fn set_cold_start_timed_out(&self, timed_out: bool) -> bool {
+        let prev = self.cold_start_timed_out.swap(timed_out, Ordering::AcqRel);
+        if prev != timed_out {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_explicit_ready(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.explicit_ready)
+            .unwrap_or(false)
+    }
+
+    pub fn set_clear_draft_seq(&self, seq: Vec<u8>) {
+        if !seq.is_empty()
+            && let Ok(mut g) = self.clear_draft_seq.lock()
+        {
+            *g = seq;
+        }
+    }
+
+    pub fn is_paste_submitting(&self) -> bool {
+        self.paste_submitting.load(Ordering::Acquire)
+    }
+
+    pub fn last_inject_elapsed_ms(&self) -> Option<u64> {
+        self.last_inject_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|ts| Instant::now().saturating_duration_since(ts).as_millis() as u64)
+    }
+
+    pub fn is_marker_observed_in_grid(&self) -> bool {
+        self.marker_observed_in_grid.load(Ordering::Acquire)
+    }
+
+    pub fn active_paste_commit(&self) -> Option<PasteCommitToken> {
+        self.active_paste_commit
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn cancel_active_paste_commit(&self) -> bool {
+        if let Ok(g) = self.active_paste_commit.lock()
+            && let Some(token) = g.as_ref()
+        {
+            token.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub fn deferred_user_inputs_len(&self) -> usize {
+        self.deferred_user_inputs
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0)
+    }
+
+    pub fn is_draft_dirty_needs_manual_check(&self) -> bool {
+        self.draft_dirty_needs_manual_check.load(Ordering::Acquire)
+    }
+
+    /// 显式解除终端草稿脏锁定（仅人工确认或重启时调用，严禁普通键盘输入自动触发）
+    pub fn clear_draft_dirty_lock(&self) -> bool {
+        let prev = self
+            .draft_dirty_needs_manual_check
+            .swap(false, Ordering::AcqRel);
+        if prev {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        prev
     }
 
     pub fn set_phase_tag(&self, tag: Option<String>) -> bool {
@@ -2053,14 +2349,21 @@ impl ManagedTerminal {
         if let Ok(mut guard) = self.state.lock() {
             guard.state = new_state;
             match new_state {
+                AgentState::Starting => {
+                    guard.explicit_ready = false;
+                    self.cold_start_timed_out.store(false, Ordering::Release);
+                }
                 AgentState::Busy => {
+                    guard.explicit_ready = true;
                     guard.last_output_at = Instant::now();
                     guard.ctrl_c_interrupt_at = None;
                     guard.stop_idle_at = None;
                 }
                 AgentState::Idle => {
+                    guard.explicit_ready = true;
                     guard.last_output_at = Instant::now();
                     guard.ctrl_c_interrupt_at = None;
+                    self.cold_start_timed_out.store(false, Ordering::Release);
                 }
                 _ => {}
             }
@@ -2100,8 +2403,10 @@ impl ManagedTerminal {
     /// 记录 Stop Hook 上报 `Idle` 时间戳并清零 `Ctrl+C` 中断标记
     pub fn mark_stop_idle(&self) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.explicit_ready = true;
             guard.stop_idle_at = Some(Instant::now());
             guard.ctrl_c_interrupt_at = None;
+            self.cold_start_timed_out.store(false, Ordering::Release);
         }
     }
 
@@ -2164,7 +2469,7 @@ impl ManagedTerminal {
         }
     }
 
-    /// 通用忙闲判断：shell 校验无子进程与静默；Stop-Hook CLI 仅在 `Starting` 或 `Ctrl+C` 中断后按无条件静默回退 `Idle`；无 Hook CLI 采用 15s/30s 有限静默上限兜底
+    /// 通用忙闲判断：shell 校验无子进程与静默；`Starting` 态按 Provider 区分可验证信号（显式 Hook、`BRACKETED_PASTE` + 1200ms 或 `ready_patterns` + 3500ms）；`Busy` 态按 Stop-Hook 或 15s/30s 兜底
     pub fn try_settle_idle(&self, sys: &System, silence_ms: u64) -> bool {
         if !self.is_alive() {
             return false;
@@ -2179,31 +2484,32 @@ impl ManagedTerminal {
         let elapsed = guard.last_output_at.elapsed();
         let settled = if self.provider_id == "shell" {
             !has_children && elapsed >= Duration::from_millis(silence_ms)
+        } else if guard.state == AgentState::Starting {
+            if guard.explicit_ready {
+                true
+            } else if self.expects_bracketed_paste {
+                guard.term.mode().contains(TermMode::BRACKETED_PASTE)
+                    && elapsed >= Duration::from_millis(1200)
+            } else if !self.ready_patterns.is_empty() {
+                elapsed >= Duration::from_millis(3500)
+                    && matches_screen_tail_patterns(&guard.term, &self.ready_patterns)
+            } else {
+                false
+            }
         } else if guard.has_stop_hook {
-            match guard.state {
-                AgentState::Starting => elapsed >= Duration::from_millis(3500),
-                AgentState::Busy => guard.ctrl_c_interrupt_at.is_some_and(|ts| {
-                    ts.elapsed() >= Duration::from_millis(3000)
-                        && elapsed >= Duration::from_millis(3000)
-                }),
-                _ => false,
-            }
+            guard.ctrl_c_interrupt_at.is_some_and(|ts| {
+                ts.elapsed() >= Duration::from_millis(3000)
+                    && elapsed >= Duration::from_millis(3000)
+            })
         } else {
-            match guard.state {
-                AgentState::Starting => {
-                    (!has_children && elapsed >= Duration::from_millis(silence_ms))
-                        || elapsed >= Duration::from_millis(3500)
-                }
-                AgentState::Busy => {
-                    (!has_children && elapsed >= Duration::from_secs(15))
-                        || elapsed >= Duration::from_secs(30)
-                }
-                _ => false,
-            }
+            (!has_children && elapsed >= Duration::from_secs(15))
+                || elapsed >= Duration::from_secs(30)
         };
         if settled {
             guard.state = AgentState::Idle;
+            guard.explicit_ready = true;
             guard.ctrl_c_interrupt_at = None;
+            self.cold_start_timed_out.store(false, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -2226,28 +2532,26 @@ impl ManagedTerminal {
             .is_some_and(|g| g.term.mode().contains(TermMode::BRACKETED_PASTE))
     }
 
-    /// 人类手动键盘输入（显式区分是否为提交回车，避免换行插入误清 10 秒防抢占冷却）
+    /// 人类手动键盘输入（显式区分是否为提交回车，避免换行插入误清 10 秒防抢占冷却；临界窗内仅显式取消输入中止提交，其余暂存延迟回放；普通按键严禁自动清脏草稿锁）
     pub fn write_user_input_ex(&self, bytes: &[u8], is_submit: bool) -> Result<bool> {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.term.scroll_display(Scroll::Bottom);
-            if bytes.contains(&0x03) {
-                guard.ctrl_c_interrupt_at = Some(Instant::now());
-            }
-            if is_submit {
-                guard.last_unsubmitted_keystroke_at = None;
-                guard.waiting_user_cooldown = false;
-                if guard.state == AgentState::WaitingApproval {
-                    guard.state = AgentState::Busy;
-                    guard.ctrl_c_interrupt_at = None;
-                    guard.stop_idle_at = None;
+        if self.paste_submitting.load(Ordering::Acquire) {
+            if is_explicit_cancel_input(bytes) {
+                if bytes == b"\x03"
+                    && let Ok(mut guard) = self.state.lock()
+                {
+                    guard.ctrl_c_interrupt_at = Some(Instant::now());
                 }
-            } else if !bytes.is_empty() {
-                guard.last_unsubmitted_keystroke_at = Some(Instant::now());
+                self.cancel_active_paste_commit();
+                return Ok(false);
+            }
+            if let Ok(mut q) = self.deferred_user_inputs.lock()
+                && self.paste_submitting.load(Ordering::Acquire)
+            {
+                q.push((bytes.to_vec(), is_submit));
+                return Ok(false);
             }
         }
-        self.writer.write_bytes(bytes)?;
-        self.revision.fetch_add(1, Ordering::Relaxed);
-        Ok(is_submit)
+        apply_user_input_inner(&self.state, &self.writer, &self.revision, bytes, is_submit)
     }
 
     /// 人类手动键盘输入（返回 true 表示本次输入包含普通提交回车，可用于重置自动跳数）
@@ -2256,14 +2560,18 @@ impl ManagedTerminal {
         self.write_user_input_ex(bytes, is_submit)
     }
 
-    /// 粘贴用户输入文本（自动感知终端当前是否开启 Bracketed Paste 模式，粘贴多行不计为提交）
+    /// 粘贴用户输入文本（自动感知终端当前是否开启 Bracketed Paste 模式，未开启时严禁直写多行文本）
     pub fn paste_user_text(&self, text: &str) -> Result<bool> {
         let use_bracketed = self.is_bracketed_paste_enabled();
         if use_bracketed {
             let payload = format!("\x1b[200~{text}\x1b[201~");
             self.write_user_input_ex(payload.as_bytes(), false)
-        } else {
+        } else if !text.contains('\n') && !text.contains('\r') {
             self.write_user_input_ex(text.as_bytes(), false)
+        } else {
+            Err(anyhow::Error::new(
+                PasteInjectError::BracketedPasteRequiredForMultiline,
+            ))
         }
     }
 
@@ -2389,27 +2697,97 @@ impl ManagedTerminal {
         }
     }
 
-    /// 通过 Bracketed Paste 协议注入多行消息并延迟 50ms 发送回车
-    pub fn inject_bracketed_paste(&self, mut message: String) -> Result<()> {
-        let mut first_sent_changed = false;
+    fn compose_message_with_first_hint(&self, mut message: String) -> (String, bool) {
+        if let Ok(guard) = self.state.lock()
+            && self.use_first_message_hint
+            && !guard.first_message_sent
+        {
+            let hint = self
+                .first_message_hint
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if hint.is_empty() {
+                message.push_str(
+                    "\n[协同提示: 可执行 arbiter-ctl board / peers / task / send 与队友协同]",
+                );
+            } else {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+            return (message, true);
+        }
+        (message, false)
+    }
+
+    /// 通过串行写队列与 Bracketed Paste / 单行落盘指针协议注入消息并动态延迟发送回车
+    pub fn inject_bracketed_paste(&self, message: String) -> Result<()> {
+        let write_guard = self.write_queue_lock.acquire()?;
+        if self.draft_dirty_needs_manual_check.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(
+                PasteInjectError::DraftDirtyManualCheckRequired,
+            ));
+        }
+        if !self.is_alive() {
+            return Err(anyhow::Error::new(PasteInjectError::TerminalExited));
+        }
+
+        let (full_message, consumed_first_hint) = self.compose_message_with_first_hint(message);
+        let bracketed = self.is_bracketed_paste_enabled();
+        let explicit_ready = self.is_explicit_ready();
+        let is_multiline = full_message.contains('\n') || full_message.contains('\r');
+
+        let wire_text = if is_multiline && !bracketed && !explicit_ready {
+            return Err(anyhow::Error::new(
+                PasteInjectError::BracketedPasteRequiredForMultiline,
+            ));
+        } else if (is_multiline && full_message.len() > 2048)
+            || (is_multiline && !bracketed && explicit_ready)
+        {
+            let commit_id = NEXT_COMMIT_ID.fetch_add(1, Ordering::Relaxed);
+            let (line, _) =
+                write_prompt_inject_file(&self.prompts_dir, commit_id, &full_message)?;
+            line
+        } else {
+            full_message
+        };
+
+        if !bracketed && (wire_text.contains('\n') || wire_text.contains('\r')) {
+            return Err(anyhow::Error::new(
+                PasteInjectError::BracketedPasteRequiredForMultiline,
+            ));
+        }
+
+        let (payload, delay_ms) = if bracketed {
+            let delay = 200 + ((wire_text.len() * 300) / 2048).min(300);
+            (format!("\x1b[200~{wire_text}\x1b[201~"), delay as u64)
+        } else {
+            let delay = 120 + ((wire_text.len() * 80) / 512).min(80);
+            (wire_text, delay as u64)
+        };
+
+        if let Ok(mut q) = self.deferred_user_inputs.lock() {
+            q.clear();
+        }
+        self.paste_submitting.store(true, Ordering::Release);
+        if let Ok(mut g) = self.last_inject_at.lock() {
+            *g = Some(Instant::now());
+        }
+        let submitting_guard = PasteSubmittingGuard {
+            submitting: self.paste_submitting.clone(),
+            last_inject_at: self.last_inject_at.clone(),
+            revision: self.revision.clone(),
+            deferred_user_inputs: self.deferred_user_inputs.clone(),
+            active_paste_commit: None,
+            armed: true,
+        };
+
+        self.writer.write_bytes(payload.as_bytes())?;
+
         if let Ok(mut guard) = self.state.lock() {
-            if self.use_first_message_hint && !guard.first_message_sent {
+            if consumed_first_hint {
                 guard.first_message_sent = true;
-                first_sent_changed = true;
-                let hint = self
-                    .first_message_hint
-                    .lock()
-                    .ok()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                if hint.is_empty() {
-                    message.push_str(
-                        "\n[协同提示: 可执行 arbiter-ctl board / peers / task / send 与队友协同]",
-                    );
-                } else {
-                    message.push('\n');
-                    message.push_str(&hint);
-                }
             }
             guard.state = AgentState::Busy;
             guard.waiting_user_cooldown = false;
@@ -2418,21 +2796,299 @@ impl ManagedTerminal {
             guard.ctrl_c_interrupt_at = None;
             guard.stop_idle_at = None;
         }
-        if first_sent_changed {
+        if consumed_first_hint {
             self.sync_host_meta();
         }
+        self.revision.fetch_add(1, Ordering::Relaxed);
 
-        let payload = format!("\x1b[200~{message}\x1b[201~");
-        self.writer.write_bytes(payload.as_bytes())?;
-
+        let state_ref = self.state.clone();
         let writer_ref = self.writer.clone();
+        let dirty_flag_ref = self.draft_dirty_needs_manual_check.clone();
+        let rev_ref = self.revision.clone();
+        let alive_ref = self.alive.clone();
+        let deferred_ref = self.deferred_user_inputs.clone();
+        let submitting_ref = self.paste_submitting.clone();
+        let last_inject_ref = self.last_inject_at.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(180));
-            let _ = writer_ref.write_bytes(b"\r");
+            let _guard = write_guard;
+            let mut submitting_guard = submitting_guard;
+            thread::sleep(Duration::from_millis(delay_ms));
+            if !alive_ref.load(Ordering::SeqCst) {
+                return;
+            }
+            let submit_ok = writer_ref.write_bytes(b"\r").is_ok();
+            if submit_ok {
+                finish_paste_critical_state(
+                    &state_ref,
+                    &writer_ref,
+                    &rev_ref,
+                    &deferred_ref,
+                    &submitting_ref,
+                    None,
+                    &last_inject_ref,
+                    false,
+                );
+                rev_ref.fetch_add(1, Ordering::Relaxed);
+                submitting_guard.disarm();
+            } else {
+                dirty_flag_ref.store(true, Ordering::Release);
+            }
         });
 
-        self.revision.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// 可取消三阶段安全注入：单行落盘 + 注入前基线快照 + 可观测清草稿验证 + 真实 `\r` IO 回写
+    pub fn inject_bracketed_paste_cancellable<F1, F2>(
+        &self,
+        message: String,
+        mut on_before_submit: F1,
+        on_commit_result: F2,
+    ) -> Result<PasteCommitToken>
+    where
+        F1: FnMut() -> bool + Send + 'static,
+        F2: FnOnce(std::result::Result<(), PasteInjectError>) + Send + 'static,
+    {
+        let write_guard = self.write_queue_lock.acquire()?;
+        if self.draft_dirty_needs_manual_check.load(Ordering::Acquire) {
+            return Err(anyhow::Error::new(
+                PasteInjectError::DraftDirtyManualCheckRequired,
+            ));
+        }
+        if !self.is_alive() {
+            return Err(anyhow::Error::new(PasteInjectError::TerminalExited));
+        }
+
+        let orig_multiline = message.contains('\n') || message.contains('\r');
+        let (full_message, consumed_first_hint) = self.compose_message_with_first_hint(message);
+        let commit_id = NEXT_COMMIT_ID.fetch_add(1, Ordering::Relaxed);
+        let (single_line, marker) =
+            if !full_message.contains('\n') && !full_message.contains('\r')
+                && let Some(existing_marker) = extract_inject_marker(&full_message)
+            {
+                (full_message, existing_marker)
+            } else {
+                write_prompt_inject_file(&self.prompts_dir, commit_id, &full_message)?
+            };
+        if single_line.contains('\n') || single_line.contains('\r') {
+            return Err(anyhow::Error::new(
+                PasteInjectError::BracketedPasteRequiredForMultiline,
+            ));
+        }
+
+        let bracketed = self.is_bracketed_paste_enabled();
+        let pre_inject_tail_snapshot = self
+            .state
+            .lock()
+            .map(|g| capture_tail_logical_lines(&g.term, 12))
+            .unwrap_or_default();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let token = PasteCommitToken {
+            commit_id,
+            cancel_flag: cancel_flag.clone(),
+        };
+        if let Ok(mut ac) = self.active_paste_commit.lock() {
+            *ac = Some(token.clone());
+        }
+        if let Ok(mut q) = self.deferred_user_inputs.lock() {
+            q.clear();
+        }
+        self.marker_observed_in_grid.store(false, Ordering::Release);
+        self.paste_submitting.store(true, Ordering::Release);
+        if let Ok(mut g) = self.last_inject_at.lock() {
+            *g = Some(Instant::now());
+        }
+        let submitting_guard = PasteSubmittingGuard {
+            submitting: self.paste_submitting.clone(),
+            last_inject_at: self.last_inject_at.clone(),
+            revision: self.revision.clone(),
+            deferred_user_inputs: self.deferred_user_inputs.clone(),
+            active_paste_commit: Some(self.active_paste_commit.clone()),
+            armed: true,
+        };
+
+        let payload = if bracketed {
+            format!("\x1b[200~{single_line}\x1b[201~")
+        } else {
+            single_line.clone()
+        };
+        if let Err(e) = self.writer.write_bytes(payload.as_bytes()) {
+            return Err(anyhow::Error::new(PasteInjectError::IoError(e.to_string())));
+        }
+
+        if let Ok(mut guard) = self.state.lock() {
+            if consumed_first_hint {
+                guard.first_message_sent = true;
+            }
+            guard.waiting_user_cooldown = false;
+            guard.last_unsubmitted_keystroke_at = None;
+            guard.last_output_at = Instant::now();
+        }
+        if consumed_first_hint {
+            self.sync_host_meta();
+        }
+        self.revision.fetch_add(1, Ordering::Relaxed);
+
+        let total_wait_ms = if !orig_multiline {
+            120u64
+        } else {
+            (180 + (single_line.len().min(800) / 10)) as u64
+        };
+
+        let state_ref = self.state.clone();
+        let writer_ref = self.writer.clone();
+        let alive_ref = self.alive.clone();
+        let rev_ref = self.revision.clone();
+        let clear_seq_ref = self.clear_draft_seq.clone();
+        let active_commit_ref = self.active_paste_commit.clone();
+        let submitting_ref = self.paste_submitting.clone();
+        let marker_observed_ref = self.marker_observed_in_grid.clone();
+        let deferred_ref = self.deferred_user_inputs.clone();
+        let dirty_flag_ref = self.draft_dirty_needs_manual_check.clone();
+        let last_inject_ref = self.last_inject_at.clone();
+
+        thread::spawn(move || {
+            let write_guard = write_guard;
+            let mut submitting_guard = submitting_guard;
+            let sample_tail_and_mark = || -> Vec<String> {
+                let tail = state_ref
+                    .lock()
+                    .map(|g| capture_tail_logical_lines(&g.term, 12))
+                    .unwrap_or_default();
+                if tail.iter().any(|l| l.contains(&marker)) {
+                    marker_observed_ref.store(true, Ordering::Release);
+                }
+                tail
+            };
+
+            let deadline = Instant::now() + Duration::from_millis(total_wait_ms);
+            let mut aborted = false;
+            loop {
+                let _ = sample_tail_and_mark();
+                if cancel_flag.load(Ordering::Acquire)
+                    || !alive_ref.load(Ordering::SeqCst)
+                    || !on_before_submit()
+                {
+                    aborted = true;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                thread::sleep((deadline - now).min(Duration::from_millis(20)));
+            }
+            if !aborted {
+                let _ = sample_tail_and_mark();
+                if cancel_flag.load(Ordering::Acquire)
+                    || !alive_ref.load(Ordering::SeqCst)
+                    || !on_before_submit()
+                {
+                    aborted = true;
+                }
+            }
+
+            let clear_critical_state = |discard_deferred: bool| {
+                finish_paste_critical_state(
+                    &state_ref,
+                    &writer_ref,
+                    &rev_ref,
+                    &deferred_ref,
+                    &submitting_ref,
+                    Some(&active_commit_ref),
+                    &last_inject_ref,
+                    discard_deferred,
+                );
+            };
+
+            if aborted {
+                if !alive_ref.load(Ordering::SeqCst) {
+                    clear_critical_state(true);
+                    rev_ref.fetch_add(1, Ordering::Relaxed);
+                    submitting_guard.disarm();
+                    drop(write_guard);
+                    on_commit_result(Err(PasteInjectError::TerminalExited));
+                    return;
+                }
+
+                // 决定取消前最后采样一次，确保未漏掉刚上屏的标记
+                let _ = sample_tail_and_mark();
+                let clear_seq = clear_seq_ref
+                    .lock()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|| DEFAULT_CLEAR_DRAFT_SEQ.to_vec());
+                let clear_io_ok = writer_ref.write_bytes(&clear_seq).is_ok();
+
+                let mut draft_clear_confirmed = false;
+                if clear_io_ok {
+                    let poll_deadline = Instant::now() + Duration::from_millis(250);
+                    loop {
+                        let tail = sample_tail_and_mark();
+                        if marker_observed_ref.load(Ordering::Acquire)
+                            && !tail.iter().any(|l| l.contains(&marker))
+                            && tail == pre_inject_tail_snapshot
+                        {
+                            draft_clear_confirmed = true;
+                            break;
+                        }
+                        let now = Instant::now();
+                        if now >= poll_deadline {
+                            break;
+                        }
+                        thread::sleep((poll_deadline - now).min(Duration::from_millis(25)));
+                    }
+                }
+
+                if clear_io_ok && draft_clear_confirmed {
+                    clear_critical_state(false);
+                    rev_ref.fetch_add(1, Ordering::Relaxed);
+                    submitting_guard.disarm();
+                    drop(write_guard);
+                    on_commit_result(Err(PasteInjectError::Cancelled));
+                } else {
+                    clear_critical_state(true);
+                    dirty_flag_ref.store(true, Ordering::Release);
+                    rev_ref.fetch_add(1, Ordering::Relaxed);
+                    submitting_guard.disarm();
+                    drop(write_guard);
+                    on_commit_result(Err(PasteInjectError::CancelledDraftUnclear));
+                }
+                return;
+            }
+
+            let submit_res = writer_ref.write_bytes(b"\r");
+
+            match submit_res {
+                Ok(()) => {
+                    if let Ok(mut guard) = state_ref.lock() {
+                        guard.state = AgentState::Busy;
+                        guard.waiting_user_cooldown = false;
+                        guard.last_unsubmitted_keystroke_at = None;
+                        guard.last_output_at = Instant::now();
+                        guard.ctrl_c_interrupt_at = None;
+                        guard.stop_idle_at = None;
+                    }
+                    clear_critical_state(false);
+                    rev_ref.fetch_add(1, Ordering::Relaxed);
+                    submitting_guard.disarm();
+                    drop(write_guard);
+                    on_commit_result(Ok(()));
+                }
+                Err(e) => {
+                    clear_critical_state(true);
+                    dirty_flag_ref.store(true, Ordering::Release);
+                    rev_ref.fetch_add(1, Ordering::Relaxed);
+                    submitting_guard.disarm();
+                    drop(write_guard);
+                    on_commit_result(Err(PasteInjectError::SubmitIoUncertain(e.to_string())));
+                }
+            }
+        });
+
+        Ok(token)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -3058,7 +3714,222 @@ fn build_approval_regexes(custom: &[String]) -> Vec<Regex> {
     regs
 }
 
+fn apply_user_input_inner(
+    state: &Arc<Mutex<TermState>>,
+    writer: &TerminalWriter,
+    revision: &Arc<AtomicU64>,
+    bytes: &[u8],
+    is_submit: bool,
+) -> Result<bool> {
+    if let Ok(mut guard) = state.lock() {
+        guard.term.scroll_display(Scroll::Bottom);
+        if bytes.contains(&0x03) {
+            guard.ctrl_c_interrupt_at = Some(Instant::now());
+        }
+        if is_submit {
+            guard.last_unsubmitted_keystroke_at = None;
+            guard.waiting_user_cooldown = false;
+            if guard.state == AgentState::WaitingApproval {
+                guard.state = AgentState::Busy;
+                guard.ctrl_c_interrupt_at = None;
+                guard.stop_idle_at = None;
+            }
+        } else if !bytes.is_empty() {
+            guard.last_unsubmitted_keystroke_at = Some(Instant::now());
+        }
+    }
+    writer.write_bytes(bytes)?;
+    revision.fetch_add(1, Ordering::Relaxed);
+    Ok(is_submit)
+}
+
+struct PasteSubmittingGuard {
+    submitting: Arc<AtomicBool>,
+    last_inject_at: Arc<Mutex<Option<Instant>>>,
+    revision: Arc<AtomicU64>,
+    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    active_paste_commit: Option<Arc<Mutex<Option<PasteCommitToken>>>>,
+    armed: bool,
+}
+
+impl PasteSubmittingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PasteSubmittingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut q) = self.deferred_user_inputs.lock() {
+            q.clear();
+        }
+        if let Ok(mut g) = self.last_inject_at.lock() {
+            *g = Some(Instant::now());
+        }
+        self.submitting.store(false, Ordering::Release);
+        if let Some(ac_ref) = &self.active_paste_commit
+            && let Ok(mut ac) = ac_ref.lock()
+        {
+            *ac = None;
+        }
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_paste_critical_state(
+    state_ref: &Arc<Mutex<TermState>>,
+    writer_ref: &TerminalWriter,
+    rev_ref: &Arc<AtomicU64>,
+    deferred_ref: &Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    submitting_ref: &Arc<AtomicBool>,
+    active_commit_ref: Option<&Arc<Mutex<Option<PasteCommitToken>>>>,
+    last_inject_ref: &Arc<Mutex<Option<Instant>>>,
+    discard_deferred: bool,
+) {
+    let reset_flags = || {
+        if let Ok(mut g) = last_inject_ref.lock() {
+            *g = Some(Instant::now());
+        }
+        submitting_ref.store(false, Ordering::Release);
+        if let Some(ac_ref) = active_commit_ref
+            && let Ok(mut ac) = ac_ref.lock()
+        {
+            *ac = None;
+        }
+    };
+    if discard_deferred {
+        if let Ok(mut q) = deferred_ref.lock() {
+            q.clear();
+        }
+        reset_flags();
+        return;
+    }
+    loop {
+        let batch = {
+            let Ok(mut q) = deferred_ref.lock() else {
+                reset_flags();
+                break;
+            };
+            if q.is_empty() {
+                reset_flags();
+                break;
+            }
+            std::mem::take(&mut *q)
+        };
+        for (bytes, is_submit) in batch {
+            let _ = apply_user_input_inner(state_ref, writer_ref, rev_ref, &bytes, is_submit);
+        }
+    }
+}
+
+fn resolve_prompts_dir(env: &HashMap<String, String>, workspace_id: Uuid) -> PathBuf {
+    let home = env
+        .get("ARBITER_HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ARBITER_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".arbiter"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(".arbiter"));
+    home.join("workspaces")
+        .join(workspace_id.to_string())
+        .join("prompts")
+}
+
+fn extract_inject_marker(line: &str) -> Option<String> {
+    let idx = line.find("inject-")?;
+    let rest = &line[idx..];
+    let end = rest.find(".md")? + 3;
+    let candidate = &rest[..end];
+    if candidate.contains('/')
+        || candidate.contains('\\')
+        || candidate.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+fn write_prompt_inject_file(
+    prompts_dir: &Path,
+    commit_id: u64,
+    content: &str,
+) -> Result<(String, String)> {
+    std::fs::create_dir_all(prompts_dir)
+        .with_context(|| format!("创建提示词落盘目录失败: {}", prompts_dir.display()))?;
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let marker = format!("inject-{ts_ms}-{commit_id}.md");
+    let final_path = prompts_dir.join(&marker);
+    let tmp_path = prompts_dir.join(format!(".{marker}.tmp"));
+    std::fs::write(&tmp_path, content)
+        .with_context(|| format!("写入临时指令文件失败: {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &final_path)
+        .with_context(|| format!("原子重命名指令文件失败: {}", final_path.display()))?;
+    let single_line = format!("请阅读并执行交接任务指令文件：{}", final_path.display());
+    Ok((single_line, marker))
+}
+
+fn capture_tail_logical_lines<T>(term: &Term<T>, max_lines: usize) -> Vec<String> {
+    let grid = term.grid();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let max_col = cols - 1;
+    let mut logical_lines = Vec::new();
+    let mut current = String::new();
+    for r in 0..rows {
+        let grid_line = &grid[Line(r as i32)];
+        for col in 0..cols {
+            let cell = &grid_line[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            current.push(cell.c);
+            for z in cell.zerowidth().into_iter().flatten() {
+                current.push(*z);
+            }
+        }
+        let is_wrapped = grid_line[Column(max_col)].flags.contains(Flags::WRAPLINE);
+        if !is_wrapped {
+            logical_lines.push(current.trim_end().to_string());
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        logical_lines.push(current.trim_end().to_string());
+    }
+    while logical_lines.last().is_some_and(|l| l.is_empty()) {
+        logical_lines.pop();
+    }
+    let keep_from = logical_lines.len().saturating_sub(max_lines);
+    logical_lines.split_off(keep_from)
+}
+
 fn matches_screen_approval<T: EventListener>(term: &Term<T>, regexes: &[Regex]) -> bool {
+    matches_screen_tail_patterns(term, regexes)
+}
+
+fn matches_screen_tail_patterns<T: EventListener>(term: &Term<T>, regexes: &[Regex]) -> bool {
     if regexes.is_empty() {
         return false;
     }
@@ -3899,6 +4770,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             waiting_user_cooldown: false,
             first_message_sent: false,
             has_stop_hook: false,
+            explicit_ready: false,
             ctrl_c_interrupt_at: None,
             stop_idle_at: None,
         }
@@ -4335,7 +5207,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
                 provider_id: "shell".to_string(),
                 provider_name: "Shell".to_string(),
                 model: None,
+                effort: None,
                 phase_tag: None,
+                phase_tag_migrated: false,
                 session_id: None,
                 session_title: None,
                 custom_title: None,

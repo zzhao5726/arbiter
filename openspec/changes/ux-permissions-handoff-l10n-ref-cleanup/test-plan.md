@@ -1,0 +1,111 @@
+# 体验综合治理自测与验收计划
+
+> **验收范围说明**：本计划仅面向编译构建校验（`cargo check --workspace` / `cargo build`）、打包脚本静态与产物查验，以及桌面端功能/CLI/边界手工验收；不新增单元测试类，不以单元测试命令作为验证步骤。
+
+---
+
+## 1. 基础编译与静态预检
+
+1. **全仓编译检查**：在 `arbiter` Worktree 根目录执行 `cargo check --workspace`，确认 7 个 Crate 零编译错误。
+2. **脚本与权限清单语法检查**：执行 `bash -n scripts/package-app.sh` 与 `plutil -lint scripts/macos/entitlements.plist`，确认均无语法错误。
+3. **术语与路径泄露静态核查**：对 `crates/arbiter-app/src/` 检索 `proposal_version=`、`design_revision=`、`model_flag`、`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`右侧交付抽屉`、`② 方案`，确认均无命中（保留 Spec 允许的托管根目录与卸载确认真实路径）；确认 `crates/arbiter-app/src/updater.rs` 无 `xattr -cr` 全量剥离调用。
+
+---
+
+## 2. 改造项 1A：macOS 权限签名、防盲扫与废纸篓验证
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-1A-01 | 无证书 ad-hoc 回退打包 | 清空 `ARBITER_CODESIGN_IDENTITY` 后运行打包脚本 | 脚本正常输出 `.dmg` 与 `.tar.gz`，日志提示回退 ad-hoc；`plutil -p Arbiter.app/Contents/Info.plist` 包含 `NSLocalNetworkUsageDescription` 与桌面/文档/下载用途说明 |
+| TC-1A-02 | 本机固定自签证书身份锁定 | 在钥匙串准备自签证书，设置 `ARBITER_CODESIGN_IDENTITY` 连续两次不同构建打包 | 跨两次构建分别执行 `codesign -d -r- Arbiter.app`（及内部 `arbiter`/`arbiter-ctl`），Designated Requirement 完全一致且绑定证书身份而非 `cdhash`；依次校验 `arbiter-ctl`、`arbiter` 与 `.app` 均通过 `codesign --verify --strict` |
+| TC-1A-03 | `$HOME` 目录防盲扫 | 将 `$HOME` 作为项目根导入 Arbiter，浏览文件树并点击「展开所有目录」，随后在全局搜索弹窗搜索关键词 | 浏览树不触发 `Desktop`/`Documents`/`Downloads` TCC 弹窗；点击全部展开提示拒绝全盘展开 `$HOME`；全局搜索拦截 `$HOME` 盲扫不卡顿、不弹权限弹窗 |
+| TC-1A-04 | 显式打开 `~/Documents/<repo>` 放行边界 | 新建并导入 `~/Documents/demo-repo` 作为独立项目根，展开目录并执行全局搜索 | 目录树正常展开、文件内容正常搜出，不受 `$HOME` 守卫误拦 |
+| TC-1A-05 | 废纸篓消除访达控制弹窗 | 在 macOS 文件树右键删除任意测试文件移入废纸篓 | 文件成功移入废纸篓，全程**不弹出**「Arbiter 想要控制访达」授权弹窗 |
+| TC-1A-06 | Developer ID 正式公证链与 `.tar.gz` 升级安装票据校验（需 Apple Developer ID 凭据环境） | 配置 `ARBITER_CODESIGN_IDENTITY`（Developer ID）与 `ARBITER_NOTARY_*` 凭据执行两次打包并对比 `codesign -d -r-`；解包检查 `.tar.gz` 目录结构；将产出的 `.tar.gz` 经 `updater.rs::install_macos_app_bundle` 安装替换至目标 `.app` 后复核 | 两次构建 DR 一致且含时间戳与 Hardened Runtime；`.tar.gz` 不含 `._*` AppleDouble 污染；打包产物 `.app`/`.dmg` 与**升级替换后的目标 `.app`** 均通过 `codesign --verify --strict`、`codesign -dv --verbose=4`、`codesign -d --entitlements -`、`xcrun stapler validate` 与 `spctl --assess --type exec` |
+
+---
+
+## 3. 改造项 2A：后台自动流转与审查派发闭环验证
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-2A-01 | 默认策略与 `[人工验收]` 隔离回归 | 新建变更保持 `external_code_review = false`，任务列表包含普通任务与 `[人工验收]` 任务 | 不会自动拉起 `code_review:<skey>`；全部自动任务调度均跳过 `[人工验收]` |
+| TC-2A-02 | 后台工作区 `[x]` 拦截自动派发审查 | 工作区 A 开启 `external_code_review` 且无在线审查会话；将活跃窗口切至工作区 B（或最小化窗口），由工作区 A 开发终端将 `tasks.md` 某非人工任务改为 `[x]` | 无需点回工作区 A，约 1.5~3 秒内状态机拦截该任务入 `Review` 并还原 `[ ]`，后台静默拉起 `code_review:<skey>` 并完成审查投递；工作区 B 界面快照、Tab 与当前终端焦点完全不被抢占 |
+| TC-2A-03 | 同文件幂等去重与无振荡 | 在任务已处于 `Review` 态后再次触发 `tasks.md` 轮询或 `spec sync-design` | 任务保持 `Review` 态且 `newly_intercepted` 不重复触发，不会反复拉起多个 `code_review:<skey>` 或重发审查包 |
+| TC-2A-04 | 三级熔断与 `max_auto_review_rounds` 优先级分级验证 | (a) 连续自动推进 > 6 个不同 `task_key` 任务；(b) 默认 `max_auto_review_rounds = 2` 制造单任务连续打回；(c) 调高 `max_auto_review_rounds = 5` 后分别测试「孤立单任务往返」与「穿插其他任务完成清零全局跳数后单任务第 4 次自动打回」 | (a) 跨不同任务正常推进不触发误熔断；(b) 第 3 次打回优先命中人工裁决升级（`escalated = true`，不熔断工作区）；(c) 孤立单任务在第 6 跳命中全局 `MAX_AUTO_HOPS`，穿插并发清零全局跳数时第 4 次打回精确命中 `MAX_SAME_TASK_REJECT_HOPS` 熔断且不向 `inboxes` 写脏消息，时间线记 `review_pending_undelivered` |
+| TC-2A-05 | 按 Provider 就绪确认、方向键豁免、强可观测清草稿、全入口脏锁门禁与 25s 超时 | (a) 模拟开启 Bracketed Paste 的慢启动 CLI（冷启动 5s）；(b) 将可取消结构化包投递至处于第二层 `ws.inboxes` 或已单行落盘等待 `\r` 的 `Submitting` 终端，分别测试：「超过 25s 冷启动超时」「`Submitting` 期间传**方向键 `\x1b[A` / `\x1bOA` / paste** 与提交 `\r`」「`0x03`/`\x1b` 取消前**从未上屏回显或延迟回显首帧未渲染** vs 已上屏成功清草稿 vs 清草稿残留」「**阶段 2 复核通过后 `\r` `write_all`/`flush` 返回 IO 错误**」「**置 `draft_dirty_needs_manual_check = true` 后，在解锁前分别触发：(1) 看板/人工直发 `deliver_or_enqueue_locked`、(2) `arbiter-ctl send`（`IpcRequest::Send`）、(3) 冷却确认按钮 `flush_pending_cooldown`、(4) 普通按键（字符/方向键/退格）与顶部「一键立即发送」；最后人工点警示条显式确认解锁**」 | (a) `Submitting` 阶段 `review_delivered` 与 `PersistedCriticDispatch` 均未转正，`BRACKETED_PASTE` + 1200ms 后 `\r` `Ok(())` 才转正；(b) 方向键不误取消；取消须同时满足 `marker_observed_in_grid == true`、清序列写入成功且 250ms 网格移除标记恢复快照方回放延迟输入；无回显不可观测、清残留或 `\r` `write/flush` 报错均丢弃延迟提交、置 `draft_dirty_needs_manual_check = true` 并回报错误；**锁定期间底层 `inject_bracketed_paste*` 与全部上层入口（看板直发、`arbiter-ctl send`、冷却确认、`force_deliver_next_queued`、调度器）均硬拦截——无任何 PTY 正文或 `\r` 提交、无消息被弹出或丢失（直发与 IPC send 安全入队保留）；普通按键可供人工清理草稿但绝不自动清锁；仅人工顶部显式确认解锁或重启终端后原排队消息正常恢复投递** |
+| TC-2A-06 | 自动回流不误清熔断 | 工作区某自动链路已熔断，随后触发后台方案挑刺阻塞回流修订 | 修订指令正常发出，但工作区原有熔断状态不被 `dispatch_human_message` 意外清零 |
+| TC-2A-07 | 排队及 `Submitting` 阶段切变更、关互审与熔断态手动审查隔离 | 分别在「第一层 `pending_code_reviews`」「第二层 `ws.inboxes`」「等待 `\r` 的 `Submitting` 窗口」三种阶段执行：(a) 切至含同名 `task_key` 变更；(b) 触发 `circuit_broken = true` 或关闭 `external_code_review` 后，分别对比「自动拦截包 `is_auto == true`」与「手动点击派发独立审查 `is_auto == false`」的 `on_before_submit` 与出队行为；(c) 任务离开 `Review`/升版 | (a) 切变更立即清理三层旧变更包，绝不发 `\r` 且按原 `change_key` 条件回滚；(b) 自动拦截包被熔断/关开关立即取消回滚；**工作区处于熔断态或关闭自动互审后，用户主动发起的手动审查 `is_auto == false` 在 `on_before_submit` 与出队均正常放行发出 `\r`**；(c) 任务离场/升版立即中止并清空草稿 |
+| TC-2A-08 | 后台挑刺/回流处理中改绑、后台转前台与半成品/旧指纹守卫 | (a) 在后台挑刺或阻塞回流异步构包期间将工作区改绑至变更 B；(b) 后台工作区异步构包/扫描期间用户切回该工作区为活跃前台；(c) 后台工作区触发写盘中止半成品及存量非 `v2:` 指纹 | (a) 异步回调（含无窗口分支）经 `ChangeDispatchToken` 与 `flow_bind_gen` 复核失配立即中止，绝不投递旧指令或清理变更 B 在途标记；(b) 后台转前台且令牌匹配时仅完成单次投递不重发不抢焦点；(c) 后台完整保留中止半成品定格与旧非 `v2:` 指纹静默升级不升版守卫 |
+| TC-2A-09 | Critic 持久化唯一派发锁定与五类迟到/重派/重报拒收 | 分别测试：(a) 挑刺包尚在 `ws.inboxes`（`PendingCommit`，未收到 `\r` 提交）时提前上报；(b) 同一终端在前次挑刺**失败/取消/过期或已合法 `Consumed`** 后再次发起第二次（或第 N 次）同版/跨版重派，并用无参裸命令与错误 `--dispatch-id` / 错误报告人上报；(c) **`A→B→A` 切走又切回变更 A** 后原已派发终端迟到上报；(d) 合法消费置 `Consumed` 并**重启客户端**后再次上报同一/旧命令 | (a) `PendingCommit` 未实际 `\r` 提交态直接拒收；(b) 因持久化 `cfg.critic_dispatch_counts_by_agent[agent]` 单调递增永不回减，凡终端有过历史派发（含失败/取消/消费）即置 `require_explicit_dispatch_id = true` 永久拒收无参裸命令，非当前 `Committed` `dispatch_id` 或 `agent_name` 一律拒收；(c) `A→B→A` 后 `cfg.flow_bind_gen` 已递增不匹配旧派发，原 `dispatch_id` 拒收；(d) 消费原子写入 `Consumed` 落盘，重启后无任何旧字段回退放行重复上报 |
+| TC-2A-10 | 跨消息熔断触发三层联动清扫与回滚 | 工作区存在已入 `pending_code_reviews` / `ws.inboxes` / 正在等待 `\r` 的自动 `is_auto == true` 审查包，此时另一条不相关人类/回流消息发送连续失败并触发熔断 | `trigger_circuit_break_locked` 统一清扫三层全部 `is_auto == true` 审查（含队列、`ws.inboxes` 及取消 `Submitting` `\r`），并统一执行条件回滚 `review_pending_undelivered`，已熔断后不再有残留自动包延迟发出 `\r` |
+
+---
+
+## 4. 改造项 3A：全应用三层 UI 减噪与 Spec 红线回归
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-3A-01 | P0 看板四阶段核心区减噪 | 依次浏览「需求」「方案（文档/涉及仓库/挑刺与校验）」「开发」「BUG」「交付」主页面 | 「需求」协同模式仅单点显示且无「右侧交付抽屉」；「方案」无 9 分支长导游卡、5 分支自动回流 ≤16 字、无 `proposal_version=`/`design_revision=`；「交付」无风险不显一致性雷达、无干净仓冗余行、无未绑定 3 重重复、无 `SpecHub` 术语 |
+| TC-3A-02 | 32 处空态收口检查 | 分别触发无工作区、无变更、无任务、无缺陷（筛选空态）、无提交记录、未加载 OpenSpec 等空态 | 有紧邻行动按钮或加载态的空态均无副标题，其余副标题均 ≤12 字 |
+| TC-3A-03 | P1/P2 减噪与红线保留 | 检查任务时间轴与详情横幅、缺陷详情、顶栏与 Spotlight、左侧栏、设置与 LSP 弹窗 | 版本胶囊收纳紧凑；Spotlight 无底部教学栏、搜索按钮仅保留图标+`⌘P`；侧栏无项目计数灰块且字号统一 `text_xs()`；所有弹窗无内部路径/配置键泄露；侧栏 `@agent_name`、Tooltip 首行、5 主 Tab、离线 `Doing` 恢复横幅与空闲提示条完整保留 |
+
+---
+
+## 5. 改造项 4A1 + 4A2 + 4B1：提交中文化、阶段交付 AI 提交说明与会话标题中文化
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-4A-01 | 自动 Git（含未配置报错、`FETCH_HEAD` 与远端删分支保护）与归档提交中文化 | 依次执行单/多仓拉取（测试：(1) 自定义 upstream；(2) **远端已删除对应分支且未开启 `fetch.prune`（本地仍留过期 `@{u}` 引用）**；(3) 未配置整合策略分叉；(4) 显式 `pull.rebase=false`/`pull.ff=false` 分叉；(5) `pull.ff > merge.ff` 与 `pull.autoStash > merge.autoStash`；(6) `rebase`/`ff=only`/`squash`；(7) Fast-Forward 脏工作区 + `autostash`；(8) 多 `branch.<cur>.merge`）、合并冲突与归档 | 单一 upstream 经 `git fetch` 解析 `FETCH_HEAD` 唯一非 `not-for-merge` OID 整合，**远端删分支致 `FETCH_HEAD` 无目标时不误用过期 `@{u}` 报已最新或合并旧提交，直接回退 `git pull --no-edit` 保留原生报错**；未配置策略分叉与多 `branch.<cur>.merge` 保留原生报错/语义；快进与合并均透传 `--[no-]autostash`；合并与归档输出准确中文提交 |
+| TC-4A-02 | `commit_template` 生效检查 | 在项目设置配置自定义 `commit_template`（含 `{slug}/{change_id}/{repo}/{title}`），打开阶段交付 | 弹窗预览显示正确中文示例；阶段交付规则初稿按配置模板渲染且折叠缺失占位符 |
+| TC-4A-03 | 默认不外发、FSMonitor/选集外过滤器零触发、空有效选集早退防扩扫与等价采集 | (a) 默认打开交付与 `Diff` 页；(b) 在测试仓配置 `core.fsmonitor` 与「未勾选脏文件 A 挂载 `filter.sentinel.clean`/`process` 哨兵」，分别触发选集内 B 采集与带过滤器文件 C 降级；(c) 构造**无 HEAD 首提交含 `AD` 路径（分别测试「仅单独勾选 `AD` 且同仓存在未勾选改动 `E` 及未勾选 `filter.sentinel` 脏文件 `A`」双路径——部分提交与 AI `✨` 采集，以及「`AD` 与新增文件 `D` 同批勾选」）**/重命名单端/`foo[1]*.rs`/未跟踪符号链接并对照部分提交 | (a) 默认打开绝不外发 Diff；(b) 选集 B 成功且全程 `core.fsmonitor` 与未勾选文件 A 过滤器零触发，选集 C 命中活跃过滤器立即降级；(c) **`populate_selected_temp_index` 过滤无 HEAD `AD` 后对 `effective_add_paths.is_empty()` 直接跳过 `git add -A --`（禁扫全仓），仅勾 `AD` 时部分提交按无可提交变更退出且绝不纳入文件 `E`，AI 采集返回空 Diff 沿用本地初稿且绝不触发未勾选过滤器 `A`**；`AD + D` 混合勾选正常提交/采集并收尾 `reset HEAD`，`.git/` 零写入 |
+| TC-4A-04 | 页面隔离、`✨` 手动生成、`--no-abbrev` 截断后指纹失效与统一防手改覆盖 | 在「阶段交付」与 `Diff` 页分别测试点击 `✨`、同指纹缓存复用、切换勾选集合/切工作区令旧请求失效、**在超过 12KB 截断点之后的同长度修改（含 SHA-1/SHA-256 仅第 8 位之后变化）并刷新重新点击 `✨`**，以及**在自动和手动 `✨` 生成等待期间立即编辑对应输入框** | 两页面缓存与输入框严格隔离互不串台；`--raw --no-abbrev` 全长 OID 捕获截断点后的同长度单字节修改并刷新生成（不误命中旧缓存）；勾选变化或切换时旧请求失效；**只要生成期间用户修改了输入框，无论是自动触发还是手动 `✨` 触发的迟到回调一律丢弃，绝不覆盖手改内容** |
+| TC-4A-05 | 4 层 Fail-Closed `codex` Seatbelt 沙箱门禁、禁连 `claude` 与降级兜底 | (a) 在 `~/.codex`、`hooks.json`、`config.toml` 或 `/etc/codex` 预埋探针/受管策略后测试；(b) 用仅保留 `claude`/`agy`/`gemini`、非 Apple/OpenAI 签名的伪造 `codex` 包装脚本、`/etc/codex` 存在或 Seatbelt 下探测失败的场景测试 | (a) 仅对 macOS 官方签名 `codex` 放行：经 `/usr/bin/sandbox-exec` Seatbelt 隔离（禁写隔离根外、禁子进程 `process-exec*`、仅含 `auth.json` 的空 `CODEX_HOME`、禁读受管配置与业务仓）运行后业务仓零写入、预埋探针零触发、Codex 会话持久化目录零新增记录；(b) `claude`/`agy`/`gemini` 与未通过任一 4 层校验的脚本/状态均被 Fail-Closed 拦截，绝不收到源码 Diff，界面轻提示并保留本地初稿不阻塞提交 |
+| TC-4A-06 | 显式开启阶段交付自动开关行为 | 手动将阶段交付顶部「AI 生成提交说明」开关开启后进入含未提交变更的交付页（本机有通过 4 层门禁的 macOS 官方签名 `codex`） | 仅在用户显式开启开关后自动触发单次基于真实勾选 Diff 的生成（Diff 页依然仅手动触发 `✨`） |
+| TC-4B-01 | 历史中文会话重开、重启恢复与跨区移动保活 | (a) 从侧栏重新打开已退出的历史 `auto_titled = true` 中文标题会话；(b) 重启应用经 `restore_saved_terminal` 恢复历史中文标题终端；(c) 将历史中文标题会话移动到其他工作区，均等待 10 秒后检查 `~/.arbiter/workspaces/<ws>/sessions.json` 与 `terminals.json` | 会话重开、重启恢复与移动后均保持原中文标题；`restore_saved_terminal` 恢复瞬间即同步把恢复标题及 `auto_titled`/`custom_title` 回写至 `sessions.json` 与 `terminals.json`，后台探针 10 秒内不再将其覆写回英文原生摘要或占位符 |
+| TC-4B-02 | 4 条漏设链路中文标题验证 | 分别触发「Bug 归因」「Bug 方案修订」「自检失败修复」「Git 冲突 AI 合并」派发 | 4 条链路拉起或复用的目标终端均自动获得中文标题 |
+| TC-4B-03 | 原生中文优先与 OSC 清洗 | 用中文首句在支持原生探测的 CLI 对话（CLI 摘要为英文），以及终端收到 `"✳ Claude Code"` / `"⠋ Working..."` OSC 标题 | 原生列表与探测优先显示中文首句；空会话显示中文 `"未命名会话 (...)"`；带 spinner/符号的英文应用 OSC 标题被过滤，已有中文 OSC 标题不被后续纯英文 OSC 覆写 |
+
+---
+
+## 6. 改造项 5A：只读参考仓去审批化与静默防重复预检
+
+| 用例编号 | 场景与前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-5A-01 | 新建工作区与涉及仓库 UI 精简 | 打开「新建工作区」弹窗，并在 Worktree 下进入「方案 → 涉及仓库」与「调整子仓」面板 | 不再展示任何「只读参考」「参考仓建议」「转为只读参考仓」「取消参考」入口；右侧顶部提示聚合根其余子仓天然只读 |
+| TC-5A-02 | 冗余仓二选一与 `Reference --pause` 兼容 | 模拟上报 `redundant` 建议，并在终端执行旧命令 `arbiter-ctl repo suggest <repo> --kind reference --pause --reason "test"` | 冗余仓仅展示「移除 Worktree」「保持不变」二选一；`--kind reference --pause` 命令返回成功告知已天然只读，既不写入 `repo_scope_suggestions` 也不置暂停状态；看板不渲染任何参考仓审批卡 |
+| TC-5A-03 | 按变更隔离跳过预检、改绑不抑制与存量 `ref_repos` 平滑迁移 | (a) 在绑定变更 A 的 Worktree `proposal.md` 提及未挂载仓 `repo-x` 后点击「生成方案」并点击「跳过继续」；再次对变更 A 点击「生成方案」；(b) 将同一 Worktree 经 `switch_flow_to_change` 改绑至同样提及 `repo-x` 的变更 B 并点击「生成方案」；(c) 构造含存量 `WorktreeSpec.ref_repos = ["repo-x"]` 的旧 `projects.json`，分别验证原绑定变更与改绑新变更 | (a) 首次弹出预检条并静默记录至变更 A `FlowRuntimeOverlay.precheck_ignored_repos`（不写 `WorktreeSpec.ref_repos`），变更 A 再次点击不重复弹窗；(b) 改绑至变更 B 后正常弹出 `repo-x` 预检确认条，不被变更 A 抑制；(c) 存量 `ref_repos` 仅在首次打开原绑定 `change_slug` 时一次性平滑迁入原变更，不抑制改绑新变更；显式挂载后同步从当前变更与存量 `ref_repos` 剔除 |
+| TC-5A-04 | 存量 `Reference --pause` 与 `Missing --pause` 混合迁移验收 | 构造含存量 `Reference (Pending, paused_planning=true)` 与真实 `Missing (Pending, paused_planning=true)` 混合（以及仅含存量 `Reference --pause`）的 `flows/<slug>.json` 并加载工作区 | `load_overlay_disk` 自动将存量 `Reference` 迁移为 `Dismissed + paused_planning=false`；混合场景下 `pending_paused_count` 仅计入有效 `Missing`，决策解决该 `Missing` 后规划立即恢复续跑；纯存量 `Reference --pause` 不再误报暂停横幅或阻断续跑 |
+| TC-5A-05 | CLI `repo add` 联动清理与挂载后重绑守卫 | (a) 对曾触发 `Missing` 并记入 `precheck_ignored_repos` 的变更依次执行 UI `mount_sub_repos_batch` 与 CLI `arbiter-ctl repo add` 挂载该子仓，随后再从 worktree 卸载该子仓并触发 precheck；(b) 在 `mount_sub_repos_batch` 异步挂仓完成前将工作区改绑至另一变更 B | (a) UI 批量挂载与 CLI `repo add` 均调用 `on_repos_mounted_cleanup_precheck_ignored` 按 `origin_change_key` 清理已挂载子仓记录；后续卸载再检可正常重触发 `Missing` 诊断；(b) `PostMountPlanBundle` 与 `PlanPrecheckPrompt` 校验 `(ws_id, spec_root, change_key, bind_gen)` 失配后中止派发，绝不把变更 A 的规划包投递到变更 B |
+
+## 7. 模型发现修正与 Paseo 式可编辑模型配置验收（修订 1A + 2A）
+
+| 用例编号 | 验证场景 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-MODEL-01 | 展示名隔离与各 Provider 真实模型识别 | (a) 在 `~/.gemini/antigravity-cli/settings.json` 仅存展示名（如 `"Orchestrator (Neon)"`）触发模型列表拉取与 `agy` 终端启动；(b) 检查含 `via ...` 的 `codex` 缓存、切不同 `ANTHROPIC_BASE_URL` 网关下的 `claude` 模型发现以及 `gemini` 模型发现 | (a) 无法映射为真实模型 ID 的展示名仅作 UI 展示，绝不注入 `--model` 启动参数；(b) `codex` 正确读取 `model` 并隔离未配 `model_provider` 的代理条目；`claude` 切换网关立即失效旧缓存；`gemini` 正常产出真实可选模型 |
+| TC-MODEL-02 | 搜索过滤防自由文本误注 | 打开模型选择器 `render_searchable_model_picker`，输入部分关键字后按 `Enter`；再输入非完整列表模型文本验证显式确认前后的行为 | `Enter` 优先选中当前高亮或首个合法匹配条目，绝不直接将搜索框自由文本透传为 `--model`；仅显式点击「使用自定义模型 ID」且通过 `is_valid_cli_model_id` 校验时才写入 |
+| TC-MODEL-03 | Paseo 样式、`efforts` 注入与 `UserOnly` 编辑闭环 | 打开「✎ 编辑模型」，为某 Provider 新增含自定义展示名、`efforts` 列表的模型并将来源模式切换为 `UserOnly` 后保存，随后选择模型与推理强度启动终端 | 变更立即写回 `~/.arbiter/providers/<id>.toml` 并刷新下拉列表，UI 双行展示「展示名 + 等宽真实 ID」，再次发现不覆盖用户配置，`build_launch_command_with_model` 按 `effort_flag` 正确注入推理强度 |
+
+## 8. 无 Stop-Hook CLI 冷启动、出队失败与分级队列保护验收（修订 3A）
+
+| 用例编号 | 验证场景 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-DISPATCH-01 | 无 Stop-Hook CLI `Starting` 防抢跑 | 拉起 `codex`/`gemini`（无 Stop-Hook）处于 `Starting` 渲染首帧横幅瞬间，分别由 `human_sender` 与 A->B 自动流转发送消息 | `Starting` 不因 `visible_change` 错翻为 `Busy`，所有消息先安全入 `ws.inboxes[target]`，待 `TermMode::BRACKETED_PASTE` + 静默门禁或 `explicit_ready` 转为 `Idle` 后再自动出队投递，首条输入零丢失 |
+| TC-DISPATCH-02 | 出队注入报错回滚与禁止伪造 `delivered` | 在 `start_scheduler_loop` 出队注入阶段模拟终端已关闭或 PTY 写入返回 `Err`，检查终端收件箱、重试状态与任务时间线 | 消息自动 `push_front` 回滚至 `ws.inboxes[target]`、递增 `retry_count` 与 `next_retry_at` 退避，绝不写 `"delivered"` 时间线也不静默丢弃 |
+| TC-DISPATCH-03 | 25s 冷启动超时 / 熔断分级队列保护与顶部「一键立即发送」统一行为 | (a) 构造停留在 `Starting` 超 25s 且收件箱混有普通派发包与自动 `CodeReview` 包的 B 终端；(b) 当终端分别处于 `WaitingApproval` 与 `Starting`（以及队首为已切变更失效审查包、普通派发包）时点击顶部「一键立即发送」触发 `force_deliver_next_queued` 与「丢弃队列」 | 仅自动 `CodeReview` 包在超时/熔断时被条件清理回滚，普通派发保留并展示顶部计数条；`force_deliver_next_queued` 与自动出队共用检测：`WaitingApproval` 绝不跳过，失效审查包直接丢弃并条件回滚不注入 PTY，普通包仅 `\r` 真正 `Ok(())` 后记 `"delivered"` 且失败按上限重试保留或丢弃；熔断态不空拉新 B 终端 |
+
+## 9. 挑刺自动回流次数配置与审核范围红线验收（修订 4B + 4）
+
+| 用例编号 | 验证场景 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-REPLAN-01 | 全局默认 2 次、工作区独立覆写与解耦 | 在未单独配置的工作区 A 连续触发挑刺 `Block` 至第 3 次；同时验证「阶段协同设置」修改全局默认与在工作区 B 独立调整 `auto_critic_replan_max_rounds` 后对 `max_auto_review_rounds` 的影响 | 工作区 A 默认自动回流 2 次后第 3 次提示达上限；工作区 B 独立覆写为 3 次且 `design_view.rs` 展示覆写计数及「恢复全局」，全过程不影响代码审查 `max_auto_review_rounds` |
+| TC-REPLAN-02 | 达上限后调高回流次数自动恢复闭环 | 当变更因用尽旧上限（如 `2/2`）停止自动回流后，在工作区看板或全局设置调高 `auto_critic_replan_max_rounds` 至 `4` | `AutoChainKind::Replan` 退避计数立即清除并触发 `mark_workspace_spec_dirty`，当前未决 `Block` 变更自动恢复触发下一次自动回流修订 |
+| TC-SCOPE-01 | 方案挑刺范围守卫与多轮复审聚焦 | 派发 `flow_dispatch_design_critic` 与 `dispatch_critic_block_revision`，检查注入 Prompt；再模拟 `design_revision > 1` 的复审派发 | 派发正文完整包含 `OPENSPEC_DESIGN_CRITIC_SCOPE_GUARD`，明确禁止要求重构无关历史代码、追加范围外需求或以非目标项/纯风格 `block` |
+| TC-SCOPE-02 | 代码审查范围守卫、并行交接包双区块归属区分与已提交改动覆盖 | 在**任务 A 与任务 B 并行共用 Worktree 且存在用户未提交脏改动**的场景下，任务 A 先 `git commit` 部分改动，随后分别执行：(a) `arbiter-ctl spec submit` 显式传入 `--files`/`--commits`；(b) 未传可选参数直接提交 | (a) 交接包「区块 A：本任务已确认改动范围」精确列出任务 A 声明文件与提前提交的 `git show` Diff；(b) 「区块 B：工作区当前改动快照」保留未暂存/已暂存/未跟踪与 `base..HEAD` 摘要并**明确标为候选参考（非完整或独占任务边界）**，未传区块 A 时绝不将任务 B 或用户脏改动宣称为任务 A 边界，且 `CODE_REVIEW_SCOPE_GUARD` 禁止对无法归属共享改动 `reject` |
+
+## 10. 需求与技术方案窗口 `phase_tag` 硬隔离及去撞名验收（修订 5A）
+
+| 用例编号 | 验证场景 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- |
+| TC-ISOLATION-01 | 需求/方案硬隔离、严格前缀迁移、工作区级首次锁标与同名终端零串台 | (a) 新会话正常流转；(b) 构造旧 `terminals.json`（含 `auto_titled = true` `"需求探索 · ..."` 与 `auto_titled = false` `custom_title = "需求讨论"`/`session_title = "需求自由"` 的 `planning` 会话），重启恢复后触发 `Hub` 后台规划唤醒；(c) 先在工作区 A 选中无标签自由终端 `codex-1`（`phase_tag = None`）经 `ExistingSession` 派发需求后再试对侧/后台唤醒及错阶段选端；(d) **同时存在工作区 A（无标签 `codex-1`）与工作区 B（`phase_tag = "planning"` 同名 `codex-1`），分别在 A 执行 `ExistingSession` 首次绑定与 `ReusePhase`，核查两区状态、磁盘及 B 的后台规划路由** | (a) 需求带 `requirement`，方案/`Hub` 仅匹配 `planning`；(b) 严禁读 `custom_title`，仅 `auto_titled == true` 按受信任前缀迁移 `"requirement"`，其余降级清 `None` 并写盘 `phase_tag_migrated = true`；(c) 错阶段直连遭拒，A 中 `codex-1` 首次 `ExistingSession` 后锁死 `"requirement"`；(d) **工作区 A 经按 `WorkspaceId` 作用域 API 仅锁定 A 的 `codex-1` 并落盘 `A/terminals.json`（含 `phase_tag_migrated = true`），工作区 B 同名 `codex-1`（`planning`）内存态、`B/terminals.json` 与 `Hub` 后台规划路由完全不受影响、零串台**，保持 3 槽模型配置零迁移 |
+| TC-ISOLATION-02 | 自动窗口标题与侧栏 Stage Tooltip 去撞名 | 依次触发需求侧 4 类入口、技术方案生成与暂停续跑，检查终端标题与 `workspace_rail.rs` 侧栏悬停提示 | 需求侧标题清晰显示 `需求孵化` / `需求提案` / `需求探索` / `需求修订`，技术方案侧统一显示 `技术方案`（无 `"方案规划"`），侧栏 Tooltip 分别显示 `阶段: 需求` 与 `阶段: 技术方案` |

@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -942,12 +943,6 @@ fn render_task_detail_attrs(
             .items_center()
             .flex_wrap()
             .child(ui_tokens::status_pill("人工验收", &tokens.purple))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.text_muted)
-                    .child("不计入自动开发完成率"),
-            )
     } else if external_code_review {
         let k_rev = key.clone();
         let w_rev = cx.weak_entity();
@@ -957,7 +952,7 @@ fn render_task_detail_attrs(
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(ui_tokens::status_pill("自动检查 + 审查", &tokens.info))
+            .child(ui_tokens::status_pill("自动检查", &tokens.info))
             .child(
                 Button::new("task-attr-reviewer-picker")
                     .ghost()
@@ -1033,22 +1028,15 @@ fn render_task_detail_attrs(
                     }),
             )
     } else {
+        let label = cur_rev
+            .as_deref()
+            .map(|r| format!("自动检查 · 审查 @{r}"))
+            .unwrap_or_else(|| "自动检查 · 内部自审".to_string());
         h_flex()
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(ui_tokens::status_pill("自动检查 + 审查", &tokens.info))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.text_secondary)
-                    .child(
-                        cur_rev
-                            .as_deref()
-                            .map(|r| format!("审查 @{r}"))
-                            .unwrap_or_else(|| "内部自审".to_string()),
-                    ),
-            )
+            .child(ui_tokens::status_pill(label, &tokens.info))
     };
 
     v_flex()
@@ -1078,7 +1066,7 @@ fn render_task_detail_attrs(
                         .text_xs()
                         .text_color(tokens.text_secondary)
                         .child(if cur_assign.is_some() {
-                            "@user（人工验收）"
+                            "@user"
                         } else {
                             "待人工认领"
                         })
@@ -1290,23 +1278,38 @@ fn render_task_detail_timeline(
         .collect();
 
     let mut meta_chips = h_flex().gap_1p5().flex_wrap().items_center();
+    let mut ver_parts = Vec::new();
+    let mut ver_tip_parts = Vec::new();
     if overlay.proposal_version > 0 {
-        meta_chips = meta_chips.child(ui_tokens::status_pill(
-            format!("需求版本 {}", overlay.proposal_version),
-            &tokens.info,
-        ));
+        ver_parts.push(format!("v{}", overlay.proposal_version));
+        ver_tip_parts.push(format!("需求版本 v{}", overlay.proposal_version));
     }
     if overlay.design_revision > 0 {
-        meta_chips = meta_chips.child(ui_tokens::status_pill(
-            format!("方案修订 {}", overlay.design_revision),
-            &tokens.purple,
-        ));
+        ver_parts.push(format!("r{}", overlay.design_revision));
+        ver_tip_parts.push(format!("方案修订 r{}", overlay.design_revision));
     }
     if task.revision > 1 {
-        meta_chips = meta_chips.child(ui_tokens::status_pill(
-            format!("任务修订 {}", task.revision),
-            &tokens.warning,
-        ));
+        ver_parts.push(format!("任务 r{}", task.revision));
+        ver_tip_parts.push(format!("任务修订 r{}", task.revision));
+    }
+    if !ver_parts.is_empty() {
+        let ver_summary = ver_parts.join(" · ");
+        let ver_tip = ver_tip_parts.join(" · ");
+        meta_chips = meta_chips.child(
+            div()
+                .id("task-timeline-version-summary")
+                .px_1p5()
+                .py(px(1.5))
+                .rounded(px(ui_tokens::RADIUS_SM))
+                .bg(tokens.surface_elevated)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(tokens.text_secondary)
+                .tooltip(move |window, cx| Tooltip::new(ver_tip.clone()).build(window, cx))
+                .child(ver_summary),
+        );
     }
     for (bug_id, bug_title) in linked_bugs {
         meta_chips = meta_chips.child(
@@ -1647,7 +1650,7 @@ fn render_task_detail_pane(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.warning.fg)
-                        .child("等待审查（未自动投递）· 请在右上角点击「通过勾选」或「派发独立审查」"),
+                        .child("等待审查（未自动投递）"),
                 ),
         );
     }
@@ -1912,7 +1915,7 @@ pub(crate) fn render_tasks_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::ListTodo,
                 "请先选择工作区",
-                "在左侧工作空间栏选择工作区后查看开发任务",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -2012,9 +2015,9 @@ pub(crate) fn render_tasks_view(
                     "当前筛选暂无任务"
                 },
                 if tasks.is_empty() {
-                    "点击左侧「新建」添加任务，或在方案阶段生成开发清单"
+                    "可新建或由方案生成"
                 } else {
-                    "切换上方筛选条件或新建任务"
+                    "可切换上方筛选条件"
                 },
                 &theme,
             ))

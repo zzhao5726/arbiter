@@ -1,4 +1,4 @@
-use arbiter_swarm::{AgentState, StageSlot, WorkspaceAggregatedState};
+use arbiter_swarm::{AgentState, WorkspaceAggregatedState, phase_tag_display_label};
 use arbiter_workspace::{RootProject, Workspace, WorkspaceKind};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -149,26 +149,11 @@ pub fn render_workspace_rail(
                 .items_center()
                 .gap_1()
                 .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child("项目与工作空间"),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(5.))
-                                .bg(theme.muted)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{}", projects.len())),
-                        ),
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("项目与工作空间"),
                 )
                 .child(
                     h_flex()
@@ -602,7 +587,7 @@ pub fn render_workspace_rail(
                 .child(ui_tokens::empty_state_view(
                     LucideIcon::FolderGit2,
                     "开始使用 Arbiter",
-                    "导入根项目目录后，即可通过物理 worktree 或虚拟工作区并排运行多个 Agent。",
+                    "",
                     &theme,
                 ))
                 .child(
@@ -694,7 +679,7 @@ fn render_rail_workspace_section(
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .child(title.to_string()),
@@ -707,7 +692,7 @@ fn render_rail_workspace_section(
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_xs()
                             .text_color(theme.muted_foreground.opacity(0.75))
                             .child(format!("{count}")),
                     )
@@ -1296,9 +1281,9 @@ fn render_workspace_block(
         }
         if session_cnt > default_limit {
             let btn_label = if show_all {
-                format!("收起（仅显示前 {default_limit} 条）")
+                "收起".to_string()
             } else {
-                format!("展开全部（剩余 {} 条）", session_cnt - default_limit)
+                format!("展开全部 (+{})", session_cnt - default_limit)
             };
             sess_col = sess_col.child(
                 div().pt_0p5().child(
@@ -1347,11 +1332,8 @@ fn render_rail_session_row(
             "{} (@{agent_name} · {}{model_seg})",
             entry.title, entry.provider_name
         );
-        let phase_seg = entry
-            .phase_tag
-            .as_deref()
-            .and_then(StageSlot::from_tag)
-            .map(|s| format!(" · 阶段: {}", s.label()))
+        let phase_seg = phase_tag_display_label(entry.phase_tag.as_deref())
+            .map(|label| format!(" · 阶段: {label}"))
             .unwrap_or_default();
         match (&entry.session_id, &entry.live_state) {
             (Some(sid), Some(st)) => format!(

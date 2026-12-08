@@ -972,18 +972,82 @@ jobs:
           ./target/${{ matrix.check_target }}/release/arbiter${{ matrix.ext }} --self-check .
           rm -rf "$ARBITER_HOME" || true
 
+      - name: Setup macOS code signing keychain
+        id: macos_signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64}" || -z "${APPLE_CODESIGN_IDENTITY}" ]]; then
+            echo "未检测到 Apple 签名 Secrets，将回退 ad-hoc 签名。"
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/arbiter-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/arbiter-signing.p12"
+
+          security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+          rm -f "${KEYCHAIN_PATH}" "${P12_PATH}"
+
+          printf '%s' "${APPLE_CERTIFICATE_P12_BASE64}" | tr -d '[:space:]' | base64 --decode > "${P12_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            kc="$(echo "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            if [[ -n "$kc" ]]; then
+              EXISTING_KEYCHAINS+=("$kc")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+
+          rm -f "${P12_PATH}"
+          {
+            echo "ARBITER_SIGNING_KEYCHAIN=${KEYCHAIN_PATH}"
+            echo "ARBITER_CODESIGN_IDENTITY=${APPLE_CODESIGN_IDENTITY}"
+          } >> "${GITHUB_ENV}"
+          echo "enabled=true" >> "${GITHUB_OUTPUT}"
+
       - name: Package desktop application bundles & SHA256
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           ARTIFACT_FLAVOR: ${{ needs.prepare.outputs.artifact_flavor }}
+          ARBITER_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          ARBITER_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          ARBITER_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
           if [[ "${{ matrix.name }}" == "macos" ]]; then
+            if [[ "${{ steps.macos_signing.outputs.enabled }}" != "true" ]]; then
+              unset ARBITER_CODESIGN_IDENTITY ARBITER_CODESIGN_HARDENED
+              unset ARBITER_NOTARY_APPLE_ID ARBITER_NOTARY_PASSWORD ARBITER_NOTARY_TEAM_ID ARBITER_NOTARY_KEYCHAIN_PROFILE
+            fi
             bash scripts/package-app.sh "macos-arm64" "aarch64-apple-darwin" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
             bash scripts/package-app.sh "macos-x86_64" "x86_64-apple-darwin" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
           else
             bash scripts/package-app.sh "${{ matrix.name }}" "${{ matrix.check_target }}" "${RELEASE_TAG}" "${ARTIFACT_FLAVOR}"
+          fi
+
+      - name: Cleanup macOS code signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/arbiter-signing.p12"
+          KEYCHAIN_PATH="${ARBITER_SIGNING_KEYCHAIN:-${RUNNER_TEMP}/arbiter-signing.keychain-db}"
+          if [[ -f "${KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${KEYCHAIN_PATH}" || true
           fi
 
       - name: Generate platform manifest and SHA256SUMS

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arbiter_pty_host::{HostTerminalInfo, PtyHostClient};
 use arbiter_plugin::{
-    CliProvider, OpenSpecTaskItem, RepoValidateTarget, WorkspacePromptContext,
-    append_openspec_task, build_collab_prompt, build_launch_command_with_model,
-    compute_change_dir_fingerprint_multi, compute_design_docs_sha256,
-    compute_matching_legacy_design_docs_sha256, compute_sha256_hex,
+    CODE_REVIEW_SCOPE_GUARD, CliProvider, OPENSPEC_DESIGN_CRITIC_SCOPE_GUARD, OpenSpecTaskItem,
+    RepoValidateTarget, WorkspacePromptContext, append_openspec_task, build_collab_prompt,
+    build_launch_command_with_model_and_effort, compute_change_dir_fingerprint_multi,
+    compute_design_docs_sha256, compute_matching_legacy_design_docs_sha256, compute_sha256_hex,
     compute_validate_docs_sha256, create_openspec_change_ex, delete_openspec_task_by_key,
     detect_live_process_session, detect_native_default_model, edit_openspec_task_by_key,
     find_subrepo_change_dir, is_legacy_design_docs_fingerprint, native_session_exists,
@@ -34,26 +34,72 @@ pub use crate::flow::{
 };
 use crate::flow::{
     AdvanceMode, BugEvent, BugKind, BugReqChangeSource, BugReqChangeStatus, BugRecord,
-    BugSeverity, BugTriage, CriticOutcome, CriticVerdict, DecisionEntry, DeliveryRecord,
-    FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay, FlowTask,
-    FlowTaskEvent, MergeTasksOutcome, ProposalBaseline, ReviewDeliveryOutcome, ReviewFinding,
-    SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind, StageSlot, ValidateSnapshot,
-    WorkspaceFlowConfig, bug_stage, check_claim_conflict, has_stale_or_drifted_state,
-    is_code_review_phase_tag, is_human_actor, is_manual_acceptance_task,
-    is_proposal_design_drifted, is_task_blocked, load_global_stage_agent_routes,
-    merge_openspec_tasks_with_revision_ex, now_unix_ts, overlay_storage_key,
-    save_global_stage_agent_routes, unblocked_next_todo,
+    BugSeverity, BugTriage, CriticDispatchState, CriticOutcome, CriticVerdict, DecisionEntry,
+    DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode, FlowRuntimeOverlay,
+    FlowTask, FlowTaskEvent, MergeTasksOutcome, PersistedCriticDispatch, ProposalBaseline,
+    ReviewDeliveryOutcome, ReviewFinding, SpecAmendment, StageAgentRoutes, StageFlowEvent,
+    StageFlowKind, StageSlot, ValidateSnapshot, WorkspaceFlowConfig, bug_stage,
+    check_claim_conflict, clamp_auto_critic_replan_max_rounds, effective_auto_critic_replan_max_rounds,
+    global_auto_critic_replan_max_rounds, has_stale_or_drifted_state, is_code_review_phase_tag,
+    is_human_actor, is_manual_acceptance_task, is_proposal_design_drifted, is_task_blocked,
+    load_global_stage_agent_routes, merge_openspec_tasks_with_revision_ex, now_unix_ts,
+    overlay_storage_key, save_global_auto_critic_replan_max_rounds, save_global_stage_agent_routes,
+    unblocked_next_todo,
 };
 use crate::protocol::{
     AgentRole, AgentState, IpcRequest, IpcRequestEnvelope, IpcResponse, PeerInfo, SwarmTask,
     SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 use crate::terminal::{
-    HostedAttachConfig, ManagedTerminal, TerminalSpawnConfig, collect_descendant_pids,
-    empty_process_tree, refresh_process_tree,
+    HostedAttachConfig, ManagedTerminal, PasteCommitToken, PasteInjectError, TerminalSpawnConfig,
+    collect_descendant_pids, empty_process_tree, refresh_process_tree,
 };
 
-const MAX_AUTO_HOPS: u32 = 6;
+pub const MAX_AUTO_HOPS: u32 = 6;
+pub const MAX_SAME_TASK_REJECT_HOPS: u32 = 4;
+const MAX_INJECT_RETRIES: u8 = 3;
+const COLD_START_TIMEOUT_SECS: u64 = 25;
+
+/// 代码审查投递身份令牌（贯穿第一/二层队列与第三层延迟 `\r` 提交窗口）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeReviewDeliveryIdentity {
+    pub workspace_id: Uuid,
+    pub change_key: String,
+    pub task_key: String,
+    pub target_agent: String,
+    pub actor: String,
+    pub is_auto: bool,
+    pub expected_revision: u32,
+    pub expected_review_rounds: u32,
+    pub dispatch_id: u64,
+}
+
+/// 内存态方案挑刺在途投递身份令牌
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCriticDispatch {
+    pub workspace_id: Uuid,
+    pub dispatch_id: u64,
+    pub change_key: String,
+    pub proposal_version: u32,
+    pub design_revision: u32,
+    pub bind_gen: u64,
+    pub agent_name: String,
+}
+
+/// 收件箱消息绑定的可核验、可取消投递元数据
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDeliveryMeta {
+    CodeReview(CodeReviewDeliveryIdentity),
+    DesignCritic(ActiveCriticDispatch),
+}
+
+/// `deliver_or_enqueue_locked` 投递结果分类
+#[derive(Debug, Clone)]
+pub enum DeliveryDisposition {
+    Injected,
+    Submitting(PasteCommitToken),
+    QueuedInInbox,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMessage {
@@ -67,6 +113,12 @@ pub struct PendingMessage {
     pub content: String,
     #[serde(default)]
     pub is_auto_hop: bool,
+    #[serde(skip)]
+    pub delivery_meta: Option<PendingDeliveryMeta>,
+    #[serde(skip)]
+    pub retry_count: u8,
+    #[serde(skip)]
+    pub next_retry_at: Option<Instant>,
 }
 
 /// 待后台静默拉起变更专属代码审查会话（`code_review:<change_key>`）的投递请求
@@ -77,6 +129,47 @@ pub struct PendingCodeReviewRequest {
     pub task_key: String,
     pub actor: String,
     pub review_msg: String,
+    pub expected_revision: u32,
+    pub expected_review_rounds: u32,
+    pub is_auto: bool,
+}
+
+/// 第一层待拉起代码审查请求前置复核结论
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingCodeReviewDecision {
+    Ready,
+    Drop,
+    MarkUndelivered { reason: String },
+}
+
+#[derive(Debug, Clone)]
+enum InFlightReviewStage {
+    QueuedInInbox {
+        #[allow(dead_code)]
+        dispatch_id: u64,
+    },
+    Submitting {
+        dispatch_id: u64,
+        #[allow(dead_code)]
+        commit_id: u64,
+        cancel_flag: Arc<AtomicBool>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct InFlightReviewDelivery {
+    identity: CodeReviewDeliveryIdentity,
+    stage: InFlightReviewStage,
+}
+
+#[derive(Debug, Clone)]
+enum CancelScope {
+    ExternalCodeReviewDisabled,
+    ChangeSwitched { new_change_key: String },
+    ColdStartTimedOut { agent_name: String },
+    TerminalClosed { agent_name: String },
+    TaskInvalidated { change_key: String, task_key: String },
+    CircuitBroken,
 }
 
 /// 持久化在 ~/.arbiter/workspaces/<id>/inboxes.json 的待投递队列快照
@@ -102,7 +195,11 @@ pub struct SavedTerminalEntry {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub phase_tag: Option<String>,
+    #[serde(default)]
+    pub phase_tag_migrated: bool,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -143,12 +240,18 @@ struct WorkspaceSwarmState {
     terminals: Vec<Arc<ManagedTerminal>>,
     inboxes: HashMap<String, VecDeque<PendingMessage>>,
     auto_hop_count: u32,
+    same_task_auto_hops: HashMap<(String, String), u32>,
     circuit_broken: bool,
     timeline: Vec<TimelineEvent>,
     board: Option<WorkspaceBoard>,
     flow_config: Option<WorkspaceFlowConfig>,
     flow_overlays: HashMap<String, FlowRuntimeOverlay>,
     last_spec_fingerprint: u64,
+    spec_seq: u64,
+    flow_bind_gen: u64,
+    next_review_dispatch_id: u64,
+    in_flight_review_deliveries: HashMap<(String, String), InFlightReviewDelivery>,
+    in_flight_critic_tokens: HashMap<u64, (ActiveCriticDispatch, PasteCommitToken)>,
     saved_terminals: Option<Vec<SavedTerminalEntry>>,
     session_records: Option<Vec<WorkspaceSessionRecord>>,
     #[cfg(test)]
@@ -205,9 +308,11 @@ pub struct SwarmHub {
     provider_approval_patterns: RwLock<HashMap<String, Vec<String>>>,
     restored_workspaces: Mutex<HashSet<Uuid>>,
     self_weak: OnceLock<Weak<Self>>,
-    ui_wakeup: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    ui_wakeup: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     pty_activity_seq: Arc<AtomicU64>,
     spec_change_seq: Arc<AtomicU64>,
+    dirty_spec_workspaces: Mutex<HashSet<Uuid>>,
+    pending_replan_backoff_clears: Mutex<HashSet<Uuid>>,
     repo_op_locks: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     before_repo_remove: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
     repo_change_seq: AtomicU64,
@@ -234,9 +339,11 @@ impl SwarmHub {
             provider_approval_patterns: RwLock::new(HashMap::new()),
             restored_workspaces: Mutex::new(HashSet::new()),
             self_weak: OnceLock::new(),
-            ui_wakeup: RwLock::new(None),
+            ui_wakeup: Arc::new(RwLock::new(None)),
             pty_activity_seq: Arc::new(AtomicU64::new(1)),
             spec_change_seq: Arc::new(AtomicU64::new(1)),
+            dirty_spec_workspaces: Mutex::new(HashSet::new()),
+            pending_replan_backoff_clears: Mutex::new(HashSet::new()),
             repo_op_locks: Mutex::new(HashMap::new()),
             before_repo_remove: Mutex::new(None),
             repo_change_seq: AtomicU64::new(1),
@@ -429,6 +536,61 @@ impl SwarmHub {
         self.spec_change_seq.load(Ordering::Acquire)
     }
 
+    pub fn workspace_spec_seq(&self, workspace_id: Uuid) -> u64 {
+        self.workspaces
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&workspace_id).map(|w| w.spec_seq))
+            .unwrap_or(0)
+    }
+
+    pub fn workspace_flow_bind_gen(&self, workspace_id: Uuid) -> u64 {
+        let Ok(mut map) = self.workspaces.lock() else {
+            return 0;
+        };
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        ws.flow_bind_gen = ws.flow_bind_gen.max(cfg.flow_bind_gen);
+        ws.flow_bind_gen
+    }
+
+    /// 取出当前待对账/后台自动推进的脏工作区列表
+    pub fn take_dirty_spec_workspaces(&self) -> Vec<Uuid> {
+        let Ok(mut g) = self.dirty_spec_workspaces.lock() else {
+            return Vec::new();
+        };
+        g.drain().collect()
+    }
+
+    /// 取出因调高回流上限而需要清除 `AutoChainKind::Replan` 退避计数的工作区列表
+    pub fn take_replan_backoff_clear_workspaces(&self) -> Vec<Uuid> {
+        let Ok(mut g) = self.pending_replan_backoff_clears.lock() else {
+            return Vec::new();
+        };
+        g.drain().collect()
+    }
+
+    fn mark_workspace_spec_dirty_locked(&self, workspace_id: Uuid, ws: &mut WorkspaceSwarmState) {
+        ws.spec_seq = ws.spec_seq.wrapping_add(1);
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        if let Ok(mut g) = self.dirty_spec_workspaces.lock() {
+            g.insert(workspace_id);
+        }
+    }
+
+    pub fn mark_workspace_spec_dirty(&self, workspace_id: Uuid) {
+        if let Ok(mut map) = self.workspaces.lock() {
+            let ws = map.entry(workspace_id).or_default();
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        } else {
+            self.spec_change_seq.fetch_add(1, Ordering::Release);
+            if let Ok(mut g) = self.dirty_spec_workspaces.lock() {
+                g.insert(workspace_id);
+            }
+        }
+        self.notify_ui();
+    }
+
     pub fn repo_change_seq(&self) -> u64 {
         self.repo_change_seq.load(Ordering::Relaxed)
     }
@@ -467,7 +629,15 @@ impl SwarmHub {
 
     fn push_pending_code_review(&self, req: PendingCodeReviewRequest) {
         if let Ok(mut g) = self.pending_code_reviews.lock() {
-            g.push(req);
+            if let Some(existing) = g.iter_mut().find(|r| {
+                r.workspace_id == req.workspace_id
+                    && r.change_key == req.change_key
+                    && r.task_key == req.task_key
+            }) {
+                *existing = req;
+            } else {
+                g.push(req);
+            }
         }
     }
 
@@ -666,16 +836,78 @@ impl SwarmHub {
                             }
                         }
 
-                        // 出队唤醒 Idle 终端（熔断态仅跳过 is_auto_hop 消息，允许人工/系统直达消息出队防队头阻塞）
+                        // 25s 冷启动超时分级清理：仅取消该终端自动审查包并条件回滚，普通派发队列保留待顶部一键发送
                         let mut inbox_dirty = false;
+                        let mut timed_out_agents: Vec<String> = Vec::new();
                         for term in &ws_state.terminals {
-                            if term.agent_state() != AgentState::Idle
+                            if term.is_alive()
+                                && term.provider_id != "shell"
+                                && term.agent_state() == AgentState::Starting
+                                && !term.is_cold_start_timed_out()
+                                && term.spawned_at.elapsed()
+                                    >= Duration::from_secs(COLD_START_TIMEOUT_SECS)
+                            {
+                                if term.set_cold_start_timed_out(true) {
+                                    changed = true;
+                                }
+                                timed_out_agents.push(term.agent_name.clone());
+                            }
+                        }
+                        for agent_name in timed_out_agents {
+                            if Self::cancel_pending_code_reviews_locked(
+                                &hub.arbiter_home,
+                                &hub.pending_code_reviews,
+                                *ws_id,
+                                ws_state,
+                                CancelScope::ColdStartTimedOut { agent_name },
+                                "终端冷启动超过 25s 未就绪，已退出自动审查投递",
+                            ) {
+                                changed = true;
+                                inbox_dirty = true;
+                            }
+                        }
+
+                        // 熔断态兜底清扫残余在途自动审查包
+                        if ws_state.circuit_broken
+                            && Self::cancel_pending_code_reviews_locked(
+                                &hub.arbiter_home,
+                                &hub.pending_code_reviews,
+                                *ws_id,
+                                ws_state,
+                                CancelScope::CircuitBroken,
+                                "工作区处于熔断状态，清理在途自动审查包",
+                            )
+                        {
+                            changed = true;
+                            inbox_dirty = true;
+                        }
+
+                        // 出队唤醒 Idle 终端（共享就绪与脏草稿门禁；熔断态仅跳过 is_auto_hop 消息，允许人工/系统直达消息出队防队头阻塞）
+                        let terms_snapshot = ws_state.terminals.clone();
+                        for term in &terms_snapshot {
+                            if !term.is_alive()
+                                || term.agent_state() != AgentState::Idle
                                 || term.is_in_stop_idle_grace()
+                                || term.is_paste_submitting()
+                                || term.is_draft_dirty_needs_manual_check()
+                                || term.is_cold_start_timed_out()
                             {
                                 continue;
                             }
+                            let now_inst = Instant::now();
                             let has_msg = ws_state.inboxes.get(&term.agent_name).is_some_and(|q| {
-                                q.iter().any(|m| !ws_state.circuit_broken || !m.is_auto_hop)
+                                if ws_state.circuit_broken {
+                                    q.iter().any(|m| {
+                                        !m.is_auto_hop
+                                            && m.retry_count < MAX_INJECT_RETRIES
+                                            && m.next_retry_at.is_none_or(|t| now_inst >= t)
+                                    })
+                                } else {
+                                    q.front().is_some_and(|m| {
+                                        m.retry_count < MAX_INJECT_RETRIES
+                                            && m.next_retry_at.is_none_or(|t| now_inst >= t)
+                                    })
+                                }
                             });
                             if !has_msg {
                                 continue;
@@ -687,57 +919,18 @@ impl SwarmHub {
                                 continue;
                             }
 
-                            let popped = ws_state.inboxes.get_mut(&term.agent_name).and_then(|q| {
-                                if ws_state.circuit_broken {
-                                    q.iter()
-                                        .position(|m| !m.is_auto_hop)
-                                        .and_then(|idx| q.remove(idx))
-                                } else {
-                                    q.pop_front()
+                            match hub.try_dispatch_queued_message_locked(
+                                *ws_id,
+                                ws_state,
+                                term,
+                                false,
+                            ) {
+                                Ok(true) => {
+                                    changed = true;
+                                    inbox_dirty = true;
                                 }
-                            });
-                            if let Some(msg) = popped {
-                                if msg.is_auto_hop {
-                                    ws_state.auto_hop_count += 1;
-                                    if ws_state.auto_hop_count > MAX_AUTO_HOPS {
-                                        ws_state.circuit_broken = true;
-                                        ws_state
-                                            .inboxes
-                                            .entry(term.agent_name.clone())
-                                            .or_default()
-                                            .push_front(msg);
-                                        inbox_dirty = true;
-                                        changed = true;
-                                        continue;
-                                    }
-                                }
-                                inbox_dirty = true;
-                                let text = format_injected_message(
-                                    &msg.from,
-                                    &msg.from_header,
-                                    &msg.content,
-                                );
-                                let _ = term.inject_bracketed_paste(text);
-                                let to_label =
-                                    format_actor_label(&ws_state.terminals, &term.agent_name);
-                                let from_label = msg.from_label.clone().or_else(|| {
-                                    format_actor_label(&ws_state.terminals, &msg.from)
-                                });
-                                Self::append_timeline_disk(
-                                    &hub.arbiter_home,
-                                    &mut ws_state.timeline,
-                                    TimelineEvent {
-                                        timestamp: now_unix(),
-                                        workspace_id: *ws_id,
-                                        from: msg.from,
-                                        to: term.agent_name.clone(),
-                                        from_label,
-                                        to_label,
-                                        kind: "delivered".to_string(),
-                                        summary: summarize(&msg.content),
-                                    },
-                                );
-                                changed = true;
+                                Ok(false) => {}
+                                Err(_) => changed = true,
                             }
                         }
                         if inbox_dirty {
@@ -808,6 +1001,8 @@ impl SwarmHub {
                                     term_dirty = true;
                                 }
                                 if let Some(title) = new_title
+                                    && term.custom_title().is_none()
+                                    && !term.auto_titled()
                                     && term.set_session_title(Some(title))
                                 {
                                     term_dirty = true;
@@ -893,9 +1088,9 @@ impl SwarmHub {
                         for (ws_id, next_fp) in fp_updates {
                             if let Some(ws_state) = map.get_mut(&ws_id) {
                                 ws_state.last_spec_fingerprint = next_fp;
+                                hub.mark_workspace_spec_dirty_locked(ws_id, ws_state);
                             }
                         }
-                        hub.spec_change_seq.fetch_add(1, Ordering::Relaxed);
                         changed = true;
                     }
                 }
@@ -1005,7 +1200,7 @@ impl SwarmHub {
         model_override: Option<String>,
         phase_tag: Option<String>,
     ) -> Result<Arc<ManagedTerminal>> {
-        self.spawn_terminal_inner(
+        self.spawn_terminal_with_stage_and_effort(
             workspace_id,
             agent_name,
             role,
@@ -1017,11 +1212,60 @@ impl SwarmHub {
             model_override,
             None,
             phase_tag,
+        )
+    }
+
+    /// 阶段路由终端启动入口（含推理强度 `effort` 覆写）
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_terminal_with_stage_and_effort(
+        &self,
+        workspace_id: Uuid,
+        agent_name: String,
+        role: String,
+        provider: &CliProvider,
+        resume_continue: bool,
+        resume_session_id: Option<String>,
+        cols: u16,
+        rows: u16,
+        model_override: Option<String>,
+        effort_override: Option<String>,
+        phase_tag: Option<String>,
+    ) -> Result<Arc<ManagedTerminal>> {
+        let migrated = phase_tag
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        self.spawn_terminal_inner(
+            workspace_id,
+            agent_name,
+            role,
+            provider,
+            resume_continue,
+            resume_session_id,
+            cols,
+            rows,
+            model_override,
+            None,
+            effort_override,
+            None,
+            phase_tag,
+            migrated,
+            None,
             0,
         )
     }
 
-    /// 重启恢复已保存的终端会话（不向 CLI 盲注 --model，完整保留 SavedTerminalEntry 的 model 与 phase_tag）
+    /// 迁移存量旧 `"planning"` 会话阶段标签（严禁读取 `custom_title`，仅对 `auto_titled == true` 按受信任前缀判定）
+    pub fn normalize_legacy_phase_tag(entry: &mut SavedTerminalEntry) -> bool {
+        crate::flow::normalize_legacy_phase_tag(
+            &mut entry.phase_tag,
+            &mut entry.phase_tag_migrated,
+            entry.auto_titled,
+            entry.session_title.as_deref(),
+        )
+    }
+
+    /// 重启恢复已保存的终端会话（不向 CLI 盲注 --model，完整保留 SavedTerminalEntry 的 model、effort、phase_tag 与恢复标题至 sessions.json/terminals.json）
     pub fn restore_saved_terminal(
         &self,
         workspace_id: Uuid,
@@ -1030,34 +1274,30 @@ impl SwarmHub {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<ManagedTerminal>> {
-        let term = self.spawn_terminal_inner(
+        let mut normalized = entry.clone();
+        Self::normalize_legacy_phase_tag(&mut normalized);
+        self.spawn_terminal_inner(
             workspace_id,
-            entry.agent_name.clone(),
-            entry.role.clone(),
+            normalized.agent_name,
+            normalized.role,
             provider,
             false,
-            entry.session_id.clone(),
+            normalized.session_id,
             cols,
             rows,
             None,
-            entry.model.clone(),
-            entry.phase_tag.clone(),
-            entry.created_at_unix,
-        )?;
-        if let Some(st) = &entry.session_title {
-            if entry.auto_titled {
-                term.set_auto_session_title(st.clone());
-            } else {
-                term.set_session_title(Some(st.clone()));
-            }
-        }
-        if let Some(ct) = &entry.custom_title {
-            term.set_custom_title(Some(ct.clone()));
-        }
-        if entry.session_title.is_some() || entry.custom_title.is_some() {
-            self.persist_workspace_terminals(workspace_id);
-        }
-        Ok(term)
+            normalized.model,
+            None,
+            normalized.effort,
+            normalized.phase_tag,
+            normalized.phase_tag_migrated,
+            Some((
+                normalized.session_title,
+                normalized.custom_title,
+                normalized.auto_titled,
+            )),
+            normalized.created_at_unix,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1073,7 +1313,11 @@ impl SwarmHub {
         rows: u16,
         cli_model_override: Option<String>,
         display_model_override: Option<String>,
+        cli_effort_override: Option<String>,
+        display_effort_override: Option<String>,
         phase_tag: Option<String>,
+        phase_tag_migrated: bool,
+        saved_title_meta: Option<(Option<String>, Option<String>, bool)>,
         created_at_unix: u64,
     ) -> Result<Arc<ManagedTerminal>> {
         let clean_name = agent_name.trim().trim_start_matches('@').to_string();
@@ -1086,6 +1330,9 @@ impl SwarmHub {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let clean_cli_model = cli_model_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_cli_effort = cli_effort_override
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let clean_phase_tag = phase_tag
@@ -1102,6 +1349,15 @@ impl SwarmHub {
                         .filter(|s| !s.is_empty())
                 })
                 .or_else(|| detect_native_default_model(&provider.id))
+        };
+        let effective_display_effort = if provider.id == "shell" {
+            None
+        } else {
+            clean_cli_effort.clone().or_else(|| {
+                display_effort_override
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
         };
         let preassigned_sid = if !resume_continue
             && clean_session_id.is_none()
@@ -1165,6 +1421,7 @@ impl SwarmHub {
                 spec_hub_path,
                 primary_repo,
                 mounted_repos_summary,
+                commit_template: proj.commit_template.clone(),
             };
             (cwd, proj.root_path.clone(), mounted, ctx)
         };
@@ -1181,7 +1438,7 @@ impl SwarmHub {
             extra_dirs.push(root_dir.clone());
         }
 
-        let mut launch = build_launch_command_with_model(
+        let mut launch = build_launch_command_with_model_and_effort(
             provider,
             &clean_name,
             &extra_dirs,
@@ -1191,6 +1448,7 @@ impl SwarmHub {
             preassigned_sid.as_deref(),
             &ws_ctx,
             clean_cli_model.as_deref(),
+            clean_cli_effort.as_deref(),
         )?;
 
         // 先注入用户交互式/login shell 的基础环境变量（不覆盖 provider.env、PATH 与 ARBITER_*）
@@ -1304,16 +1562,28 @@ impl SwarmHub {
         let is_resuming = resume_continue || clean_session_id.is_some();
 
         let seq_ref = self.pty_activity_seq.clone();
-        let user_cb = self.ui_wakeup.read().ok().and_then(|g| g.clone());
+        let ui_wakeup_ref = self.ui_wakeup.clone();
         let wakeup_cb: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
             seq_ref.fetch_add(1, Ordering::Relaxed);
-            if let Some(cb) = &user_cb {
+            if let Ok(g) = ui_wakeup_ref.read()
+                && let Some(cb) = g.as_ref()
+            {
                 cb();
             }
         }));
-        let initial_session_title = clean_session_id
-            .as_deref()
-            .and_then(|sid| query_session_title(&provider.id, sid, Some(&cwd)));
+        let (restored_session_title, restored_custom_title, restored_auto_titled) =
+            saved_title_meta.unwrap_or((None, None, false));
+        let clean_restored_st = restored_session_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_restored_ct = restored_custom_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let initial_session_title = clean_restored_st.or_else(|| {
+            clean_session_id
+                .as_deref()
+                .and_then(|sid| query_session_title(&provider.id, sid, Some(&cwd)))
+        });
         let effective_session_id = clean_session_id.clone().or(preassigned_sid);
         let pre_existing_old: Vec<Arc<ManagedTerminal>> = {
             let map = self
@@ -1353,11 +1623,13 @@ impl SwarmHub {
                 provider_id: provider.id.clone(),
                 provider_name: provider.name.clone(),
                 model: effective_display_model.clone(),
+                effort: effective_display_effort.clone(),
                 phase_tag: clean_phase_tag.clone(),
+                phase_tag_migrated,
                 session_id: effective_session_id.clone(),
                 session_title: initial_session_title.clone(),
-                custom_title: None,
-                auto_titled: false,
+                custom_title: clean_restored_ct.clone(),
+                auto_titled: restored_auto_titled,
                 bin: launch.bin.clone(),
                 args: launch.args.clone(),
                 cwd: cwd.clone(),
@@ -1386,11 +1658,13 @@ impl SwarmHub {
                             provider_id: provider.id.clone(),
                             provider_name: provider.name.clone(),
                             model: effective_display_model,
+                            effort: effective_display_effort,
                             phase_tag: clean_phase_tag,
+                            phase_tag_migrated,
                             session_id: effective_session_id,
                             session_title: initial_session_title,
-                            custom_title: None,
-                            auto_titled: false,
+                            custom_title: clean_restored_ct,
+                            auto_titled: restored_auto_titled,
                             bin: launch.bin,
                             args: launch.args,
                             cwd,
@@ -1417,11 +1691,13 @@ impl SwarmHub {
                     provider_id: provider.id.clone(),
                     provider_name: provider.name.clone(),
                     model: effective_display_model,
+                    effort: effective_display_effort,
                     phase_tag: clean_phase_tag,
+                    phase_tag_migrated,
                     session_id: effective_session_id,
                     session_title: initial_session_title,
-                    custom_title: None,
-                    auto_titled: false,
+                    custom_title: clean_restored_ct,
+                    auto_titled: restored_auto_titled,
                     bin: launch.bin,
                     args: launch.args,
                     cwd,
@@ -1505,6 +1781,17 @@ impl SwarmHub {
         if let Ok(mut map) = self.workspaces.lock()
             && let Some(ws_state) = map.get_mut(&workspace_id)
         {
+            let agent_clean = agent_name.trim().trim_start_matches('@').to_string();
+            Self::cancel_pending_code_reviews_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws_state,
+                CancelScope::TerminalClosed {
+                    agent_name: agent_clean.clone(),
+                },
+                "终端已关闭，已取消在途审查投递",
+            );
             ws_state.terminals.retain(|t| {
                 if t.agent_name == agent_name {
                     to_kill.push(t.clone());
@@ -1534,7 +1821,7 @@ impl SwarmHub {
                 let cfg =
                     Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws_state);
                 let skey = active_overlay_key(&cfg);
-                let agent_clean = agent_name.trim().trim_start_matches('@');
+                let agent_clean = agent_clean.as_str();
                 let now = now_unix_ts();
                 let mut released_notes: Vec<String> = Vec::new();
                 {
@@ -1601,6 +1888,7 @@ impl SwarmHub {
                     if overlay_dirty {
                         let snap = overlay.clone();
                         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                        self.mark_workspace_spec_dirty_locked(workspace_id, ws_state);
                     }
                 }
                 if !released_notes.is_empty() {
@@ -1970,6 +2258,10 @@ impl SwarmHub {
             .unwrap_or_default()
     }
 
+    fn weak_hub(&self) -> Weak<Self> {
+        self.self_weak.get().cloned().unwrap_or_default()
+    }
+
     /// 人类手动往某终端发指令/敲回车后重置防死循环跳数
     pub fn record_human_submit(&self, workspace_id: Uuid) {
         if let Ok(mut map) = self.workspaces.lock()
@@ -1984,8 +2276,26 @@ impl SwarmHub {
         self.notify_ui();
     }
 
-    /// 人类确认投递处于 10 秒打字冷却挂起的消息
+    /// 人工显式确认草稿已清理干净，解除 `draft_dirty_needs_manual_check` 锁定（严禁普通按键或一键重发自动清锁）
+    pub fn clear_terminal_draft_dirty_lock(&self, workspace_id: Uuid, agent_name: &str) -> bool {
+        let clean = agent_name.trim().trim_start_matches('@');
+        let cleared = if let Ok(map) = self.workspaces.lock()
+            && let Some(ws) = map.get(&workspace_id)
+            && let Some(term) = ws.terminals.iter().find(|t| t.agent_name == clean)
+        {
+            term.clear_draft_dirty_lock()
+        } else {
+            false
+        };
+        if cleared {
+            self.notify_ui();
+        }
+        cleared
+    }
+
+    /// 人类确认投递处于 10 秒打字冷却挂起的消息（前置拦截脏草稿锁并共用出队内核，绝不提前弹出队列）
     pub fn flush_pending_cooldown(&self, workspace_id: Uuid, agent_name: &str) -> Result<usize> {
+        let clean = agent_name.trim().trim_start_matches('@');
         let mut map = self
             .workspaces
             .lock()
@@ -1996,52 +2306,65 @@ impl SwarmHub {
         let Some(term) = ws
             .terminals
             .iter()
-            .find(|t| t.agent_name == agent_name)
+            .find(|t| t.agent_name == clean)
             .cloned()
         else {
             return Ok(0);
         };
-        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
+        if term.is_draft_dirty_needs_manual_check() {
+            bail!("终端 @{clean} 草稿状态待人工确认，请先确认草稿干净并解除锁定后再发送");
+        }
+        if term.is_paste_submitting() {
+            bail!("终端 @{clean} 正在等待延迟回车提交确认，请稍后再试");
+        }
         let mut count = 0;
-        while let Some(msg) = ws
-            .inboxes
-            .get_mut(agent_name)
-            .and_then(VecDeque::pop_front)
-        {
-            let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
-            if let Err(err) = term.inject_bracketed_paste(text) {
-                Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
-                return Err(err);
+        loop {
+            if term.is_draft_dirty_needs_manual_check() {
+                if count == 0 {
+                    bail!("终端 @{clean} 草稿状态待人工确认，已中止出队投递");
+                }
+                break;
             }
-            let from_label = msg
-                .from_label
-                .clone()
-                .or_else(|| format_actor_label(&ws.terminals, &msg.from));
-            Self::append_timeline_disk(
-                &self.arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id,
-                    from: msg.from,
-                    to: term.agent_name.clone(),
-                    from_label,
-                    to_label: to_label.clone(),
-                    kind: "delivered".to_string(),
-                    summary: summarize(&msg.content),
-                },
-            );
-            count += 1;
+            if term.is_paste_submitting() {
+                break;
+            }
+            let has_any = ws
+                .inboxes
+                .get(&term.agent_name)
+                .is_some_and(|q| !q.is_empty());
+            if !has_any {
+                break;
+            }
+            match self.try_dispatch_queued_message_locked(workspace_id, ws, &term, false) {
+                Ok(true) => count += 1,
+                Ok(false) => {
+                    if !ws
+                        .inboxes
+                        .get(&term.agent_name)
+                        .is_some_and(|q| !q.is_empty())
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    if count == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
         }
         if count > 0 {
             Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
         }
         term.set_waiting_cooldown(false);
+        drop(map);
         self.notify_ui();
         Ok(count)
     }
 
-    /// 队列逃生阀：手动立即出队并投递目标终端队列中的下一条待发消息（单条串行防多条并发粘连）
+    /// 队列逃生阀：手动立即出队并投递目标终端队列中的下一条待发消息（单条串行防多条并发粘连，受脏草稿锁与身份复核保护）
     pub fn force_deliver_next_queued(&self, workspace_id: Uuid, agent_name: &str) -> Result<bool> {
         let clean = agent_name.trim().trim_start_matches('@');
         let mut map = self
@@ -2059,49 +2382,880 @@ impl SwarmHub {
         else {
             return Ok(false);
         };
-        let Some(msg) = ws
-            .inboxes
-            .get_mut(clean)
-            .and_then(VecDeque::pop_front)
-        else {
-            return Ok(false);
-        };
-        let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
-        if let Err(e) = term.inject_bracketed_paste(text) {
-            ws.inboxes
-                .entry(clean.to_string())
-                .or_default()
-                .push_front(msg);
-            return Err(e);
-        }
-        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
-        let from_label = msg
-            .from_label
-            .clone()
-            .or_else(|| format_actor_label(&ws.terminals, &msg.from));
-        Self::append_timeline_disk(
-            &self.arbiter_home,
-            &mut ws.timeline,
-            TimelineEvent {
-                timestamp: now_unix(),
-                workspace_id,
-                from: msg.from,
-                to: term.agent_name.clone(),
-                from_label,
-                to_label,
-                kind: "delivered".to_string(),
-                summary: summarize(&msg.content),
-            },
-        );
-        term.set_waiting_cooldown(false);
+        let dispatched = self.try_dispatch_queued_message_locked(workspace_id, ws, &term, true)?;
         drop(map);
-        self.notify_ui();
-        Ok(true)
+        if dispatched {
+            self.notify_ui();
+        }
+        Ok(dispatched)
     }
 
-    /// 共享内部投递逻辑（空闲即刻唤醒注入，忙或用户输入冷却则入队）
-    fn deliver_or_enqueue_locked(
+    fn validate_code_review_identity_locked(
         arbiter_home: &PathBuf,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        id: &CodeReviewDeliveryIdentity,
+        target_agent: &str,
+    ) -> std::result::Result<(), String> {
+        let cfg = Self::ensure_flow_config_locked(arbiter_home, ws_id, ws);
+        let active_key = active_overlay_key(&cfg);
+        if active_key != id.change_key {
+            return Err("工作区活跃变更已切换".to_string());
+        }
+        if id.is_auto {
+            if !cfg.external_code_review {
+                return Err("已关闭外部代码交叉互审".to_string());
+            }
+            if ws.circuit_broken {
+                return Err("工作区已触发自动流转熔断".to_string());
+            }
+        }
+        let (invalid_state, assignee_opt) = {
+            let overlay = Self::ensure_overlay_locked(arbiter_home, ws_id, ws, &id.change_key);
+            let Some(task) = overlay.tasks.iter().find(|t| t.key == id.task_key) else {
+                return Err("任务已不存在".to_string());
+            };
+            let invalid = task.status != SwarmTaskStatus::Review
+                || is_manual_acceptance_task(task)
+                || task.escalated
+                || task.review_delivered
+                || task.revision != id.expected_revision
+                || task.review_rounds != id.expected_review_rounds;
+            (invalid, task.assignee.clone())
+        };
+        if invalid_state {
+            return Err("任务状态或版本已变更".to_string());
+        }
+        if !Self::is_compliant_code_review_terminal(
+            &ws.terminals,
+            target_agent,
+            &id.change_key,
+            assignee_opt.as_deref(),
+        ) {
+            return Err("审查终端不再匹配当前变更或与执行人冲突".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_critic_dispatch_locked(
+        arbiter_home: &PathBuf,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        disp: &ActiveCriticDispatch,
+    ) -> bool {
+        let cfg = Self::ensure_flow_config_locked(arbiter_home, ws_id, ws);
+        if active_overlay_key(&cfg) != disp.change_key {
+            return false;
+        }
+        let bind_gen = cfg.flow_bind_gen.max(ws.flow_bind_gen);
+        if bind_gen != disp.bind_gen {
+            return false;
+        }
+        let overlay = Self::ensure_overlay_locked(arbiter_home, ws_id, ws, &disp.change_key);
+        if overlay.design_sync_in_progress
+            || crate::flow::critic_version(overlay) != disp.proposal_version
+            || overlay.design_revision != disp.design_revision
+        {
+            return false;
+        }
+        overlay.active_critic_dispatch.as_ref().is_some_and(|p| {
+            p.dispatch_id == disp.dispatch_id
+                && p.state == CriticDispatchState::PendingCommit
+                && p.agent_name == disp.agent_name
+        })
+    }
+
+    fn mark_review_undelivered_in_ws_locked(
+        arbiter_home: &PathBuf,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        change_key: &str,
+        task_key: &str,
+        expected_revision: Option<u32>,
+        expected_review_rounds: Option<u32>,
+        reason: &str,
+    ) -> bool {
+        let now = now_unix_ts();
+        let clean_reason = reason.trim();
+        let note = if clean_reason.is_empty() {
+            "等待审查（未自动投递）".to_string()
+        } else {
+            format!("等待审查（未自动投递）：{clean_reason}")
+        };
+        let summary_opt = {
+            let overlay = Self::ensure_overlay_locked(arbiter_home, ws_id, ws, change_key);
+            let Some(task) = overlay.tasks.iter_mut().find(|t| t.key == task_key) else {
+                return false;
+            };
+            if task.status != SwarmTaskStatus::Review
+                || is_manual_acceptance_task(task)
+                || task.review_delivered
+                || expected_revision.is_some_and(|r| task.revision != r)
+                || expected_review_rounds.is_some_and(|rr| task.review_rounds != rr)
+            {
+                return false;
+            }
+            task.reviewer = None;
+            task.review_delivered = false;
+            task.updated_at = now;
+            task.history.push(FlowTaskEvent {
+                timestamp: now,
+                actor: "system".to_string(),
+                kind: "review_pending_undelivered".to_string(),
+                note: note.clone(),
+            });
+            let summary = format!("#{} {} {note}", task.key, task.title);
+            let snap = overlay.clone();
+            Self::save_overlay_disk(arbiter_home, ws_id, change_key, &snap);
+            Some(summary)
+        };
+        if let Some(summary) = summary_opt {
+            Self::append_timeline_disk(
+                arbiter_home,
+                &mut ws.timeline,
+                TimelineEvent {
+                    timestamp: now,
+                    workspace_id: ws_id,
+                    from: "system".to_string(),
+                    to: "board".to_string(),
+                    from_label: Some("系统".to_string()),
+                    to_label: Some("看板审查区".to_string()),
+                    kind: "review_pending_undelivered".to_string(),
+                    summary,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    /// 统一清理第一层 `pending_code_reviews`、第二层 `ws.inboxes` 与第三层延迟 `\r` 提交窗口并条件回滚
+    fn cancel_pending_code_reviews_locked(
+        arbiter_home: &PathBuf,
+        pending_code_reviews: &Mutex<Vec<PendingCodeReviewRequest>>,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        scope: CancelScope,
+        reason: &str,
+    ) -> bool {
+        let mut changed = false;
+        let mut rollback_targets: Vec<CodeReviewDeliveryIdentity> = Vec::new();
+        let mut allow_rollback = true;
+
+        // 1. 第一层待后台拉起队列
+        if let Ok(mut pending) = pending_code_reviews.lock() {
+            let mut kept = Vec::with_capacity(pending.len());
+            for req in pending.drain(..) {
+                if req.workspace_id != ws_id {
+                    kept.push(req);
+                    continue;
+                }
+                let matches_scope = match &scope {
+                    CancelScope::ExternalCodeReviewDisabled => true,
+                    CancelScope::ChangeSwitched { new_change_key } => {
+                        req.change_key != *new_change_key
+                    }
+                    CancelScope::ColdStartTimedOut { .. } => false,
+                    CancelScope::TerminalClosed { .. } => false,
+                    CancelScope::TaskInvalidated {
+                        change_key,
+                        task_key,
+                    } => req.change_key == *change_key && req.task_key == *task_key,
+                    CancelScope::CircuitBroken => req.is_auto,
+                };
+                if matches_scope {
+                    changed = true;
+                    if !matches!(scope, CancelScope::TaskInvalidated { .. }) {
+                        rollback_targets.push(CodeReviewDeliveryIdentity {
+                            workspace_id: req.workspace_id,
+                            change_key: req.change_key,
+                            task_key: req.task_key,
+                            target_agent: String::new(),
+                            actor: req.actor,
+                            is_auto: req.is_auto,
+                            expected_revision: req.expected_revision,
+                            expected_review_rounds: req.expected_review_rounds,
+                            dispatch_id: 0,
+                        });
+                    }
+                } else {
+                    kept.push(req);
+                }
+            }
+            *pending = kept;
+        }
+
+        // 2. 第二层 ws.inboxes（严格保护普通队列；仅清理命中的审查/挑刺结构化包）
+        let inbox_keys: Vec<String> = ws.inboxes.keys().cloned().collect();
+        for inbox_agent in inbox_keys {
+            let Some(q) = ws.inboxes.get_mut(&inbox_agent) else {
+                continue;
+            };
+            let mut next_q = VecDeque::with_capacity(q.len());
+            while let Some(msg) = q.pop_front() {
+                let drop_msg = match (&scope, &msg.delivery_meta) {
+                    (
+                        CancelScope::ExternalCodeReviewDisabled,
+                        Some(PendingDeliveryMeta::CodeReview(id)),
+                    ) => id.is_auto,
+                    (
+                        CancelScope::ChangeSwitched { new_change_key },
+                        Some(PendingDeliveryMeta::CodeReview(id)),
+                    ) => id.change_key != *new_change_key,
+                    (
+                        CancelScope::ChangeSwitched { new_change_key },
+                        Some(PendingDeliveryMeta::DesignCritic(disp)),
+                    ) => disp.change_key != *new_change_key,
+                    (
+                        CancelScope::ColdStartTimedOut { agent_name },
+                        Some(PendingDeliveryMeta::CodeReview(id)),
+                    ) => inbox_agent == *agent_name && id.is_auto,
+                    (
+                        CancelScope::TerminalClosed { agent_name },
+                        Some(PendingDeliveryMeta::CodeReview(_))
+                        | Some(PendingDeliveryMeta::DesignCritic(_)),
+                    ) => inbox_agent == *agent_name,
+                    (
+                        CancelScope::TaskInvalidated {
+                            change_key,
+                            task_key,
+                        },
+                        Some(PendingDeliveryMeta::CodeReview(id)),
+                    ) => id.change_key == *change_key && id.task_key == *task_key,
+                    (
+                        CancelScope::CircuitBroken,
+                        Some(PendingDeliveryMeta::CodeReview(id)),
+                    ) => id.is_auto,
+                    _ => false,
+                };
+                if drop_msg {
+                    changed = true;
+                    if let Some(PendingDeliveryMeta::CodeReview(id)) = msg.delivery_meta
+                        && !matches!(scope, CancelScope::TaskInvalidated { .. })
+                    {
+                        rollback_targets.push(id);
+                    }
+                } else {
+                    next_q.push_back(msg);
+                }
+            }
+            *q = next_q;
+        }
+
+        // 3. 第三层在途审查提交窗口（包含 QueuedInInbox 与 Submitting.cancel_flag）
+        let flight_keys: Vec<(String, String)> =
+            ws.in_flight_review_deliveries.keys().cloned().collect();
+        for fk in flight_keys {
+            let remove_entry = ws.in_flight_review_deliveries.get(&fk).is_some_and(|entry| {
+                let id = &entry.identity;
+                match &scope {
+                    CancelScope::ExternalCodeReviewDisabled => id.is_auto,
+                    CancelScope::ChangeSwitched { new_change_key } => {
+                        id.change_key != *new_change_key
+                    }
+                    CancelScope::ColdStartTimedOut { agent_name } => {
+                        id.target_agent == *agent_name && id.is_auto
+                    }
+                    CancelScope::TerminalClosed { agent_name } => id.target_agent == *agent_name,
+                    CancelScope::TaskInvalidated {
+                        change_key,
+                        task_key,
+                    } => id.change_key == *change_key && id.task_key == *task_key,
+                    CancelScope::CircuitBroken => id.is_auto,
+                }
+            });
+            if remove_entry
+                && let Some(entry) = ws.in_flight_review_deliveries.remove(&fk)
+            {
+                changed = true;
+                if let InFlightReviewStage::Submitting { cancel_flag, .. } = &entry.stage {
+                    cancel_flag.store(true, Ordering::Release);
+                }
+                if !matches!(scope, CancelScope::TaskInvalidated { .. }) {
+                    rollback_targets.push(entry.identity);
+                }
+            }
+        }
+
+        // 3b. 第三层挑刺延迟提交窗口（切变更 / 关终端时置位 cancel_flag）
+        let critic_ids: Vec<u64> = ws.in_flight_critic_tokens.keys().copied().collect();
+        for cid in critic_ids {
+            let cancel_critic = ws
+                .in_flight_critic_tokens
+                .get(&cid)
+                .is_some_and(|(disp, _)| match &scope {
+                    CancelScope::ChangeSwitched { new_change_key } => {
+                        disp.change_key != *new_change_key
+                    }
+                    CancelScope::TerminalClosed { agent_name } => disp.agent_name == *agent_name,
+                    _ => false,
+                });
+            if cancel_critic
+                && let Some((_, token)) = ws.in_flight_critic_tokens.remove(&cid)
+            {
+                token.cancel();
+                changed = true;
+            }
+        }
+
+        if matches!(scope, CancelScope::TaskInvalidated { .. }) {
+            allow_rollback = false;
+        }
+        if allow_rollback {
+            let mut seen_rollbacks: HashSet<(String, String)> = HashSet::new();
+            for id in rollback_targets {
+                if seen_rollbacks.insert((id.change_key.clone(), id.task_key.clone())) {
+                    let _ = Self::mark_review_undelivered_in_ws_locked(
+                        arbiter_home,
+                        ws_id,
+                        ws,
+                        &id.change_key,
+                        &id.task_key,
+                        Some(id.expected_revision),
+                        Some(id.expected_review_rounds),
+                        reason,
+                    );
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// 统一工作区熔断触发：置 `circuit_broken = true` 并清理全工作区三层自动审查包（绝不清空普通派发队列）
+    fn trigger_circuit_break_locked(
+        arbiter_home: &PathBuf,
+        pending_code_reviews: &Mutex<Vec<PendingCodeReviewRequest>>,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        reason: &str,
+    ) {
+        ws.circuit_broken = true;
+        Self::cancel_pending_code_reviews_locked(
+            arbiter_home,
+            pending_code_reviews,
+            ws_id,
+            ws,
+            CancelScope::CircuitBroken,
+            reason,
+        );
+        Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_cancellable_inject_locked(
+        &self,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        term: &Arc<ManagedTerminal>,
+        from: &str,
+        content_summary: &str,
+        meta: PendingDeliveryMeta,
+        wire_text: String,
+    ) -> Result<PasteCommitToken> {
+        let weak_before = self.weak_hub();
+        let meta_before = meta.clone();
+        let on_before_submit = move || -> bool {
+            let Some(hub) = weak_before.upgrade() else {
+                return false;
+            };
+            let Ok(mut map) = hub.workspaces.lock() else {
+                return false;
+            };
+            let Some(ws) = map.get_mut(&ws_id) else {
+                return false;
+            };
+            match &meta_before {
+                PendingDeliveryMeta::CodeReview(id) => {
+                    let flight_ok = ws
+                        .in_flight_review_deliveries
+                        .get(&(id.change_key.clone(), id.task_key.clone()))
+                        .is_some_and(|f| match f.stage {
+                            InFlightReviewStage::Submitting { dispatch_id, .. } => {
+                                dispatch_id == id.dispatch_id
+                            }
+                            _ => false,
+                        });
+                    flight_ok
+                        && Self::validate_code_review_identity_locked(
+                            &hub.arbiter_home,
+                            ws_id,
+                            ws,
+                            id,
+                            &id.target_agent,
+                        )
+                        .is_ok()
+                }
+                PendingDeliveryMeta::DesignCritic(disp) => {
+                    Self::validate_critic_dispatch_locked(&hub.arbiter_home, ws_id, ws, disp)
+                }
+            }
+        };
+
+        let weak_after = self.weak_hub();
+        let meta_after = meta.clone();
+        let from_owned = from.to_string();
+        let summary_owned = summarize(content_summary);
+        let on_commit_result = move |res: std::result::Result<(), PasteInjectError>| {
+            let Some(hub) = weak_after.upgrade() else {
+                return;
+            };
+            if let Ok(mut map) = hub.workspaces.lock()
+                && let Some(ws) = map.get_mut(&ws_id)
+            {
+                match meta_after {
+                    PendingDeliveryMeta::CodeReview(id) => {
+                        let fk = (id.change_key.clone(), id.task_key.clone());
+                        if ws
+                            .in_flight_review_deliveries
+                            .get(&fk)
+                            .is_some_and(|f| f.identity.dispatch_id == id.dispatch_id)
+                        {
+                            ws.in_flight_review_deliveries.remove(&fk);
+                        }
+                        match res {
+                            Ok(()) => {
+                                if Self::validate_code_review_identity_locked(
+                                    &hub.arbiter_home,
+                                    ws_id,
+                                    ws,
+                                    &id,
+                                    &id.target_agent,
+                                )
+                                .is_ok()
+                                {
+                                    let now = now_unix_ts();
+                                    {
+                                        let overlay = Self::ensure_overlay_locked(
+                                            &hub.arbiter_home,
+                                            ws_id,
+                                            ws,
+                                            &id.change_key,
+                                        );
+                                        if let Some(task) = overlay
+                                            .tasks
+                                            .iter_mut()
+                                            .find(|t| t.key == id.task_key)
+                                        {
+                                            task.reviewer = Some(id.target_agent.clone());
+                                            task.review_delivered = true;
+                                            task.updated_at = now;
+                                            task.history.push(FlowTaskEvent {
+                                                timestamp: now,
+                                                actor: id.target_agent.clone(),
+                                                kind: "review_delivered".to_string(),
+                                                note: format!(
+                                                    "已自动投递至独立代码审查终端 @{}",
+                                                    id.target_agent
+                                                ),
+                                            });
+                                            let snap = overlay.clone();
+                                            Self::save_overlay_disk(
+                                                &hub.arbiter_home,
+                                                ws_id,
+                                                &id.change_key,
+                                                &snap,
+                                            );
+                                        }
+                                    }
+                                    let to_label =
+                                        format_actor_label(&ws.terminals, &id.target_agent);
+                                    let from_label = format_actor_label(&ws.terminals, &id.actor);
+                                    Self::append_timeline_disk(
+                                        &hub.arbiter_home,
+                                        &mut ws.timeline,
+                                        TimelineEvent {
+                                            timestamp: now_unix(),
+                                            workspace_id: ws_id,
+                                            from: id.actor,
+                                            to: id.target_agent,
+                                            from_label,
+                                            to_label,
+                                            kind: "delivered".to_string(),
+                                            summary: summary_owned,
+                                        },
+                                    );
+                                    hub.mark_workspace_spec_dirty_locked(ws_id, ws);
+                                } else {
+                                    Self::mark_review_undelivered_in_ws_locked(
+                                        &hub.arbiter_home,
+                                        ws_id,
+                                        ws,
+                                        &id.change_key,
+                                        &id.task_key,
+                                        Some(id.expected_revision),
+                                        Some(id.expected_review_rounds),
+                                        "审查提交前边界状态已变更",
+                                    );
+                                    hub.mark_workspace_spec_dirty_locked(ws_id, ws);
+                                }
+                            }
+                            Err(err) => {
+                                Self::mark_review_undelivered_in_ws_locked(
+                                    &hub.arbiter_home,
+                                    ws_id,
+                                    ws,
+                                    &id.change_key,
+                                    &id.task_key,
+                                    Some(id.expected_revision),
+                                    Some(id.expected_review_rounds),
+                                    &err.to_string(),
+                                );
+                                hub.mark_workspace_spec_dirty_locked(ws_id, ws);
+                            }
+                        }
+                    }
+                    PendingDeliveryMeta::DesignCritic(disp) => {
+                        ws.in_flight_critic_tokens.remove(&disp.dispatch_id);
+                        if res.is_ok()
+                            && Self::validate_critic_dispatch_locked(
+                                &hub.arbiter_home,
+                                ws_id,
+                                ws,
+                                &disp,
+                            )
+                        {
+                            {
+                                let overlay = Self::ensure_overlay_locked(
+                                    &hub.arbiter_home,
+                                    ws_id,
+                                    ws,
+                                    &disp.change_key,
+                                );
+                                if let Some(p) = overlay.active_critic_dispatch.as_mut()
+                                    && p.dispatch_id == disp.dispatch_id
+                                    && p.state == CriticDispatchState::PendingCommit
+                                {
+                                    p.state = CriticDispatchState::Committed;
+                                    let snap = overlay.clone();
+                                    Self::save_overlay_disk(
+                                        &hub.arbiter_home,
+                                        ws_id,
+                                        &disp.change_key,
+                                        &snap,
+                                    );
+                                }
+                            }
+                            let to_label = format_actor_label(&ws.terminals, &disp.agent_name);
+                            let from_label = format_actor_label(&ws.terminals, &from_owned);
+                            Self::append_timeline_disk(
+                                &hub.arbiter_home,
+                                &mut ws.timeline,
+                                TimelineEvent {
+                                    timestamp: now_unix(),
+                                    workspace_id: ws_id,
+                                    from: from_owned,
+                                    to: disp.agent_name,
+                                    from_label,
+                                    to_label,
+                                    kind: "delivered".to_string(),
+                                    summary: summary_owned,
+                                },
+                            );
+                            hub.mark_workspace_spec_dirty_locked(ws_id, ws);
+                        } else {
+                            hub.mark_workspace_spec_dirty_locked(ws_id, ws);
+                        }
+                    }
+                }
+            }
+            hub.notify_ui();
+        };
+
+        let token = term.inject_bracketed_paste_cancellable(
+            wire_text,
+            on_before_submit,
+            on_commit_result,
+        )?;
+        match meta {
+            PendingDeliveryMeta::CodeReview(id) => {
+                ws.in_flight_review_deliveries.insert(
+                    (id.change_key.clone(), id.task_key.clone()),
+                    InFlightReviewDelivery {
+                        identity: id.clone(),
+                        stage: InFlightReviewStage::Submitting {
+                            dispatch_id: id.dispatch_id,
+                            commit_id: token.commit_id,
+                            cancel_flag: token.cancel_flag.clone(),
+                        },
+                    },
+                );
+            }
+            PendingDeliveryMeta::DesignCritic(disp) => {
+                ws.in_flight_critic_tokens
+                    .insert(disp.dispatch_id, (disp, token.clone()));
+            }
+        }
+        Ok(token)
+    }
+
+    /// 共享出队核心：供 `start_scheduler_loop`、`flush_pending_cooldown` 与 `force_deliver_next_queued` 共同调用
+    fn try_dispatch_queued_message_locked(
+        &self,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        term: &Arc<ManagedTerminal>,
+        allow_unready_override: bool,
+    ) -> Result<bool> {
+        if !term.is_alive() {
+            if allow_unready_override {
+                bail!("终端 @{} 已退出", term.agent_name);
+            }
+            return Ok(false);
+        }
+        if term.is_draft_dirty_needs_manual_check() {
+            if allow_unready_override {
+                bail!(
+                    "终端 @{} 草稿状态待人工确认，请先确认草稿干净并解除锁定后再发送",
+                    term.agent_name
+                );
+            }
+            return Ok(false);
+        }
+        if term.is_paste_submitting() {
+            if allow_unready_override {
+                bail!("终端 @{} 正在等待延迟回车提交确认，请稍后再试", term.agent_name);
+            }
+            return Ok(false);
+        }
+        if term.agent_state() == AgentState::WaitingApproval {
+            if allow_unready_override {
+                bail!(
+                    "终端 @{} 当前正在等待命令权限确认（WaitingApproval），请先在终端内处理审批",
+                    term.agent_name
+                );
+            }
+            return Ok(false);
+        }
+        if !allow_unready_override {
+            if term.agent_state() != AgentState::Idle
+                || term.is_in_stop_idle_grace()
+                || term.is_cold_start_timed_out()
+            {
+                return Ok(false);
+            }
+            if term.is_in_user_typing_cooldown() {
+                term.set_waiting_cooldown(true);
+                return Ok(false);
+            }
+        }
+
+        let now_inst = Instant::now();
+        let popped = ws.inboxes.get_mut(&term.agent_name).and_then(|q| {
+            if allow_unready_override {
+                q.pop_front()
+            } else if ws.circuit_broken {
+                q.iter()
+                    .position(|m| {
+                        !m.is_auto_hop
+                            && m.retry_count < MAX_INJECT_RETRIES
+                            && m.next_retry_at.is_none_or(|t| now_inst >= t)
+                    })
+                    .and_then(|idx| q.remove(idx))
+            } else if q.front().is_some_and(|m| {
+                m.retry_count < MAX_INJECT_RETRIES && m.next_retry_at.is_none_or(|t| now_inst >= t)
+            }) {
+                q.pop_front()
+            } else {
+                None
+            }
+        });
+        let Some(mut msg) = popped else {
+            return Ok(false);
+        };
+
+        // 结构化可取消包出队前置身份核验（失效包直接丢弃并条件回滚，绝不借一键重发注入脏包）
+        if let Some(ref meta) = msg.delivery_meta {
+            match meta {
+                PendingDeliveryMeta::CodeReview(id) => {
+                    if let Err(reason) = Self::validate_code_review_identity_locked(
+                        &self.arbiter_home,
+                        ws_id,
+                        ws,
+                        id,
+                        &term.agent_name,
+                    ) {
+                        let fk = (id.change_key.clone(), id.task_key.clone());
+                        if ws
+                            .in_flight_review_deliveries
+                            .get(&fk)
+                            .is_some_and(|f| f.identity.dispatch_id == id.dispatch_id)
+                        {
+                            ws.in_flight_review_deliveries.remove(&fk);
+                        }
+                        Self::mark_review_undelivered_in_ws_locked(
+                            &self.arbiter_home,
+                            ws_id,
+                            ws,
+                            &id.change_key,
+                            &id.task_key,
+                            Some(id.expected_revision),
+                            Some(id.expected_review_rounds),
+                            &reason,
+                        );
+                        Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                        self.mark_workspace_spec_dirty_locked(ws_id, ws);
+                        return Ok(false);
+                    }
+                }
+                PendingDeliveryMeta::DesignCritic(disp) => {
+                    if !Self::validate_critic_dispatch_locked(&self.arbiter_home, ws_id, ws, disp) {
+                        Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                        self.mark_workspace_spec_dirty_locked(ws_id, ws);
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        if msg.is_auto_hop
+            && !allow_unready_override
+            && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS)
+        {
+            if let Some(PendingDeliveryMeta::CodeReview(ref id)) = msg.delivery_meta
+                && id.is_auto
+            {
+                let id = id.clone();
+                let fk = (id.change_key.clone(), id.task_key.clone());
+                if ws
+                    .in_flight_review_deliveries
+                    .get(&fk)
+                    .is_some_and(|f| f.identity.dispatch_id == id.dispatch_id)
+                {
+                    ws.in_flight_review_deliveries.remove(&fk);
+                }
+                Self::mark_review_undelivered_in_ws_locked(
+                    &self.arbiter_home,
+                    ws_id,
+                    ws,
+                    &id.change_key,
+                    &id.task_key,
+                    Some(id.expected_revision),
+                    Some(id.expected_review_rounds),
+                    "自动接力跳数已触发熔断，取消自动审查投递",
+                );
+            } else {
+                ws.inboxes
+                    .entry(term.agent_name.clone())
+                    .or_default()
+                    .push_front(msg);
+            }
+            Self::trigger_circuit_break_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                ws_id,
+                ws,
+                "自动接力跳数已触发熔断",
+            );
+            return Ok(false);
+        }
+
+        let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
+        if let Some(meta) = msg.delivery_meta.clone() {
+            match self.start_cancellable_inject_locked(
+                ws_id,
+                ws,
+                term,
+                &msg.from,
+                &msg.content,
+                meta,
+                text,
+            ) {
+                Ok(_) => {
+                    if msg.is_auto_hop && !allow_unready_override {
+                        ws.auto_hop_count += 1;
+                    }
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                    term.set_waiting_cooldown(false);
+                    Ok(true)
+                }
+                Err(e) => {
+                    let is_dirty_lock = e
+                        .downcast_ref::<PasteInjectError>()
+                        .is_some_and(|pe| *pe == PasteInjectError::DraftDirtyManualCheckRequired);
+                    if is_dirty_lock {
+                        ws.inboxes
+                            .entry(term.agent_name.clone())
+                            .or_default()
+                            .push_front(msg);
+                    } else if let Some(PendingDeliveryMeta::CodeReview(id)) = msg.delivery_meta {
+                        let fk = (id.change_key.clone(), id.task_key.clone());
+                        if ws
+                            .in_flight_review_deliveries
+                            .get(&fk)
+                            .is_some_and(|f| f.identity.dispatch_id == id.dispatch_id)
+                        {
+                            ws.in_flight_review_deliveries.remove(&fk);
+                        }
+                        Self::mark_review_undelivered_in_ws_locked(
+                            &self.arbiter_home,
+                            ws_id,
+                            ws,
+                            &id.change_key,
+                            &id.task_key,
+                            Some(id.expected_revision),
+                            Some(id.expected_review_rounds),
+                            &format!("{e:#}"),
+                        );
+                        Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                        self.mark_workspace_spec_dirty_locked(ws_id, ws);
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            match term.inject_bracketed_paste(text) {
+                Ok(()) => {
+                    if msg.is_auto_hop && !allow_unready_override {
+                        ws.auto_hop_count += 1;
+                    }
+                    Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                    term.set_waiting_cooldown(false);
+                    let to_label = format_actor_label(&ws.terminals, &term.agent_name);
+                    let from_label = msg
+                        .from_label
+                        .clone()
+                        .or_else(|| format_actor_label(&ws.terminals, &msg.from));
+                    Self::append_timeline_disk(
+                        &self.arbiter_home,
+                        &mut ws.timeline,
+                        TimelineEvent {
+                            timestamp: now_unix(),
+                            workspace_id: ws_id,
+                            from: msg.from,
+                            to: term.agent_name.clone(),
+                            from_label,
+                            to_label,
+                            kind: "delivered".to_string(),
+                            summary: summarize(&msg.content),
+                        },
+                    );
+                    Ok(true)
+                }
+                Err(e) => {
+                    let is_dirty_lock = e
+                        .downcast_ref::<PasteInjectError>()
+                        .is_some_and(|pe| *pe == PasteInjectError::DraftDirtyManualCheckRequired);
+                    if !is_dirty_lock {
+                        msg.retry_count = msg.retry_count.saturating_add(1);
+                        let backoff_secs = (1u64 << msg.retry_count.min(4)).min(16);
+                        msg.next_retry_at =
+                            Some(Instant::now() + Duration::from_secs(backoff_secs));
+                    }
+                    ws.inboxes
+                        .entry(term.agent_name.clone())
+                        .or_default()
+                        .push_front(msg);
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// 共享内部投递逻辑（空闲即刻唤醒注入，忙、Starting、冷却或脏草稿锁则入队）
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_or_enqueue_with_meta_locked(
+        &self,
         ws_id: Uuid,
         ws: &mut WorkspaceSwarmState,
         target: &str,
@@ -2109,7 +3263,8 @@ impl SwarmHub {
         payload: String,
         delivered_kind: &str,
         is_auto_hop: bool,
-    ) -> Result<bool> {
+        delivery_meta: Option<PendingDeliveryMeta>,
+    ) -> Result<DeliveryDisposition> {
         #[cfg(test)]
         if std::mem::take(&mut ws.fail_next_delivery) {
             bail!("模拟 PTY 注入失败");
@@ -2127,7 +3282,25 @@ impl SwarmHub {
         let to_label = format_actor_label(&ws.terminals, clean);
 
         if is_auto_hop && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS) {
-            ws.circuit_broken = true;
+            if let Some(PendingDeliveryMeta::CodeReview(ref id)) = delivery_meta
+                && id.is_auto
+            {
+                Self::trigger_circuit_break_locked(
+                    &self.arbiter_home,
+                    &self.pending_code_reviews,
+                    ws_id,
+                    ws,
+                    "自动接力跳数已触发熔断，取消自动审查投递",
+                );
+                bail!("自动接力跳数已触发熔断，未自动投递审查包");
+            }
+            Self::trigger_circuit_break_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                ws_id,
+                ws,
+                "自动接力跳数已触发熔断",
+            );
             ws.inboxes
                 .entry(clean.to_string())
                 .or_default()
@@ -2137,13 +3310,19 @@ impl SwarmHub {
                     from_label,
                     content: payload,
                     is_auto_hop: true,
+                    delivery_meta,
+                    retry_count: 0,
+                    next_retry_at: None,
                 });
-            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
-            return Ok(false);
+            Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+            return Ok(DeliveryDisposition::QueuedInInbox);
         }
 
         let human_sender = is_human_actor(from);
         let can_inject_now = !term.is_in_stop_idle_grace()
+            && !term.is_paste_submitting()
+            && !term.is_draft_dirty_needs_manual_check()
+            && !term.is_cold_start_timed_out()
             && if human_sender {
                 term.agent_state() != AgentState::Starting
             } else {
@@ -2152,57 +3331,162 @@ impl SwarmHub {
 
         if can_inject_now {
             let injected = format_injected_message(from, &from_header, &payload);
-            term.inject_bracketed_paste(injected)?;
-            if is_auto_hop {
-                ws.auto_hop_count += 1;
-                Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
+            if let Some(meta) = delivery_meta.clone() {
+                match self.start_cancellable_inject_locked(
+                    ws_id,
+                    ws,
+                    &term,
+                    from,
+                    &payload,
+                    meta,
+                    injected,
+                ) {
+                    Ok(token) => {
+                        if is_auto_hop {
+                            ws.auto_hop_count += 1;
+                            Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                        }
+                        return Ok(DeliveryDisposition::Submitting(token));
+                    }
+                    Err(e) => {
+                        let is_dirty_lock = e
+                            .downcast_ref::<PasteInjectError>()
+                            .is_some_and(|pe| *pe == PasteInjectError::DraftDirtyManualCheckRequired);
+                        if !is_dirty_lock {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                match term.inject_bracketed_paste(injected) {
+                    Ok(()) => {
+                        if is_auto_hop {
+                            ws.auto_hop_count += 1;
+                            Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+                        }
+                        Self::append_timeline_disk(
+                            &self.arbiter_home,
+                            &mut ws.timeline,
+                            TimelineEvent {
+                                timestamp: now_unix(),
+                                workspace_id: ws_id,
+                                from: from.to_string(),
+                                to: clean.to_string(),
+                                from_label,
+                                to_label,
+                                kind: delivered_kind.to_string(),
+                                summary: summarize(&payload),
+                            },
+                        );
+                        return Ok(DeliveryDisposition::Injected);
+                    }
+                    Err(e) => {
+                        let is_dirty_lock = e
+                            .downcast_ref::<PasteInjectError>()
+                            .is_some_and(|pe| *pe == PasteInjectError::DraftDirtyManualCheckRequired);
+                        if !is_dirty_lock {
+                            return Err(e);
+                        }
+                    }
+                }
             }
-            Self::append_timeline_disk(
-                arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id: ws_id,
-                    from: from.to_string(),
-                    to: clean.to_string(),
-                    from_label,
-                    to_label,
-                    kind: delivered_kind.to_string(),
-                    summary: summarize(&payload),
-                },
-            );
-            Ok(true)
-        } else {
-            if term.is_in_user_typing_cooldown() {
-                term.set_waiting_cooldown(true);
-            }
-            ws.inboxes
-                .entry(clean.to_string())
-                .or_default()
-                .push_back(PendingMessage {
-                    from: from.to_string(),
-                    from_header,
-                    from_label: from_label.clone(),
-                    content: payload.clone(),
-                    is_auto_hop,
-                });
-            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
-            Self::append_timeline_disk(
-                arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id: ws_id,
-                    from: from.to_string(),
-                    to: clean.to_string(),
-                    from_label,
-                    to_label,
-                    kind: "queued".to_string(),
-                    summary: summarize(&payload),
-                },
-            );
-            Ok(false)
         }
+
+        if term.is_in_user_typing_cooldown() {
+            term.set_waiting_cooldown(true);
+        }
+        if let Some(PendingDeliveryMeta::CodeReview(ref id)) = delivery_meta {
+            ws.in_flight_review_deliveries.insert(
+                (id.change_key.clone(), id.task_key.clone()),
+                InFlightReviewDelivery {
+                    identity: id.clone(),
+                    stage: InFlightReviewStage::QueuedInInbox {
+                        dispatch_id: id.dispatch_id,
+                    },
+                },
+            );
+        }
+        ws.inboxes
+            .entry(clean.to_string())
+            .or_default()
+            .push_back(PendingMessage {
+                from: from.to_string(),
+                from_header,
+                from_label: from_label.clone(),
+                content: payload.clone(),
+                is_auto_hop,
+                delivery_meta,
+                retry_count: 0,
+                next_retry_at: None,
+            });
+        Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws);
+        Self::append_timeline_disk(
+            &self.arbiter_home,
+            &mut ws.timeline,
+            TimelineEvent {
+                timestamp: now_unix(),
+                workspace_id: ws_id,
+                from: from.to_string(),
+                to: clean.to_string(),
+                from_label,
+                to_label,
+                kind: "queued".to_string(),
+                summary: summarize(&payload),
+            },
+        );
+        Ok(DeliveryDisposition::QueuedInInbox)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_or_enqueue_locked(
+        &self,
+        ws_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        target: &str,
+        from: &str,
+        payload: String,
+        delivered_kind: &str,
+        is_auto_hop: bool,
+    ) -> Result<bool> {
+        let disp = self.deliver_or_enqueue_with_meta_locked(
+            ws_id,
+            ws,
+            target,
+            from,
+            payload,
+            delivered_kind,
+            is_auto_hop,
+            None,
+        )?;
+        Ok(!matches!(disp, DeliveryDisposition::QueuedInInbox))
+    }
+
+    /// 后台系统指令派发入口（不重置熔断计数，亦不计入 `is_auto_hop`）
+    pub fn dispatch_system_message(
+        &self,
+        workspace_id: Uuid,
+        target: &str,
+        message: String,
+    ) -> Result<()> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map
+            .get_mut(&workspace_id)
+            .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
+        self.deliver_or_enqueue_locked(
+            workspace_id,
+            ws,
+            target,
+            "system",
+            message,
+            "system_dispatch",
+            false,
+        )?;
+        drop(map);
+        self.notify_ui();
+        Ok(())
     }
 
     fn ensure_board_loaded(&self, ws_id: Uuid, ws: &mut WorkspaceSwarmState) {
@@ -2350,8 +3634,7 @@ impl SwarmHub {
                 id = task.id,
                 title = task.title,
             );
-            let _ = Self::deliver_or_enqueue_locked(
-                &self.arbiter_home,
+            let _ = self.deliver_or_enqueue_locked(
                 workspace_id,
                 ws,
                 target,
@@ -2433,7 +3716,7 @@ impl SwarmHub {
                 kind = "review_handoff";
                 target = Some(rev);
                 msg = format!(
-                    "[协同自动流转 · 请审查任务 #{id}] {}\n来自 @{actor_clean} 提交说明: {}\n请检查代码改动与 git diff：\n- 通过执行: `arbiter-ctl task update {id} done \"审查通过说明\"`\n- 发现问题需打回执行: `arbiter-ctl task update {id} doing \"具体修改要求\"`",
+                    "[协同自动流转 · 请审查任务 #{id}] {}\n来自 @{actor_clean} 提交说明: {}\n请检查代码改动与 git diff：\n- 通过执行: `arbiter-ctl task update {id} done \"审查通过说明\"`\n- 发现问题需打回执行: `arbiter-ctl task update {id} doing \"具体修改要求\"`{CODE_REVIEW_SCOPE_GUARD}",
                     task.title,
                     if task.note.is_empty() {
                         "已完成实现"
@@ -2483,8 +3766,7 @@ impl SwarmHub {
             if is_human {
                 Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
             }
-            let _ = Self::deliver_or_enqueue_locked(
-                &self.arbiter_home,
+            let _ = self.deliver_or_enqueue_locked(
                 workspace_id,
                 ws,
                 &t,
@@ -2584,6 +3866,7 @@ impl SwarmHub {
                 spec_hub_path: spec_hub_path.clone(),
                 primary_repo: primary_repo.clone(),
                 mounted_repos_summary: mounted_repos_summary.clone(),
+                commit_template: proj_snap.commit_template.clone(),
             };
             let collab_prompt = build_collab_prompt(&term.agent_name, &ctx);
             let _ = fs::create_dir_all(&tmp_dir);
@@ -2720,23 +4003,24 @@ impl SwarmHub {
                     spec_hub_path,
                     primary_repo,
                     mounted_repos_summary,
+                    commit_template: proj_snap.commit_template.clone(),
                 };
                 if let Some(rendered) = render_workspace_custom_prompt(custom_prompt, name, &ctx) {
                     payload.push_str("\n\n[工作区固定提示词]\n");
                     payload.push_str(&rendered);
                 }
             }
-            if Self::deliver_or_enqueue_locked(
-                &self.arbiter_home,
-                workspace_id,
-                ws,
-                name,
-                "user",
-                payload,
-                "protocol_sync",
-                false,
-            )
-            .is_ok()
+            if self
+                .deliver_or_enqueue_locked(
+                    workspace_id,
+                    ws,
+                    name,
+                    "user",
+                    payload,
+                    "protocol_sync",
+                    false,
+                )
+                .is_ok()
             {
                 sent += 1;
             }
@@ -2762,8 +4046,7 @@ impl SwarmHub {
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
         Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
 
-        Self::deliver_or_enqueue_locked(
-            &self.arbiter_home,
+        self.deliver_or_enqueue_locked(
             workspace_id,
             ws,
             target,
@@ -2979,7 +4262,13 @@ impl SwarmHub {
                 let target_desc = format_terminal_identity(&term);
 
                 if ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS {
-                    ws.circuit_broken = true;
+                    Self::trigger_circuit_break_locked(
+                        &self.arbiter_home,
+                        &self.pending_code_reviews,
+                        env.workspace_id,
+                        ws,
+                        "连续自动唤醒达到上限，触发工作区熔断",
+                    );
                     ws.inboxes
                         .entry(clean.clone())
                         .or_default()
@@ -2989,74 +4278,101 @@ impl SwarmHub {
                             from_label,
                             content: message,
                             is_auto_hop: true,
+                            delivery_meta: None,
+                            retry_count: 0,
+                            next_retry_at: None,
                         });
                     Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
+                    drop(map);
                     self.notify_ui();
                     return IpcResponse::ok_msg(format!(
                         "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），发往 {target_desc} 的消息已暂存队列等待人类确认"
                     ));
                 }
 
+                let dirty_locked = term.is_draft_dirty_needs_manual_check();
                 if term.agent_state() == AgentState::Idle
                     && !term.is_in_user_typing_cooldown()
                     && !term.is_in_stop_idle_grace()
+                    && !term.is_paste_submitting()
+                    && !dirty_locked
+                    && !term.is_cold_start_timed_out()
                 {
                     let text = format_injected_message(&env.from_agent, &from_header, &message);
-                    if let Err(e) = term.inject_bracketed_paste(text) {
-                        return IpcResponse::err(format!("粘贴注入终端失败: {e}"));
+                    match term.inject_bracketed_paste(text) {
+                        Ok(()) => {
+                            ws.auto_hop_count += 1;
+                            Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
+                            Self::append_timeline_disk(
+                                &self.arbiter_home,
+                                &mut ws.timeline,
+                                TimelineEvent {
+                                    timestamp: now_unix(),
+                                    workspace_id: env.workspace_id,
+                                    from: env.from_agent,
+                                    to: clean.clone(),
+                                    from_label,
+                                    to_label,
+                                    kind: "delivered".to_string(),
+                                    summary: summarize(&message),
+                                },
+                            );
+                            drop(map);
+                            self.notify_ui();
+                            return IpcResponse::ok_msg(format!("已即时投递并唤醒 {target_desc}"));
+                        }
+                        Err(e) => {
+                            let is_dirty_race = e
+                                .downcast_ref::<PasteInjectError>()
+                                .is_some_and(|pe| {
+                                    *pe == PasteInjectError::DraftDirtyManualCheckRequired
+                                });
+                            if !is_dirty_race {
+                                return IpcResponse::err(format!("粘贴注入终端失败: {e}"));
+                            }
+                        }
                     }
-                    ws.auto_hop_count += 1;
-                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
-                    Self::append_timeline_disk(
-                        &self.arbiter_home,
-                        &mut ws.timeline,
-                        TimelineEvent {
-                            timestamp: now_unix(),
-                            workspace_id: env.workspace_id,
-                            from: env.from_agent,
-                            to: clean.clone(),
-                            from_label,
-                            to_label,
-                            kind: "delivered".to_string(),
-                            summary: summarize(&message),
-                        },
-                    );
-                    self.notify_ui();
-                    IpcResponse::ok_msg(format!("已即时投递并唤醒 {target_desc}"))
-                } else {
-                    if term.is_in_user_typing_cooldown() {
-                        term.set_waiting_cooldown(true);
-                    }
-                    ws.inboxes
-                        .entry(clean.clone())
-                        .or_default()
-                        .push_back(PendingMessage {
-                            from: env.from_agent.clone(),
-                            from_header,
-                            from_label: from_label.clone(),
-                            content: message.clone(),
-                            is_auto_hop: true,
-                        });
-                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
-                    Self::append_timeline_disk(
-                        &self.arbiter_home,
-                        &mut ws.timeline,
-                        TimelineEvent {
-                            timestamp: now_unix(),
-                            workspace_id: env.workspace_id,
-                            from: env.from_agent,
-                            to: clean.clone(),
-                            from_label,
-                            to_label,
-                            kind: "queued".to_string(),
-                            summary: summarize(&message),
-                        },
-                    );
-                    self.notify_ui();
-                    IpcResponse::ok_msg(format!(
-                        "{target_desc} 当前忙或用户正在输入，已入队等待空闲唤醒"
-                    ))
                 }
+
+                if term.is_in_user_typing_cooldown() {
+                    term.set_waiting_cooldown(true);
+                }
+                ws.inboxes
+                    .entry(clean.clone())
+                    .or_default()
+                    .push_back(PendingMessage {
+                        from: env.from_agent.clone(),
+                        from_header,
+                        from_label: from_label.clone(),
+                        content: message.clone(),
+                        is_auto_hop: true,
+                        delivery_meta: None,
+                        retry_count: 0,
+                        next_retry_at: None,
+                    });
+                Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
+                Self::append_timeline_disk(
+                    &self.arbiter_home,
+                    &mut ws.timeline,
+                    TimelineEvent {
+                        timestamp: now_unix(),
+                        workspace_id: env.workspace_id,
+                        from: env.from_agent,
+                        to: clean.clone(),
+                        from_label,
+                        to_label,
+                        kind: "queued".to_string(),
+                        summary: summarize(&message),
+                    },
+                );
+                let queue_reason = if dirty_locked || term.is_draft_dirty_needs_manual_check() {
+                    format!("{target_desc} 处于草稿待人工确认锁，消息已安全入队等待解锁后投递")
+                } else {
+                    format!("{target_desc} 当前忙或用户正在输入，已入队等待空闲唤醒")
+                };
+                drop(map);
+                self.notify_ui();
+                IpcResponse::ok_msg(queue_reason)
             }
             IpcRequest::Broadcast { message } => {
                 let peers = self.list_peers(env.workspace_id);
@@ -3133,9 +4449,9 @@ impl SwarmHub {
             IpcRequest::RepoSuggestList => self.handle_repo_suggest_list(env.workspace_id),
             IpcRequest::SpecStatus => {
                 let cfg = self.workspace_flow_config(env.workspace_id);
-                let seq_before_read = self.spec_change_seq();
+                let seq_before_read = self.workspace_spec_seq(env.workspace_id);
                 let md_tasks = self.parse_all_workspace_tasks(env.workspace_id, &cfg);
-                let (tasks, _) = self.sync_and_get_flow_tasks_if_seq(
+                let (tasks, _) = self.sync_and_get_flow_tasks_if_ws_seq(
                     env.workspace_id,
                     md_tasks.as_deref(),
                     seq_before_read,
@@ -3223,14 +4539,26 @@ impl SwarmHub {
                     Err(e) => IpcResponse::err(format!("{e:#}")),
                 }
             }
-            IpcRequest::SpecSubmit { key, note } => {
+            IpcRequest::SpecSubmit {
+                key,
+                note,
+                files,
+                commits,
+            } => {
                 let actor = if env.from_agent.trim().is_empty() {
                     "agent".to_string()
                 } else {
                     env.from_agent.clone()
                 };
                 self.refresh_flow_from_tasks_file(env.workspace_id);
-                match self.flow_submit_task_with_outcome(env.workspace_id, &key, &actor, note) {
+                match self.flow_submit_task_with_scope(
+                    env.workspace_id,
+                    &key,
+                    &actor,
+                    note,
+                    files,
+                    commits,
+                ) {
                     Ok((t, outcome)) => {
                         let summary = match outcome {
                             ReviewDeliveryOutcome::Delivered => {
@@ -3525,7 +4853,14 @@ impl SwarmHub {
                     }
                 }
             }
-            IpcRequest::SpecCritic { verdict, summary } => {
+            IpcRequest::SpecCritic {
+                verdict,
+                summary,
+                expected_change_key,
+                expected_proposal_version,
+                expected_design_revision,
+                dispatch_id,
+            } => {
                 let outcome = match verdict.trim().to_ascii_lowercase().as_str() {
                     "pass" => CriticOutcome::Pass,
                     "block" => CriticOutcome::Block,
@@ -3540,7 +4875,16 @@ impl SwarmHub {
                 } else {
                     env.from_agent.trim().trim_start_matches('@').to_string()
                 };
-                match self.flow_critic_verdict(env.workspace_id, outcome, summary, &reporter) {
+                match self.flow_critic_verdict_ex(
+                    env.workspace_id,
+                    outcome,
+                    summary,
+                    &reporter,
+                    expected_change_key.as_deref(),
+                    expected_proposal_version,
+                    expected_design_revision,
+                    dispatch_id,
+                ) {
                     Ok(v) => IpcResponse::ok_data(
                         format!("已记录方案挑刺结论 v{}：{:?}", v.version, v.outcome),
                         serde_json::to_value(&v).unwrap_or(serde_json::Value::Null),
@@ -3729,8 +5073,8 @@ impl SwarmHub {
             ws.flow_config = Some(cfg.clone());
             self.save_flow_config_disk(workspace_id, &cfg);
         }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(())
     }
@@ -3758,8 +5102,8 @@ impl SwarmHub {
         item.updated_at = now_unix_ts();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(())
     }
@@ -3833,11 +5177,11 @@ impl SwarmHub {
             if touched {
                 let snap = overlay.clone();
                 Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                self.mark_workspace_spec_dirty_locked(workspace_id, ws);
             }
             touched
         };
         if changed {
-            self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
             self.notify_ui();
         }
     }
@@ -3873,6 +5217,9 @@ impl SwarmHub {
     ) -> IpcResponse {
         let op_lock = self.repo_op_lock(workspace_id);
         let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_cfg = self.workspace_flow_config(workspace_id);
+        let origin_change_key =
+            (pre_cfg.mode != FlowMode::Scratch).then(|| active_overlay_key(&pre_cfg));
 
         let (mut ws, proj) = {
             let Ok(store_guard) = self.store.lock() else {
@@ -4013,12 +5360,16 @@ impl SwarmHub {
         self.refresh_workspace_prompt_files(workspace_id);
 
         let added_repos: Vec<String> = added.iter().map(|r| r.repo_name.clone()).collect();
+        self.on_repos_mounted_cleanup_precheck_ignored(
+            workspace_id,
+            origin_change_key.as_deref(),
+            &added_repos,
+        );
         self.record_repo_topology_event(RepoTopologyEvent::Mounted {
             workspace_id,
             added_repos,
         });
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
-        self.notify_ui();
+        self.mark_workspace_spec_dirty(workspace_id);
 
         let business_repos: Vec<String> = wt_spec
             .map(|s| {
@@ -4167,8 +5518,7 @@ impl SwarmHub {
             repo_name: target_repo_name,
             worktree_path: removed_path.clone(),
         });
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
-        self.notify_ui();
+        self.mark_workspace_spec_dirty(workspace_id);
         IpcResponse::ok_msg(format!("已移除子仓库 Worktree: {}", removed_path.display()))
     }
 
@@ -4181,6 +5531,11 @@ impl SwarmHub {
         reason: &str,
         paused_planning: bool,
     ) -> IpcResponse {
+        if kind == RepoScopeSuggestionKind::Reference {
+            return IpcResponse::ok_msg(
+                "聚合根下未挂载子仓已天然只读可读，无需申报或审批参考仓",
+            );
+        }
         let clean_reason = reason.trim();
         if clean_reason.is_empty() {
             return IpcResponse::err("建议原因 --reason 不能为空");
@@ -4321,10 +5676,10 @@ impl SwarmHub {
             }
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws_state);
             item
         };
 
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         IpcResponse::ok_data(
             format!("已记录仓库范围建议: {repo_name} ({})", kind.as_str()),
@@ -4350,7 +5705,7 @@ impl SwarmHub {
         )
     }
 
-    /// 读取持久化保存的上次终端会话记录（优先内存缓存，冷启动读一次 terminals.json）
+    /// 读取持久化保存的上次终端会话记录（优先内存缓存，冷启动读一次 terminals.json 并执行存量标签迁移）
     pub fn load_saved_terminals(&self, workspace_id: Uuid) -> Vec<SavedTerminalEntry> {
         if let Ok(mut map) = self.workspaces.lock() {
             let ws = map.entry(workspace_id).or_default();
@@ -4362,10 +5717,19 @@ impl SwarmHub {
                 .join("workspaces")
                 .join(workspace_id.to_string())
                 .join("terminals.json");
-            let entries: Vec<SavedTerminalEntry> = fs::read_to_string(path)
+            let mut entries: Vec<SavedTerminalEntry> = fs::read_to_string(&path)
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
+            let mut migrated_any = false;
+            for entry in &mut entries {
+                if Self::normalize_legacy_phase_tag(entry) {
+                    migrated_any = true;
+                }
+            }
+            if migrated_any && let Ok(raw) = serde_json::to_string_pretty(&entries) {
+                let _ = fs::write(&path, raw);
+            }
             ws.saved_terminals = Some(entries.clone());
             return entries;
         }
@@ -4494,7 +5858,9 @@ impl SwarmHub {
                 provider_id: t.provider_id.clone(),
                 role: t.role.clone(),
                 model: t.model(),
+                effort: t.effort(),
                 phase_tag: t.phase_tag(),
+                phase_tag_migrated: t.phase_tag_migrated(),
                 session_id: t.session_id(),
                 session_title: t.session_title(),
                 custom_title: t.custom_title(),
@@ -4744,6 +6110,7 @@ impl SwarmHub {
                 .iter_mut()
                 .find(|r| r.provider_id == provider_id && r.session_id == session_id)
                 && rec.custom_title.is_none()
+                && !rec.auto_titled
                 && rec.title != trimmed
             {
                 rec.title = trimmed.to_string();
@@ -4990,6 +6357,16 @@ impl SwarmHub {
                 dirty = true;
             }
         }
+        for s in &mut loaded.repo_scope_suggestions {
+            if s.kind == RepoScopeSuggestionKind::Reference
+                && (s.status == RepoScopeSuggestionStatus::Pending || s.paused_planning)
+            {
+                s.status = RepoScopeSuggestionStatus::Dismissed;
+                s.paused_planning = false;
+                s.updated_at = now;
+                dirty = true;
+            }
+        }
         if dirty {
             Self::save_overlay_disk(&arbiter_home.to_path_buf(), ws_id, storage_key, &loaded);
         }
@@ -5091,15 +6468,137 @@ impl SwarmHub {
         Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws)
     }
 
-    pub fn set_workspace_flow_config(&self, workspace_id: Uuid, cfg: WorkspaceFlowConfig) {
+    pub fn set_workspace_flow_config(&self, workspace_id: Uuid, mut cfg: WorkspaceFlowConfig) {
         if let Ok(mut map) = self.workspaces.lock() {
             let ws = map.entry(workspace_id).or_default();
+            let prev = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            let binding_changed = prev.spec_root != cfg.spec_root
+                || prev.active_change != cfg.active_change
+                || prev.mode != cfg.mode;
+            cfg.flow_bind_gen = prev.flow_bind_gen.max(cfg.flow_bind_gen);
+            cfg.next_critic_dispatch_id =
+                prev.next_critic_dispatch_id.max(cfg.next_critic_dispatch_id);
+            for (agent, count) in prev.critic_dispatch_counts_by_agent {
+                let entry = cfg.critic_dispatch_counts_by_agent.entry(agent).or_insert(0);
+                *entry = (*entry).max(count);
+            }
+            if binding_changed {
+                cfg.flow_bind_gen = cfg.flow_bind_gen.saturating_add(1).max(1);
+                let new_key = if prev.spec_root != cfg.spec_root {
+                    format!("__root_switched_{}", cfg.flow_bind_gen)
+                } else {
+                    active_overlay_key(&cfg)
+                };
+                Self::cancel_pending_code_reviews_locked(
+                    &self.arbiter_home,
+                    &self.pending_code_reviews,
+                    workspace_id,
+                    ws,
+                    CancelScope::ChangeSwitched {
+                        new_change_key: new_key,
+                    },
+                    "工作区已切换至其他变更",
+                );
+            }
+            ws.flow_bind_gen = ws.flow_bind_gen.max(cfg.flow_bind_gen);
             ws.last_spec_fingerprint = 0;
             ws.flow_config = Some(cfg.clone());
             self.save_flow_config_disk(workspace_id, &cfg);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
         self.refresh_workspace_prompt_files(workspace_id);
         self.notify_ui();
+    }
+
+    /// 仅更新指定工作区内目标终端的阶段标签（防跨工作区同名串台）
+    pub fn set_terminal_phase_tag_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        agent_name: &str,
+        phase_tag: Option<String>,
+        mark_migrated: bool,
+    ) -> bool {
+        let clean = agent_name.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            return false;
+        }
+        let touched = if let Ok(mut map) = self.workspaces.lock()
+            && let Some(ws_state) = map.get_mut(&workspace_id)
+        {
+            let mut changed = false;
+            for term in &ws_state.terminals {
+                if term.agent_name == clean {
+                    let tag_changed = term.set_phase_tag(phase_tag.clone());
+                    let mig_changed = if mark_migrated {
+                        term.set_phase_tag_migrated(true)
+                    } else {
+                        false
+                    };
+                    if tag_changed || mig_changed {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.save_terminals_disk(workspace_id, ws_state);
+            }
+            changed
+        } else {
+            false
+        };
+        if touched {
+            self.refresh_workspace_prompt_files(workspace_id);
+            self.notify_ui();
+        }
+        touched
+    }
+
+    /// 仅在当前工作区内原子锁定无标签（`phase_tag == None`）在线终端到目标阶段标签（拒收异阶段串台覆盖）
+    pub fn bind_untagged_terminal_phase_tag_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        agent_name: &str,
+        phase_tag: String,
+    ) -> Result<bool> {
+        let clean_agent = agent_name.trim().trim_start_matches('@');
+        let clean_tag = phase_tag.trim().to_string();
+        if clean_agent.is_empty() || clean_tag.is_empty() {
+            bail!("终端名称或阶段标签不能为空");
+        }
+        let updated = {
+            let mut map = self
+                .workspaces
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+            let ws_state = map
+                .get_mut(&workspace_id)
+                .with_context(|| format!("未找到工作区 {workspace_id}"))?;
+            let term = ws_state
+                .terminals
+                .iter()
+                .find(|t| t.agent_name == clean_agent && t.is_alive())
+                .with_context(|| format!("工作区内未找到在线终端 @{clean_agent}"))?
+                .clone();
+            match term.phase_tag() {
+                None => {
+                    term.set_phase_tag(Some(clean_tag));
+                    term.set_phase_tag_migrated(true);
+                    self.save_terminals_disk(workspace_id, ws_state);
+                    true
+                }
+                Some(existing) if existing.eq_ignore_ascii_case(&clean_tag) => false,
+                Some(existing) => {
+                    bail!(
+                        "终端 @{clean_agent} 已绑定阶段标签 `{existing}`，拒绝串台覆盖为 `{clean_tag}`"
+                    );
+                }
+            }
+        };
+        if updated {
+            self.refresh_workspace_prompt_files(workspace_id);
+            self.notify_ui();
+        }
+        Ok(updated)
     }
 
     /// 获取工作区实际生效的阶段协同路由（工作区无覆写时回退继承全局 ~/.arbiter/stage_agent_routes.json）
@@ -5119,35 +6618,6 @@ impl SwarmHub {
         save_global_stage_agent_routes(&self.arbiter_home, routes)?;
         self.notify_ui();
         Ok(())
-    }
-
-    /// 更新指定在线/已登记终端的阶段标签（同步更新 terminals.json 与工作区提示词）
-    pub fn set_terminal_phase_tag(&self, agent_name: &str, phase_tag: Option<String>) {
-        let clean = agent_name.trim().trim_start_matches('@');
-        if clean.is_empty() {
-            return;
-        }
-        let mut dirty_ws = Vec::new();
-        if let Ok(mut map) = self.workspaces.lock() {
-            for (ws_id, ws_state) in map.iter_mut() {
-                let mut touched = false;
-                for term in &ws_state.terminals {
-                    if term.agent_name == clean && term.set_phase_tag(phase_tag.clone()) {
-                        touched = true;
-                    }
-                }
-                if touched {
-                    self.save_terminals_disk(*ws_id, ws_state);
-                    dirty_ws.push(*ws_id);
-                }
-            }
-        }
-        if !dirty_ws.is_empty() {
-            for ws_id in dirty_ws {
-                self.refresh_workspace_prompt_files(ws_id);
-            }
-            self.notify_ui();
-        }
     }
 
     /// 按阶段槽位在工作区内智能解析最佳在线非 Shell 终端（同 phase_tag 最近活跃 → 槽位 provider_id → 其他在线非 Shell）
@@ -5283,9 +6753,9 @@ impl SwarmHub {
 
     pub fn refresh_flow_from_tasks_file(&self, workspace_id: Uuid) {
         let cfg = self.workspace_flow_config(workspace_id);
-        let seq_before_read = self.spec_change_seq();
+        let seq_before_read = self.workspace_spec_seq(workspace_id);
         if let Some(parsed) = self.parse_all_workspace_tasks(workspace_id, &cfg) {
-            let _ = self.sync_and_get_flow_tasks_if_seq(
+            let _ = self.sync_and_get_flow_tasks_if_ws_seq(
                 workspace_id,
                 Some(&parsed),
                 seq_before_read,
@@ -5298,7 +6768,7 @@ impl SwarmHub {
         workspace_id: Uuid,
         md_tasks: Option<&[OpenSpecTaskItem]>,
     ) -> Vec<FlowTask> {
-        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, None)
+        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, None, None)
             .0
     }
 
@@ -5308,7 +6778,256 @@ impl SwarmHub {
         md_tasks: Option<&[OpenSpecTaskItem]>,
         expected_spec_seq: u64,
     ) -> (Vec<FlowTask>, bool) {
-        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, Some(expected_spec_seq))
+        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, Some(expected_spec_seq), None)
+    }
+
+    pub fn sync_and_get_flow_tasks_if_ws_seq(
+        &self,
+        workspace_id: Uuid,
+        md_tasks: Option<&[OpenSpecTaskItem]>,
+        expected_ws_seq: u64,
+    ) -> (Vec<FlowTask>, bool) {
+        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, None, Some(expected_ws_seq))
+    }
+
+    fn enqueue_or_deliver_intercepted_reviews_locked(
+        &self,
+        workspace_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        cfg: &WorkspaceFlowConfig,
+        skey: &str,
+        intercepted_keys: &[String],
+        biz_repos: &[(String, PathBuf)],
+    ) -> Vec<PendingCodeReviewRequest> {
+        if !cfg.external_code_review || intercepted_keys.is_empty() {
+            return Vec::new();
+        }
+        let git_dirs = merge_handoff_git_dirs(biz_repos, ws);
+        let existing_pending: HashSet<String> = self
+            .pending_code_reviews
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .filter(|r| r.workspace_id == workspace_id && r.change_key == skey)
+                    .map(|r| r.task_key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        #[derive(Clone)]
+        struct InterceptedTarget {
+            task_key: String,
+            actor: String,
+            target_rev: Option<String>,
+            review_msg: String,
+            revision: u32,
+            review_rounds: u32,
+        }
+
+        struct RawIntercepted {
+            task_key: String,
+            actor: String,
+            assignee: Option<String>,
+            preferred_reviewer: Option<String>,
+            review_msg: String,
+            revision: u32,
+            review_rounds: u32,
+        }
+
+        let in_flight_keys: HashSet<String> = ws
+            .in_flight_review_deliveries
+            .keys()
+            .filter(|(ck, _)| ck == skey)
+            .map(|(_, tk)| tk.clone())
+            .collect();
+
+        let raw_targets: Vec<RawIntercepted> = {
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, skey);
+            let mut list = Vec::new();
+            for key in intercepted_keys {
+                if in_flight_keys.contains(key) || existing_pending.contains(key) {
+                    continue;
+                }
+                let Some(task) = overlay.tasks.iter_mut().find(|t| t.key == *key) else {
+                    continue;
+                };
+                if task.status != SwarmTaskStatus::Review
+                    || is_manual_acceptance_task(task)
+                    || task.review_delivered
+                    || task.escalated
+                    || task.assignee.as_deref().is_some_and(is_human_actor)
+                {
+                    continue;
+                }
+                let actor_clean = task
+                    .assignee
+                    .as_deref()
+                    .map(|a| a.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "tasks.md".to_string());
+                let assignee_saved = task.assignee.clone();
+                let preferred_reviewer = task.reviewer.clone();
+                // Stage 3 提交前严格保持 reviewer = None / review_delivered = false
+                task.reviewer = None;
+                task.review_delivered = false;
+                let handoff_path = write_handoff_packet(
+                    &self.arbiter_home,
+                    workspace_id,
+                    &format!("submit-{}-r{}", sanitize_key(key), task.review_rounds + 1),
+                    &format!("提交审查 · #{} {}", task.key, task.title),
+                    cfg,
+                    task,
+                    &git_dirs,
+                    &format!(
+                        "触发来源: tasks.md 勾选拦截\n提交人: @{actor_clean}\n说明: {}",
+                        if task.note.is_empty() {
+                            "检测到 tasks.md 已勾选"
+                        } else {
+                            &task.note
+                        }
+                    ),
+                );
+                let handoff_hint = handoff_path
+                    .as_ref()
+                    .map(|p| format!("\n结构化交接包: `{}`", p.display()))
+                    .unwrap_or_default();
+                let spec_hint = match (cfg.spec_root.as_ref(), cfg.active_change.as_deref()) {
+                    (Some(r), Some(c)) if cfg.mode != FlowMode::Scratch => format!(
+                        "\n参考规范: `{}`",
+                        r.join("openspec").join("changes").join(c).display()
+                    ),
+                    _ => String::new(),
+                };
+                let review_msg = format!(
+                    "[Spec 任务待审查 · #{key}] {}\n来自 @{actor_clean}（tasks.md 已勾选拦截进入审查）：{}{spec_hint}{handoff_hint}\n请审阅改动与交接包：\n- 通过: `arbiter-ctl spec approve {key} \"审查通过说明\"`\n- 打回: `arbiter-ctl spec reject {key} \"具体修改意见\" [--finding file:line:msg]`{CODE_REVIEW_SCOPE_GUARD}",
+                    task.title,
+                    if task.note.is_empty() {
+                        "已完成实现"
+                    } else {
+                        &task.note
+                    }
+                );
+                list.push(RawIntercepted {
+                    task_key: task.key.clone(),
+                    actor: actor_clean,
+                    assignee: assignee_saved,
+                    preferred_reviewer,
+                    review_msg,
+                    revision: task.revision,
+                    review_rounds: task.review_rounds,
+                });
+            }
+            if !list.is_empty() {
+                let snap = overlay.clone();
+                Self::save_overlay_disk(&self.arbiter_home, workspace_id, skey, &snap);
+            }
+            list
+        };
+
+        let targets: Vec<InterceptedTarget> = raw_targets
+            .into_iter()
+            .map(|r| {
+                let target_rev = r
+                    .preferred_reviewer
+                    .as_deref()
+                    .filter(|rev| {
+                        Self::is_compliant_code_review_terminal(
+                            &ws.terminals,
+                            rev,
+                            skey,
+                            r.assignee.as_deref(),
+                        )
+                    })
+                    .map(|rev| rev.trim().trim_start_matches('@').to_string())
+                    .or_else(|| {
+                        Self::resolve_code_review_agent_locked(
+                            &ws.terminals,
+                            skey,
+                            r.assignee.as_deref(),
+                        )
+                    });
+                InterceptedTarget {
+                    task_key: r.task_key,
+                    actor: r.actor,
+                    target_rev,
+                    review_msg: r.review_msg,
+                    revision: r.revision,
+                    review_rounds: r.review_rounds,
+                }
+            })
+            .collect();
+
+        let mut queued_spawn_reqs = Vec::new();
+        for item in targets {
+            if ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS {
+                Self::trigger_circuit_break_locked(
+                    &self.arbiter_home,
+                    &self.pending_code_reviews,
+                    workspace_id,
+                    ws,
+                    "自动接力跳数已触发熔断，拦截入审未自动投递",
+                );
+                Self::mark_review_undelivered_in_ws_locked(
+                    &self.arbiter_home,
+                    workspace_id,
+                    ws,
+                    skey,
+                    &item.task_key,
+                    Some(item.revision),
+                    Some(item.review_rounds),
+                    "自动接力跳数已触发熔断，未自动投递审查包",
+                );
+                continue;
+            }
+            if let Some(rev) = item.target_rev {
+                ws.next_review_dispatch_id = ws.next_review_dispatch_id.saturating_add(1).max(1);
+                let dispatch_id = ws.next_review_dispatch_id;
+                let identity = CodeReviewDeliveryIdentity {
+                    workspace_id,
+                    change_key: skey.to_string(),
+                    task_key: item.task_key.clone(),
+                    target_agent: rev.clone(),
+                    actor: item.actor.clone(),
+                    is_auto: true,
+                    expected_revision: item.revision,
+                    expected_review_rounds: item.review_rounds,
+                    dispatch_id,
+                };
+                if let Err(e) = self.deliver_or_enqueue_with_meta_locked(
+                    workspace_id,
+                    ws,
+                    &rev,
+                    &item.actor,
+                    item.review_msg,
+                    "review_handoff",
+                    true,
+                    Some(PendingDeliveryMeta::CodeReview(identity)),
+                ) {
+                    Self::mark_review_undelivered_in_ws_locked(
+                        &self.arbiter_home,
+                        workspace_id,
+                        ws,
+                        skey,
+                        &item.task_key,
+                        Some(item.revision),
+                        Some(item.review_rounds),
+                        &format!("{e:#}"),
+                    );
+                }
+            } else {
+                queued_spawn_reqs.push(PendingCodeReviewRequest {
+                    workspace_id,
+                    change_key: skey.to_string(),
+                    task_key: item.task_key,
+                    actor: item.actor,
+                    review_msg: item.review_msg,
+                    expected_revision: item.revision,
+                    expected_review_rounds: item.review_rounds,
+                    is_auto: true,
+                });
+            }
+        }
+        queued_spawn_reqs
     }
 
     fn sync_and_get_flow_tasks_inner(
@@ -5316,18 +7035,21 @@ impl SwarmHub {
         workspace_id: Uuid,
         md_tasks: Option<&[OpenSpecTaskItem]>,
         expected_spec_seq: Option<u64>,
+        expected_ws_seq: Option<u64>,
     ) -> (Vec<FlowTask>, bool) {
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let Ok(mut map) = self.workspaces.lock() else {
             return (Vec::new(), false);
         };
-        let seq_matched = expected_spec_seq
-            .is_none_or(|expected| self.spec_change_seq.load(Ordering::Acquire) == expected);
-        let effective_md_tasks = if seq_matched { md_tasks } else { None };
         let ws = map.entry(workspace_id).or_default();
+        let seq_matched = expected_spec_seq
+            .is_none_or(|expected| self.spec_change_seq.load(Ordering::Acquire) == expected)
+            && expected_ws_seq.is_none_or(|expected| ws.spec_seq == expected);
+        let effective_md_tasks = if seq_matched { md_tasks } else { None };
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let current_rev = cfg.revision.max(1);
-        let (intercepted_pairs, revert_pairs, tasks_out) = {
+        let (intercepted_keys, intercepted_pairs, revert_pairs, tasks_out, state_changed) = {
             let terminals = &ws.terminals;
             let default_rev = cfg
                 .external_code_review
@@ -5368,11 +7090,18 @@ impl SwarmHub {
             };
             let intercepted_pairs = lookup_pairs(&outcome.newly_intercepted);
             let revert_pairs = lookup_pairs(&outcome.revert_done_keys);
-            if cleaned || outcome.changed || !outcome.revert_done_keys.is_empty() {
+            let changed = cleaned || outcome.changed || !outcome.revert_done_keys.is_empty();
+            if changed {
                 let snap = overlay.clone();
                 Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
             }
-            (intercepted_pairs, revert_pairs, overlay.tasks.clone())
+            (
+                outcome.newly_intercepted,
+                intercepted_pairs,
+                revert_pairs,
+                overlay.tasks.clone(),
+                changed,
+            )
         };
         if !intercepted_pairs.is_empty() {
             let now = now_unix_ts();
@@ -5393,12 +7122,42 @@ impl SwarmHub {
                 );
             }
         }
+        let queued_reviews = if cfg.external_code_review && !intercepted_keys.is_empty() {
+            self.enqueue_or_deliver_intercepted_reviews_locked(
+                workspace_id,
+                ws,
+                &cfg,
+                &skey,
+                &intercepted_keys,
+                &biz_repos,
+            )
+        } else {
+            Vec::new()
+        };
+        let tasks_out = if !intercepted_keys.is_empty() {
+            Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey)
+                .tasks
+                .clone()
+        } else {
+            tasks_out
+        };
+        if state_changed || !queued_reviews.is_empty() {
+            ws.spec_seq = ws.spec_seq.wrapping_add(1);
+            self.spec_change_seq.fetch_add(1, Ordering::Release);
+        }
         drop(map);
+        let pushed_reviews = !queued_reviews.is_empty();
+        for req in queued_reviews {
+            self.push_pending_code_review(req);
+        }
         if !revert_pairs.is_empty() {
             let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
             for (k, title) in &revert_pairs {
                 update_workspace_task_done_state(&tasks_paths, k, title, false);
             }
+        }
+        if pushed_reviews || !intercepted_pairs.is_empty() || !revert_pairs.is_empty() {
+            self.notify_ui();
         }
         (tasks_out, seq_matched)
     }
@@ -5520,6 +7279,9 @@ impl SwarmHub {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         };
         if is_manual_acceptance_task(&task) {
             task.reviewer = None;
@@ -5530,7 +7292,7 @@ impl SwarmHub {
         overlay.tasks.push(task.clone());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(task)
@@ -5603,7 +7365,7 @@ impl SwarmHub {
         let cloned = task.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -5644,11 +7406,22 @@ impl SwarmHub {
                 }
             }
         }
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已删除",
+        );
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         overlay.tasks.retain(|t| t.key != key);
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -5752,6 +7525,7 @@ impl SwarmHub {
         if task.reviewer != prev_reviewer {
             task.review_delivered = false;
         }
+        let reviewer_changed = task.reviewer != prev_reviewer;
         if let Some(deps) = depends_on {
             task.depends_on = deps.into_iter().filter(|d| d != key).collect();
         }
@@ -5759,6 +7533,20 @@ impl SwarmHub {
         let cloned = task.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        if reviewer_changed {
+            Self::cancel_pending_code_reviews_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws,
+                CancelScope::TaskInvalidated {
+                    change_key: skey,
+                    task_key: key.to_string(),
+                },
+                "任务审查人已变更",
+            );
+        }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -5799,6 +7587,7 @@ impl SwarmHub {
             .join("workspaces")
             .join(workspace_id.to_string())
             .join("prompts");
+        let biz_repos = self.prelock_business_repos(workspace_id);
 
         let mut map = self
             .workspaces
@@ -5807,29 +7596,34 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
-        let result = Self::dispatch_task_locked(
-            &self.arbiter_home,
+        let base_heads = collect_base_heads_locked(&biz_repos, ws);
+        let result = self.dispatch_task_locked(
             &prompt_dir,
             workspace_id,
             ws,
             key,
             actor,
             explicit_assignee,
+            &base_heads,
         )?;
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_task_locked(
-        arbiter_home: &PathBuf,
+        &self,
         prompt_dir: &PathBuf,
         workspace_id: Uuid,
         ws: &mut WorkspaceSwarmState,
         key: &str,
         actor: &str,
         explicit_assignee: Option<String>,
+        base_heads: &HashMap<String, String>,
     ) -> Result<FlowTask> {
+        let arbiter_home = &self.arbiter_home;
         let cfg = Self::ensure_flow_config_locked(arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let has_alive = ws.terminals.iter().any(|t| t.is_alive());
@@ -5934,8 +7728,7 @@ impl SwarmHub {
         if is_human {
             Self::reset_auto_hop_locked(arbiter_home, workspace_id, ws);
         }
-        Self::deliver_or_enqueue_locked(
-            arbiter_home,
+        self.deliver_or_enqueue_locked(
             workspace_id,
             ws,
             &resolved_target,
@@ -5957,6 +7750,9 @@ impl SwarmHub {
         task.reviewer = task_rev;
         task.review_delivered = false;
         task.stop_hook_hint = false;
+        if task.base_head_commits.is_empty() && !base_heads.is_empty() {
+            task.base_head_commits = base_heads.clone();
+        }
         task.updated_at = now;
         task.history.push(FlowTaskEvent {
             timestamp: now,
@@ -5981,6 +7777,7 @@ impl SwarmHub {
         if clean_target.is_empty() {
             bail!("目标终端不能为空");
         }
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let mut map = self
             .workspaces
             .lock()
@@ -5988,6 +7785,7 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
+        let base_heads = collect_base_heads_locked(&biz_repos, ws);
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
@@ -6014,6 +7812,9 @@ impl SwarmHub {
                 t.status = SwarmTaskStatus::Doing;
                 t.assignee = Some(clean_target.clone());
                 t.stop_hook_hint = false;
+                if t.base_head_commits.is_empty() && !base_heads.is_empty() {
+                    t.base_head_commits = base_heads.clone();
+                }
                 t.updated_at = now;
                 t.history.push(FlowTaskEvent {
                     timestamp: now,
@@ -6046,8 +7847,7 @@ impl SwarmHub {
         if is_human {
             Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
-        Self::deliver_or_enqueue_locked(
-            &self.arbiter_home,
+        self.deliver_or_enqueue_locked(
             workspace_id,
             ws,
             &clean_target,
@@ -6057,6 +7857,7 @@ impl SwarmHub {
             !is_human,
         )?;
         let count = ready_keys.len();
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(count)
@@ -6085,11 +7886,13 @@ impl SwarmHub {
         if clean_assignee.is_empty() {
             bail!("目标终端不能为空");
         }
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let mut map = self
             .workspaces
             .lock()
             .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
         let ws = map.entry(workspace_id).or_default();
+        let base_heads = collect_base_heads_locked(&biz_repos, ws);
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
         let now = now_unix_ts();
@@ -6144,6 +7947,9 @@ impl SwarmHub {
                         t.status = SwarmTaskStatus::Doing;
                         t.assignee = Some(clean_assignee.clone());
                         t.stop_hook_hint = false;
+                        if t.base_head_commits.is_empty() && !base_heads.is_empty() {
+                            t.base_head_commits = base_heads.clone();
+                        }
                         t.updated_at = now;
                         t.history.push(FlowTaskEvent {
                             timestamp: now,
@@ -6186,20 +7992,51 @@ impl SwarmHub {
                 },
             );
             drop(map);
-            self.notify_ui();
+            self.mark_workspace_spec_dirty(workspace_id);
         }
         Ok(transitioned)
     }
 
     pub fn flow_claim_task(&self, workspace_id: Uuid, key: &str, agent: &str) -> Result<FlowTask> {
         let clean = agent.trim().trim_start_matches('@').to_string();
+        let cfg_pre = self.workspace_flow_config(workspace_id);
+        let (biz_repos, _) = self.workspace_business_repos(workspace_id, &cfg_pre);
+        let mut base_heads = HashMap::new();
+        for (repo_name, repo_path) in biz_repos {
+            if let Some(sha) = git_head_commit_sha(&repo_path) {
+                base_heads.insert(repo_name, sha);
+            }
+        }
         let mut map = self
             .workspaces
             .lock()
             .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
         let ws = map.entry(workspace_id).or_default();
+        if base_heads.is_empty() {
+            for d in collect_ws_git_dirs(ws) {
+                if let Some(sha) = git_head_commit_sha(&d) {
+                    let name = d
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace")
+                        .to_string();
+                    base_heads.insert(name, sha);
+                }
+            }
+        }
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已被重新认领",
+        );
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         let snapshot = overlay.tasks.clone();
         if let Some(msg) = Self::bug_dispatch_block(&overlay.bugs, &snapshot, key) {
@@ -6224,6 +8061,9 @@ impl SwarmHub {
         task.assignee = Some(clean.clone());
         task.review_delivered = false;
         task.stop_hook_hint = false;
+        if !base_heads.is_empty() {
+            task.base_head_commits = base_heads;
+        }
         task.updated_at = now;
         task.history.push(FlowTaskEvent {
             timestamp: now,
@@ -6234,6 +8074,7 @@ impl SwarmHub {
         let cloned = task.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -6257,7 +8098,30 @@ impl SwarmHub {
         actor: &str,
         note: Option<String>,
     ) -> Result<(FlowTask, ReviewDeliveryOutcome)> {
+        self.flow_submit_task_with_scope(workspace_id, key, actor, note, Vec::new(), Vec::new())
+    }
+
+    pub fn flow_submit_task_with_scope(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+        actor: &str,
+        note: Option<String>,
+        files: Vec<String>,
+        commits: Vec<String>,
+    ) -> Result<(FlowTask, ReviewDeliveryOutcome)> {
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
+        let clean_files: Vec<String> = files
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let clean_commits: Vec<String> = commits
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let mut map = self
             .workspaces
             .lock()
@@ -6267,12 +8131,23 @@ impl SwarmHub {
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let git_dirs = collect_ws_git_dirs(ws);
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务重新提交审查",
+        );
+        let git_dirs = merge_handoff_git_dirs(&biz_repos, ws);
         let actor_exclude = (!is_human_actor(&actor_clean) && !actor_clean.is_empty())
             .then_some(actor_clean.as_str());
         let now = now_unix_ts();
 
-        let (is_manual, effective_rev, review_msg) = {
+        let (is_manual, effective_rev, review_msg, task_rev, task_rounds) = {
             let terminals_ref = &ws.terminals;
             let overlay = ws
                 .flow_overlays
@@ -6288,6 +8163,8 @@ impl SwarmHub {
             if !note_str.is_empty() {
                 task.note = note_str.clone();
             }
+            task.submitted_files = clean_files;
+            task.submitted_commits = clean_commits;
             let task_assignee_clean = task
                 .assignee
                 .as_deref()
@@ -6362,7 +8239,7 @@ impl SwarmHub {
                 _ => String::new(),
             };
             let msg = format!(
-                "[Spec 任务待审查 · #{key}] {}\n来自 @{actor_clean} 提交说明: {}{spec_hint}{handoff_hint}\n请审阅改动与交接包：\n- 通过: `arbiter-ctl spec approve {key} \"审查通过说明\"`\n- 打回: `arbiter-ctl spec reject {key} \"具体修改意见\" [--finding file:line:msg]`",
+                "[Spec 任务待审查 · #{key}] {}\n来自 @{actor_clean} 提交说明: {}{spec_hint}{handoff_hint}\n请审阅改动与交接包：\n- 通过: `arbiter-ctl spec approve {key} \"审查通过说明\"`\n- 打回: `arbiter-ctl spec reject {key} \"具体修改意见\" [--finding file:line:msg]`{CODE_REVIEW_SCOPE_GUARD}",
                 task.title,
                 if task.note.is_empty() {
                     "已完成实现"
@@ -6370,28 +8247,46 @@ impl SwarmHub {
                     &task.note
                 }
             );
-            (is_manual, effective_rev, msg)
+            (is_manual, effective_rev, msg, task.revision, task.review_rounds)
         };
 
         let mut pending_req_opt: Option<PendingCodeReviewRequest> = None;
         let mut timeline_ev_opt: Option<TimelineEvent> = None;
         let outcome: ReviewDeliveryOutcome;
+        let is_human = is_human_actor(&actor_clean);
+        if is_human {
+            Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
+        }
+        let is_auto_hop = !is_human;
 
         let delivery_result: Option<(String, Result<(), String>)> = if let Some(rev) = effective_rev
         {
-            let is_human = is_human_actor(&actor_clean);
-            if is_human {
-                Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
-            }
-            let is_auto_hop = !is_human;
             let blocked_by_circuit =
                 is_auto_hop && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS);
             let res = if blocked_by_circuit {
-                ws.circuit_broken = true;
+                Self::trigger_circuit_break_locked(
+                    &self.arbiter_home,
+                    &self.pending_code_reviews,
+                    workspace_id,
+                    ws,
+                    "自动接力跳数已触发熔断，未自动投递审查包",
+                );
                 Err("自动接力跳数已触发熔断，未自动投递审查包".to_string())
             } else {
-                Self::deliver_or_enqueue_locked(
-                    &self.arbiter_home,
+                ws.next_review_dispatch_id = ws.next_review_dispatch_id.saturating_add(1).max(1);
+                let dispatch_id = ws.next_review_dispatch_id;
+                let identity = CodeReviewDeliveryIdentity {
+                    workspace_id,
+                    change_key: skey.clone(),
+                    task_key: key.to_string(),
+                    target_agent: rev.clone(),
+                    actor: actor_clean.clone(),
+                    is_auto: is_auto_hop,
+                    expected_revision: task_rev,
+                    expected_review_rounds: task_rounds,
+                    dispatch_id,
+                };
+                self.deliver_or_enqueue_with_meta_locked(
                     workspace_id,
                     ws,
                     &rev,
@@ -6399,6 +8294,7 @@ impl SwarmHub {
                     review_msg.clone(),
                     "review_handoff",
                     is_auto_hop,
+                    Some(PendingDeliveryMeta::CodeReview(identity)),
                 )
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
@@ -6408,6 +8304,8 @@ impl SwarmHub {
             None
         };
 
+        let circuit_tripped = ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS;
+        let mut need_circuit_break_for_review = false;
         let from_label = format_actor_label(&ws.terminals, &actor_clean);
         let task_cloned = {
             let overlay = ws
@@ -6420,9 +8318,8 @@ impl SwarmHub {
                 .find(|t| t.key == key)
                 .with_context(|| format!("未找到任务 #{key}"))?;
             match delivery_result {
-                Some((rev, Ok(()))) => {
-                    task.reviewer = Some(rev);
-                    task.review_delivered = true;
+                Some((_, Ok(()))) => {
+                    // Stage 3 `\r` 真实 Ok(()) 前严格保持 review_delivered = false
                     outcome = ReviewDeliveryOutcome::Delivered;
                 }
                 Some((_, Err(reason))) => {
@@ -6451,14 +8348,40 @@ impl SwarmHub {
                     task.reviewer = None;
                     task.review_delivered = false;
                     if !is_manual && cfg.external_code_review {
-                        pending_req_opt = Some(PendingCodeReviewRequest {
-                            workspace_id,
-                            change_key: skey.clone(),
-                            task_key: task.key.clone(),
-                            actor: actor_clean.clone(),
-                            review_msg,
-                        });
-                        outcome = ReviewDeliveryOutcome::QueuedBackgroundSpawn;
+                        if is_auto_hop && circuit_tripped {
+                            need_circuit_break_for_review = true;
+                            let note_txt =
+                                "等待审查（未自动投递）：自动接力跳数已触发熔断".to_string();
+                            task.history.push(FlowTaskEvent {
+                                timestamp: now,
+                                actor: "system".to_string(),
+                                kind: "review_pending_undelivered".to_string(),
+                                note: note_txt.clone(),
+                            });
+                            timeline_ev_opt = Some(TimelineEvent {
+                                timestamp: now,
+                                workspace_id,
+                                from: actor_clean.clone(),
+                                to: "board".to_string(),
+                                from_label,
+                                to_label: Some("看板审查区".to_string()),
+                                kind: "review_pending_undelivered".to_string(),
+                                summary: format!("#{} {} {note_txt}", task.key, task.title),
+                            });
+                            outcome = ReviewDeliveryOutcome::NotAutoDelivered;
+                        } else {
+                            pending_req_opt = Some(PendingCodeReviewRequest {
+                                workspace_id,
+                                change_key: skey.clone(),
+                                task_key: task.key.clone(),
+                                actor: actor_clean.clone(),
+                                review_msg,
+                                expected_revision: task.revision,
+                                expected_review_rounds: task.review_rounds,
+                                is_auto: is_auto_hop,
+                            });
+                            outcome = ReviewDeliveryOutcome::QueuedBackgroundSpawn;
+                        }
                     } else {
                         if !is_manual {
                             task.history.push(FlowTaskEvent {
@@ -6492,9 +8415,19 @@ impl SwarmHub {
             cloned
         };
 
+        if need_circuit_break_for_review {
+            Self::trigger_circuit_break_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws,
+                "自动接力跳数已触发熔断，未自动拉起审查会话",
+            );
+        }
         if let Some(ev) = timeline_ev_opt {
             Self::append_timeline_disk(&self.arbiter_home, &mut ws.timeline, ev);
         }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         if let Some(req) = pending_req_opt {
             self.push_pending_code_review(req);
@@ -6503,7 +8436,52 @@ impl SwarmHub {
         Ok((task_cloned, outcome))
     }
 
-    /// 后台或手动将处于 `Review` 态的非人工任务投递至本变更合规 `code_review:<change_key>` 终端；投递前复核终态避免竞态误投
+    /// 后台拉起专属审查终端前第一层队列身份与开关核验（防切变更/过期错拉终端）
+    pub fn validate_pending_code_review(
+        &self,
+        req: &PendingCodeReviewRequest,
+    ) -> PendingCodeReviewDecision {
+        let Ok(mut map) = self.workspaces.lock() else {
+            return PendingCodeReviewDecision::Drop;
+        };
+        let ws = map.entry(req.workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, req.workspace_id, ws);
+        if req.is_auto && !cfg.external_code_review {
+            return PendingCodeReviewDecision::Drop;
+        }
+        let active_key = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(
+            &self.arbiter_home,
+            req.workspace_id,
+            ws,
+            &req.change_key,
+        );
+        let Some(task) = overlay.tasks.iter().find(|t| t.key == req.task_key) else {
+            return PendingCodeReviewDecision::Drop;
+        };
+        if task.status != SwarmTaskStatus::Review
+            || is_manual_acceptance_task(task)
+            || task.review_delivered
+            || task.escalated
+            || task.revision != req.expected_revision
+            || task.review_rounds != req.expected_review_rounds
+        {
+            return PendingCodeReviewDecision::Drop;
+        }
+        if active_key != req.change_key {
+            return PendingCodeReviewDecision::MarkUndelivered {
+                reason: "工作区已切换至其他变更，待切回后手动派发".to_string(),
+            };
+        }
+        if req.is_auto && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS) {
+            return PendingCodeReviewDecision::MarkUndelivered {
+                reason: "工作区处于自动流转熔断状态，待人工确认后派发".to_string(),
+            };
+        }
+        PendingCodeReviewDecision::Ready
+    }
+
+    /// 兼容旧签名：按当前活跃变更投递处于 `Review` 态的非人工任务至 `code_review:<change_key>` 终端
     pub fn flow_deliver_code_review(
         &self,
         workspace_id: Uuid,
@@ -6511,6 +8489,36 @@ impl SwarmHub {
         target_agent: &str,
         actor: &str,
         review_msg: String,
+    ) -> Result<bool> {
+        let cfg = self.workspace_flow_config(workspace_id);
+        let skey = active_overlay_key(&cfg);
+        let is_auto = !is_human_actor(actor);
+        self.flow_deliver_code_review_for_change(
+            workspace_id,
+            &skey,
+            task_key,
+            target_agent,
+            actor,
+            review_msg,
+            None,
+            None,
+            is_auto,
+        )
+    }
+
+    /// 按显式 `expected_change_key`、期望修订与轮次投递代码审查包（严禁重读 `active_overlay_key`；仅 Stage 3 `\r` `Ok(())` 后置 `review_delivered = true`）
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_deliver_code_review_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        task_key: &str,
+        target_agent: &str,
+        actor: &str,
+        review_msg: String,
+        expected_revision: Option<u32>,
+        expected_review_rounds: Option<u32>,
+        is_auto: bool,
     ) -> Result<bool> {
         let target_clean = target_agent.trim().trim_start_matches('@').to_string();
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
@@ -6522,28 +8530,45 @@ impl SwarmHub {
             .get_mut(&workspace_id)
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
-        let skey = active_overlay_key(&cfg);
-        let task_assignee = {
+        if is_auto && !cfg.external_code_review {
+            return Ok(false);
+        }
+        if active_overlay_key(&cfg) != expected_change_key {
+            return Ok(false);
+        }
+        let fk = (expected_change_key.to_string(), task_key.to_string());
+        if ws.in_flight_review_deliveries.contains_key(&fk) {
+            return Ok(false);
+        }
+        let (task_assignee, task_rev, task_rounds) = {
             let overlay = ws
                 .flow_overlays
-                .entry(skey.clone())
-                .or_insert_with(|| Self::load_overlay_disk(&self.arbiter_home, workspace_id, &skey));
+                .entry(expected_change_key.to_string())
+                .or_insert_with(|| {
+                    Self::load_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key)
+                });
             let Some(task) = overlay.tasks.iter().find(|t| t.key == task_key) else {
                 return Ok(false);
             };
-            if task.status != SwarmTaskStatus::Review || is_manual_acceptance_task(task) {
+            if task.status != SwarmTaskStatus::Review
+                || is_manual_acceptance_task(task)
+                || task.review_delivered
+                || task.escalated
+                || expected_revision.is_some_and(|r| task.revision != r)
+                || expected_review_rounds.is_some_and(|rr| task.review_rounds != rr)
+            {
                 return Ok(false);
             }
-            task.assignee.clone()
+            (task.assignee.clone(), task.revision, task.review_rounds)
         };
         if !Self::is_compliant_code_review_terminal(
             &ws.terminals,
             &target_clean,
-            &skey,
+            expected_change_key,
             task_assignee.as_deref(),
         ) {
             bail!(
-                "目标审查终端 @{target_clean} 不在线、不匹配当前变更标签 {skey} 或与执行者冲突"
+                "目标审查终端 @{target_clean} 不在线、不匹配当前变更标签 {expected_change_key} 或与执行者冲突"
             );
         }
         if !is_human_actor(&actor_clean) && target_clean == actor_clean {
@@ -6553,46 +8578,50 @@ impl SwarmHub {
         if is_human {
             ws.auto_hop_count = 0;
             ws.circuit_broken = false;
+            ws.same_task_auto_hops.clear();
         }
-        let is_auto_hop = !is_human;
+        let is_auto_hop = is_auto && !is_human;
         if is_auto_hop && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS) {
-            ws.circuit_broken = true;
+            Self::trigger_circuit_break_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws,
+                "自动接力跳数已触发熔断，未自动投递审查包",
+            );
             bail!("自动接力跳数已触发熔断，未自动投递审查包");
         }
-        Self::deliver_or_enqueue_locked(
-            &self.arbiter_home,
+        ws.next_review_dispatch_id = ws.next_review_dispatch_id.saturating_add(1).max(1);
+        let dispatch_id = ws.next_review_dispatch_id;
+        let identity = CodeReviewDeliveryIdentity {
+            workspace_id,
+            change_key: expected_change_key.to_string(),
+            task_key: task_key.to_string(),
+            target_agent: target_clean.clone(),
+            actor: actor_clean.clone(),
+            is_auto,
+            expected_revision: task_rev,
+            expected_review_rounds: task_rounds,
+            dispatch_id,
+        };
+        let final_review_msg = if review_msg.contains(CODE_REVIEW_SCOPE_GUARD)
+            || review_msg.contains("代码审核范围红线")
+        {
+            review_msg
+        } else {
+            format!("{review_msg}{CODE_REVIEW_SCOPE_GUARD}")
+        };
+        self.deliver_or_enqueue_with_meta_locked(
             workspace_id,
             ws,
             &target_clean,
             &actor_clean,
-            review_msg,
+            final_review_msg,
             "review_handoff",
             is_auto_hop,
+            Some(PendingDeliveryMeta::CodeReview(identity)),
         )?;
-        let now = now_unix_ts();
-        {
-            let overlay = ws
-                .flow_overlays
-                .entry(skey.clone())
-                .or_insert_with(|| Self::load_overlay_disk(&self.arbiter_home, workspace_id, &skey));
-            let Some(task) = overlay.tasks.iter_mut().find(|t| t.key == task_key) else {
-                return Ok(false);
-            };
-            if task.status != SwarmTaskStatus::Review || is_manual_acceptance_task(task) {
-                return Ok(false);
-            }
-            task.reviewer = Some(target_clean.clone());
-            task.review_delivered = true;
-            task.updated_at = now;
-            task.history.push(FlowTaskEvent {
-                timestamp: now,
-                actor: target_clean.clone(),
-                kind: "review_delivered".to_string(),
-                note: format!("已自动投递至独立代码审查终端 @{target_clean}"),
-            });
-            let snap = overlay.clone();
-            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
-        }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(true)
@@ -6605,62 +8634,49 @@ impl SwarmHub {
         task_key: &str,
         reason: &str,
     ) {
+        let cfg = self.workspace_flow_config(workspace_id);
+        let skey = active_overlay_key(&cfg);
+        self.flow_mark_review_undelivered_for_change(
+            workspace_id,
+            &skey,
+            task_key,
+            None,
+            None,
+            reason,
+        );
+    }
+
+    /// 按显式 `expected_change_key`、期望修订与轮次标记未自动投递（严禁重读活跃变更或覆盖已投递任务）
+    pub fn flow_mark_review_undelivered_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        task_key: &str,
+        expected_revision: Option<u32>,
+        expected_review_rounds: Option<u32>,
+        reason: &str,
+    ) {
         let Ok(mut map) = self.workspaces.lock() else {
             return;
         };
         let ws = map.entry(workspace_id).or_default();
-        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
-        let skey = active_overlay_key(&cfg);
-        let now = now_unix_ts();
-        let clean_reason = reason.trim();
-        let note = if clean_reason.is_empty() {
-            "等待审查（未自动投递）".to_string()
-        } else {
-            format!("等待审查（未自动投递）：{clean_reason}")
-        };
-        let summary_opt = {
-            let overlay = ws
-                .flow_overlays
-                .entry(skey.clone())
-                .or_insert_with(|| Self::load_overlay_disk(&self.arbiter_home, workspace_id, &skey));
-            let Some(task) = overlay.tasks.iter_mut().find(|t| t.key == task_key) else {
-                return;
-            };
-            if task.status != SwarmTaskStatus::Review || is_manual_acceptance_task(task) {
-                return;
-            }
-            task.reviewer = None;
-            task.review_delivered = false;
-            task.updated_at = now;
-            task.history.push(FlowTaskEvent {
-                timestamp: now,
-                actor: "system".to_string(),
-                kind: "review_pending_undelivered".to_string(),
-                note: note.clone(),
-            });
-            let summary = format!("#{} {} {note}", task.key, task.title);
-            let snap = overlay.clone();
-            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
-            Some(summary)
-        };
-        if let Some(summary) = summary_opt {
-            Self::append_timeline_disk(
-                &self.arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now,
-                    workspace_id,
-                    from: "system".to_string(),
-                    to: "board".to_string(),
-                    from_label: Some("系统".to_string()),
-                    to_label: Some("看板审查区".to_string()),
-                    kind: "review_pending_undelivered".to_string(),
-                    summary,
-                },
-            );
+        let changed = Self::mark_review_undelivered_in_ws_locked(
+            &self.arbiter_home,
+            workspace_id,
+            ws,
+            expected_change_key,
+            task_key,
+            expected_revision,
+            expected_review_rounds,
+            reason,
+        );
+        if changed {
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
         drop(map);
-        self.notify_ui();
+        if changed {
+            self.notify_ui();
+        }
     }
 
     pub fn flow_approve_task(
@@ -6675,6 +8691,7 @@ impl SwarmHub {
         let cfg = self.workspace_flow_config(workspace_id);
         let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
         let bug_dir = self.bug_doc_dir(workspace_id, &cfg);
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let prompt_dir = self
             .arbiter_home
             .join("workspaces")
@@ -6688,6 +8705,7 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
+        let base_heads = collect_base_heads_locked(&biz_repos, ws);
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
 
@@ -6768,6 +8786,23 @@ impl SwarmHub {
             (cloned, next_key, assignee, drifted_or_stale)
         };
 
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已审查通过",
+        );
+        ws.same_task_auto_hops
+            .remove(&(skey.clone(), key.to_string()));
+        if !ws.circuit_broken {
+            ws.auto_hop_count = 0;
+        }
+
         // 验收通过后原子勾选 tasks.md
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, true);
 
@@ -6775,22 +8810,24 @@ impl SwarmHub {
         let mut auto_dispatched = None;
         if cfg.advance_mode == AdvanceMode::Auto
             && !drifted_or_stale
+            && !ws.circuit_broken
             && let Some(next_k) = next_todo_key
-            && Self::dispatch_task_locked(
-                &self.arbiter_home,
-                &prompt_dir,
-                workspace_id,
-                ws,
-                &next_k,
-                &actor_clean,
-                explicit_ai,
-            )
-            .is_ok()
+            && self
+                .dispatch_task_locked(
+                    &prompt_dir,
+                    workspace_id,
+                    ws,
+                    &next_k,
+                    &actor_clean,
+                    explicit_ai,
+                    &base_heads,
+                )
+                .is_ok()
         {
             auto_dispatched = Some(next_k);
         }
 
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok((cloned, auto_dispatched))
@@ -6808,6 +8845,7 @@ impl SwarmHub {
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
         let cfg = self.workspace_flow_config(workspace_id);
         let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let prompt_dir = self
             .arbiter_home
             .join("workspaces")
@@ -6821,6 +8859,7 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("未找到工作区 {workspace_id}"))?;
+        let base_heads = collect_base_heads_locked(&biz_repos, ws);
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
 
@@ -6885,6 +8924,23 @@ impl SwarmHub {
             )
         };
 
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已人工标记完成",
+        );
+        ws.same_task_auto_hops
+            .remove(&(skey.clone(), key.to_string()));
+        if !ws.circuit_broken {
+            ws.auto_hop_count = 0;
+        }
+
         // 人工标记完成后原子勾选 tasks.md
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, true);
 
@@ -6893,22 +8949,24 @@ impl SwarmHub {
         if cfg.advance_mode == AdvanceMode::Auto
             && !was_stale_or_drifted
             && !still_drifted
+            && !ws.circuit_broken
             && let Some(next_k) = next_todo_key
-            && Self::dispatch_task_locked(
-                &self.arbiter_home,
-                &prompt_dir,
-                workspace_id,
-                ws,
-                &next_k,
-                &actor_clean,
-                explicit_ai,
-            )
-            .is_ok()
+            && self
+                .dispatch_task_locked(
+                    &prompt_dir,
+                    workspace_id,
+                    ws,
+                    &next_k,
+                    &actor_clean,
+                    explicit_ai,
+                    &base_heads,
+                )
+                .is_ok()
         {
             auto_dispatched = Some(next_k);
         }
 
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok((cloned, auto_dispatched))
@@ -6940,6 +8998,7 @@ impl SwarmHub {
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
         let cfg = self.workspace_flow_config(workspace_id);
         let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
+        let biz_repos = self.prelock_business_repos(workspace_id);
 
         let mut map = self
             .workspaces
@@ -6971,7 +9030,7 @@ impl SwarmHub {
             })
             .map(|t| t.agent_name.clone())
             .collect();
-        let git_dirs = collect_ws_git_dirs(ws);
+        let git_dirs = merge_handoff_git_dirs(&biz_repos, ws);
 
         let (cloned, rework_target, rework_msg, escalated_now) = {
             let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
@@ -7047,6 +9106,18 @@ impl SwarmHub {
             (cloned, target, msg, hit_escalation)
         };
 
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已打回修改",
+        );
+
         // 打回时若 tasks.md 已被提前勾选，自动还原为 [ ]
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, false);
 
@@ -7071,20 +9142,60 @@ impl SwarmHub {
             let is_human = is_human_actor(&actor_clean);
             if is_human {
                 Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
+                let _ = self.deliver_or_enqueue_locked(
+                    workspace_id,
+                    ws,
+                    &target,
+                    &actor_clean,
+                    rework_msg,
+                    "rework_handoff",
+                    false,
+                );
+            } else {
+                let hop_key = (skey.clone(), key.to_string());
+                let same_hops = ws.same_task_auto_hops.entry(hop_key).or_insert(0);
+                *same_hops += 1;
+                if *same_hops >= MAX_SAME_TASK_REJECT_HOPS {
+                    let reason_msg = format!(
+                        "任务 #{key} 同任务自动打回已达 {MAX_SAME_TASK_REJECT_HOPS} 次上限，触发工作区熔断"
+                    );
+                    Self::trigger_circuit_break_locked(
+                        &self.arbiter_home,
+                        &self.pending_code_reviews,
+                        workspace_id,
+                        ws,
+                        &reason_msg,
+                    );
+                    let from_label = format_actor_label(&ws.terminals, &actor_clean);
+                    Self::append_timeline_disk(
+                        &self.arbiter_home,
+                        &mut ws.timeline,
+                        TimelineEvent {
+                            timestamp: now_unix_ts(),
+                            workspace_id,
+                            from: actor_clean,
+                            to: "board".to_string(),
+                            from_label,
+                            to_label: Some("看板".to_string()),
+                            kind: "review_pending_undelivered".to_string(),
+                            summary: reason_msg,
+                        },
+                    );
+                } else {
+                    let _ = self.deliver_or_enqueue_locked(
+                        workspace_id,
+                        ws,
+                        &target,
+                        &actor_clean,
+                        rework_msg,
+                        "rework_handoff",
+                        true,
+                    );
+                }
             }
-            let _ = Self::deliver_or_enqueue_locked(
-                &self.arbiter_home,
-                workspace_id,
-                ws,
-                &target,
-                &actor_clean,
-                rework_msg,
-                "rework_handoff",
-                !is_human,
-            );
         }
 
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -7108,6 +9219,17 @@ impl SwarmHub {
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "人工裁决重置任务状态",
+        );
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         let task = overlay
             .tasks
@@ -7122,6 +9244,9 @@ impl SwarmHub {
         let cloned = task.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        ws.same_task_auto_hops
+            .remove(&(skey, key.to_string()));
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -7261,8 +9386,7 @@ impl SwarmHub {
                 let msg = format!(
                     "[需求中途变更 · Rev {next_rev} · 来自 @{actor_clean}]\n变更内容：\n{clean_reason}{spec_hint}\n\n请基于当前已有代码和已完成任务做**增量修订**：\n1. 更新 proposal.md / design.md（保留未受影响部分）；\n2. 更新 tasks.md：不受影响的已勾选任务保持 `[x]`，仅对受影响任务执行 `arbiter-ctl spec reopen <task-key> \"变更原因\"` 重开，或用 `arbiter-ctl spec add \"新任务\"` 追加新任务；\n3. 完成后执行 `arbiter-ctl spec validate` 验证，并通过 `arbiter-ctl spec sync-design` 闭合方案与需求基线同步状态。"
                 );
-                let _ = Self::deliver_or_enqueue_locked(
-                    &self.arbiter_home,
+                let _ = self.deliver_or_enqueue_locked(
                     workspace_id,
                     ws,
                     &planner,
@@ -7274,6 +9398,7 @@ impl SwarmHub {
             }
         }
 
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(next_rev)
@@ -7367,6 +9492,7 @@ impl SwarmHub {
         overlay.proposal_baseline = Some(baseline);
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -7425,6 +9551,7 @@ impl SwarmHub {
         }
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -7484,6 +9611,9 @@ impl SwarmHub {
         };
 
         if already_alerted {
+            if dirty_overlay {
+                self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+            }
             drop(map);
             if dirty_overlay {
                 self.notify_ui();
@@ -7514,6 +9644,7 @@ impl SwarmHub {
             },
         );
 
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(true)
@@ -7539,9 +9670,44 @@ impl SwarmHub {
         overlay.design_sync_in_progress = in_progress;
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
+    }
+
+    /// 按变更精确锁定设置 `design_sync_in_progress`（`active_overlay_key` 失配时静默跳过）
+    pub fn flow_set_design_sync_in_progress_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        in_progress: bool,
+    ) -> Result<bool> {
+        if in_progress {
+            let _ = self.upgrade_legacy_design_baseline_if_unmodified(workspace_id);
+        }
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if active_overlay_key(&cfg) != expected_change_key {
+            return Ok(false);
+        }
+        let overlay = Self::ensure_overlay_locked(
+            &self.arbiter_home,
+            workspace_id,
+            ws,
+            expected_change_key,
+        );
+        overlay.design_sync_in_progress = in_progress;
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        drop(map);
+        self.notify_ui();
+        Ok(true)
     }
 
     /// 标记技术方案已同步至指定需求版本，可选更新基线快照并清理 stale/漂移标记
@@ -7587,6 +9753,7 @@ impl SwarmHub {
         }
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -7696,6 +9863,7 @@ impl SwarmHub {
         overlay.design_docs_sha256 = Some(new_sha256.to_string());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, change_key, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         Ok(true)
     }
 
@@ -7814,6 +9982,7 @@ impl SwarmHub {
             .as_deref()
             .and_then(|prev| compute_matching_legacy_design_docs_sha256(&repo_change_dirs, prev));
         let md_tasks = self.parse_all_workspace_tasks(workspace_id, &cfg);
+        let biz_repos_for_handoff = self.prelock_business_repos(workspace_id);
 
         let mut map = self
             .workspaces
@@ -7932,34 +10101,38 @@ impl SwarmHub {
             &skey,
             overlay,
         );
-        let (intercepted_pairs, revert_pairs): (Vec<(String, String)>, Vec<(String, String)>) =
-            if let Some(items) = md_tasks.as_deref() {
-                let outcome = merge_openspec_tasks_with_revision_ex(
-                    items,
-                    overlay,
-                    default_rev.as_deref(),
-                    cfg_rev,
-                    external_code_review,
-                );
-                overlay.tasks_synced_design_rev = overlay.design_revision;
-                let lookup_pairs = |keys: &[String]| -> Vec<(String, String)> {
-                    keys.iter()
-                        .filter_map(|k| {
-                            overlay
-                                .tasks
-                                .iter()
-                                .find(|t| t.key == *k)
-                                .map(|t| (t.key.clone(), t.title.clone()))
-                        })
-                        .collect()
-                };
-                (
-                    lookup_pairs(&outcome.newly_intercepted),
-                    lookup_pairs(&outcome.revert_done_keys),
-                )
-            } else {
-                (Vec::new(), Vec::new())
+        let (intercepted_keys, intercepted_pairs, revert_pairs): (
+            Vec<String>,
+            Vec<(String, String)>,
+            Vec<(String, String)>,
+        ) = if let Some(items) = md_tasks.as_deref() {
+            let outcome = merge_openspec_tasks_with_revision_ex(
+                items,
+                overlay,
+                default_rev.as_deref(),
+                cfg_rev,
+                external_code_review,
+            );
+            overlay.tasks_synced_design_rev = overlay.design_revision;
+            let lookup_pairs = |keys: &[String]| -> Vec<(String, String)> {
+                keys.iter()
+                    .filter_map(|k| {
+                        overlay
+                            .tasks
+                            .iter()
+                            .find(|t| t.key == *k)
+                            .map(|t| (t.key.clone(), t.title.clone()))
+                    })
+                    .collect()
             };
+            (
+                outcome.newly_intercepted.clone(),
+                lookup_pairs(&outcome.newly_intercepted),
+                lookup_pairs(&outcome.revert_done_keys),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         for t in &mut overlay.tasks {
             t.stale = false;
         }
@@ -8049,14 +10222,29 @@ impl SwarmHub {
                 );
             }
         }
+        let pending_reviews = if external_code_review && !intercepted_keys.is_empty() {
+            self.enqueue_or_deliver_intercepted_reviews_locked(
+                workspace_id,
+                ws,
+                &cfg,
+                &skey,
+                &intercepted_keys,
+                &biz_repos_for_handoff,
+            )
+        } else {
+            Vec::new()
+        };
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
+        for req in pending_reviews {
+            self.push_pending_code_review(req);
+        }
         if !revert_pairs.is_empty() {
             let tasks_paths = self.resolve_workspace_tasks_paths(workspace_id, &cfg);
             for (k, title) in &revert_pairs {
                 update_workspace_task_done_state(&tasks_paths, k, title, false);
             }
         }
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(current_version)
     }
@@ -8093,9 +10281,52 @@ impl SwarmHub {
         let next_rev = overlay.design_revision;
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(next_rev)
+    }
+
+    /// 按变更精确锁定递增 `design_revision`（`active_overlay_key` 失配时返回 `Ok(None)`）
+    pub fn flow_bump_design_revision_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        next_sha: Option<&str>,
+    ) -> Result<Option<u32>> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if cfg.mode == FlowMode::Scratch || active_overlay_key(&cfg) != expected_change_key {
+            return Ok(None);
+        }
+        let overlay = Self::ensure_overlay_locked(
+            &self.arbiter_home,
+            workspace_id,
+            ws,
+            expected_change_key,
+        );
+        overlay.design_revision += 1;
+        if let Some(sha) = next_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            overlay.design_docs_sha256 = Some(sha.to_string());
+        }
+        overlay.design_critic_reviewed_version = None;
+        overlay.design_critic_reviewed_design_rev = None;
+        if let Some(snap) = overlay.validate_snapshot.as_mut()
+            && snap.docs_sha256.is_none()
+        {
+            snap.fingerprint = if snap.fingerprint == 0 { 1 } else { 0 };
+        }
+        let next_rev = overlay.design_revision;
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        drop(map);
+        self.notify_ui();
+        Ok(Some(next_rev))
     }
 
     /// 追加阶段流转事件至 stage_history 并持久化落盘
@@ -8118,6 +10349,7 @@ impl SwarmHub {
         overlay.stage_history.push(event);
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -8174,6 +10406,7 @@ impl SwarmHub {
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -8241,8 +10474,14 @@ impl SwarmHub {
             actor: actor_display.to_string(),
             note: note_text,
         });
+        if let Some(ref mut disp) = overlay.active_critic_dispatch
+            && disp.state != CriticDispatchState::Consumed
+        {
+            disp.state = CriticDispatchState::Consumed;
+        }
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -8358,8 +10597,8 @@ impl SwarmHub {
                 summary: format!("@{actor_display} {note_text}"),
             },
         );
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(restored_ver)
     }
@@ -8431,7 +10670,19 @@ impl SwarmHub {
 
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, false);
 
-        self.spec_change_seq.fetch_add(1, Ordering::Release);
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已重开，取消待投递审查",
+        );
+        ws.same_task_auto_hops.remove(&(skey.clone(), key.to_string()));
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -8501,6 +10752,7 @@ impl SwarmHub {
             bail!("目标终端不能为空");
         }
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
+        let biz_repos = self.prelock_business_repos(workspace_id);
         let mut map = self
             .workspaces
             .lock()
@@ -8517,7 +10769,7 @@ impl SwarmHub {
         }
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
-        let git_dirs = collect_ws_git_dirs(ws);
+        let git_dirs = merge_handoff_git_dirs(&biz_repos, ws);
 
         let (cloned, msg) = {
             let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
@@ -8571,8 +10823,18 @@ impl SwarmHub {
         if is_human {
             Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
-        Self::deliver_or_enqueue_locked(
+        Self::cancel_pending_code_reviews_locked(
             &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::TaskInvalidated {
+                change_key: skey.clone(),
+                task_key: key.to_string(),
+            },
+            "任务已热转接，取消旧待投递审查",
+        );
+        self.deliver_or_enqueue_locked(
             workspace_id,
             ws,
             &clean_target,
@@ -8581,6 +10843,7 @@ impl SwarmHub {
             "hot_swap",
             !is_human,
         )?;
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -8593,6 +10856,29 @@ impl SwarmHub {
         actor: &str,
         explicit_critic: Option<&str>,
     ) -> Result<String> {
+        self.flow_dispatch_design_critic_for_change(
+            workspace_id,
+            actor,
+            explicit_critic,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    /// 按变更与修订精确锁定派发方案挑刺：持久化递增终端历史派发计数并写入 `PendingCommit` 派发令牌
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_dispatch_design_critic_for_change(
+        &self,
+        workspace_id: Uuid,
+        actor: &str,
+        explicit_critic: Option<&str>,
+        expected_spec_root: Option<&Path>,
+        expected_change_key: Option<&str>,
+        expected_key: Option<(u32, u32)>,
+        require_clean_sync: bool,
+    ) -> Result<String> {
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
         let cfg_pre = self.workspace_flow_config(workspace_id);
         let (biz_repos, chg_id_opt) = self.workspace_business_repos(workspace_id, &cfg_pre);
@@ -8603,7 +10889,21 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
-        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let mut cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if let Some(exp_root) = expected_spec_root
+            && !cfg
+                .spec_root
+                .as_deref()
+                .is_some_and(|r| paths_equal(r, exp_root))
+        {
+            bail!("工作区规范根目录已改绑，中止方案挑刺派发");
+        }
+        let skey = active_overlay_key(&cfg);
+        if let Some(exp_chg) = expected_change_key
+            && skey != exp_chg
+        {
+            bail!("工作区活跃变更已切换（当前 `{skey}` != 预期 `{exp_chg}`），中止方案挑刺派发");
+        }
         let is_human = is_human_actor(&actor_clean);
         let exclude = (!is_human).then_some(actor_clean.as_str());
         let critic = if let Some(explicit) = explicit_critic
@@ -8631,14 +10931,25 @@ impl SwarmHub {
         let (change_slug, change_dir_hint) =
             match (cfg.spec_root.as_ref(), cfg.active_change.as_deref()) {
                 (Some(r), Some(c)) => (
-                    c,
+                    c.to_string(),
                     r.join("openspec").join("changes").join(c).display().to_string(),
                 ),
                 _ => bail!("当前工作区尚未绑定 OpenSpec 变更"),
             };
-        let skey = active_overlay_key(&cfg);
-        let effective_biz_count = {
+        let (effective_biz_count, pv, dr) = {
             let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            if require_clean_sync
+                && (overlay.proposal_content_drifted || overlay.design_sync_in_progress)
+            {
+                bail!("需求基线或方案同步尚未闭合，暂不派发方案挑刺");
+            }
+            let pv = crate::flow::critic_version(overlay);
+            let dr = overlay.design_revision;
+            if let Some(exp_key) = expected_key
+                && (pv, dr) != exp_key
+            {
+                bail!("方案版本已变更（当前 ({pv}, {dr}) != 预期 {:?}），中止派发", exp_key);
+            }
             let redundant_repos: HashSet<&str> = overlay
                 .repo_scope_suggestions
                 .iter()
@@ -8651,16 +10962,18 @@ impl SwarmHub {
                 })
                 .map(|s| s.repo_name.as_str())
                 .collect();
-            biz_repos
+            let count = biz_repos
                 .iter()
                 .filter(|(rname, _)| !redundant_repos.contains(rname.as_str()))
-                .count()
+                .count();
+            (count, pv, dr)
         };
         let is_multi_effective = effective_biz_count >= 2;
         let sub_hints: Vec<String> = biz_repos
             .iter()
             .map(|(rname, rpath)| {
-                let sub_dir = resolve_subrepo_change_dir(rpath, change_slug, chg_id_opt.as_deref());
+                let sub_dir =
+                    resolve_subrepo_change_dir(rpath, &change_slug, chg_id_opt.as_deref());
                 format!("  - `{rname}`: `{}`", sub_dir.display())
             })
             .collect();
@@ -8679,7 +10992,44 @@ impl SwarmHub {
                 sub_hints.join("\n")
             )
         };
-        let msg = if is_multi_effective {
+
+        let prev_count = cfg
+            .critic_dispatch_counts_by_agent
+            .get(&critic)
+            .copied()
+            .unwrap_or(0);
+        let require_explicit_dispatch_id = prev_count >= 1;
+        cfg.critic_dispatch_counts_by_agent
+            .insert(critic.clone(), prev_count.saturating_add(1));
+        let dispatch_id = cfg.next_critic_dispatch_id.max(1);
+        cfg.next_critic_dispatch_id = dispatch_id.saturating_add(1);
+        let bind_gen = cfg.flow_bind_gen.max(ws.flow_bind_gen);
+        ws.flow_config = Some(cfg.clone());
+        self.save_flow_config_disk(workspace_id, &cfg);
+
+        let persisted = PersistedCriticDispatch {
+            dispatch_id,
+            change_key: skey.clone(),
+            proposal_version: pv,
+            design_revision: dr,
+            bind_gen,
+            agent_name: critic.clone(),
+            state: CriticDispatchState::PendingCommit,
+            require_explicit_dispatch_id,
+        };
+        {
+            let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            overlay.active_critic_dispatch = Some(persisted);
+            let snap = overlay.clone();
+            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        }
+
+        let explicit_token_clause = format!(
+            "\n\n请务必附带本轮派发令牌上报结论（否则将被系统拒收）：\n\
+             - `arbiter-ctl spec critic pass \"<结论摘要>\" --dispatch-id {dispatch_id} --change {skey} --proposal-version {pv} --design-revision {dr}`\n\
+             - `arbiter-ctl spec critic block \"<阻塞项摘要>\" --dispatch-id {dispatch_id} --change {skey} --proposal-version {pv} --design-revision {dr}`"
+        );
+        let base_msg = if is_multi_effective {
             format!(
                 "[方案挑刺 (Design Critic)]\n{scope_block}\n请在写代码前对照真实代码审阅 proposal.md / 主仓 overall-design.md / 各子仓 design.md、specs/、tasks.md 与 test-plan.md：\n1. 重点排查跨仓契约漏洞、存量兼容风险、公共包约束与边界遗漏（如子仓 design.md/tasks.md/overall-design.md 误放到总仓也一并指出迁移）；\n2. 仅通过 `arbiter-ctl spec critic pass|block` 上报结论与阻塞项摘要（勿私聊其他终端或写入共享决策，系统将按配置自动决定是否回流修订）。{}",
                 arbiter_plugin::openspec_critic_report_clause()
@@ -8695,13 +11045,22 @@ impl SwarmHub {
                 arbiter_plugin::openspec_critic_report_clause()
             )
         };
-        let is_human = is_human_actor(&actor_clean);
+        let msg = format!("{base_msg}\n\n{OPENSPEC_DESIGN_CRITIC_SCOPE_GUARD}{explicit_token_clause}");
+
         if is_human {
             Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
         let is_auto_hop = !(is_human || actor_clean == "auto");
-        Self::deliver_or_enqueue_locked(
-            &self.arbiter_home,
+        let meta = PendingDeliveryMeta::DesignCritic(ActiveCriticDispatch {
+            workspace_id,
+            dispatch_id,
+            change_key: skey.clone(),
+            proposal_version: pv,
+            design_revision: dr,
+            bind_gen,
+            agent_name: critic.clone(),
+        });
+        self.deliver_or_enqueue_with_meta_locked(
             workspace_id,
             ws,
             &critic,
@@ -8709,16 +11068,96 @@ impl SwarmHub {
             msg,
             "design_critic",
             is_auto_hop,
+            Some(meta),
         )?;
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
-        overlay.design_critic_dispatched_version = Some(crate::flow::critic_version(overlay));
-        overlay.design_critic_dispatched_design_rev = Some(overlay.design_revision);
+        overlay.design_critic_dispatched_version = Some(pv);
+        overlay.design_critic_dispatched_design_rev = Some(dr);
+        overlay.design_critic_dispatched_agent = Some(critic.clone());
         overlay.pending_auto_critic_key = None;
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(critic)
+    }
+
+    /// 读取全局默认「自动挑刺阻塞回流上限」
+    pub fn global_auto_critic_replan_max_rounds(&self) -> u32 {
+        global_auto_critic_replan_max_rounds(&self.arbiter_home)
+    }
+
+    /// 持久化全局默认「自动挑刺阻塞回流上限」（钳位至 `1..=10`）
+    pub fn save_global_auto_critic_replan_max_rounds(&self, max_rounds: u32) -> Result<()> {
+        let prev_global = global_auto_critic_replan_max_rounds(&self.arbiter_home);
+        save_global_auto_critic_replan_max_rounds(&self.arbiter_home, max_rounds)?;
+        let new_global = clamp_auto_critic_replan_max_rounds(max_rounds);
+        if new_global > prev_global
+            && let Ok(mut map) = self.workspaces.lock()
+        {
+            let mut cleared_ws = Vec::new();
+            for (ws_id, ws) in map.iter_mut() {
+                let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, *ws_id, ws);
+                if cfg.auto_critic_replan_max_rounds.is_none() && cfg.mode != FlowMode::Scratch {
+                    let skey = active_overlay_key(&cfg);
+                    let overlay =
+                        Self::ensure_overlay_locked(&self.arbiter_home, *ws_id, ws, &skey);
+                    if overlay.auto_critic_replan_rounds < new_global {
+                        cleared_ws.push(*ws_id);
+                        self.mark_workspace_spec_dirty_locked(*ws_id, ws);
+                    }
+                }
+            }
+            if !cleared_ws.is_empty()
+                && let Ok(mut pending) = self.pending_replan_backoff_clears.lock()
+            {
+                pending.extend(cleared_ws);
+            }
+        }
+        self.notify_ui();
+        Ok(())
+    }
+
+    /// 计算工作区当前生效的「自动挑刺阻塞回流上限」
+    pub fn effective_auto_critic_replan_max_rounds(&self, workspace_id: Uuid) -> u32 {
+        let cfg = self.workspace_flow_config(workspace_id);
+        let global_default = global_auto_critic_replan_max_rounds(&self.arbiter_home);
+        effective_auto_critic_replan_max_rounds(&cfg, global_default)
+    }
+
+    /// 持久化设置工作区覆盖的「自动挑刺阻塞回流上限」（`None` 表示跟随全局默认）
+    pub fn flow_set_auto_critic_replan_max_rounds(
+        &self,
+        workspace_id: Uuid,
+        max_rounds: Option<u32>,
+    ) -> Result<()> {
+        let global_default = global_auto_critic_replan_max_rounds(&self.arbiter_home);
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let mut cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        let prev_effective = effective_auto_critic_replan_max_rounds(&cfg, global_default);
+        cfg.auto_critic_replan_max_rounds = max_rounds.map(clamp_auto_critic_replan_max_rounds);
+        let new_effective = effective_auto_critic_replan_max_rounds(&cfg, global_default);
+        ws.flow_config = Some(cfg.clone());
+        self.save_flow_config_disk(workspace_id, &cfg);
+        if new_effective > prev_effective && cfg.mode != FlowMode::Scratch {
+            let skey = active_overlay_key(&cfg);
+            let overlay =
+                Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+            if overlay.auto_critic_replan_rounds < new_effective
+                && let Ok(mut pending) = self.pending_replan_backoff_clears.lock()
+            {
+                pending.insert(workspace_id);
+            }
+        }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        drop(map);
+        self.notify_ui();
+        Ok(())
     }
 
     /// 持久化设置「挑刺阻塞自动回流修订」开关
@@ -8732,6 +11171,7 @@ impl SwarmHub {
         cfg.auto_critic_replan = enabled;
         ws.flow_config = Some(cfg.clone());
         self.save_flow_config_disk(workspace_id, &cfg);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -8750,16 +11190,27 @@ impl SwarmHub {
         self.save_flow_config_disk(workspace_id, &cfg);
         if !enabled {
             let skey = active_overlay_key(&cfg);
-            let terminals = &ws.terminals;
-            let overlay = ws
-                .flow_overlays
-                .entry(skey.clone())
-                .or_insert_with(|| Self::load_overlay_disk(&self.arbiter_home, workspace_id, &skey));
-            if Self::sanitize_overlay_reviewers_locked(terminals, false, true, &skey, overlay) {
-                let snap = overlay.clone();
-                Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            {
+                let terminals = &ws.terminals;
+                let overlay = ws
+                    .flow_overlays
+                    .entry(skey.clone())
+                    .or_insert_with(|| Self::load_overlay_disk(&self.arbiter_home, workspace_id, &skey));
+                if Self::sanitize_overlay_reviewers_locked(terminals, false, true, &skey, overlay) {
+                    let snap = overlay.clone();
+                    Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                }
             }
+            Self::cancel_pending_code_reviews_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws,
+                CancelScope::ExternalCodeReviewDisabled,
+                "外部代码交叉互审已关闭，取消待投递审查",
+            );
         }
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -8775,7 +11226,41 @@ impl SwarmHub {
             overlay.pending_auto_critic_key = None;
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
+    }
+
+    /// 按变更与版本精确锁定记录自动挑刺已派发（`active_overlay_key` 或 `(pv, dr)` 失配时静默跳过）
+    pub fn flow_mark_auto_critic_dispatched_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        key: (u32, u32),
+    ) -> bool {
+        if let Ok(mut map) = self.workspaces.lock() {
+            let ws = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            if active_overlay_key(&cfg) != expected_change_key {
+                return false;
+            }
+            let overlay = Self::ensure_overlay_locked(
+                &self.arbiter_home,
+                workspace_id,
+                ws,
+                expected_change_key,
+            );
+            let cur_key = (crate::flow::critic_version(overlay), overlay.design_revision);
+            if cur_key != key {
+                return false;
+            }
+            overlay.auto_critic_last_key = Some(key);
+            overlay.pending_auto_critic_key = None;
+            let snap = overlay.clone();
+            Self::save_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+            return true;
+        }
+        false
     }
 
     pub fn flow_mark_auto_replan_dispatched(
@@ -8793,7 +11278,42 @@ impl SwarmHub {
             overlay.auto_critic_replan_rounds = next_rounds;
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
+    }
+
+    /// 按变更与版本精确锁定记录自动回流修订已派发（失配时静默跳过）
+    pub fn flow_mark_auto_replan_dispatched_for_change(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        key: (u32, u32),
+        next_rounds: u32,
+    ) -> bool {
+        if let Ok(mut map) = self.workspaces.lock() {
+            let ws = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            if active_overlay_key(&cfg) != expected_change_key {
+                return false;
+            }
+            let overlay = Self::ensure_overlay_locked(
+                &self.arbiter_home,
+                workspace_id,
+                ws,
+                expected_change_key,
+            );
+            let cur_key = (crate::flow::critic_version(overlay), overlay.design_revision);
+            if cur_key != key {
+                return false;
+            }
+            overlay.auto_replan_last_key = Some(key);
+            overlay.auto_critic_replan_rounds = next_rounds;
+            let snap = overlay.clone();
+            Self::save_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+            return true;
+        }
+        false
     }
 
     pub fn flow_reset_auto_replan_rounds(&self, workspace_id: Uuid) {
@@ -8806,9 +11326,151 @@ impl SwarmHub {
                 overlay.auto_critic_replan_rounds = 0;
                 let snap = overlay.clone();
                 Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                self.mark_workspace_spec_dirty_locked(workspace_id, ws);
             }
         }
         self.notify_ui();
+    }
+
+    /// 按变更隔离写入预检忽略仓列表（`expected_change_key` 为 `Some` 时校验当前活跃变更一致）
+    pub fn flow_add_precheck_ignored_repos(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: Option<&str>,
+        repos: &[String],
+    ) -> Result<bool> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if cfg.mode == FlowMode::Scratch {
+            return Ok(false);
+        }
+        let skey = active_overlay_key(&cfg);
+        if let Some(exp) = expected_change_key
+            && skey != exp
+        {
+            return Ok(false);
+        }
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+        let mut changed = false;
+        for repo in repos {
+            let clean = repo.trim();
+            if !clean.is_empty()
+                && !overlay.precheck_ignored_repos.iter().any(|r| r == clean)
+            {
+                overlay.precheck_ignored_repos.push(clean.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            let snap = overlay.clone();
+            Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        }
+        drop(map);
+        if changed {
+            self.notify_ui();
+        }
+        Ok(true)
+    }
+
+    /// 一次性将存量 `WorktreeSpec.ref_repos` 平滑迁移至原绑定变更的 `precheck_ignored_repos`
+    pub fn flow_migrate_precheck_ignored_repos(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        legacy_ref_repos: &[String],
+    ) -> Result<bool> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        if cfg.mode == FlowMode::Scratch || active_overlay_key(&cfg) != expected_change_key {
+            return Ok(false);
+        }
+        let overlay = Self::ensure_overlay_locked(
+            &self.arbiter_home,
+            workspace_id,
+            ws,
+            expected_change_key,
+        );
+        if overlay.precheck_ignored_migrated {
+            return Ok(false);
+        }
+        for repo in legacy_ref_repos {
+            let clean = repo.trim();
+            if !clean.is_empty()
+                && !overlay.precheck_ignored_repos.iter().any(|r| r == clean)
+            {
+                overlay.precheck_ignored_repos.push(clean.to_string());
+            }
+        }
+        overlay.precheck_ignored_migrated = true;
+        let snap = overlay.clone();
+        Self::save_overlay_disk(&self.arbiter_home, workspace_id, expected_change_key, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+        drop(map);
+        self.notify_ui();
+        Ok(true)
+    }
+
+    /// 在业务仓成功挂载后，从原发起变更及当前非 `Scratch` 活跃变更的 `precheck_ignored_repos` 移除已挂载仓名
+    pub fn on_repos_mounted_cleanup_precheck_ignored(
+        &self,
+        workspace_id: Uuid,
+        origin_change_key: Option<&str>,
+        mounted_repos: &[String],
+    ) {
+        if mounted_repos.is_empty() {
+            return;
+        }
+        let mounted_set: HashSet<&str> = mounted_repos
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if mounted_set.is_empty() {
+            return;
+        }
+        let mut any_changed = false;
+        if let Ok(mut map) = self.workspaces.lock() {
+            let ws = map.entry(workspace_id).or_default();
+            let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+            let mut keys_to_clean: Vec<String> = Vec::new();
+            if let Some(orig) = origin_change_key.map(str::trim).filter(|s| !s.is_empty() && *s != "_scratch") {
+                keys_to_clean.push(orig.to_string());
+            }
+            if cfg.mode != FlowMode::Scratch {
+                let active_key = active_overlay_key(&cfg);
+                if active_key != "_scratch" && !keys_to_clean.iter().any(|k| k == &active_key) {
+                    keys_to_clean.push(active_key);
+                }
+            }
+            for skey in keys_to_clean {
+                let overlay =
+                    Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
+                let before = overlay.precheck_ignored_repos.len();
+                overlay
+                    .precheck_ignored_repos
+                    .retain(|r| !mounted_set.contains(r.trim()));
+                if overlay.precheck_ignored_repos.len() != before {
+                    let snap = overlay.clone();
+                    Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+                    any_changed = true;
+                }
+            }
+            if any_changed {
+                self.mark_workspace_spec_dirty_locked(workspace_id, ws);
+            }
+        }
+        if any_changed {
+            self.notify_ui();
+        }
     }
 
     pub fn flow_checks(&self, workspace_id: Uuid) -> Vec<FlowCheckItem> {
@@ -8865,6 +11527,7 @@ impl SwarmHub {
         overlay.checks.push(item.clone());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(item)
@@ -8880,6 +11543,7 @@ impl SwarmHub {
             overlay.checks.retain(|c| c.id != id);
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
         self.notify_ui();
     }
@@ -8912,6 +11576,7 @@ impl SwarmHub {
         let cloned = item.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -8965,8 +11630,7 @@ impl SwarmHub {
         if is_human {
             Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
         }
-        Self::deliver_or_enqueue_locked(
-            &self.arbiter_home,
+        self.deliver_or_enqueue_locked(
             workspace_id,
             ws,
             &target,
@@ -8975,6 +11639,7 @@ impl SwarmHub {
             "check_fix",
             !is_human,
         )?;
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(target)
@@ -9046,7 +11711,7 @@ impl SwarmHub {
             ..Default::default()
         };
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &new_skey, &new_overlay);
-        ws.flow_overlays.insert(new_skey, new_overlay);
+        ws.flow_overlays.insert(new_skey.clone(), new_overlay);
 
         let mut cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         cfg.mode = if quick {
@@ -9056,13 +11721,25 @@ impl SwarmHub {
         };
         cfg.spec_root = Some(spec_root.clone());
         cfg.active_change = Some(created.clone());
+        cfg.flow_bind_gen = cfg.flow_bind_gen.saturating_add(1);
+        ws.flow_bind_gen = cfg.flow_bind_gen;
         ws.flow_config = Some(cfg.clone());
         ws.last_spec_fingerprint = 0;
         self.save_flow_config_disk(workspace_id, &cfg);
+        Self::cancel_pending_code_reviews_locked(
+            &self.arbiter_home,
+            &self.pending_code_reviews,
+            workspace_id,
+            ws,
+            CancelScope::ChangeSwitched {
+                new_change_key: new_skey,
+            },
+            "工作区已从临时模式切换至正式变更，取消旧待投递审查",
+        );
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
 
         self.refresh_workspace_prompt_files(workspace_id);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(created)
     }
@@ -9225,7 +11902,7 @@ impl SwarmHub {
 
         let updated_val = rec.clone();
         fs::write(&hist_path, serde_json::to_string_pretty(&records)?)?;
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
+        self.mark_workspace_spec_dirty(workspace_id);
         self.notify_ui();
         Ok(updated_val)
     }
@@ -9292,9 +11969,22 @@ impl SwarmHub {
             };
             new_cfg.spec_root = Some(spec_root.clone());
             new_cfg.active_change = Some(created.clone());
+            new_cfg.flow_bind_gen = new_cfg.flow_bind_gen.saturating_add(1);
+            ws.flow_bind_gen = new_cfg.flow_bind_gen;
             ws.flow_config = Some(new_cfg.clone());
             ws.last_spec_fingerprint = 0;
             self.save_flow_config_disk(workspace_id, &new_cfg);
+            Self::cancel_pending_code_reviews_locked(
+                &self.arbiter_home,
+                &self.pending_code_reviews,
+                workspace_id,
+                ws,
+                CancelScope::ChangeSwitched {
+                    new_change_key: active_overlay_key(&new_cfg),
+                },
+                "工作区已切换至新变更，取消旧待投递审查",
+            );
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         }
 
         let _ = self.handle_discovery_sync(
@@ -9309,7 +11999,6 @@ impl SwarmHub {
             Some(created.clone()),
         );
         self.refresh_workspace_prompt_files(workspace_id);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
 
         Ok(serde_json::json!({
@@ -9466,6 +12155,7 @@ impl SwarmHub {
         workspace_id: Uuid,
         ws_state: &mut WorkspaceSwarmState,
     ) {
+        ws_state.same_task_auto_hops.clear();
         if ws_state.auto_hop_count != 0 || ws_state.circuit_broken {
             ws_state.auto_hop_count = 0;
             ws_state.circuit_broken = false;
@@ -10062,12 +12752,13 @@ impl SwarmHub {
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
     }
 
-    /// 记录方案挑刺结论：pass 同步 reviewed_version，block 清除之
+    /// 记录方案挑刺结论（兼容入口）：委托至 `flow_critic_verdict_ex`
     pub fn flow_critic_verdict(
         &self,
         workspace_id: Uuid,
@@ -10075,6 +12766,35 @@ impl SwarmHub {
         summary: String,
         reporter: &str,
     ) -> Result<CriticVerdict> {
+        self.flow_critic_verdict_ex(
+            workspace_id,
+            outcome,
+            summary,
+            reporter,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 记录方案挑刺结论并核验唯一在途 `Committed` 派发令牌，核验通过后原子置 `Consumed`
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_critic_verdict_ex(
+        &self,
+        workspace_id: Uuid,
+        outcome: CriticOutcome,
+        summary: String,
+        reporter: &str,
+        expected_change_key: Option<&str>,
+        expected_proposal_version: Option<u32>,
+        expected_design_revision: Option<u32>,
+        dispatch_id: Option<u64>,
+    ) -> Result<CriticVerdict> {
+        let reporter_clean = reporter.trim().trim_start_matches('@').to_string();
+        if reporter_clean.is_empty() {
+            bail!("挑刺结论上报人不能为空");
+        }
         let mut map = self
             .workspaces
             .lock()
@@ -10082,16 +12802,100 @@ impl SwarmHub {
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
+        let bind_gen = cfg.flow_bind_gen.max(ws.flow_bind_gen);
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
-        let now = now_unix_ts();
+        if overlay.design_sync_in_progress {
+            bail!("方案正在同步重算中，拒收过时挑刺结论");
+        }
         let version = crate::flow::critic_version(overlay);
         let design_revision = overlay.design_revision;
+        if let Some(exp_chg) = expected_change_key.map(str::trim).filter(|s| !s.is_empty())
+            && exp_chg != skey
+        {
+            bail!("挑刺结论变更键失配（收到 `{exp_chg}`，当前 `{skey}`），拒收过时结论");
+        }
+        if let Some(exp_pv) = expected_proposal_version
+            && exp_pv != version
+        {
+            bail!("挑刺结论提案版本失配（收到 v{exp_pv}，当前 v{version}），拒收过时结论");
+        }
+        if let Some(exp_dr) = expected_design_revision
+            && exp_dr != design_revision
+        {
+            bail!("挑刺结论方案修订失配（收到 rev {exp_dr}，当前 rev {design_revision}），拒收过时结论");
+        }
+
+        if let Some(ref mut disp) = overlay.active_critic_dispatch {
+            if disp.state != CriticDispatchState::Committed {
+                bail!("当前无已提交未消费的方案挑刺派发令牌（state={:?}），拒收挑刺结论", disp.state);
+            }
+            if disp.change_key != skey {
+                bail!(
+                    "挑刺派发令牌变更已切换（令牌 `{}` != 当前 `{skey}`），拒收迟到结论",
+                    disp.change_key
+                );
+            }
+            if disp.bind_gen != bind_gen {
+                bail!(
+                    "工作区变更绑定代次已更新（令牌 {} != 当前 {bind_gen}），拒收历史绑定迟到结论",
+                    disp.bind_gen
+                );
+            }
+            if (disp.proposal_version, disp.design_revision) != (version, design_revision) {
+                bail!(
+                    "方案已升版（令牌 ({}, {}) != 当前 ({version}, {design_revision})），拒收旧版本迟到结论",
+                    disp.proposal_version,
+                    disp.design_revision
+                );
+            }
+            if disp.agent_name != reporter_clean {
+                bail!(
+                    "非本轮指定挑刺终端（期望 @{}，收到 @{reporter_clean}），拒收越权上报",
+                    disp.agent_name
+                );
+            }
+            if let Some(id) = dispatch_id {
+                if id != disp.dispatch_id {
+                    bail!(
+                        "挑刺派发令牌 ID 失配（收到 {id}，期望 {}），拒收过时结论",
+                        disp.dispatch_id
+                    );
+                }
+            } else if disp.require_explicit_dispatch_id {
+                bail!(
+                    "@{reporter_clean} 曾派发过方案挑刺，请附带 `--dispatch-id {}` 显式上报结论，拒绝裸命令",
+                    disp.dispatch_id
+                );
+            }
+            disp.state = CriticDispatchState::Consumed;
+        } else {
+            if dispatch_id.is_some() {
+                bail!("当前不存在可匹配的在途方案挑刺派发记录，拒收带 --dispatch-id 的结论");
+            }
+            if let Some(expected_agent) = overlay.design_critic_dispatched_agent.as_deref()
+                && expected_agent != reporter_clean
+            {
+                bail!("非本轮指定挑刺终端（期望 @{expected_agent}，收到 @{reporter_clean}），拒收越权上报");
+            }
+            overlay.active_critic_dispatch = Some(PersistedCriticDispatch {
+                dispatch_id: 0,
+                change_key: skey.clone(),
+                proposal_version: version,
+                design_revision,
+                bind_gen,
+                agent_name: reporter_clean.clone(),
+                state: CriticDispatchState::Consumed,
+                require_explicit_dispatch_id: true,
+            });
+        }
+
+        let now = now_unix_ts();
         let verdict = CriticVerdict {
             version,
             design_revision,
             outcome,
             summary: summary.trim().to_string(),
-            reporter: reporter.to_string(),
+            reporter: reporter_clean.clone(),
             at: now,
         };
         let (from_step, to_step, kind, default_note) = match outcome {
@@ -10122,7 +12926,7 @@ impl SwarmHub {
             from_step,
             to_step,
             kind,
-            actor: reporter.to_string(),
+            actor: reporter_clean,
             note: if verdict.summary.is_empty() {
                 default_note
             } else {
@@ -10131,8 +12935,8 @@ impl SwarmHub {
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
-        self.spec_change_seq.fetch_add(1, Ordering::Relaxed);
         self.notify_ui();
         Ok(verdict)
     }
@@ -10237,6 +13041,7 @@ impl SwarmHub {
         overlay.bugs.push(bug.clone());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(bug)
@@ -10333,6 +13138,7 @@ impl SwarmHub {
             let bug = bug.clone();
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
             (bug, need_fix)
         };
 
@@ -10425,6 +13231,7 @@ impl SwarmHub {
         let bug = bug.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(bug)
@@ -10493,6 +13300,7 @@ impl SwarmHub {
         overlay.design_critic_reviewed_design_rev = None;
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(ids)
@@ -10567,6 +13375,7 @@ impl SwarmHub {
             // 先回填并落盘 fix_task_key（任务已写入 tasks.md），再追加文档
             let snap = overlay.clone();
             Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+            self.mark_workspace_spec_dirty_locked(workspace_id, ws);
             if let Some(d) = dir.as_deref() {
                 Self::append_bug_doc_line(d, bid, now, "fix_task_linked", &actor_clean, &note)?;
             }
@@ -10609,6 +13418,7 @@ impl SwarmHub {
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -10691,6 +13501,7 @@ impl SwarmHub {
         let cloned = bug.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -10769,6 +13580,7 @@ impl SwarmHub {
         }
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
 
         let amend_idx = cfg
             .amendments
@@ -10874,6 +13686,7 @@ impl SwarmHub {
         overlay.design_critic_reviewed_design_rev = None;
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(ids.len())
@@ -10940,6 +13753,7 @@ impl SwarmHub {
         let cloned = bug.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -11003,6 +13817,7 @@ impl SwarmHub {
         let cloned = bug.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -11154,6 +13969,24 @@ fn update_workspace_task_done_state(
 }
 
 impl SwarmHub {
+    fn prelock_business_repos(&self, workspace_id: Uuid) -> Vec<(String, PathBuf)> {
+        let spec_opt = (|| {
+            let store_guard = self.store.lock().ok()?;
+            let store_arc = store_guard.as_ref().cloned()?;
+            drop(store_guard);
+            let store = store_arc.lock().ok()?;
+            store.get_workspace(workspace_id)?.worktree_spec().cloned()
+        })();
+        let Some(spec) = spec_opt else {
+            return Vec::new();
+        };
+        spec.mounted_repos
+            .iter()
+            .filter(|r| !r.is_spec_hub)
+            .map(|r| (r.repo_name.clone(), r.worktree_path.clone()))
+            .collect()
+    }
+
     fn workspace_business_repos(
         &self,
         workspace_id: Uuid,
@@ -11252,6 +14085,54 @@ fn collect_ws_git_dirs(ws: &WorkspaceSwarmState) -> Vec<PathBuf> {
     dirs
 }
 
+fn collect_base_heads_locked(
+    biz_repos: &[(String, PathBuf)],
+    ws: &WorkspaceSwarmState,
+) -> HashMap<String, String> {
+    let mut base_heads = HashMap::new();
+    for (repo_name, repo_path) in biz_repos {
+        if let Some(sha) = git_head_commit_sha(repo_path) {
+            base_heads.insert(repo_name.clone(), sha);
+        }
+    }
+    if base_heads.is_empty() {
+        for d in collect_ws_git_dirs(ws) {
+            if let Some(sha) = git_head_commit_sha(&d) {
+                let name = d
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("workspace")
+                    .to_string();
+                base_heads.insert(name, sha);
+            }
+        }
+    }
+    base_heads
+}
+
+fn merge_handoff_git_dirs(
+    biz_repos: &[(String, PathBuf)],
+    ws: &WorkspaceSwarmState,
+) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for (name, path) in biz_repos {
+        if !out.iter().any(|(_, p)| paths_equal(p, path)) {
+            out.push((name.clone(), path.clone()));
+        }
+    }
+    for d in collect_ws_git_dirs(ws) {
+        if !out.iter().any(|(_, p)| paths_equal(p, &d)) {
+            let name = d
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string();
+            out.push((name, d));
+        }
+    }
+    out
+}
+
 fn sanitize_key(k: &str) -> String {
     k.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -11274,6 +14155,21 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn git_head_commit_sha(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_handoff_packet(
     arbiter_home: &PathBuf,
     ws_id: Uuid,
@@ -11281,7 +14177,7 @@ fn write_handoff_packet(
     title: &str,
     cfg: &WorkspaceFlowConfig,
     task: &FlowTask,
-    git_dirs: &[PathBuf],
+    git_dirs: &[(String, PathBuf)],
     extra_section: &str,
 ) -> Option<PathBuf> {
     let dir = arbiter_home
@@ -11337,8 +14233,52 @@ fn write_handoff_packet(
         }
     }
 
-    let mut diff_stat_buf = String::new();
-    for d in git_dirs.iter().take(4) {
+    // 区块 A：显式声明的本任务已确认改动范围
+    let has_block_a = !task.submitted_files.is_empty() || !task.submitted_commits.is_empty();
+    if has_block_a {
+        md.push_str("\n## 本任务已确认改动范围\n\n");
+        md.push_str("以下为提交方显式声明的已确认本任务审查边界：\n\n");
+        if !task.submitted_files.is_empty() {
+            md.push_str("### 已声明文件\n");
+            for f in &task.submitted_files {
+                md.push_str(&format!("- `{f}`\n"));
+            }
+            md.push('\n');
+        }
+        if !task.submitted_commits.is_empty() {
+            md.push_str("### 已声明提交 / 范围\n");
+            for c in &task.submitted_commits {
+                md.push_str(&format!("- `{c}`\n"));
+                let is_range = c.contains("..");
+                for (repo_label, d) in git_dirs.iter().take(16) {
+                    let args: Vec<&str> = if is_range {
+                        vec!["diff", "--stat", c.as_str()]
+                    } else {
+                        vec!["show", "--stat", "--oneline", c.as_str()]
+                    };
+                    if let Ok(out) = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(d)
+                        .args(&args)
+                        .output()
+                        && out.status.success()
+                    {
+                        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !txt.is_empty() {
+                            md.push_str(&format!(
+                                "#### {repo_label} (`{c}`)\n```\n{txt}\n```\n",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 区块 B：工作区当前改动快照（仅候选参考，非完整或独占任务边界）
+    let mut snapshot_buf = String::new();
+    for (repo_label, d) in git_dirs.iter().take(16) {
+        let mut repo_buf = String::new();
         if let Ok(out) = std::process::Command::new("git")
             .arg("-C")
             .arg(d)
@@ -11348,13 +14288,91 @@ fn write_handoff_packet(
         {
             let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !txt.is_empty() {
-                diff_stat_buf.push_str(&format!("### {}\n```\n{txt}\n```\n", d.display()));
+                repo_buf.push_str(&format!("未暂存 (`git diff --stat`):\n```\n{txt}\n```\n"));
             }
         }
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["diff", "--cached", "--stat"])
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !txt.is_empty() {
+                repo_buf.push_str(&format!("已暂存 (`git diff --cached --stat`):\n```\n{txt}\n```\n"));
+            }
+        }
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+            && out.status.success()
+        {
+            let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+                .unwrap_or("")
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(50)
+                .collect();
+            if !lines.is_empty() {
+                repo_buf.push_str(&format!(
+                    "未跟踪新文件:\n```\n{}\n```\n",
+                    lines.join("\n")
+                ));
+            }
+        }
+        let dir_name = d.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(base_sha) = task
+            .base_head_commits
+            .get(repo_label.as_str())
+            .or_else(|| task.base_head_commits.get(dir_name))
+            && git_head_commit_sha(d).as_deref() != Some(base_sha.as_str())
+        {
+            let range = format!("{base_sha}..HEAD");
+            if let Ok(out) = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["log", "--oneline", &range])
+                .output()
+                && out.status.success()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !txt.is_empty() {
+                    repo_buf.push_str(&format!(
+                        "认领后新增提交 (`{range}`):\n```\n{txt}\n```\n"
+                    ));
+                }
+            }
+            if let Ok(out) = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["diff", "--stat", &range])
+                .output()
+                && out.status.success()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !txt.is_empty() {
+                    repo_buf.push_str(&format!(
+                        "认领后提交统计 (`git diff --stat {range}`):\n```\n{txt}\n```\n"
+                    ));
+                }
+            }
+        }
+        if !repo_buf.is_empty() {
+            snapshot_buf.push_str(&format!("### {repo_label} ({})\n{repo_buf}", d.display()));
+        }
     }
-    if !diff_stat_buf.is_empty() {
-        md.push_str("\n## 工作区 Git Diff 摘要\n\n");
-        md.push_str(&diff_stat_buf);
+    if !snapshot_buf.is_empty() {
+        md.push_str("\n## 工作区当前改动快照（候选参考，非完整或独占任务边界）\n\n");
+        md.push_str("> 注意：在共享工作区并行协同或含用户既有改动时，该快照仅作为候选参考，并非本任务完整或独占边界。\n");
+        if !has_block_a {
+            md.push_str("> 当前提交未附带区块 A 显式边界声明，请审查员结合任务职责甄别归属；对无法确认为本任务引入的共享工作区改动严禁发起 `reject`。\n");
+        }
+        md.push('\n');
+        md.push_str(&snapshot_buf);
     }
 
     fs::write(&path, md).ok()?;
@@ -11545,6 +14563,18 @@ fn build_first_message_hint(
         ws_ctx.workspace_name,
         role.duty_prompt()
     );
+    hint.push_str(
+        "\n\n[Git 提交规范]\n\
+         - 执行 `git commit` 时请使用「英文 Conventional 类型前缀 + 中文范围与中文描述」格式（例如 `feat(模块): 新增功能说明`、`fix(模块): 修复问题说明`、`chore(配置): 调整配置`）。",
+    );
+    if let Some(tpl) = ws_ctx
+        .commit_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hint.push_str(&format!("\n- 当前项目已配置提交模板，请优先遵循：`{tpl}`"));
+    }
     if let Some(rendered) =
         render_workspace_custom_prompt(&ws_ctx.custom_prompt, agent_name, ws_ctx)
     {
@@ -11589,6 +14619,9 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         }
     }
 
@@ -11736,7 +14769,9 @@ mod tests {
                 provider_id: provider_id.to_string(),
                 provider_name: provider_name.to_string(),
                 model: model.map(str::to_string),
+                effort: None,
                 phase_tag: phase_tag.map(str::to_string),
+                phase_tag_migrated: false,
                 session_id: None,
                 session_title: session_title.map(str::to_string),
                 custom_title: None,
@@ -13578,9 +16613,9 @@ mod tests {
         );
 
         // 打上对应 phase_tag 后精确匹配，并严格排除发送者自身避免自发自收
-        hub.set_terminal_phase_tag("agy-1", Some("planning".to_string()));
-        hub.set_terminal_phase_tag("agy-2", Some("critic".to_string()));
-        hub.set_terminal_phase_tag("agy-3", Some("implement".to_string()));
+        hub.set_terminal_phase_tag_in_workspace(ws_id, "agy-1", Some("planning".to_string()), true);
+        hub.set_terminal_phase_tag_in_workspace(ws_id, "agy-2", Some("critic".to_string()), true);
+        hub.set_terminal_phase_tag_in_workspace(ws_id, "agy-3", Some("implement".to_string()), true);
         assert_eq!(
             hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Planning, None)
                 .as_deref(),
@@ -13602,8 +16637,8 @@ mod tests {
         );
 
         // 改绑 phase_tag 后即时生效，自由聊天 agy-2 不再被 Critic 路由命中
-        hub.set_terminal_phase_tag("agy-2", None);
-        hub.set_terminal_phase_tag("agy-3", Some("critic".to_string()));
+        hub.set_terminal_phase_tag_in_workspace(ws_id, "agy-2", None, true);
+        hub.set_terminal_phase_tag_in_workspace(ws_id, "agy-3", Some("critic".to_string()), true);
         assert_eq!(
             hub.resolve_stage_agent_in_workspace(ws_id, StageSlot::Critic, None)
                 .as_deref(),
@@ -13721,7 +16756,7 @@ mod tests {
         hub2.attach_project_store(Arc::new(Mutex::new(store2)));
 
         // 验证恢复时构造的 launch 命令传 None 不注入 --model
-        let launch_check = build_launch_command_with_model(
+        let launch_check = arbiter_plugin::build_launch_command_with_model(
             &provider,
             &entry_to_restore.agent_name,
             &[],
@@ -13914,6 +16949,33 @@ mod tests {
         (hub, ws_id, base, chg_dir)
     }
 
+    fn seed_committed_critic_dispatch(hub: &SwarmHub, ws_id: Uuid, agent_name: &str) {
+        let mut map = hub.workspaces.lock().unwrap();
+        let ws = map.entry(ws_id).or_default();
+        let mut cfg = SwarmHub::ensure_flow_config_locked(&hub.arbiter_home, ws_id, ws);
+        let skey = active_overlay_key(&cfg);
+        let bind_gen = cfg.flow_bind_gen.max(ws.flow_bind_gen);
+        let dispatch_id = cfg.next_critic_dispatch_id.max(1);
+        cfg.next_critic_dispatch_id = dispatch_id.saturating_add(1);
+        ws.flow_config = Some(cfg.clone());
+        hub.save_flow_config_disk(ws_id, &cfg);
+        let overlay = SwarmHub::ensure_overlay_locked(&hub.arbiter_home, ws_id, ws, &skey);
+        let proposal_version = crate::flow::critic_version(overlay);
+        let design_revision = overlay.design_revision;
+        overlay.active_critic_dispatch = Some(PersistedCriticDispatch {
+            dispatch_id,
+            change_key: skey.clone(),
+            proposal_version,
+            design_revision,
+            bind_gen,
+            agent_name: agent_name.to_string(),
+            state: CriticDispatchState::Committed,
+            require_explicit_dispatch_id: false,
+        });
+        let snap = overlay.clone();
+        SwarmHub::save_overlay_disk(&hub.arbiter_home, ws_id, &skey, &snap);
+    }
+
     #[test]
     fn legacy_overlay_and_ipc_deserialize_without_new_fields() {
         let ov: FlowRuntimeOverlay = serde_json::from_str(r#"{"next_scratch_id":3}"#).unwrap();
@@ -13929,6 +16991,7 @@ mod tests {
     #[test]
     fn critic_verdict_pass_block_and_validate_snapshot_roundtrip() {
         let (hub, ws_id, base, _chg) = bug_test_hub("critic");
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         let v = hub
             .flow_critic_verdict(ws_id, CriticOutcome::Pass, "无阻塞".to_string(), "agy-2")
             .unwrap();
@@ -13936,6 +16999,7 @@ mod tests {
         let ov = hub.flow_get_overlay(ws_id);
         assert_eq!(ov.design_critic_reviewed_version, Some(1));
         assert_eq!(ov.design_critic_verdict.as_ref().unwrap().outcome, CriticOutcome::Pass);
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Block, "有漏洞".to_string(), "agy-2")
             .unwrap();
         let ov = hub.flow_get_overlay(ws_id);
@@ -14048,6 +17112,7 @@ mod tests {
         assert_eq!(bug_stage(&bugs[2], &tasks), "修订中");
 
         // 修订派发：清除 verdict/reviewed_version，写 revision_dispatched_at（同轮合并）
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Pass, String::new(), "agy-2").unwrap();
         let ids = hub.flow_record_revision_dispatch(ws_id, BugKind::Design, "user").unwrap();
         assert_eq!(ids, vec![2, 3]);
@@ -14337,6 +17402,7 @@ mod tests {
         assert!(ov1.design_docs_sha256.is_some());
 
         // 记录挑刺审查通过与校验快照
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Pass, "ok".to_string(), "agy-2")
             .unwrap();
         hub.set_validate_snapshot(ws_id, true, "ok".to_string(), 999, None, "ui")
@@ -14542,6 +17608,7 @@ mod tests {
         fs::write(chg.join("design.md"), "# Design v1\n").unwrap();
         hub.flow_sync_design_from_disk(ws_id, "planner").unwrap();
 
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Pass, "pass ok".to_string(), "agy-2")
             .unwrap();
         hub.set_validate_snapshot(ws_id, true, "ok".to_string(), 777, None, "ui")
@@ -14902,6 +17969,8 @@ mod tests {
             request: IpcRequest::SpecSubmit {
                 key: "1.1".to_string(),
                 note: Some("done".to_string()),
+                files: Vec::new(),
+                commits: Vec::new(),
             },
         });
         assert!(resp.ok);
@@ -14946,9 +18015,7 @@ mod tests {
         assert!(wrong.is_err());
 
         {
-            let mut map = hub.workspaces.lock().unwrap();
-            let ws = map.get_mut(&ws_id).unwrap();
-            ws.terminals.push(spawn_dummy_terminal_with_stage(
+            let term_rev = spawn_dummy_terminal_with_stage(
                 ws_id,
                 &base,
                 "rev-dedicated",
@@ -14958,7 +18025,11 @@ mod tests {
                 None,
                 Some("code_review:_scratch"),
                 None,
-            ));
+            );
+            term_rev.set_explicit_state(AgentState::Idle);
+            let mut map = hub.workspaces.lock().unwrap();
+            let ws = map.get_mut(&ws_id).unwrap();
+            ws.terminals.push(term_rev);
         }
         assert!(
             hub.flow_deliver_code_review(
@@ -14970,6 +18041,18 @@ mod tests {
             )
             .unwrap()
         );
+        for _ in 0..30 {
+            if hub
+                .flow_get_overlay(ws_id)
+                .tasks
+                .iter()
+                .find(|t| t.key == "1.1")
+                .is_some_and(|t| t.review_delivered)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         let ov2 = hub.flow_get_overlay(ws_id);
         let t1_deliv = ov2.tasks.iter().find(|t| t.key == "1.1").unwrap();
         assert_eq!(t1_deliv.reviewer.as_deref(), Some("rev-dedicated"));
@@ -15038,6 +18121,7 @@ mod tests {
 
         // 1. 存量无 v2: 基线且未改方案文档：直接 sync-design 静默升级，不升版、不清挑刺、不翻校验指纹
         hub.flow_sync_design_from_disk(ws_id, "planner").unwrap();
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Pass, "ok".to_string(), "agy-2")
             .unwrap();
         hub.set_validate_snapshot(
@@ -15107,6 +18191,7 @@ mod tests {
         );
 
         // 4. compute_design_docs_sha256 == None 时不覆盖原基线、不升版、不清挑刺
+        seed_committed_critic_dispatch(&hub, ws_id, "agy-2");
         hub.flow_critic_verdict(ws_id, CriticOutcome::Pass, "ok".to_string(), "agy-2")
             .unwrap();
         let prev_sha = hub.flow_get_overlay(ws_id).design_docs_sha256.clone();
@@ -15363,6 +18448,9 @@ mod tests {
                     from_label: None,
                     content: "blocked auto hop msg".to_string(),
                     is_auto_hop: true,
+                    delivery_meta: None,
+                    retry_count: 0,
+                    next_retry_at: None,
                 },
             );
             ws.inboxes.entry("coder-1".to_string()).or_default().push_back(
@@ -15372,6 +18460,9 @@ mod tests {
                     from_label: None,
                     content: "manual msg to coder-1".to_string(),
                     is_auto_hop: false,
+                    delivery_meta: None,
+                    retry_count: 0,
+                    next_retry_at: None,
                 },
             );
         }
@@ -16184,7 +19275,8 @@ mod tests {
         for key in ["1.1", "1.2"] {
             let t = synced1.iter().find(|t| t.key == key).unwrap();
             assert_eq!(t.status, SwarmTaskStatus::Review);
-            assert_eq!(t.reviewer.as_deref(), Some("rev-1"));
+            // rev-1 仍处于 Starting 排队期，尚未到达 Stage 3 `\r` 成功回调，保持 reviewer == None
+            assert_eq!(t.reviewer, None);
             assert!(!t.review_delivered);
             assert_eq!(
                 t.history
@@ -16193,6 +19285,11 @@ mod tests {
                     .count(),
                 1
             );
+        }
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            assert_eq!(ws.inboxes.get("rev-1").map(|q| q.len()), Some(2));
         }
         // tasks.md 已被同步还原为 [ ]
         let md_after_1 = fs::read_to_string(&tasks_path).unwrap();
@@ -16206,11 +19303,13 @@ mod tests {
             2
         );
 
-        // 2. 连续第二次轮询传入仍含 [x] 的快照：保持 Review 幂等（不穿透 Done、不重复写事件）
+        // 2. 连续第二次轮询传入仍含 [x] 的快照：保持 Review 幂等（不穿透 Done、不重复写事件、不重复入队）
         let synced2 = hub.sync_and_get_flow_tasks(ws_id, Some(&parsed_checked));
         for key in ["1.1", "1.2"] {
             let t = synced2.iter().find(|t| t.key == key).unwrap();
             assert_eq!(t.status, SwarmTaskStatus::Review);
+            assert_eq!(t.reviewer, None);
+            assert!(!t.review_delivered);
             assert_eq!(
                 t.history
                     .iter()
@@ -16218,6 +19317,11 @@ mod tests {
                     .count(),
                 1
             );
+        }
+        {
+            let map = hub.workspaces.lock().unwrap();
+            let ws = map.get(&ws_id).unwrap();
+            assert_eq!(ws.inboxes.get("rev-1").map(|q| q.len()), Some(2));
         }
         assert_eq!(
             hub.timeline_events(ws_id)
@@ -16334,6 +19438,8 @@ mod tests {
             request: IpcRequest::SpecSubmit {
                 key: "1.3".to_string(),
                 note: None,
+                files: Vec::new(),
+                commits: Vec::new(),
             },
         });
         assert!(resp_manual.ok);
@@ -16376,6 +19482,8 @@ mod tests {
             request: IpcRequest::SpecSubmit {
                 key: "1.1".to_string(),
                 note: None,
+                files: Vec::new(),
+                commits: Vec::new(),
             },
         });
         assert!(resp_spec_q.ok);
@@ -16499,25 +19607,26 @@ mod tests {
         assert_eq!(t2_after_err.reviewer, None);
         assert!(!t2_after_err.review_delivered);
 
-        // 3c. 非熔断且终端 Busy 正常排队（deliver_or_enqueue_locked 返回 Ok(false)）：
-        //     - flow_submit_task_with_outcome 与 flow_deliver_code_review 均正确落盘 review_delivered = true 并入队
+        // 3c. 非熔断且终端 Busy 正常排队（deliver_or_enqueue_with_meta_locked 入队）：
+        //     - Busy 入队期尚未到达 Stage 3 `\r` 提交，保持 reviewer == None 且 review_delivered == false 并入队
         let (sub_queued, out_queued) = hub
             .flow_submit_task_with_outcome(ws_id, "1.2", "coder-1", None)
             .unwrap();
         assert_eq!(out_queued, ReviewDeliveryOutcome::Delivered);
-        assert_eq!(sub_queued.reviewer.as_deref(), Some("rev-ok"));
-        assert!(sub_queued.review_delivered);
+        assert_eq!(sub_queued.reviewer, None);
+        assert!(!sub_queued.review_delivered);
         {
             let map = hub.workspaces.lock().unwrap();
             let ws = map.get(&ws_id).unwrap();
             assert_eq!(ws.inboxes.get("rev-ok").map(|q| q.len()), Some(1));
         }
 
-        // 重置 1.2 为未投递再测 flow_deliver_code_review 非熔断排队 Ok(false) -> Ok(true) & review_delivered = true
+        // 重置 1.2 为未投递再测 flow_deliver_code_review 非熔断排队（Busy 入队期 reviewer == None 且 review_delivered == false）
         {
             let mut map = hub.workspaces.lock().unwrap();
             let ws = map.get_mut(&ws_id).unwrap();
             ws.inboxes.clear();
+            ws.in_flight_review_deliveries.clear();
             let t2_mut = ws
                 .flow_overlays
                 .get_mut("_scratch")
@@ -16541,8 +19650,8 @@ mod tests {
         );
         let ov_final = hub.flow_get_overlay(ws_id);
         let t2_final = ov_final.tasks.iter().find(|t| t.key == "1.2").unwrap();
-        assert_eq!(t2_final.reviewer.as_deref(), Some("rev-ok"));
-        assert!(t2_final.review_delivered);
+        assert_eq!(t2_final.reviewer, None);
+        assert!(!t2_final.review_delivered);
         {
             let map = hub.workspaces.lock().unwrap();
             let ws = map.get(&ws_id).unwrap();

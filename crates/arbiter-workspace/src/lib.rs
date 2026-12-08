@@ -278,6 +278,28 @@ pub fn is_home_root(path: &Path) -> bool {
     )
 }
 
+/// 判断给定路径是否为用户主目录下受保护的 macOS 系统直接子目录（仅检查父目录为 `$HOME` 的直接子目录，放行 `~/Documents/<repo>` 等子项目）
+pub fn is_protected_home_subdir(path: &Path) -> bool {
+    const PROTECTED_DIRS: &[&str] = &[
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library",
+        "Pictures",
+        "Movies",
+        "Music",
+        "Public",
+        "Applications",
+    ];
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    PROTECTED_DIRS
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir))
+        && path.parent().is_some_and(is_home_root)
+}
+
 /// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖，否则按编译期风味隔离）
 pub fn arbiter_home() -> PathBuf {
     if let Some(custom) = std::env::var_os("ARBITER_HOME")

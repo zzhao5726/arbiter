@@ -559,12 +559,6 @@ impl Render for ArbiterApp {
                                             .size(px(12.))
                                             .text_color(theme.muted_foreground),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("搜索"),
-                                    )
                                     .child(ui_tokens::kbd_badge("⌘P", &theme)),
                             )
                             .child(
@@ -1479,95 +1473,17 @@ impl Render for ArbiterApp {
                             )
                             .child(div().flex_1().child(Input::new(&self.search_input).small())),
                     )
-                    .child(cols)
-                    .child(
-                        h_flex()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(tokens.border_subtle)
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(tokens.text_muted)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("↑↓", &theme))
-                                            .child("选择"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Tab", &theme))
-                                            .child("切换分栏"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Enter", &theme))
-                                            .child("打开定位"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(ui_tokens::kbd_badge("Esc", &theme))
-                                    .child("关闭"),
-                            ),
-                    );
+                    .child(cols);
             } else {
-                card = card
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(160.))
-                            .overflow_hidden()
-                            .child(crate::search_replace::render_workspace_search_modal_pane(
-                                self, cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(tokens.border_subtle)
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(tokens.text_muted)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Enter", &theme))
-                                            .child("搜索"),
-                                    )
-                                    .child("单击匹配结果关闭弹窗并跳转定位"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(ui_tokens::kbd_badge("Esc", &theme))
-                                    .child("关闭"),
-                            ),
-                    );
+                card = card.child(
+                    div()
+                        .flex_1()
+                        .min_h(px(160.))
+                        .overflow_hidden()
+                        .child(crate::search_replace::render_workspace_search_modal_pane(
+                            self, cx,
+                        )),
+                );
             }
 
             card = card.child(render_box_resize_grip(

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::models::{is_valid_cli_model_id, load_model_cache};
 use crate::provider::{collect_search_paths, resolve_executable_in_env};
 use crate::sessions::{
     encode_claude_dir, filter_most_specific_paths, is_uuid_like, matches_strict_workspace,
@@ -1180,7 +1181,7 @@ fn read_native_claude_meta(home: &Path) -> (Option<String>, Option<String>) {
     (route, plan)
 }
 
-fn read_native_agy_route(home: &Path) -> Option<String> {
+fn read_native_agy_raw_model(home: &Path) -> Option<String> {
     let raw = fs::read_to_string(
         home.join(".gemini")
             .join("antigravity-cli")
@@ -1188,7 +1189,49 @@ fn read_native_agy_route(home: &Path) -> Option<String> {
     )
     .ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
-    non_empty_trimmed(val.get("model")).map(str::to_string)
+    non_empty_trimmed(val.get("model"))
+        .or_else(|| {
+            val.get("model").and_then(|m| {
+                non_empty_trimmed(m.get("id"))
+                    .or_else(|| non_empty_trimmed(m.get("model")))
+                    .or_else(|| non_empty_trimmed(m.get("name")))
+            })
+        })
+        .map(str::to_string)
+}
+
+fn resolve_agy_display_name_to_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_valid_cli_model_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let cache = load_model_cache();
+    if let Some(entry) = cache.entries.get("agy")
+        && let Some(matched) = entry.models.iter().find(|m| {
+            m.name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(trimmed))
+                && is_valid_cli_model_id(&m.id)
+        })
+    {
+        return Some(matched.id.clone());
+    }
+    let known_id = match trimmed.to_ascii_lowercase().as_str() {
+        "orchestrator (neon)" => Some("gemini-pro-orchestrator-neon"),
+        "orchestrator (carbon)" => Some("gemini-pro-orchestrator"),
+        "orchestrator (argon)" => Some("gemini-pro-orchestrator-argon"),
+        _ => None,
+    };
+    known_id
+        .filter(|id| is_valid_cli_model_id(id))
+        .map(str::to_string)
+}
+
+fn read_native_agy_route(home: &Path) -> Option<String> {
+    read_native_agy_raw_model(home).and_then(|raw| resolve_agy_display_name_to_model_id(&raw))
 }
 
 fn read_native_codex_model(home: &Path) -> Option<String> {
@@ -1203,7 +1246,7 @@ fn read_native_codex_model(home: &Path) -> Option<String> {
 
 fn read_native_agy_meta(home: &Path) -> (Option<String>, Option<String>, Option<String>) {
     let agy_dir = home.join(".gemini").join("antigravity-cli");
-    let route = read_native_agy_route(home);
+    let route = read_native_agy_route(home).or_else(|| read_native_agy_raw_model(home));
     let mut user = None;
     let mut plan = None;
 
@@ -1418,14 +1461,15 @@ fn native_model_cache_store() -> &'static RwLock<NativeModelCacheMap> {
 }
 
 fn detect_native_default_model_in_home(provider_id: &str, home: &Path) -> Option<String> {
-    match provider_id.trim() {
+    let candidate = match provider_id.trim() {
         "claude" => read_native_claude_model(home),
         "agy" => read_native_agy_route(home),
         "codex" => read_native_codex_model(home),
         "gemini" => read_native_gemini_model(home),
         "cursor-agent" => read_native_cursor_model(home),
         _ => None,
-    }
+    };
+    candidate.filter(|id| is_valid_cli_model_id(id))
 }
 
 fn detect_native_default_model_cached_with(

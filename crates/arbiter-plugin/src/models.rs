@@ -10,10 +10,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::provider::{
-    CliProvider, collect_search_paths, collect_shell_env, resolve_executable_in_env,
+    CliProvider, ModelSourceMode, ProviderModelEntry, collect_search_paths, collect_shell_env,
+    resolve_executable_in_env,
 };
+use crate::sessions::user_home_dir;
 
 /// 模型缓存默认过期时间（秒）
 pub const DEFAULT_MODEL_CACHE_TTL_SECS: i64 = 600;
@@ -21,13 +24,99 @@ pub const DEFAULT_MODEL_CACHE_TTL_SECS: i64 = 600;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 static MODEL_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 校验字符串是否为合法可注入 `--model` 的真实 CLI 模型 ID（拦截展示名、告警词与带括号描述）
+pub fn is_valid_cli_model_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 256 || s.contains("://") {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if !s.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+    {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "error"
+            | "err"
+            | "warn"
+            | "warning"
+            | "info"
+            | "note"
+            | "tip"
+            | "hint"
+            | "usage"
+            | "model"
+            | "models"
+            | "available"
+            | "fetching"
+            | "loading"
+            | "default"
+            | "none"
+            | "null"
+            | "nil"
+            | "undefined"
+            | "unknown"
+            | "deprecated"
+            | "failed"
+            | "failure"
+            | "timeout"
+            | "retry"
+            | "true"
+            | "false"
+            | "ok"
+            | "id"
+            | "name"
+            | "description"
+            | "status"
+            | "version"
+            | "help"
+    ) {
+        return false;
+    }
+    for prefix in [
+        "error:",
+        "warn:",
+        "warning:",
+        "info:",
+        "note:",
+        "tip:",
+        "hint:",
+        "usage:",
+        "error-",
+        "warn-",
+        "warning-",
+    ] {
+        if low.starts_with(prefix) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredModel {
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +124,8 @@ pub struct ModelDiscoveryResult {
     pub provider_id: String,
     pub models: Vec<DiscoveredModel>,
     pub updated_at_unix: i64,
+    #[serde(default)]
+    pub config_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -49,10 +140,14 @@ pub struct ModelCacheEntry {
 pub struct ModelCache {
     #[serde(default)]
     pub entries: HashMap<String, ModelCacheEntry>,
+    #[serde(default)]
+    pub config_fingerprints: HashMap<String, String>,
+    #[serde(default)]
+    pub env_fingerprints: HashMap<String, String>,
 }
 
 impl ModelCache {
-    /// 判断指定 Provider 的缓存是否缺失或已超过 TTL
+    /// 判断指定 Provider 的缓存是否缺失、已超过 TTL 或本机环境网关已变更
     pub fn is_stale(&self, provider_id: &str, ttl_secs: i64) -> bool {
         let Some(entry) = self.entries.get(provider_id) else {
             return true;
@@ -60,9 +155,201 @@ impl ModelCache {
         if entry.updated_at_unix <= 0 {
             return true;
         }
+        if let Some(stored_env_fp) = self.env_fingerprints.get(provider_id)
+            && *stored_env_fp != provider_env_fingerprint(provider_id)
+        {
+            return true;
+        }
         let now = current_unix_secs();
         now.saturating_sub(entry.updated_at_unix) >= ttl_secs.max(0)
     }
+
+    /// 结合完整 Provider 配置（含 `ANTHROPIC_BASE_URL`、自定义模型与来源模式）判断缓存是否失效
+    pub fn is_stale_for_provider(&self, provider: &CliProvider, ttl_secs: i64) -> bool {
+        if self.is_stale(&provider.id, ttl_secs) {
+            return true;
+        }
+        let expected = provider_model_config_fingerprint(provider);
+        self.config_fingerprints.get(&provider.id) != Some(&expected)
+    }
+
+    /// 将探测结果与配置摘要指纹写入缓存
+    pub fn upsert_discovery(&mut self, provider: &CliProvider, discovery: ModelDiscoveryResult) {
+        let fp = if discovery.config_fingerprint.is_empty() {
+            provider_model_config_fingerprint(provider)
+        } else {
+            discovery.config_fingerprint
+        };
+        self.entries.insert(
+            provider.id.clone(),
+            ModelCacheEntry {
+                models: discovery.models,
+                updated_at_unix: discovery.updated_at_unix,
+            },
+        );
+        self.config_fingerprints.insert(provider.id.clone(), fp);
+        self.env_fingerprints
+            .insert(provider.id.clone(), provider_env_fingerprint(&provider.id));
+    }
+}
+
+fn sha256_hex_str(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("TOKEN")
+        || upper.contains("KEY")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+}
+
+fn feed_env_kv(hasher: &mut Sha256, scope: &str, key: &str, val: &str) {
+    hasher.update(scope.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.as_bytes());
+    hasher.update(b"=");
+    if is_sensitive_env_key(key) {
+        hasher.update(sha256_hex_str(val).as_bytes());
+    } else {
+        hasher.update(val.as_bytes());
+    }
+    hasher.update(b"\n");
+}
+
+fn feed_provider_gateway_env(hasher: &mut Sha256, provider_id: &str) {
+    let shell_env = collect_shell_env();
+    let keys: &[&str] = match provider_id {
+        "claude" => &[
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ],
+        "codex" => &["OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_HOME"],
+        "gemini" => &["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY", "GEMINI_MODEL"],
+        _ => &[],
+    };
+    for &k in keys {
+        if let Ok(v) = std::env::var(k) {
+            feed_env_kv(hasher, "proc_env", k, v.trim());
+        } else if let Some(v) = shell_env.get(k) {
+            feed_env_kv(hasher, "shell_env", k, v.trim());
+        }
+    }
+
+    let Some(home) = user_home_dir() else {
+        return;
+    };
+    match provider_id {
+        "claude" => {
+            if let Ok(raw) = fs::read_to_string(home.join(".claude").join("settings.json"))
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+                    feed_env_kv(hasher, "claude_settings", "model", m.trim());
+                }
+                if let Some(env_obj) = val.get("env").and_then(|v| v.as_object()) {
+                    let mut pairs: Vec<_> = env_obj.iter().collect();
+                    pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    for (k, v) in pairs {
+                        if let Some(s) = v.as_str() {
+                            feed_env_kv(hasher, "claude_settings_env", k, s.trim());
+                        }
+                    }
+                }
+            }
+        }
+        "codex" => {
+            if let Ok(raw) = fs::read_to_string(home.join(".codex").join("config.toml"))
+                && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+            {
+                for k in ["model", "model_provider", "openai_base_url"] {
+                    if let Some(s) = val.get(k).and_then(|v| v.as_str()) {
+                        feed_env_kv(hasher, "codex_config", k, s.trim());
+                    }
+                }
+            }
+        }
+        "gemini" => {
+            if let Ok(raw) = fs::read_to_string(home.join(".gemini").join("settings.json")) {
+                feed_env_kv(hasher, "gemini_settings", "sha256", &sha256_hex_str(&raw));
+            }
+        }
+        "agy" => {
+            if let Ok(raw) = fs::read_to_string(
+                home.join(".gemini")
+                    .join("antigravity-cli")
+                    .join("settings.json"),
+            ) {
+                feed_env_kv(hasher, "agy_settings", "sha256", &sha256_hex_str(&raw));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn provider_env_fingerprint(provider_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(provider_id.as_bytes());
+    hasher.update(b"\n");
+    feed_provider_gateway_env(&mut hasher, provider_id);
+    format!("{:x}", hasher.finalize())
+}
+
+/// 计算单 Provider 的模型来源配置与网关摘要指纹（用于立即失效网关切换后的旧缓存）
+pub fn provider_model_config_fingerprint(provider: &CliProvider) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(provider.id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(provider.bin.as_bytes());
+    hasher.update(b"|");
+    hasher.update(match provider.model_source_mode {
+        ModelSourceMode::UserFirstWithProbe => b"user_first_with_probe".as_slice(),
+        ModelSourceMode::UserOnly => b"user_only".as_slice(),
+    });
+    hasher.update(b"|");
+    if let Some(probe) = &provider.models_probe {
+        hasher.update(probe.as_bytes());
+    }
+    hasher.update(b"|");
+    if let Some(cmd) = &provider.models_cmd {
+        for arg in cmd {
+            hasher.update(arg.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    hasher.update(b"|models:");
+    for m in &provider.models {
+        hasher.update(m.id.as_bytes());
+        hasher.update(b":");
+        if let Some(l) = &m.label {
+            hasher.update(l.as_bytes());
+        }
+        hasher.update(b":");
+        for e in &m.efforts {
+            hasher.update(e.as_bytes());
+            hasher.update(b",");
+        }
+        hasher.update(b":");
+        if let Some(de) = &m.default_effort {
+            hasher.update(de.as_bytes());
+        }
+        hasher.update(b";");
+    }
+    let mut env_pairs: Vec<_> = provider.env.iter().collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in env_pairs {
+        feed_env_kv(&mut hasher, "provider_env", k, v.trim());
+    }
+    feed_provider_gateway_env(&mut hasher, &provider.id);
+    format!("{:x}", hasher.finalize())
 }
 
 fn current_unix_secs() -> i64 {
@@ -109,27 +396,56 @@ pub fn save_model_cache(cache: &ModelCache) -> Result<()> {
     Ok(())
 }
 
-/// 实时探测指定 CLI Provider 的可用模型列表（直连 stdio 管道，10s 超时并回收子进程）
+/// 实时探测指定 CLI Provider 的可用模型列表（遵循单 Provider 来源优先级，直连 stdio 管道，10s 超时并回收子进程）
 pub fn discover_provider_models(provider: &CliProvider) -> Result<ModelDiscoveryResult> {
     if provider.id == "shell" {
         bail!("终端 Shell 不支持模型探测");
     }
 
-    match run_live_model_probe(provider) {
-        Some(Ok(models)) if !models.is_empty() => Ok(ModelDiscoveryResult {
+    let config_fingerprint = provider_model_config_fingerprint(provider);
+    let user_models = models_from_provider_entries(&provider.models);
+
+    if provider.model_source_mode == ModelSourceMode::UserOnly {
+        return Ok(ModelDiscoveryResult {
             provider_id: provider.id.clone(),
-            models,
+            models: user_models,
             updated_at_unix: current_unix_secs(),
-        }),
-        Some(Ok(_)) => bail!("Provider {} 实时探测返回空模型列表", provider.id),
-        Some(Err(err)) => Err(err),
-        None => {
-            let static_models = models_from_static(&provider.models);
-            if !static_models.is_empty() {
+            config_fingerprint,
+        });
+    }
+
+    match run_live_model_probe(provider) {
+        Some(Ok(probed)) => {
+            let merged = merge_user_first_models(user_models, probed);
+            if merged.is_empty() {
+                bail!("Provider {} 实时探测返回空模型列表", provider.id);
+            }
+            Ok(ModelDiscoveryResult {
+                provider_id: provider.id.clone(),
+                models: merged,
+                updated_at_unix: current_unix_secs(),
+                config_fingerprint,
+            })
+        }
+        Some(Err(err)) => {
+            if !user_models.is_empty() {
                 Ok(ModelDiscoveryResult {
                     provider_id: provider.id.clone(),
-                    models: static_models,
+                    models: user_models,
                     updated_at_unix: current_unix_secs(),
+                    config_fingerprint,
+                })
+            } else {
+                Err(err)
+            }
+        }
+        None => {
+            if !user_models.is_empty() {
+                Ok(ModelDiscoveryResult {
+                    provider_id: provider.id.clone(),
+                    models: user_models,
+                    updated_at_unix: current_unix_secs(),
+                    config_fingerprint,
                 })
             } else {
                 bail!(
@@ -141,18 +457,88 @@ pub fn discover_provider_models(provider: &CliProvider) -> Result<ModelDiscovery
     }
 }
 
-fn models_from_static(raw: &[String]) -> Vec<DiscoveredModel> {
+/// 将用户配置的结构化模型条目转换为去重后的 `DiscoveredModel` 列表
+pub fn models_from_provider_entries(entries: &[ProviderModelEntry]) -> Vec<DiscoveredModel> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in raw {
-        let id = item.trim();
+    for entry in entries {
+        let id = entry.id.trim();
         if !id.is_empty() && seen.insert(id.to_string()) {
+            let label = entry
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let efforts: Vec<String> = entry
+                .efforts
+                .iter()
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            let default_effort = entry
+                .default_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             out.push(DiscoveredModel {
                 id: id.to_string(),
-                name: None,
+                name: label,
                 description: None,
+                efforts,
+                default_effort,
             });
         }
+    }
+    out
+}
+
+/// 用户配置条目置前，自动探测条目按规范化真实 `id` 去重追加（保留用户自定义展示名与推理强度配置）
+pub fn merge_user_first_models(
+    user_models: Vec<DiscoveredModel>,
+    probed_models: Vec<DiscoveredModel>,
+) -> Vec<DiscoveredModel> {
+    let mut probed_by_id: HashMap<String, DiscoveredModel> = HashMap::new();
+    for pm in &probed_models {
+        let key = pm.id.trim().to_string();
+        if !key.is_empty() {
+            probed_by_id.entry(key).or_insert_with(|| pm.clone());
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(user_models.len() + probed_models.len());
+    for mut um in user_models {
+        let key = um.id.trim().to_string();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        um.id = key.clone();
+        if let Some(pm) = probed_by_id.get(&key) {
+            if um.name.is_none() {
+                um.name = pm.name.clone();
+            }
+            if um.description.is_none() {
+                um.description = pm.description.clone();
+            }
+            if um.efforts.is_empty() && !pm.efforts.is_empty() {
+                um.efforts = pm.efforts.clone();
+            }
+            if um.default_effort.is_none() {
+                um.default_effort = pm.default_effort.clone();
+            }
+        }
+        out.push(um);
+    }
+
+    for mut pm in probed_models {
+        let key = pm.id.trim().to_string();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        pm.id = key;
+        out.push(pm);
     }
     out
 }
@@ -245,6 +631,10 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
                     };
                     probe_claude_models(&exe, provider, extra)
                 }
+                "gemini" => {
+                    let exe = resolve_executable_in_env(&provider.bin);
+                    probe_gemini_models(exe.as_deref(), provider, custom_cmd)
+                }
                 "agy" | "cursor-agent" | "cursor" | "grok" | "opencode" | "aider" => {
                     let default_args: Vec<String> = match kind {
                         "cursor-agent" | "cursor" => vec!["--list-models".to_string()],
@@ -308,13 +698,14 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
 
     let stem = bin_stem(&provider.bin);
     let effective_kind = match provider.id.as_str() {
-        "codex" | "claude" | "agy" | "cursor-agent" | "grok" | "opencode" | "aider" => {
+        "codex" | "claude" | "agy" | "gemini" | "cursor-agent" | "grok" | "opencode" | "aider" => {
             provider.id.as_str()
         }
         _ => match stem.as_str() {
             "codex" => "codex",
             "claude" => "claude",
             "agy" => "agy",
+            "gemini" => "gemini",
             "cursor-agent" | "agent" => "cursor-agent",
             "grok" => "grok",
             "opencode" => "opencode",
@@ -324,6 +715,10 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
     };
 
     Some((|| -> Result<Vec<DiscoveredModel>> {
+        if effective_kind == "gemini" {
+            let exe = resolve_executable_in_env(&provider.bin);
+            return probe_gemini_models(exe.as_deref(), provider, None);
+        }
         let exe = resolve_executable_in_env(&provider.bin)
             .with_context(|| format!("未找到可执行文件: {}", provider.bin))?;
 
@@ -706,12 +1101,14 @@ fn strip_ansi_and_zw(input: &str) -> String {
     out
 }
 
-fn push_unique_model(
+fn push_unique_model_ex(
     out: &mut Vec<DiscoveredModel>,
     seen: &mut HashSet<String>,
     id: &str,
     name: Option<&str>,
     description: Option<&str>,
+    efforts: Vec<String>,
+    default_effort: Option<&str>,
 ) {
     let clean_id = id.trim();
     if clean_id.is_empty() || !seen.insert(clean_id.to_string()) {
@@ -725,14 +1122,88 @@ fn push_unique_model(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let clean_efforts: Vec<String> = efforts
+        .into_iter()
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let clean_default_effort = default_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     out.push(DiscoveredModel {
         id: clean_id.to_string(),
         name: clean_name,
         description: clean_desc,
+        efforts: clean_efforts,
+        default_effort: clean_default_effort,
     });
 }
 
+fn push_unique_model(
+    out: &mut Vec<DiscoveredModel>,
+    seen: &mut HashSet<String>,
+    id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+) {
+    push_unique_model_ex(out, seen, id, name, description, Vec::new(), None);
+}
+
+fn read_active_codex_model_provider() -> Option<String> {
+    let home = user_home_dir()?;
+    let raw = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+    let val = toml::from_str::<toml::Value>(&raw).ok()?;
+    val.get("model_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_via_proxy_provider(
+    item: &Value,
+    name: Option<&str>,
+    desc: Option<&str>,
+) -> Option<String> {
+    if let Some(mp) = item
+        .get("modelProvider")
+        .or_else(|| item.get("model_provider"))
+        .or_else(|| item.get("provider"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !mp.eq_ignore_ascii_case("openai")
+        && !mp.eq_ignore_ascii_case("chatgpt")
+    {
+        return Some(mp.to_string());
+    }
+    for text in [name, desc].into_iter().flatten() {
+        let lower = text.to_ascii_lowercase();
+        if let Some(pos) = lower.find("via ") {
+            let tail = text[pos + 4..].trim();
+            let tok = tail
+                .split(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';'))
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_codex_models_result(result: &Value) -> Vec<DiscoveredModel> {
+    let active_provider = read_active_codex_model_provider();
+    parse_codex_models_result_with_provider(result, active_provider.as_deref())
+}
+
+fn parse_codex_models_result_with_provider(
+    result: &Value,
+    active_model_provider: Option<&str>,
+) -> Vec<DiscoveredModel> {
     let Some(items) = result
         .get("data")
         .or_else(|| result.get("models"))
@@ -747,9 +1218,11 @@ fn parse_codex_models_result(result: &Value) -> Vec<DiscoveredModel> {
             continue;
         }
         let Some(id) = item
-            .get("id")
-            .or_else(|| item.get("model"))
+            .get("model")
+            .or_else(|| item.get("id"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| is_valid_cli_model_id(s))
         else {
             continue;
         };
@@ -759,7 +1232,38 @@ fn parse_codex_models_result(result: &Value) -> Vec<DiscoveredModel> {
             .or_else(|| item.get("name"))
             .and_then(|v| v.as_str());
         let desc = item.get("description").and_then(|v| v.as_str());
-        push_unique_model(&mut out, &mut seen, id, name, desc);
+
+        if let Some(via_provider) = extract_via_proxy_provider(item, name, desc)
+            && !active_model_provider.is_some_and(|p| p.eq_ignore_ascii_case(&via_provider))
+        {
+            continue;
+        }
+
+        let efforts: Vec<String> = item
+            .get("supportedReasoningEfforts")
+            .or_else(|| item.get("efforts"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| {
+                        e.as_str().or_else(|| {
+                            e.get("reasoningEffort")
+                                .or_else(|| e.get("effort"))
+                                .and_then(|v| v.as_str())
+                        })
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let default_effort = item
+            .get("defaultReasoningEffort")
+            .or_else(|| item.get("default_effort"))
+            .and_then(|v| v.as_str());
+
+        push_unique_model_ex(&mut out, &mut seen, id, name, desc, efforts, default_effort);
     }
     out
 }
@@ -776,16 +1280,28 @@ fn parse_claude_models_response(resp: &Value) -> Vec<DiscoveredModel> {
     let mut out = Vec::with_capacity(items.len());
     let mut seen = HashSet::new();
     for item in items {
-        let Some(val) = item
+        let alias = item
             .get("value")
-            .or_else(|| item.get("id"))
-            .or_else(|| item.get("model"))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if alias.is_some_and(|a| a.eq_ignore_ascii_case("default")) {
+            continue;
+        }
+        let resolved = item
+            .get("resolvedModel")
+            .or_else(|| item.get("resolved_model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(val) = resolved
+            .or_else(|| item.get("id").and_then(|v| v.as_str()).map(str::trim))
+            .or_else(|| item.get("model").and_then(|v| v.as_str()).map(str::trim))
+            .or(alias)
         else {
             continue;
         };
-        let trimmed = val.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        if !is_valid_cli_model_id(val) {
             continue;
         }
         let name = item
@@ -793,10 +1309,29 @@ fn parse_claude_models_response(resp: &Value) -> Vec<DiscoveredModel> {
             .or_else(|| item.get("display_name"))
             .or_else(|| item.get("name"))
             .and_then(|v| v.as_str());
-        let desc = item.get("description").and_then(|v| v.as_str());
-        push_unique_model(&mut out, &mut seen, trimmed, name, desc);
+        let base_desc = item.get("description").and_then(|v| v.as_str());
+        let desc_owned: Option<String> = match (alias, base_desc) {
+            (Some(a), Some(d)) if !a.eq_ignore_ascii_case("default") && a != val && !d.contains(a) => {
+                Some(format!("{d} · 别名: {a}"))
+            }
+            (Some(a), None) if !a.eq_ignore_ascii_case("default") && a != val => {
+                Some(format!("别名: {a}"))
+            }
+            (_, Some(d)) => Some(d.to_string()),
+            _ => None,
+        };
+        push_unique_model(&mut out, &mut seen, val, name, desc_owned.as_deref());
     }
     out
+}
+
+fn looks_like_model_id_token(id: &str) -> bool {
+    id.contains('-')
+        || id.contains('_')
+        || id.contains('.')
+        || id.contains('/')
+        || id.contains(':')
+        || id.chars().any(|c| c.is_ascii_digit())
 }
 
 fn parse_agy_models_output(raw: &str) -> Vec<DiscoveredModel> {
@@ -805,25 +1340,143 @@ fn parse_agy_models_output(raw: &str) -> Vec<DiscoveredModel> {
     let mut seen = HashSet::new();
     for line in clean.lines() {
         let seg = line.rsplit('\r').next().unwrap_or(line).trim();
+        let low = seg.to_ascii_lowercase();
         if seg.is_empty()
-            || seg.contains("Fetching available models")
-            || seg.eq_ignore_ascii_case("Available models")
+            || low.contains("fetching available models")
+            || low.starts_with("available models")
             || seg.starts_with("---")
+            || seg.starts_with("===")
         {
             continue;
         }
-        let mut parts = seg.splitn(2, char::is_whitespace);
-        let id = parts.next().unwrap_or("").trim();
-        let name = parts.next().map(str::trim).filter(|s| !s.is_empty());
-        if id.is_empty()
-            || id.starts_with(|c: char| !c.is_ascii_alphanumeric())
-            || id.eq_ignore_ascii_case("model")
+        let trimmed = seg
+            .trim_start_matches(['*', '-', '•', '│', '|'])
+            .trim();
+        let (id, name, has_explicit_sep) = if let Some((l, r)) = trimmed.split_once(" - ") {
+            (l.trim(), Some(r.trim()).filter(|s| !s.is_empty()), true)
+        } else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let id = parts.next().unwrap_or("").trim();
+            let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            let explicit = trimmed.contains("  ") || trimmed.contains('\t');
+            (id, rest, explicit)
+        };
+        if !is_valid_cli_model_id(id) {
+            continue;
+        }
+        if let Some(n) = name
+            && n.starts_with('(')
+            && !has_explicit_sep
+            && !looks_like_model_id_token(id)
         {
+            continue;
+        }
+        if name.is_some() && !has_explicit_sep && !looks_like_model_id_token(id) {
             continue;
         }
         push_unique_model(&mut out, &mut seen, id, name, None);
     }
     out
+}
+
+fn gemini_preset_models() -> Vec<DiscoveredModel> {
+    [
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+        ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
+        ("gemini-2.0-flash", "Gemini 2.0 Flash"),
+    ]
+    .into_iter()
+    .map(|(id, label)| DiscoveredModel {
+        id: id.to_string(),
+        name: Some(label.to_string()),
+        description: None,
+        efforts: Vec::new(),
+        default_effort: None,
+    })
+    .collect()
+}
+
+fn read_native_gemini_model_for_probe() -> Option<String> {
+    let home = user_home_dir()?;
+    let raw = fs::read_to_string(home.join(".gemini").join("settings.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let model = val
+        .get("model")
+        .and_then(|m| m.get("name").or(Some(m)))
+        .and_then(|v| v.as_str())
+        .map(str::trim)?;
+    is_valid_cli_model_id(model).then(|| model.to_string())
+}
+
+fn probe_gemini_models(
+    bin_path: Option<&Path>,
+    provider: &CliProvider,
+    custom_cmd: Option<&[String]>,
+) -> Result<Vec<DiscoveredModel>> {
+    if let Some(cmd_spec) = custom_cmd {
+        let (exe, args) = resolve_cmd_bin_and_args(provider, cmd_spec)?;
+        let mut cmd = build_probe_command(&exe, provider, false);
+        cmd.args(args);
+        let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
+        return parse_generic_models_output(&out);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(native_model) = read_native_gemini_model_for_probe() {
+        push_unique_model(&mut out, &mut seen, &native_model, None, None);
+    }
+
+    if let Some(exe) = bin_path {
+        let mut help_cmd = build_probe_command(exe, provider, false);
+        help_cmd.arg("--help");
+        if let Ok(help_out) = run_oneshot_stdout(&mut help_cmd, Duration::from_secs(3)) {
+            let probe_args: Option<&[&str]> = if help_out.contains("--list-models") {
+                Some(&["--list-models"])
+            } else if help_out
+                .lines()
+                .any(|l| l.trim_start().starts_with("models "))
+            {
+                Some(&["models"])
+            } else {
+                None
+            };
+            if let Some(args) = probe_args {
+                let mut cmd = build_probe_command(exe, provider, false);
+                cmd.args(args);
+                if let Ok(raw) = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)
+                    && let Ok(parsed) = parse_generic_models_output(&raw)
+                {
+                    for m in parsed {
+                        if is_valid_cli_model_id(&m.id) {
+                            push_unique_model_ex(
+                                &mut out,
+                                &mut seen,
+                                &m.id,
+                                m.name.as_deref(),
+                                m.description.as_deref(),
+                                m.efforts,
+                                m.default_effort.as_deref(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for preset in gemini_preset_models() {
+        push_unique_model(
+            &mut out,
+            &mut seen,
+            &preset.id,
+            preset.name.as_deref(),
+            preset.description.as_deref(),
+        );
+    }
+    Ok(out)
 }
 
 fn parse_cursor_models_output(raw: &str) -> Vec<DiscoveredModel> {
@@ -1034,7 +1687,19 @@ fn parse_generic_line_models(raw: &str) -> Vec<DiscoveredModel> {
     let mut seen = HashSet::new();
     for line in clean.lines() {
         let seg = line.rsplit('\r').next().unwrap_or(line).trim();
-        if seg.is_empty() || seg.starts_with("---") || seg.ends_with(':') {
+        if seg.is_empty() || seg.starts_with("---") || seg.starts_with("===") || seg.ends_with(':') {
+            continue;
+        }
+        let low = seg.to_ascii_lowercase();
+        if low.starts_with("available ")
+            || low.starts_with("no models")
+            || low.starts_with("fetching")
+            || low.starts_with("loading")
+            || low.starts_with("tip:")
+            || low.starts_with("usage:")
+            || low.starts_with("warning")
+            || low.starts_with("error")
+        {
             continue;
         }
         let item = seg
@@ -1047,14 +1712,17 @@ fn parse_generic_line_models(raw: &str) -> Vec<DiscoveredModel> {
         }
         if let Some((id, name)) = item.split_once(" - ") {
             let clean_id = id.trim();
-            if !clean_id.is_empty() && !clean_id.contains(char::is_whitespace) {
+            if is_valid_cli_model_id(clean_id) {
                 push_unique_model(&mut out, &mut seen, clean_id, Some(name), None);
             }
         } else {
             let mut parts = item.splitn(2, char::is_whitespace);
             let id = parts.next().unwrap_or("").trim();
             let name = parts.next().map(str::trim).filter(|s| !s.is_empty());
-            if !id.is_empty() {
+            let has_explicit_sep = item.contains("  ") || item.contains('\t');
+            if is_valid_cli_model_id(id)
+                && (name.is_none() || has_explicit_sep || looks_like_model_id_token(id))
+            {
                 push_unique_model(&mut out, &mut seen, id, name, None);
             }
         }

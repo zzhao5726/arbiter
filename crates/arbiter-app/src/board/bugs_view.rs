@@ -435,7 +435,7 @@ pub(crate) fn render_bugs_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Bug,
                 "请先选择工作区",
-                "在左侧工作空间栏选择工作区后查看测试缺陷",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -849,9 +849,11 @@ pub(crate) fn render_bugs_view(
                     "未匹配到缺陷"
                 },
                 if all_bugs.is_empty() {
-                    "在测试或开发过程中发现问题时，点击「提 Bug」记录并触发 AI 归因闭环"
+                    "可点击右上角提 Bug"
+                } else if has_any_filter {
+                    ""
                 } else {
-                    "调整上方状态、严重级或关键词筛选条件，或提报新的缺陷"
+                    "可调整筛选条件"
                 },
                 &theme,
             ))
@@ -1295,14 +1297,14 @@ fn render_bug_detail_pane(
                 .text_xs()
                 .text_color(tokens.text_muted)
                 .child(format!(
-                    "提报人：@{}",
+                    "@{}",
                     if bug.reporter.is_empty() {
                         "user"
                     } else {
                         bug.reporter.as_str()
                     }
                 ))
-                .child(format!("创建时间：{}", format_bug_ts(bug.created_at)))
+                .child(format_bug_ts(bug.created_at))
                 .when_some(bug.req_external_note.clone(), |el, note| {
                     el.child(format!("外部备注：{note}"))
                 })
@@ -1520,20 +1522,6 @@ fn render_bug_detail_pane(
         );
 
     if let Some(t) = bug.triage.as_ref() {
-        let mut evidence_parts: Vec<String> = Vec::new();
-        if let Some(rt) = bug.related_task.as_deref() {
-            evidence_parts.push(format!("关联任务 #{rt}"));
-        }
-        if let Some(fk) = bug.fix_task_key.as_deref() {
-            evidence_parts.push(format!("修复任务 #{fk}"));
-        }
-        if let Some(ver) = bug.linked_proposal_version {
-            evidence_parts.push(format!("关联提案 v{ver}"));
-        }
-        if let Some(cat) = t.confirmed_at {
-            evidence_parts.push(format!("确认于 {}", format_bug_ts(cat)));
-        }
-
         triage_card = triage_card
             .child(
                 h_flex()
@@ -1580,36 +1568,13 @@ fn render_bug_detail_pane(
                                 t.reason.trim().to_string()
                             }),
                     ),
-            )
-            .when(!evidence_parts.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(tokens.text_secondary)
-                                .child("定位依据："),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .text_color(tokens.text_secondary)
-                                .child(evidence_parts.join(" · ")),
-                        ),
-                )
-            });
+            );
     } else {
         triage_card = triage_card.child(
             div()
                 .text_xs()
                 .text_color(tokens.text_secondary)
-                .child("尚未生成归因结论，可点击上方「AI 归因」自动分析，或直接点击下方类型手动确认："),
+                .child("暂无归因结论，可直接手动定性"),
         );
     }
 

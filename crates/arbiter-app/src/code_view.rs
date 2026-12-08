@@ -173,7 +173,7 @@ pub fn render_code_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FolderOpen,
                 "请先选择工作区",
-                "请在左侧工作区栏选择一个工作区以浏览代码文件、搜索与 Git 历史。",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -2524,7 +2524,7 @@ pub(crate) fn render_code_editor_workspace(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileCode,
                 empty_hint,
-                "从左侧目录树打开文件，或使用 ⌘P 快速跳转到文件与符号。",
+                "",
                 theme,
             ))
             .child(
@@ -3032,11 +3032,17 @@ fn read_filtered_entries(dir: &Path) -> Vec<(bool, String, PathBuf)> {
 
 /// 折叠仅包含单个子目录的连续目录链（如 src/main/java/com），避免深层包路径层层点击和横向截断
 fn compact_single_dir_chain(start_path: PathBuf, start_name: String) -> (String, PathBuf) {
+    if arbiter_workspace::is_protected_home_subdir(&start_path) {
+        return (start_name, start_path);
+    }
     let mut display = start_name;
     let mut cur_path = start_path;
     for _ in 0..10 {
         let children = read_filtered_entries(&cur_path);
         if children.len() == 1 && children[0].0 {
+            if arbiter_workspace::is_protected_home_subdir(&children[0].2) {
+                break;
+            }
             display.push('/');
             display.push_str(&children[0].1);
             cur_path = children[0].2.clone();
@@ -3114,7 +3120,12 @@ fn render_dir_nodes(
     let indent = px((depth as f32) * 12.0 + 4.0);
     for (is_dir, name, path) in items {
         if is_dir {
-            let (display_name, target_path) = compact_single_dir_chain(path, name);
+            let (display_name, target_path) = if arbiter_workspace::is_protected_home_subdir(&path)
+            {
+                (name, path)
+            } else {
+                compact_single_dir_chain(path, name)
+            };
             let expanded = app.expanded_dirs.contains(&target_path);
             let p_click = target_path.clone();
             let dir_tip = display_name.clone();

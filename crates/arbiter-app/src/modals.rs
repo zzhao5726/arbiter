@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use arbiter_git::{MergeDirection, resolve_workspace_repo_targets};
 use arbiter_plugin::{
-    AgentQuotaCard, UsageModalTab, UsageRange, detect_native_default_model, dir_has_openspec,
-    format_tokens_human, is_builtin_provider_id, resolve_effective_uninstall_cmd,
+    AgentQuotaCard, ModelSourceMode, UsageModalTab, UsageRange, detect_native_default_model,
+    dir_has_openspec, format_tokens_human, is_builtin_provider_id, resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
@@ -26,11 +26,12 @@ use gpui_kit::*;
 
 use crate::board::subbar::render_board_session_selector;
 use crate::state::{
-    ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, DiscoveryEditorViewMode,
-    ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode, NewRequirementMode,
-    PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm, RenameTarget,
-    RichBriefTarget, compose_brief_with_attachments, is_image_preview_file,
-    provider_supports_model_flag, resolve_markdown_image_source,
+    ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, CommitTemplateContext,
+    DiscoveryEditorViewMode, ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode,
+    NewRequirementMode, PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm,
+    ProviderModelsEditorState, RenameTarget, RichBriefTarget, compose_brief_with_attachments,
+    is_image_preview_file, is_valid_cli_model_id_input, provider_supports_effort_flag,
+    provider_supports_model_flag, render_commit_template, resolve_markdown_image_source,
 };
 use crate::ui_tokens;
 use crate::updater::{
@@ -139,6 +140,7 @@ pub fn render_modal_overlay(
         && !app.show_cli_settings
         && !app.show_lsp_settings
         && !app.show_cli_edit_modal
+        && app.provider_models_editor.is_none()
         && !app.show_usage_modal
         && !app.show_sessions_modal
         && !app.show_git_ops_modal
@@ -164,6 +166,8 @@ pub fn render_modal_overlay(
         Some(render_delete_fs_target_modal(app, cx))
     } else if app.show_cli_edit_modal {
         Some(render_cli_edit_submodal(app, cx))
+    } else if let Some(ed) = app.provider_models_editor.clone() {
+        Some(render_provider_models_editor_modal(app, &ed, cx))
     } else if !app.pending_rail_delete_sessions.is_empty() {
         Some(render_rail_delete_session_modal(app, cx))
     } else if app.rename_target.is_some() {
@@ -238,6 +242,8 @@ pub fn render_modal_overlay(
                             this.attachment_image_preview = None;
                         } else if this.show_cli_edit_modal {
                             this.show_cli_edit_modal = false;
+                        } else if this.provider_models_editor.is_some() {
+                            this.close_provider_models_editor(cx);
                         } else if this.pending_repo_remove_confirm.is_some() {
                             this.cancel_pending_repo_remove(cx);
                         } else {
@@ -268,16 +274,8 @@ fn render_pending_repo_remove_modal(
         .busy_repo_ops
         .contains(&(confirm.ws_id, confirm.repo_name.clone()));
 
-    let title_text = if confirm.convert_to_ref {
-        "清理 OpenSpec 文档并转为只读参考仓"
-    } else {
-        "清理 OpenSpec 文档并移除子仓库"
-    };
-    let cta_label = if confirm.convert_to_ref {
-        "确认清理并转为只读参考仓"
-    } else {
-        "确认清理并移除"
-    };
+    let title_text = "清理 OpenSpec 文档并移除子仓库";
+    let cta_label = "确认清理并移除";
 
     let mut files_box = v_flex()
         .id("modal-repo-remove-files-scroll")
@@ -691,7 +689,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                                             this.active_project_id = Some(pid);
                                                             this.new_ws_selected_repos.clear();
                                                             this.new_ws_primary_repo = None;
-                                                            this.new_ws_ref_repos.clear();
                                                             this.new_ws_repo_base_overrides.clear();
                                                             this.new_ws_repo_branches_cache.clear();
                                                             this.new_ws_repo_branches_loading.clear();
@@ -816,7 +813,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("需求单号 (change_id)"),
+                            .child("需求单号"),
                     )
                     .child(Input::new(&app.new_ws_change_id_input).small()),
             );
@@ -830,7 +827,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("需求描述（可选）"),
+                            .child("需求描述"),
                     )
                     .child(Textarea::new(&app.new_ws_change_desc_input).h(px(76.)).overflow_hidden().small()),
             );
@@ -843,7 +840,7 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("分支覆盖（留空则按项目模板自动生成）"),
+                        .child("分支覆盖"),
                 )
                 .child(Input::new(&app.new_ws_branch_input).small()),
         );
@@ -1036,11 +1033,8 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                     let is_biz_repo = spec_hub_name != Some(rname.as_str());
                     let is_primary =
                         selected && is_biz_repo && resolved_primary.as_deref() == Some(rname.as_str());
-                    let is_ref =
-                        !selected && is_biz_repo && app.new_ws_ref_repos.contains(&rname);
                     let rname_click = rname.clone();
                     let rname_prim = rname.clone();
-                    let rname_ref = rname.clone();
                     let target_branch = if !branch_override_val.is_empty() {
                         branch_override_val.clone()
                     } else if bind_openspec {
@@ -1093,7 +1087,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                     }
                                 } else {
                                     this.new_ws_selected_repos.insert(rname_click.clone());
-                                    this.new_ws_ref_repos.remove(&rname_click);
                                 }
                                 cx.notify();
                             }))
@@ -1126,23 +1119,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                 h_flex()
                                     .gap_1()
                                     .items_center()
-                                    .when(bind_openspec && !selected && is_biz_repo, |el| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "modal-toggle-ref-{rname_ref}"
-                                            )))
-                                            .with_size(Size::XSmall)
-                                            .when(is_ref, |b| b.primary().label("✓ 参考"))
-                                            .when(!is_ref, |b| b.ghost().label("只读参考"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if !this.new_ws_ref_repos.remove(&rname_ref) {
-                                                    this.new_ws_ref_repos.insert(rname_ref.clone());
-                                                }
-                                                cx.notify();
-                                            })),
-                                        )
-                                    })
                                     .child(repo_picker)
                                     .when(bind_openspec, |el| {
                                         el.child(
@@ -1191,7 +1167,6 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         for name in &all_filtered_names {
                                             this.new_ws_selected_repos.insert(name.clone());
-                                            this.new_ws_ref_repos.remove(name);
                                         }
                                         cx.notify();
                                     })),
@@ -1548,8 +1523,6 @@ fn render_new_ws_base_branch_picker(
                                                             } else {
                                                                 this.new_ws_selected_repos
                                                                     .insert(key_pick.clone());
-                                                                this.new_ws_ref_repos
-                                                                    .remove(&key_pick);
                                                             }
                                                             cx.notify();
                                                         });
@@ -1568,11 +1541,14 @@ fn render_new_ws_base_branch_picker(
         .into_any_element()
 }
 
-type ModelSelectCallback =
-    std::rc::Rc<dyn Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>)>;
+type ModelSelectCallback = std::rc::Rc<
+    dyn Fn(&mut ArbiterApp, Option<String>, Option<String>, &mut Context<ArbiterApp>),
+>;
 
 struct SearchableModelPickerEntry {
     search_input: Entity<InputState>,
+    provider_id: std::rc::Rc<std::cell::RefCell<String>>,
+    highlighted_idx: std::rc::Rc<std::cell::RefCell<usize>>,
     on_select: std::rc::Rc<std::cell::RefCell<Option<ModelSelectCallback>>>,
     active_popover: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>>,
 }
@@ -1583,7 +1559,7 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// 可搜索模型选择 Popover（0ms 读取缓存并后台静默刷新，支持搜索过滤、手动刷新、跟随默认与自定义输入回车采用）
+/// 可搜索模型选择 Popover（Paseo 风格展示名 + 等宽真实 ID；回车仅选中当前匹配项）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_searchable_model_picker(
     id_prefix: impl Into<String>,
@@ -1595,9 +1571,72 @@ pub(crate) fn render_searchable_model_picker(
     cx: &mut Context<ArbiterApp>,
     on_select: impl Fn(&mut ArbiterApp, Option<String>, &mut Context<ArbiterApp>) + Clone + 'static,
 ) -> AnyElement {
+    render_searchable_model_picker_inner(
+        id_prefix,
+        provider_id,
+        current_model,
+        None,
+        model_flag_supported,
+        false,
+        app,
+        window,
+        cx,
+        move |this, model, _effort, cx| on_select(this, model, cx),
+    )
+}
+
+/// 支持可选推理强度 `effort` 选择的 Paseo 风格模型选择器
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_model_and_effort_picker(
+    id_prefix: impl Into<String>,
+    provider_id: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+    model_flag_supported: bool,
+    effort_flag_supported: bool,
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+    on_select: impl Fn(&mut ArbiterApp, Option<String>, Option<String>, &mut Context<ArbiterApp>)
+    + Clone
+    + 'static,
+) -> AnyElement {
+    render_searchable_model_picker_inner(
+        id_prefix,
+        provider_id,
+        current_model,
+        current_effort,
+        model_flag_supported,
+        effort_flag_supported,
+        app,
+        window,
+        cx,
+        on_select,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_searchable_model_picker_inner(
+    id_prefix: impl Into<String>,
+    provider_id: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+    model_flag_supported: bool,
+    effort_flag_supported: bool,
+    app: &mut ArbiterApp,
+    window: &mut Window,
+    cx: &mut Context<ArbiterApp>,
+    on_select: impl Fn(&mut ArbiterApp, Option<String>, Option<String>, &mut Context<ArbiterApp>)
+    + Clone
+    + 'static,
+) -> AnyElement {
     let id_str: String = id_prefix.into();
     let pid = provider_id.trim().to_string();
     let cur_clean = current_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cur_effort_clean = current_effort
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -1606,7 +1645,7 @@ pub(crate) fn render_searchable_model_picker(
         let tip = if pid == "shell" {
             "终端 Shell 不支持指定模型".to_string()
         } else {
-            "该 CLI 不支持指定模型（未声明 model_flag），将跟随 CLI 默认配置".to_string()
+            "该 CLI 不支持指定模型，将跟随 CLI 默认配置".to_string()
         };
         return div()
             .id(SharedString::from(format!("{id_str}-disabled-wrap")))
@@ -1623,34 +1662,63 @@ pub(crate) fn render_searchable_model_picker(
     }
 
     let native_hint = detect_native_default_model(&pid);
-    let trigger_label = match (&cur_clean, &native_hint) {
-        (Some(m), _) => format!("{m} ▾"),
-        (None, Some(hint)) => format!("默认 ({hint}) ▾"),
-        (None, None) => "跟随 CLI 默认 ▾".to_string(),
+    let cur_display = cur_clean.as_deref().and_then(|id| {
+        app.cached_models_for_provider(&pid)
+            .into_iter()
+            .find(|m| m.id == id)
+            .and_then(|m| {
+                m.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != m.id.as_str())
+                    .map(str::to_string)
+            })
+    });
+    let trigger_label = match (&cur_clean, &cur_display, &cur_effort_clean, &native_hint) {
+        (Some(_), Some(lbl), Some(eff), _) => format!("{lbl} · {eff} ▾"),
+        (Some(_), Some(lbl), None, _) => format!("{lbl} ▾"),
+        (Some(m), None, Some(eff), _) => format!("{m} · {eff} ▾"),
+        (Some(m), None, None, _) => format!("{m} ▾"),
+        (None, _, Some(eff), Some(hint)) => format!("默认 ({hint} · {eff}) ▾"),
+        (None, _, None, Some(hint)) => format!("默认 ({hint}) ▾"),
+        (None, _, Some(eff), None) => format!("跟随 CLI 默认 · {eff} ▾"),
+        (None, _, None, None) => "跟随 CLI 默认 ▾".to_string(),
     };
-    let trigger_tip = match (&cur_clean, &native_hint) {
-        (Some(m), Some(hint)) => format!("当前模型：{m}（本机 CLI 默认：{hint}），点击切换"),
-        (Some(m), None) => format!("当前模型：{m}，点击切换"),
-        (None, Some(hint)) => format!("跟随 CLI 默认（本机默认：{hint}），点击选择模型"),
-        (None, None) => "跟随 CLI 默认，点击选择模型".to_string(),
+    let trigger_tip = match (&cur_clean, &cur_display, &cur_effort_clean, &native_hint) {
+        (Some(m), Some(lbl), Some(eff), _) => format!("当前模型：{lbl} ({m}) · 推理强度：{eff}，点击切换"),
+        (Some(m), Some(lbl), None, _) => format!("当前模型：{lbl} ({m})，点击切换"),
+        (Some(m), None, Some(eff), _) => format!("当前模型：{m} · 推理强度：{eff}，点击切换"),
+        (Some(m), None, None, Some(hint)) => format!("当前模型：{m}（本机默认：{hint}），点击切换"),
+        (Some(m), None, None, None) => format!("当前模型：{m}，点击切换"),
+        (None, _, _, Some(hint)) => format!("跟随 CLI 默认（本机默认：{hint}），点击选择模型"),
+        (None, _, _, None) => "跟随 CLI 默认，点击选择模型".to_string(),
     };
 
     let win_id = window.window_handle().window_id();
     let key = (win_id, id_str.clone());
     let cb_rc: ModelSelectCallback = std::rc::Rc::new(on_select.clone());
-    let (search_input, popover_slot) = SEARCHABLE_MODEL_PICKERS.with(|cell| {
+    let (search_input, popover_slot, hi_slot) = SEARCHABLE_MODEL_PICKERS.with(|cell| {
         let mut map = cell.borrow_mut();
         if let Some(existing) = map.get(&key) {
+            *existing.provider_id.borrow_mut() = pid.clone();
             *existing.on_select.borrow_mut() = Some(cb_rc.clone());
-            return (existing.search_input.clone(), existing.active_popover.clone());
+            return (
+                existing.search_input.clone(),
+                existing.active_popover.clone(),
+                existing.highlighted_idx.clone(),
+            );
         }
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索模型 ID/名称，或输入后回车...")
+            InputState::new(window, cx).placeholder("搜索模型展示名或 ID，回车选中匹配项...")
         });
+        let provider_id_slot = std::rc::Rc::new(std::cell::RefCell::new(pid.clone()));
+        let highlighted_idx = std::rc::Rc::new(std::cell::RefCell::new(0usize));
         let on_select_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(cb_rc)));
         let popover_slot: std::rc::Rc<
             std::cell::RefCell<Option<gpui::WeakEntity<PopoverState>>>,
         > = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let pid_cb = provider_id_slot.clone();
+        let hi_cb = highlighted_idx.clone();
         let on_select_cb = on_select_slot.clone();
         let popover_cb = popover_slot.clone();
         cx.subscribe_in(
@@ -1658,6 +1726,7 @@ pub(crate) fn render_searchable_model_picker(
             window,
             move |this, input_ent, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
+                    *hi_cb.borrow_mut() = 0;
                     if let Some(pop_weak) =
                         popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
                     {
@@ -1666,8 +1735,31 @@ pub(crate) fn render_searchable_model_picker(
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    let trimmed = input_ent.read(cx).value().trim().to_string();
-                    if !trimmed.is_empty() {
+                    let raw = input_ent.read(cx).value().to_string();
+                    let terms: Vec<String> = raw
+                        .trim()
+                        .split_whitespace()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    let pid_now = pid_cb.borrow().clone();
+                    let filtered: Vec<_> = this
+                        .cached_models_for_provider(&pid_now)
+                        .into_iter()
+                        .filter(|m| {
+                            if terms.is_empty() {
+                                return true;
+                            }
+                            let id_lower = m.id.to_ascii_lowercase();
+                            let name_lower =
+                                m.name.as_deref().unwrap_or("").to_ascii_lowercase();
+                            terms.iter().all(|term| {
+                                id_lower.contains(term.as_str())
+                                    || name_lower.contains(term.as_str())
+                            })
+                        })
+                        .collect();
+                    let hi = (*hi_cb.borrow()).min(filtered.len().saturating_sub(1));
+                    if let Some(matched) = filtered.get(hi).or_else(|| filtered.first()) {
                         if let Some(pop_weak) =
                             popover_cb.borrow().as_ref().and_then(|w| w.upgrade())
                         {
@@ -1676,7 +1768,12 @@ pub(crate) fn render_searchable_model_picker(
                             });
                         }
                         if let Some(cb) = on_select_cb.borrow().as_ref().cloned() {
-                            cb(this, Some(trimmed), cx);
+                            cb(
+                                this,
+                                Some(matched.id.clone()),
+                                matched.default_effort.clone(),
+                                cx,
+                            );
                         }
                         cx.notify();
                     }
@@ -1689,11 +1786,13 @@ pub(crate) fn render_searchable_model_picker(
             key,
             SearchableModelPickerEntry {
                 search_input: input.clone(),
+                provider_id: provider_id_slot,
+                highlighted_idx: highlighted_idx.clone(),
                 on_select: on_select_slot,
                 active_popover: popover_slot.clone(),
             },
         );
-        (input, popover_slot)
+        (input, popover_slot, highlighted_idx)
     });
 
     let search_focus_handle = search_input.read(cx).focus_handle(cx);
@@ -1702,18 +1801,18 @@ pub(crate) fn render_searchable_model_picker(
     let weak_for_open = app_weak.clone();
     let pid_for_open = pid.clone();
     let popover_for_open = popover_slot.clone();
+    let hi_for_open = hi_slot.clone();
 
     let input_for_content = search_input.clone();
     let weak_for_content = app_weak.clone();
     let pid_for_content = pid.clone();
     let id_for_content = id_str.clone();
     let cur_for_content = cur_clean.clone();
+    let cur_effort_for_content = cur_effort_clean.clone();
     let native_for_content = native_hint.clone();
     let on_select_for_content = on_select.clone();
     let popover_for_content = popover_slot;
-
-    // 预热缓存读取（确保触发器渲染前无副作用，真正打开时触发后台静默刷新）
-    let _ = app;
+    let hi_for_content = hi_slot;
 
     let trigger_btn = Button::new(SharedString::from(format!("{id_str}-btn")))
         .secondary()
@@ -1730,11 +1829,12 @@ pub(crate) fn render_searchable_model_picker(
             Popover::new(SharedString::from(format!("{id_str}-popover")))
                 .anchor(Anchor::TopLeft)
                 .p_2()
-                .w(px(340.))
+                .w(px(380.))
                 .track_focus(&search_focus_handle)
                 .trigger(trigger_btn)
                 .on_open_change(move |open, window, cx| {
                     if *open {
+                        *hi_for_open.borrow_mut() = 0;
                         input_for_open.update(cx, |input, cx| {
                             input.set_value("", window, cx);
                             input.focus(window, cx);
@@ -1759,13 +1859,18 @@ pub(crate) fn render_searchable_model_picker(
                         .map(|s| s.to_ascii_lowercase())
                         .collect();
 
-                    let (models, is_inflight) = weak_for_content
+                    let (models, is_inflight, is_user_only) = weak_for_content
                         .upgrade()
                         .map(|ent| {
                             let app_ref = ent.read(cx);
+                            let user_only = app_ref
+                                .plugin_host
+                                .find_provider(&pid_for_content)
+                                .is_some_and(|p| p.model_source_mode == ModelSourceMode::UserOnly);
                             (
                                 app_ref.cached_models_for_provider(&pid_for_content),
                                 app_ref.is_model_discovery_inflight(&pid_for_content),
+                                user_only,
                             )
                         })
                         .unwrap_or_default();
@@ -1791,10 +1896,13 @@ pub(crate) fn render_searchable_model_picker(
 
                     let has_exact_match = !trimmed_query.is_empty()
                         && filtered_models.iter().any(|m| m.id == trimmed_query);
+                    let custom_id_valid = is_valid_cli_model_id_input(&trimmed_query);
 
                     let input_clear = input_for_content.clone();
                     let weak_refresh = weak_for_content.clone();
                     let pid_refresh = pid_for_content.clone();
+                    let weak_edit = weak_for_content.clone();
+                    let pid_edit = pid_for_content.clone();
                     let search_bar = h_flex()
                         .gap_1()
                         .items_center()
@@ -1819,9 +1927,13 @@ pub(crate) fn render_searchable_model_picker(
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(LucideIcon::RefreshCw)
-                                .disabled(is_inflight)
+                                .disabled(is_inflight || is_user_only)
                                 .label(if is_inflight { "刷新中" } else { "刷新" })
-                                .tooltip("重新探测可用模型列表")
+                                .tooltip(if is_user_only {
+                                    "当前已设为仅使用用户配置模型（已禁用自动探测）"
+                                } else {
+                                    "重新探测可用模型列表"
+                                })
                                 .on_click(move |_, _, cx| {
                                     if let Some(ent) = weak_refresh.upgrade() {
                                         ent.update(cx, |this, cx| {
@@ -1829,6 +1941,26 @@ pub(crate) fn render_searchable_model_picker(
                                         });
                                     }
                                 }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("{id_for_content}-edit-models")))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Pencil)
+                                .label("编辑模型")
+                                .tooltip("编辑当前 CLI 的模型清单与探测策略")
+                                .on_click(cx.listener(move |pop_state, _, window, cx| {
+                                    pop_state.dismiss(window, cx);
+                                    if let Some(ent) = weak_edit.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.open_provider_models_editor(
+                                                pid_edit.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })),
                         );
 
                     let is_default_cur = cur_for_content.is_none();
@@ -1898,64 +2030,86 @@ pub(crate) fn render_searchable_model_picker(
                             state.dismiss(window, cx);
                             if let Some(ent) = weak_default.upgrade() {
                                 ent.update(cx, |this, cx| {
-                                    cb_default(this, None, cx);
+                                    cb_default(this, None, None, cx);
                                 });
                             }
                         }));
 
                     let mut list_col = v_flex()
                         .id(SharedString::from(format!("{id_for_content}-scroll")))
-                        .max_h(px(260.))
+                        .max_h(px(280.))
                         .overflow_y_scroll()
                         .gap(px(2.));
 
                     if !trimmed_query.is_empty() && !has_exact_match {
-                        let custom_id = trimmed_query.clone();
-                        let weak_custom = weak_for_content.clone();
-                        let cb_custom = on_select_for_content.clone();
-                        list_col = list_col.child(
-                            h_flex()
-                                .id(SharedString::from(format!("{id_for_content}-custom")))
-                                .h(px(26.))
-                                .flex_shrink_0()
-                                .px_2()
-                                .gap_1p5()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tokens.row_hover))
-                                .child(
-                                    Icon::new(LucideIcon::Plus)
-                                        .size(px(11.))
-                                        .text_color(theme.primary),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.primary)
-                                        .child(format!("使用自定义模型: {custom_id}")),
-                                )
-                                .on_click(cx.listener(move |state, _, window, cx| {
-                                    state.dismiss(window, cx);
-                                    if let Some(ent) = weak_custom.upgrade() {
-                                        ent.update(cx, |this, cx| {
-                                            cb_custom(this, Some(custom_id.clone()), cx);
-                                        });
-                                    }
-                                })),
-                        );
+                        if custom_id_valid {
+                            let custom_id = trimmed_query.clone();
+                            let weak_custom = weak_for_content.clone();
+                            let cb_custom = on_select_for_content.clone();
+                            list_col = list_col.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("{id_for_content}-custom")))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(tokens.row_hover))
+                                    .child(
+                                        Icon::new(LucideIcon::Plus)
+                                            .size(px(11.))
+                                            .text_color(theme.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.primary)
+                                            .child(format!("使用自定义模型 ID: {custom_id}")),
+                                    )
+                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                        state.dismiss(window, cx);
+                                        if let Some(ent) = weak_custom.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                cb_custom(
+                                                    this,
+                                                    Some(custom_id.clone()),
+                                                    None,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })),
+                            );
+                        } else {
+                            list_col = list_col.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("自定义模型 ID 不可含空白、括号或告警前缀"),
+                            );
+                        }
                     }
 
                     if filtered_models.is_empty() {
                         let empty_msg = if is_inflight && trimmed_query.is_empty() {
                             "正在探测可用模型..."
                         } else if trimmed_query.is_empty() {
-                            "暂无缓存模型，可点击「刷新」探测或输入模型 ID 回车"
+                            if is_user_only {
+                                "暂无自定义模型，可点击右上角「编辑模型」添加"
+                            } else {
+                                "暂无缓存模型，可点击「刷新」探测或「编辑模型」添加"
+                            }
+                        } else if custom_id_valid {
+                            "未匹配到预设模型，可点击上方「使用自定义模型 ID」"
                         } else {
-                            "未匹配到模型，可直接回车使用自定义模型 ID"
+                            "未匹配到可用模型"
                         };
                         list_col = list_col.child(
                             div()
@@ -1966,8 +2120,11 @@ pub(crate) fn render_searchable_model_picker(
                                 .child(empty_msg),
                         );
                     } else {
+                        let hi_idx = (*hi_for_content.borrow())
+                            .min(filtered_models.len().saturating_sub(1));
                         for (idx, m) in filtered_models.into_iter().enumerate() {
                             let is_cur = cur_for_content.as_deref() == Some(m.id.as_str());
+                            let is_match_hi = !trimmed_query.is_empty() && idx == hi_idx;
                             let model_id = m.id.clone();
                             let display_name = m
                                 .name
@@ -1975,11 +2132,15 @@ pub(crate) fn render_searchable_model_picker(
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty() && *s != m.id.as_str())
                                 .map(str::to_string);
+                            let primary_title = display_name
+                                .clone()
+                                .unwrap_or_else(|| model_id.clone());
+                            let has_separate_id = display_name.is_some();
                             let tip_text = match (&display_name, m.description.as_deref()) {
                                 (Some(name), Some(desc)) if !desc.trim().is_empty() => {
-                                    format!("{model_id} — {name}\n{desc}")
+                                    format!("{name}\n{model_id}\n{desc}")
                                 }
-                                (Some(name), _) => format!("{model_id} — {name}"),
+                                (Some(name), _) => format!("{name}\n{model_id}"),
                                 (None, Some(desc)) if !desc.trim().is_empty() => {
                                     format!("{model_id}\n{desc}")
                                 }
@@ -1988,19 +2149,139 @@ pub(crate) fn render_searchable_model_picker(
                             let weak_item = weak_for_content.clone();
                             let cb_item = on_select_for_content.clone();
                             let pick_id = model_id.clone();
+                            let pick_effort = if is_cur {
+                                cur_effort_for_content.clone().or_else(|| m.default_effort.clone())
+                            } else {
+                                m.default_effort.clone()
+                            };
+                            let efforts = m.efforts.clone();
+                            let default_eff = m.default_effort.clone();
+
+                            let mut info_col = v_flex().flex_1().min_w(px(0.)).gap(px(1.)).child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .when(!has_separate_id, |el| el.font_family("Menlo"))
+                                            .text_color(if is_cur {
+                                                theme.primary
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(primary_title),
+                                    )
+                                    .when(is_match_hi, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(3.))
+                                                .bg(theme.primary.opacity(0.12))
+                                                .text_xs()
+                                                .text_color(theme.primary)
+                                                .child("↵"),
+                                        )
+                                    }),
+                            );
+
+                            if has_separate_id {
+                                info_col = info_col.child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(model_id.clone()),
+                                );
+                            }
+
+                            if effort_flag_supported && !efforts.is_empty() {
+                                let mut eff_row = h_flex().gap_1().flex_wrap().pt(px(2.));
+                                for (eidx, eff) in efforts.iter().enumerate() {
+                                    let is_eff_active = is_cur
+                                        && cur_effort_for_content.as_deref()
+                                            == Some(eff.as_str());
+                                    let is_eff_default = default_eff.as_deref() == Some(eff.as_str());
+                                    let weak_eff = weak_for_content.clone();
+                                    let cb_eff = on_select_for_content.clone();
+                                    let pid_eff = model_id.clone();
+                                    let eff_val = eff.clone();
+                                    let eff_lbl = if is_eff_default {
+                                        format!("{eff}*")
+                                    } else {
+                                        eff.clone()
+                                    };
+                                    eff_row = eff_row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_for_content}-item-{idx}-eff-{eidx}"
+                                            )))
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if is_eff_active {
+                                                theme.primary
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if is_eff_active {
+                                                theme.primary.opacity(0.15)
+                                            } else {
+                                                theme.secondary.opacity(0.6)
+                                            })
+                                            .text_xs()
+                                            .text_color(if is_eff_active {
+                                                theme.primary
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .hover(|s| s.border_color(theme.primary))
+                                            .child(eff_lbl)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |state, _, window, cx| {
+                                                cx.stop_propagation();
+                                                state.dismiss(window, cx);
+                                                if let Some(ent) = weak_eff.upgrade() {
+                                                    ent.update(cx, |this, cx| {
+                                                        cb_eff(
+                                                            this,
+                                                            Some(pid_eff.clone()),
+                                                            Some(eff_val.clone()),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })),
+                                    );
+                                }
+                                info_col = info_col.child(eff_row);
+                            }
+
                             list_col = list_col.child(
                                 h_flex()
                                     .id(SharedString::from(format!(
                                         "{id_for_content}-item-{idx}"
                                     )))
-                                    .h(px(26.))
                                     .flex_shrink_0()
                                     .px_2()
+                                    .py_1()
                                     .gap_1p5()
-                                    .items_center()
+                                    .items_start()
                                     .rounded(px(4.))
                                     .cursor_pointer()
-                                    .bg(if is_cur {
+                                    .bg(if is_cur || is_match_hi {
                                         tokens.row_active
                                     } else {
                                         theme.transparent
@@ -2018,6 +2299,7 @@ pub(crate) fn render_searchable_model_picker(
                                     .child(
                                         div()
                                             .w(px(12.))
+                                            .pt(px(2.))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
@@ -2030,35 +2312,17 @@ pub(crate) fn render_searchable_model_picker(
                                                 )
                                             }),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .font_family("Menlo")
-                                            .text_xs()
-                                            .text_color(if is_cur {
-                                                theme.primary
-                                            } else {
-                                                theme.foreground
-                                            })
-                                            .child(model_id),
-                                    )
-                                    .when_some(display_name, |el, name| {
-                                        el.child(
-                                            div()
-                                                .max_w(px(120.))
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(name),
-                                        )
-                                    })
+                                    .child(info_col)
                                     .on_click(cx.listener(move |state, _, window, cx| {
                                         state.dismiss(window, cx);
                                         if let Some(ent) = weak_item.upgrade() {
                                             ent.update(cx, |this, cx| {
-                                                cb_item(this, Some(pick_id.clone()), cx);
+                                                cb_item(
+                                                    this,
+                                                    Some(pick_id.clone()),
+                                                    pick_effort.clone(),
+                                                    cx,
+                                                );
                                             });
                                         }
                                     })),
@@ -2074,6 +2338,397 @@ pub(crate) fn render_searchable_model_picker(
                         .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.6)))
                         .child(list_col)
                 }),
+        )
+        .into_any_element()
+}
+
+/// Paseo 风格 CLI 模型清单编辑器弹窗（直接写回 `~/.arbiter/providers/<id>.toml`）
+fn render_provider_models_editor_modal(
+    app: &mut ArbiterApp,
+    ed: &ProviderModelsEditorState,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+    let danger = ui_tokens::semantic_danger(&theme);
+    let entry_count = ed.entries.len();
+
+    let mut entries_list = v_flex()
+        .id("modal-provider-models-list")
+        .flex_1()
+        .min_h(px(140.))
+        .max_h(px(260.))
+        .overflow_y_scroll()
+        .p_2()
+        .gap_1()
+        .rounded_md()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border);
+
+    if ed.entries.is_empty() {
+        entries_list = entries_list.child(
+            div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("暂未配置自定义模型，可在下方添加"),
+        );
+    } else {
+        for (idx, entry) in ed.entries.iter().enumerate() {
+            let is_editing = ed.editing_index == Some(idx);
+            let primary_lbl = entry.display_label().to_string();
+            let has_distinct_label = entry
+                .label
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|l| !l.is_empty() && l != entry.id);
+            let effort_summary = if entry.efforts.is_empty() {
+                None
+            } else {
+                let def = entry
+                    .default_effort
+                    .as_deref()
+                    .map(|d| format!(" · 默认 {d}"))
+                    .unwrap_or_default();
+                Some(format!("推理: {}{def}", entry.efforts.join("/")))
+            };
+
+            entries_list = entries_list.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .bg(if is_editing {
+                        tokens.row_active
+                    } else {
+                        ui_tokens::card_surface_bg(&theme)
+                    })
+                    .border_1()
+                    .border_color(if is_editing {
+                        theme.primary
+                    } else {
+                        theme.border
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(!has_distinct_label, |el| el.font_family("Menlo"))
+                                            .text_color(theme.foreground)
+                                            .child(primary_lbl),
+                                    )
+                                    .when_some(effort_summary, |el, summary| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .rounded(px(4.))
+                                                .bg(theme.secondary)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(summary),
+                                        )
+                                    }),
+                            )
+                            .when(has_distinct_label, |el| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(entry.id.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("model-ed-up-{idx}")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .disabled(idx == 0)
+                                    .icon(LucideIcon::ChevronUp)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_provider_model_entry(idx, -1, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("model-ed-down-{idx}")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .disabled(idx + 1 >= entry_count)
+                                    .icon(LucideIcon::ChevronDown)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.move_provider_model_entry(idx, 1, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("model-ed-edit-{idx}")))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Pencil)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_edit_provider_model_entry(
+                                            Some(idx),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("model-ed-del-{idx}")))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Trash)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_provider_model_entry(idx, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let is_user_only = ed.model_source_mode == ModelSourceMode::UserOnly;
+    let is_editing = ed.editing_index.is_some();
+
+    v_flex()
+        .id("modal-provider-models-editor")
+        .relative()
+        .occlude()
+        .w(px(620.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(format!("编辑模型清单 · {}", ed.provider_name)),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(theme.secondary)
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(ed.provider_id.clone()),
+                        ),
+                )
+                .child(
+                    Button::new("modal-provider-models-close")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_provider_models_editor(cx);
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("模型来源策略"),
+                )
+                .child(
+                    ui_tokens::segmented_bar(&theme)
+                        .child(
+                            ui_tokens::segmented_item(
+                                "provider-model-src-probe",
+                                "用户优先 + 自动探测",
+                                !is_user_only,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_provider_models_editor_source_mode(
+                                    ModelSourceMode::UserFirstWithProbe,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .child(
+                            ui_tokens::segmented_item(
+                                "provider-model-src-user-only",
+                                "仅使用用户配置",
+                                is_user_only,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_provider_models_editor_source_mode(
+                                    ModelSourceMode::UserOnly,
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        )
+        .when_some(ed.error.clone(), |el, err| {
+            el.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(ui_tokens::banner_danger_bg(&theme))
+                    .border_1()
+                    .border_color(danger.opacity(0.4))
+                    .text_xs()
+                    .text_color(danger)
+                    .child(err),
+            )
+        })
+        .child(entries_list)
+        .child(
+            v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded_md()
+                .bg(ui_tokens::card_surface_bg(&theme))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("真实模型 ID"),
+                                )
+                                .child(Input::new(&app.model_edit_id_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("展示名"),
+                                )
+                                .child(Input::new(&app.model_edit_label_input).small()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("可选推理档位"),
+                                )
+                                .child(Input::new(&app.model_edit_efforts_input).small()),
+                        )
+                        .child(
+                            v_flex()
+                                .w(px(140.))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("默认强度"),
+                                )
+                                .child(Input::new(&app.model_edit_default_effort_input).small()),
+                        )
+                        .when(is_editing, |el| {
+                            el.child(
+                                Button::new("model-ed-entry-cancel")
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("取消编辑")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.begin_edit_provider_model_entry(None, window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("model-ed-entry-upsert")
+                                .secondary()
+                                .with_size(Size::Small)
+                                .label(if is_editing { "更新条目" } else { "添加条目" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.upsert_provider_model_entry_from_inputs(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("modal-provider-models-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_provider_models_editor(cx);
+                        })),
+                )
+                .child(
+                    Button::new("modal-provider-models-save")
+                        .primary()
+                        .with_size(Size::Small)
+                        .label("保存配置")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_provider_models_editor(cx);
+                        })),
+                ),
         )
         .into_any_element()
 }
@@ -2435,6 +3090,27 @@ fn render_cli_settings_modal(
                                     })),
                                 )
                             })
+                            .when(provider.id != "shell", |el| {
+                                let pid_models = provider.id.clone();
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "cli-edit-models-{}",
+                                        provider.id
+                                    )))
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Pencil)
+                                    .label("模型")
+                                    .tooltip("编辑该 CLI 的模型清单与探测策略")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_provider_models_editor(
+                                            pid_models.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "cli-edit-{}",
@@ -2631,24 +3307,13 @@ fn render_cli_settings_modal(
                 .items_start()
                 .gap_3()
                 .child(
-                    v_flex()
+                    div()
                         .flex_1()
                         .min_w(px(0.))
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("Agent 与 CLI 工具管理"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child("内置 16 种常用 CLI Agent，支持新版本自动识别、按需升级与一键卸载"),
-                        ),
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("Agent 与 CLI 工具管理"),
                 )
                 .child(
                     div().flex_shrink_0().child(
@@ -2974,9 +3639,22 @@ fn render_global_stage_routes_card(
         let supports_model = effective_provider
             .as_ref()
             .is_some_and(provider_supports_model_flag);
+        let supports_effort = effective_provider
+            .as_ref()
+            .is_some_and(provider_supports_effort_flag);
         let effective_pid = effective_provider
             .as_ref()
             .map(|p| p.id.clone())
+            .unwrap_or_default();
+        let cur_model_efforts: Vec<String> = slot_cfg
+            .model
+            .as_deref()
+            .and_then(|mid| {
+                app.cached_models_for_provider(&effective_pid)
+                    .into_iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.efforts)
+            })
             .unwrap_or_default();
         let policy_label = match slot_cfg.session_policy {
             StageSessionPolicy::NewSession => "新建干净会话",
@@ -2988,39 +3666,96 @@ fn render_global_stage_routes_card(
         };
 
         let weak_prov = cx.entity().downgrade();
+        let weak_effort = cx.entity().downgrade();
         let providers_for_menu = ai_providers.clone();
         let preferred_for_menu = preferred_name.clone();
         let cur_pid = slot_cfg.provider_id.clone();
+        let cur_model_for_eff = slot_cfg.model.clone();
+        let cur_effort = slot_cfg.effort.clone();
 
-        let model_cell = h_flex()
+        let mut model_cell = h_flex()
             .flex_1()
             .min_w(px(150.))
+            .gap_1()
             .items_center()
-            .child(render_searchable_model_picker(
+            .child(render_searchable_model_and_effort_picker(
                 format!("global-stage-model-{}", slot.as_tag()),
                 &effective_pid,
                 slot_cfg.model.as_deref(),
+                slot_cfg.effort.as_deref(),
                 supports_model,
+                supports_effort,
                 app,
                 window,
                 cx,
-                move |this, next_model, cx| {
-                    let clean = next_model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if this.global_stage_routes.slot(slot).model != clean {
-                        this.global_stage_routes.slot_mut(slot).model = clean;
-                        let _ = this
-                            .hub
-                            .save_global_stage_agent_routes(&this.global_stage_routes);
-                        this.auto_chain_retry_backoff.clear();
-                        cx.notify();
-                    }
+                move |this, next_model, next_effort, cx| {
+                    this.update_global_stage_slot_model_and_effort(
+                        slot,
+                        next_model,
+                        next_effort,
+                        cx,
+                    );
                 },
-            ))
-            .into_any_element();
+            ));
+        if supports_effort && (!cur_model_efforts.is_empty() || cur_effort.is_some()) {
+            let eff_label = cur_effort
+                .as_deref()
+                .map(|e| format!("强度: {e} ▾"))
+                .unwrap_or_else(|| "默认强度 ▾".to_string());
+            let efforts_menu = cur_model_efforts.clone();
+            model_cell = model_cell.child(
+                Button::new(SharedString::from(format!(
+                    "global-stage-effort-{}",
+                    slot.as_tag()
+                )))
+                .secondary()
+                .with_size(Size::XSmall)
+                .label(eff_label)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let w_def = weak_effort.clone();
+                    let m_def = cur_model_for_eff.clone();
+                    let is_def = cur_effort.is_none();
+                    menu = menu.item(
+                        PopupMenuItem::new("跟随默认")
+                            .checked(is_def)
+                            .on_click(move |_, _, cx| {
+                                if let Some(ent) = w_def.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.update_global_stage_slot_model_and_effort(
+                                            slot,
+                                            m_def.clone(),
+                                            None,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                    for eff in &efforts_menu {
+                        let w_item = weak_effort.clone();
+                        let m_item = cur_model_for_eff.clone();
+                        let eff_val = eff.clone();
+                        let checked = cur_effort.as_deref() == Some(eff.as_str());
+                        menu = menu.item(PopupMenuItem::new(eff.clone()).checked(checked).on_click(
+                            move |_, _, cx| {
+                                if let Some(ent) = w_item.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.update_global_stage_slot_model_and_effort(
+                                            slot,
+                                            m_item.clone(),
+                                            Some(eff_val.clone()),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ));
+                    }
+                    menu
+                }),
+            );
+        }
+        let model_cell = model_cell.into_any_element();
 
         rows_col = rows_col.child(
             h_flex()
@@ -3101,6 +3836,150 @@ fn render_global_stage_routes_card(
         );
     }
 
+    let global_replan_max = app.global_auto_critic_replan_max_rounds();
+    let ws_replan_info = app.active_workspace_id.map(|ws_id| {
+        let ws_cfg = app.hub.workspace_flow_config(ws_id);
+        let ws_eff = app.effective_auto_critic_replan_max_rounds(ws_id);
+        let ws_name = app
+            .active_workspace()
+            .map(|w| w.name)
+            .unwrap_or_else(|| "当前工作区".to_string());
+        (
+            ws_id,
+            ws_name,
+            ws_eff,
+            ws_cfg.auto_critic_replan_max_rounds.is_some(),
+        )
+    });
+
+    let mut replan_bar = h_flex()
+        .w_full()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border.opacity(0.6))
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .flex_wrap()
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child("挑刺自动回流上限（全局默认）"),
+                )
+                .child(
+                    Button::new("global-replan-max-dec")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .disabled(global_replan_max <= 1)
+                        .icon(LucideIcon::Minus)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_global_auto_critic_replan_max_rounds(
+                                global_replan_max.saturating_sub(1).max(1),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w(px(36.))
+                        .text_center()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(format!("{global_replan_max} 次")),
+                )
+                .child(
+                    Button::new("global-replan-max-inc")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .disabled(global_replan_max >= 10)
+                        .icon(LucideIcon::Plus)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_global_auto_critic_replan_max_rounds(
+                                (global_replan_max + 1).min(10),
+                                cx,
+                            );
+                        })),
+                ),
+        );
+
+    if let Some((ws_id, ws_name, ws_eff, is_ws_override)) = ws_replan_info {
+        replan_bar = replan_bar.child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{ws_name}{}",
+                            if is_ws_override { "" } else { " (跟随全局)" }
+                        )),
+                )
+                .child(
+                    Button::new("ws-replan-max-dec")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .disabled(ws_eff <= 1)
+                        .icon(LucideIcon::Minus)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.flow_set_auto_critic_replan_max_rounds(
+                                ws_id,
+                                Some(ws_eff.saturating_sub(1).max(1)),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w(px(36.))
+                        .text_center()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_ws_override {
+                            theme.primary
+                        } else {
+                            theme.foreground
+                        })
+                        .child(format!("{ws_eff} 次")),
+                )
+                .child(
+                    Button::new("ws-replan-max-inc")
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .disabled(ws_eff >= 10)
+                        .icon(LucideIcon::Plus)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.flow_set_auto_critic_replan_max_rounds(
+                                ws_id,
+                                Some((ws_eff + 1).min(10)),
+                                cx,
+                            );
+                        })),
+                )
+                .when(is_ws_override, |el| {
+                    el.child(
+                        Button::new("ws-replan-max-reset")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .label("恢复全局")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flow_set_auto_critic_replan_max_rounds(ws_id, None, cx);
+                            })),
+                    )
+                }),
+        );
+    }
+
     v_flex()
         .w_full()
         .p_3()
@@ -3111,30 +3990,19 @@ fn render_global_stage_routes_card(
         .border_color(theme.border)
         .child(
             h_flex()
-                .w_full()
-                .justify_between()
                 .items_center()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Icon::new(LucideIcon::Layers).size_3p5())
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("阶段默认协同策略"),
-                        ),
-                )
+                .gap_1p5()
+                .child(Icon::new(LucideIcon::Layers).size_3p5())
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("按阶段分别配置默认 CLI、模型与会话策略（实时落盘）"),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("阶段协同设置"),
                 ),
         )
         .child(rows_col)
+        .child(replan_bar)
         .into_any_element()
 }
 
@@ -3467,16 +4335,20 @@ fn render_project_spec_settings_modal(
     let requires_change_id = preview_cfg.code_repo_template.contains("{change_id}")
         || (effective_branch_pr && preview_cfg.spec_hub_template.contains("{change_id}"));
     let commit_preview = if commit_tpl_val.is_empty() {
-        "默认预览: feat(service-a): complete auth-v2（有单号时为 feat(service-a): #1024 auth-v2）"
+        "默认预览: feat(auth-v2): 阶段同步交付（支持 {slug} / {change_id} / {repo} / {title}）"
             .to_string()
     } else {
-        format!(
-            "预览: {}",
-            commit_tpl_val
-                .replace("{slug}", "auth-v2")
-                .replace("{change_id}", "1024")
-                .replace("{repo}", "service-a")
+        let rendered = render_commit_template(
+            Some(&commit_tpl_val),
+            &CommitTemplateContext {
+                slug: "auth-v2",
+                change_id: Some("1024"),
+                repo: "service-a",
+                title: "用户认证改版",
+            },
         )
+        .unwrap_or_default();
+        format!("预览: {rendered}")
     };
     let warn_color = ui_tokens::semantic_warning(&theme);
 
@@ -3500,21 +4372,11 @@ fn render_project_spec_settings_modal(
                 .justify_between()
                 .items_center()
                 .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(format!("协同与规范设置 · {proj_name}")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("配置新建工作区与交付提交的默认规则（全部可选，不配则各仓独立按需求名拉分支）"),
-                        ),
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(format!("协同与规范设置 · {proj_name}")),
                 )
                 .child(
                     Button::new("modal-spec-cfg-close")
@@ -3539,7 +4401,7 @@ fn render_project_spec_settings_modal(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child("需求总仓（可选 · 跨仓集中存 proposal.md）"),
+                                .child("需求总仓"),
                         )
                         .child({
                             let repos_for_menu = repos_list.clone();
@@ -3629,7 +4491,7 @@ fn render_project_spec_settings_modal(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("仅集中存放总需求提案 proposal.md，也是新建需求的默认路径；各仓设计/任务仍留在各自业务仓。单仓开发建议选“无”。"),
+                        .child("跨仓集中存放 proposal.md，单仓建议选“无”"),
                 )
                 .child(Input::new(&app.spec_settings_hub_path_input).small()),
         )
@@ -3877,11 +4739,11 @@ fn render_project_spec_settings_modal(
                         .text_color(theme.muted_foreground)
                         .child(if effective_branch_pr {
                             format!(
-                                "预览 (slug=auth-v2, change_id=1024, repo=service-a): 总仓={preview_hub_branch} | 业务仓={preview_code_branch}"
+                                "预览 (slug=auth-v2, 单号=1024, repo=service-a): 总仓={preview_hub_branch} | 业务仓={preview_code_branch}"
                             )
                         } else {
                             format!(
-                                "预览 (slug=auth-v2, change_id=1024, repo=service-a): 业务仓分支={preview_code_branch}"
+                                "预览 (slug=auth-v2, 单号=1024, repo=service-a): 业务仓分支={preview_code_branch}"
                             )
                         }),
                 )
@@ -4005,13 +4867,13 @@ fn render_project_spec_settings_modal(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("交付提交信息首行模板（可选）"),
+                        .child("交付提交首行模板"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("交付面板自动生成 Git commit 时的首行格式（支持 {slug} / {change_id} / {repo}），留空使用默认格式。"),
+                        .child("交付页与 Diff 页自动生成 Git 提交的首行模板（支持 {slug} / {change_id} / {repo} / {title}），留空使用默认中文格式。"),
                 )
                 .child(Input::new(&app.spec_settings_commit_tpl_input).small())
                 .child(
@@ -4149,7 +5011,7 @@ fn render_cli_edit_submodal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
                         .into_any_element(),
                 ))
                 .child(labeled_field(
-                    "默认启动参数（空格分隔）",
+                    "默认启动参数",
                     Input::new(&app.cli_args_input).small().into_any_element(),
                 ))
                 .child(
@@ -4157,7 +5019,7 @@ fn render_cli_edit_submodal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
                         .gap_2()
                         .child(
                             div().flex_1().child(labeled_field(
-                                "必需环境变量（逗号分隔）",
+                                "必需环境变量",
                                 Input::new(&app.cli_req_env_input)
                                     .small()
                                     .into_any_element(),
@@ -4165,7 +5027,7 @@ fn render_cli_edit_submodal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
                         )
                         .child(
                             div().flex_1().child(labeled_field(
-                                "注入环境变量（KEY=VALUE）",
+                                "注入环境变量",
                                 Input::new(&app.cli_env_pairs_input)
                                     .small()
                                     .into_any_element(),
@@ -4173,19 +5035,19 @@ fn render_cli_edit_submodal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
                         ),
                 )
                 .child(labeled_field(
-                    "原生安装命令（可选）",
+                    "原生安装命令",
                     Input::new(&app.cli_install_cmd_input)
                         .small()
                         .into_any_element(),
                 ))
                 .child(labeled_field(
-                    "原生升级命令（可选）",
+                    "原生升级命令",
                     Input::new(&app.cli_upgrade_cmd_input)
                         .small()
                         .into_any_element(),
                 ))
                 .child(labeled_field(
-                    "原生卸载命令（可选）",
+                    "原生卸载命令",
                     Input::new(&app.cli_uninstall_cmd_input)
                         .small()
                         .into_any_element(),
@@ -4868,7 +5730,7 @@ fn render_git_ops_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                 .flex_1()
                                 .text_xs()
                                 .text_color(tokens.info.fg)
-                                .child("基于 ~/.arbiter/tmp-merge-worktrees/ 临时 Detached Worktree 执行，不污染当前分支与主仓目录"),
+                                .child("基于隔离的临时 Worktree 执行，不污染当前分支与主仓目录"),
                         ),
                 )
             }),
@@ -11575,7 +12437,7 @@ fn render_amend_requirement_modal(
                         .text_xs()
                         .text_color(tokens.text_secondary)
                         .child(if two_phase {
-                            "阶段一由所选 AI 会话只读排查对现网代码与已完成任务的影响项；拍板更新 proposal.md 后再前往「② 方案」增量重算方案与任务。"
+                            "阶段一由所选 AI 会话只读排查对现网代码与已完成任务的影响项；拍板更新 proposal.md 后再前往「方案」页增量重算方案与任务。"
                         } else {
                             "直接递增 proposal.md 版本号并记录变更简述、标脏进行中/待审任务并向全员发送变更告警（不自动覆写技术方案与 tasks.md）。"
                         }),
@@ -12026,13 +12888,6 @@ fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyEl
                             this.close_bug_modal(cx);
                         })),
                 ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("测试缺陷提报后由 AI 自动归因，再由你确认分流"),
         )
         .child(
             h_flex()

@@ -2429,7 +2429,10 @@ fn install_macos_app_bundle(src_app: &Path, target_app: &Path) -> Result<()> {
         );
     }
     let _ = fs::remove_dir_all(&stage_backup);
-    let _ = Command::new("xattr").args(["-cr"]).arg(target_app).output();
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(target_app)
+        .output();
     let _ = Command::new("touch").arg(target_app).output();
     Ok(())
 }
