@@ -13741,6 +13741,7 @@ impl ArbiterApp {
             .or_else(|| flow_cfg.change_id.clone());
         self.openspec_refresh_seq = self.openspec_refresh_seq.wrapping_add(1);
         let req_seq = self.openspec_refresh_seq;
+        let seq_before_read = self.hub.spec_change_seq();
         self.openspec_loading = true;
         cx.notify();
 
@@ -13882,9 +13883,6 @@ impl ArbiterApp {
                     if has_active_change {
                         app.openspec_selected_root = snap.spec_root.clone();
                         app.openspec_selected_change = snap.selected_change.clone();
-                        if let Some(th) = tasks_hash_opt {
-                            app.last_tasks_poll_hash.insert(ws_id, th);
-                        }
                         let overlay_before_reconcile = app.hub.flow_get_overlay(ws_id);
                         let terms = app.hub.workspace_terminals(ws_id);
                         let now = now_unix_i64();
@@ -14022,7 +14020,16 @@ impl ArbiterApp {
                             &mut app.aborted_plan_reconcile_guard,
                         );
                         let overlay = app.hub.flow_get_overlay(ws_id);
-                        let flow_tasks = app.hub.sync_and_get_flow_tasks(ws_id, Some(&snap.tasks));
+                        let (flow_tasks, md_sync_applied) = app.hub.sync_and_get_flow_tasks_if_seq(
+                            ws_id,
+                            Some(&snap.tasks),
+                            seq_before_read,
+                        );
+                        if md_sync_applied
+                            && let Some(th) = tasks_hash_opt
+                        {
+                            app.last_tasks_poll_hash.insert(ws_id, th);
+                        }
                         let clear_apply = if let Some(ds) = app.board_apply_dispatch_state.get(&ws_id)
                             && ds.active_phase.as_deref() == Some("apply")
                         {
@@ -14362,17 +14369,10 @@ impl ArbiterApp {
 
     pub fn active_flow_tasks(&self, ws_id: WorkspaceId) -> Vec<FlowTask> {
         let cfg = self.hub.workspace_flow_config(ws_id);
-        if cfg.mode == FlowMode::Scratch {
-            self.hub.sync_and_get_flow_tasks(ws_id, None)
-        } else if cfg.active_change.is_none() {
+        if cfg.mode != FlowMode::Scratch && cfg.active_change.is_none() {
             Vec::new()
         } else {
-            let md_tasks = (self.openspec_snapshot_ws_id == Some(ws_id))
-                .then_some(self.openspec_snapshot.as_ref())
-                .flatten()
-                .filter(|s| s.selected_change == cfg.active_change)
-                .map(|s| s.tasks.as_slice());
-            self.hub.sync_and_get_flow_tasks(ws_id, md_tasks)
+            self.hub.sync_and_get_flow_tasks(ws_id, None)
         }
     }
 

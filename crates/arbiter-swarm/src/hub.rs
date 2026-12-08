@@ -205,7 +205,7 @@ impl SwarmHub {
     }
 
     pub fn spec_change_seq(&self) -> u64 {
-        self.spec_change_seq.load(Ordering::Relaxed)
+        self.spec_change_seq.load(Ordering::Acquire)
     }
 
     pub fn repo_change_seq(&self) -> u64 {
@@ -2724,8 +2724,13 @@ impl SwarmHub {
             IpcRequest::RepoSuggestList => self.handle_repo_suggest_list(env.workspace_id),
             IpcRequest::SpecStatus => {
                 let cfg = self.workspace_flow_config(env.workspace_id);
+                let seq_before_read = self.spec_change_seq();
                 let md_tasks = self.parse_all_workspace_tasks(env.workspace_id, &cfg);
-                let tasks = self.sync_and_get_flow_tasks(env.workspace_id, md_tasks.as_deref());
+                let (tasks, _) = self.sync_and_get_flow_tasks_if_seq(
+                    env.workspace_id,
+                    md_tasks.as_deref(),
+                    seq_before_read,
+                );
                 let overlay = self.flow_get_overlay(env.workspace_id);
                 let peers = self.list_peers(env.workspace_id);
                 let done_cnt = tasks
@@ -4795,8 +4800,13 @@ impl SwarmHub {
 
     pub fn refresh_flow_from_tasks_file(&self, workspace_id: Uuid) {
         let cfg = self.workspace_flow_config(workspace_id);
+        let seq_before_read = self.spec_change_seq();
         if let Some(parsed) = self.parse_all_workspace_tasks(workspace_id, &cfg) {
-            let _ = self.sync_and_get_flow_tasks(workspace_id, Some(&parsed));
+            let _ = self.sync_and_get_flow_tasks_if_seq(
+                workspace_id,
+                Some(&parsed),
+                seq_before_read,
+            );
         }
     }
 
@@ -4805,9 +4815,31 @@ impl SwarmHub {
         workspace_id: Uuid,
         md_tasks: Option<&[OpenSpecTaskItem]>,
     ) -> Vec<FlowTask> {
+        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, None)
+            .0
+    }
+
+    pub fn sync_and_get_flow_tasks_if_seq(
+        &self,
+        workspace_id: Uuid,
+        md_tasks: Option<&[OpenSpecTaskItem]>,
+        expected_spec_seq: u64,
+    ) -> (Vec<FlowTask>, bool) {
+        self.sync_and_get_flow_tasks_inner(workspace_id, md_tasks, Some(expected_spec_seq))
+    }
+
+    fn sync_and_get_flow_tasks_inner(
+        &self,
+        workspace_id: Uuid,
+        md_tasks: Option<&[OpenSpecTaskItem]>,
+        expected_spec_seq: Option<u64>,
+    ) -> (Vec<FlowTask>, bool) {
         let Ok(mut map) = self.workspaces.lock() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
+        let seq_matched = expected_spec_seq
+            .is_none_or(|expected| self.spec_change_seq.load(Ordering::Acquire) == expected);
+        let effective_md_tasks = if seq_matched { md_tasks } else { None };
         let ws = map.entry(workspace_id).or_default();
         let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
         let skey = active_overlay_key(&cfg);
@@ -4829,7 +4861,7 @@ impl SwarmHub {
                 &skey,
                 overlay,
             );
-            let outcome = if let Some(items) = md_tasks {
+            let outcome = if let Some(items) = effective_md_tasks {
                 merge_openspec_tasks_with_revision_ex(
                     items,
                     overlay,
@@ -4885,7 +4917,7 @@ impl SwarmHub {
                 update_workspace_task_done_state(&tasks_paths, k, title, false);
             }
         }
-        tasks_out
+        (tasks_out, seq_matched)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5015,6 +5047,7 @@ impl SwarmHub {
         overlay.tasks.push(task.clone());
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok(task)
@@ -5087,6 +5120,7 @@ impl SwarmHub {
         let cloned = task.clone();
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -5131,6 +5165,7 @@ impl SwarmHub {
         overlay.tasks.retain(|t| t.key != key);
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok(())
@@ -6275,6 +6310,7 @@ impl SwarmHub {
             auto_dispatched = Some(next_k);
         }
 
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok((cloned, auto_dispatched))
@@ -6392,6 +6428,7 @@ impl SwarmHub {
             auto_dispatched = Some(next_k);
         }
 
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok((cloned, auto_dispatched))
@@ -6568,6 +6605,7 @@ impl SwarmHub {
             );
         }
 
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok(cloned)
@@ -7915,6 +7953,7 @@ impl SwarmHub {
 
         update_workspace_task_done_state(&tasks_paths, key, &cloned.title, false);
 
+        self.spec_change_seq.fetch_add(1, Ordering::Release);
         drop(map);
         self.notify_ui();
         Ok(cloned)
