@@ -182,7 +182,7 @@ pub fn render_workspace_rail(
                                 .tooltip("导入根项目")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_all_modals();
-                                    this.show_add_project = true;
+                                    this.browse_root_project(cx);
                                     cx.notify();
                                 })),
                         )
@@ -595,19 +595,10 @@ pub fn render_workspace_rail(
                         .primary()
                         .with_size(Size::Small)
                         .icon(LucideIcon::FolderOpen)
-                        .label("选择目录导入")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.browse_root_project(cx);
-                        })),
-                )
-                .child(
-                    Button::new("empty-input-dir")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .label("手动输入路径...")
+                        .label("导入项目")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.close_all_modals();
-                            this.show_add_project = true;
+                            this.browse_root_project(cx);
                             cx.notify();
                         })),
                 ),

@@ -94,7 +94,7 @@ pub(crate) fn render_box_resize_grip(
         )
 }
 
-/// 渲染居中全局模态浮层（导入根项目 / 新建工作区 / CLI 配置管理 / CLI 编辑小窗 / 协同开发配置 / Git 分支与日志 / 更新升级）
+/// 渲染居中全局模态浮层（新建工作区 / CLI 配置管理 / CLI 编辑小窗 / 协同开发配置 / Git 分支与日志 / 更新升级）
 pub fn render_modal_overlay(
     app: &mut ArbiterApp,
     window: &mut Window,
@@ -122,8 +122,7 @@ pub fn render_modal_overlay(
         app.active_discovery_draft_id = None;
     }
 
-    if !app.show_add_project
-        && !app.show_new_workspace
+    if !app.show_new_workspace
         && app.pending_specs_modal_project_id.is_none()
         && !app.show_new_req_modal
         && !app.show_amend_modal
@@ -194,8 +193,6 @@ pub fn render_modal_overlay(
         Some(render_usage_modal(app, cx))
     } else if app.show_sessions_modal {
         Some(render_sessions_modal(app, cx))
-    } else if app.show_add_project {
-        Some(render_add_project_modal(app, cx))
     } else if app.show_new_workspace {
         Some(render_new_workspace_modal(app, cx))
     } else if app.show_git_ops_modal {
@@ -517,91 +514,6 @@ fn render_attachment_image_lightbox(
                         ),
                 ),
         )
-        .into_any_element()
-}
-
-fn render_add_project_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let (w, h) = app.box_size("add-project", 480.0, 200.0);
-    v_flex()
-        .id("modal-add-project-card")
-        .relative()
-        .occlude()
-        .w(px(w))
-        .min_h(px(h))
-        .p_5()
-        .gap_3()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("导入项目"),
-                )
-                .child(
-                    Button::new("modal-add-proj-close")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_add_project = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(
-            Button::new("modal-browse-root-dir")
-                .primary()
-                .with_size(Size::Medium)
-                .icon(LucideIcon::FolderOpen)
-                .label("浏览选择目录...")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.browse_root_project(cx);
-                })),
-        )
-        .child(Input::new(&app.add_project_input))
-        .child(
-            h_flex()
-                .mt_auto()
-                .gap_2()
-                .justify_end()
-                .child(
-                    Button::new("modal-add-proj-cancel")
-                        .ghost()
-                        .with_size(Size::Small)
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_add_project = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("modal-add-proj-confirm")
-                        .primary()
-                        .with_size(Size::Small)
-                        .label("导入")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_root_project_from_input(window, cx);
-                        })),
-                ),
-        )
-        .child(render_box_resize_grip(
-            "add-project",
-            (480.0, 200.0),
-            (380.0, 180.0),
-            &theme,
-            cx,
-        ))
         .into_any_element()
 }
 

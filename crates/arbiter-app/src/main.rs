@@ -920,7 +920,6 @@ impl Render for ArbiterApp {
                     && !this.show_sessions_modal
                     && !this.show_usage_modal
                     && this.rename_target.is_none()
-                    && !this.show_add_project
                     && !this.show_new_workspace
                     && this.pending_specs_modal_project_id.is_none()
                     && !this.show_new_req_modal
@@ -1066,7 +1065,6 @@ impl Render for ArbiterApp {
                         || this.rename_target.is_some()
                         || this.show_sessions_modal
                         || this.show_usage_modal
-                        || this.show_add_project
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
@@ -1141,7 +1139,6 @@ impl Render for ArbiterApp {
                         || this.show_sessions_modal
                         || this.show_usage_modal
                         || this.rename_target.is_some()
-                        || this.show_add_project
                         || this.show_new_workspace
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
@@ -1573,12 +1570,67 @@ impl Render for ArbiterApp {
 
         // 右下角轻量自动消失 Toast（不挤压界面布局）
         if let Some((is_err, msg)) = &self.status_banner {
-            let tone = if *is_err { &tokens.danger } else { &tokens.success };
-            let icon = if *is_err {
+            let (is_err, msg, copy_cmd, copied) = (
+                *is_err,
+                msg.clone(),
+                self.status_banner_copy_cmd.clone(),
+                self.status_banner_copied,
+            );
+            let tone = if is_err { &tokens.danger } else { &tokens.success };
+            let icon = if is_err {
                 LucideIcon::CircleAlert
             } else {
                 LucideIcon::CircleCheck
             };
+            let max_w = if copy_cmd.is_some() { px(560.) } else { px(440.) };
+            let mut body = v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(tokens.text_primary)
+                        .child(msg),
+                );
+            if let Some(cmd) = copy_cmd {
+                body = body
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(ui_tokens::RADIUS_SM))
+                            .bg(tokens.surface_elevated)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .font_family("Menlo")
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(tokens.text_primary)
+                            .child(cmd.clone()),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("banner-copy-cmd")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(if copied {
+                                    LucideIcon::Check
+                                } else {
+                                    LucideIcon::Copy
+                                })
+                                .label(if copied { "已复制" } else { "复制命令" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                    this.status_banner_copied = true;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
             shell = shell.child(
                 deferred(
                     h_flex()
@@ -1587,7 +1639,7 @@ impl Render for ArbiterApp {
                         .absolute()
                         .bottom(px(56.))
                         .right_4()
-                        .max_w(px(440.))
+                        .max_w(max_w)
                         .px_3()
                         .py_2p5()
                         .gap_2p5()
@@ -1603,15 +1655,7 @@ impl Render for ArbiterApp {
                                 .flex_shrink_0()
                                 .child(Icon::new(icon).size(px(15.)).text_color(tone.fg)),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .line_height(px(17.))
-                                .text_color(tokens.text_primary)
-                                .child(msg.clone()),
-                        )
+                        .child(body)
                         .child(
                             div()
                                 .id("banner-dismiss")
@@ -2351,7 +2395,7 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &AddRootProject, cx| {
             a.update(cx, |state, cx| {
                 state.close_all_modals();
-                state.show_add_project = true;
+                state.browse_root_project(cx);
                 cx.notify();
             });
         });

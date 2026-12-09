@@ -8,7 +8,7 @@
 
 1. **全仓编译检查**：在 `arbiter` Worktree 根目录执行 `cargo check --workspace`，确认 7 个 Crate 零编译错误。
 2. **脚本与权限清单语法检查**：执行 `bash -n scripts/package-app.sh` 与 `plutil -lint scripts/macos/entitlements.plist`，确认均无语法错误。
-3. **术语与路径泄露静态核查**：对 `crates/arbiter-app/src/` 检索 `proposal_version=`、`design_revision=`、`model_flag`、`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`右侧交付抽屉`、`② 方案`，确认均无命中（保留 Spec 允许的托管根目录与卸载确认真实路径）；确认 `crates/arbiter-app/src/updater.rs` 无 `xattr -cr` 全量剥离调用。
+3. **术语与路径泄露静态核查**：对 `crates/arbiter-app/src/` 检索 `proposal_version=`、`design_revision=`、`model_flag`、`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`右侧交付抽屉`、`② 方案`，确认均无命中（保留 Spec 允许的托管根目录与卸载确认真实路径）；确认 `crates/arbiter-app/src/updater.rs` 无 `xattr -cr` 全量剥离调用；确认全仓无 `show_add_project`、`render_add_project_modal`、`empty-input-dir` 残留。
 
 ---
 
@@ -49,6 +49,8 @@
 | TC-3A-01 | P0 看板四阶段核心区减噪 | 依次浏览「需求」「方案（文档/涉及仓库/挑刺与校验）」「开发」「BUG」「交付」主页面 | 「需求」协同模式仅单点显示且无「右侧交付抽屉」；「方案」无 9 分支长导游卡、5 分支自动回流 ≤16 字、无 `proposal_version=`/`design_revision=`；「交付」无风险不显一致性雷达、无干净仓冗余行、无未绑定 3 重重复、无 `SpecHub` 术语 |
 | TC-3A-02 | 32 处空态收口检查 | 分别触发无工作区、无变更、无任务、无缺陷（筛选空态）、无提交记录、未加载 OpenSpec 等空态 | 有紧邻行动按钮或加载态的空态均无副标题，其余副标题均 ≤12 字 |
 | TC-3A-03 | P1/P2 减噪与红线保留 | 检查任务时间轴与详情横幅、缺陷详情、顶栏与 Spotlight、左侧栏、设置与 LSP 弹窗 | 版本胶囊收纳紧凑；Spotlight 无底部教学栏、搜索按钮仅保留图标+`⌘P`；侧栏无项目计数灰块且字号统一 `text_xs()`；所有弹窗无内部路径/配置键泄露；侧栏 `@agent_name`、Tooltip 首行、5 主 Tab、离线 `Doing` 恢复横幅与空闲提示条完整保留 |
+| TC-3A-04 | 根项目导入去重与跨平台直达原生目录选择器（v6 方案 C） | 在 macOS 与至少一个非 macOS 平台（Windows 原生文件夹选择框或 Linux `xdg-desktop-portal` 目录选择器）清空项目进入侧栏无项目空态，依次查看空态卡片并分别点击空态主按钮、侧栏顶栏导入图标与系统菜单「添加根项目...」 | 空态卡片仅展示 1 个主按钮「导入项目」（无「手动输入路径...」次按钮）；3 处入口均一步直达系统原生目录选择器且不再弹出应用内「导入项目」中转弹窗；在 macOS 选择器内通过鼠标或 `⌘⇧G`、在 Windows/Linux 选择器内通过点击或地址栏选定目录后均正常导入根项目 |
+| TC-3A-05 | 取消目录选择零副作用与默认安装包无 `PATH` 报错恢复路径验收（v6 方案 C） | (a) 通过空态/顶栏/菜单三入口弹出系统原生目录选择器后点击取消或按 `Esc`；(b) 在 **macOS `.app`（如 `/Applications/Arbiter Beta.app/Contents/MacOS/arbiter`）或 Windows `%LOCALAPPDATA%` 默认安装环境、`PATH` 中无裸命令 `arbiter`、且安装路径与目标项目路径均含空格（已有既有项目写入 `projects.json`）** 下，触发 `prompt_for_paths` 返回 `Ok(Err(e))` 或通道关闭 `Err(_)`，点击「复制命令」→ 正常退出当前 Arbiter → 在终端粘贴并替换占位路径执行；另测一次传入非法不存在目录路径启动 | (a) 取消选择后无导入副作用、既有项目列表与活跃工作区保持不变且不弹出错误提示；(b) 报错或通道中断后弹出**常驻通知条（等待 >6 秒仍不消失）**，保留原始错误原因、展示基于当前实际安装可执行路径正确加引号的可复制恢复命令与「复制命令」按钮并明示先正常退出当前实例；先正常退出再执行复制的含空格路径命令后，新项目成功导入并**立即成为活跃项目**，`projects.json` 原有项目完整保留无并发覆写丢失；非法路径启动后界面明确暴露原始错误原因不静默吞错 |
 
 ---
 

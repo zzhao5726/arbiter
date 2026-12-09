@@ -1623,6 +1623,42 @@ pub fn save_terminal_prefs(cfg: &TerminalPrefsConfig) {
     save_terminal_prefs_to(&terminal_prefs_path(), cfg);
 }
 
+pub fn format_project_import_recovery_command(exe: Option<&std::path::Path>) -> String {
+    let exe_str = exe
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().into_owned());
+    #[cfg(windows)]
+    {
+        match exe_str {
+            Some(raw) => {
+                let cleaned = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                    rest.to_string()
+                } else {
+                    raw
+                };
+                let escaped = cleaned
+                    .replace('`', "``")
+                    .replace('"', "`\"")
+                    .replace('$', "`$");
+                format!(r#"& "{escaped}" "<项目目录路径>""#)
+            }
+            None => r#"arbiter "<项目目录路径>""#.to_string(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match exe_str {
+            Some(raw) => {
+                let escaped = raw.replace('\'', r"'\''");
+                format!("'{escaped}' '<项目目录路径>'")
+            }
+            None => "arbiter '<项目目录路径>'".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct WorkspaceGitCacheFile {
     #[serde(default)]
@@ -2455,8 +2491,6 @@ pub struct ArbiterApp {
     pub active_box_resize: Option<(&'static str, Point<Pixels>, (f32, f32), (f32, f32))>,
 
     // 侧边栏与全局弹窗
-    pub show_add_project: bool,
-    pub add_project_input: Entity<InputState>,
     pub show_new_workspace: bool,
     pub new_ws_name_input: Entity<InputState>,
     pub new_ws_prompt_input: Entity<TextareaState>,
@@ -2948,6 +2982,8 @@ pub struct ArbiterApp {
 
     // 悬浮 Toast 与关闭确认
     pub status_banner: Option<(bool, String)>,
+    pub status_banner_copy_cmd: Option<String>,
+    pub status_banner_copied: bool,
     pub notice_seq: u64,
     pub pending_exit_intent: Option<PendingExitIntent>,
     pub confirmed_exit_policy: Option<ExitTerminalPolicy>,
@@ -2971,11 +3007,22 @@ impl ArbiterApp {
         let mut raw_store = ProjectStore::load_from_home(&home)
             .unwrap_or_else(|_| ProjectStore::load_default().expect("初始化 ProjectStore 失败"));
 
+        let mut initial_project_id = None;
+        let mut initial_project_err = None;
         if let Some(dir) = initial_project {
-            let _ = raw_store.register_or_refresh_project(&dir);
+            match raw_store.register_or_refresh_project(&dir) {
+                Ok(pid) => initial_project_id = Some(pid),
+                Err(err) => {
+                    initial_project_err = Some(format!(
+                        "启动导入根项目失败（{}）: {err:#}",
+                        dir.display()
+                    ));
+                }
+            }
         }
 
-        let active_project_id = raw_store.registry.projects.first().map(|p| p.id);
+        let active_project_id =
+            initial_project_id.or_else(|| raw_store.registry.projects.first().map(|p| p.id));
         let active_workspace_id = active_project_id.and_then(|pid| {
             raw_store
                 .registry
@@ -3111,8 +3158,6 @@ impl ArbiterApp {
                 .placeholder("输入类名或符号名（支持驼峰如 US -> UserService）...")
         });
 
-        let add_project_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入本地项目目录路径"));
         let new_ws_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入工作区名称"));
         let new_ws_prompt_input = cx.new(|cx| {
@@ -3409,7 +3454,6 @@ impl ArbiterApp {
 
         let mut box_sizes: HashMap<&'static str, (f32, f32)> = HashMap::new();
         box_sizes.insert("global-search", (660.0, 500.0));
-        box_sizes.insert("add-project", (480.0, 200.0));
         box_sizes.insert("new-workspace", (680.0, 640.0));
         box_sizes.insert("cli-settings", (760.0, 560.0));
         box_sizes.insert("lsp-settings", (900.0, 640.0));
@@ -3426,15 +3470,6 @@ impl ArbiterApp {
         box_sizes.insert("sessions", (720.0, 520.0));
 
         let mut subscriptions = vec![
-            cx.subscribe_in(
-                &add_project_input,
-                window,
-                |this, _, ev: &InputEvent, window, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
-                        this.add_root_project_from_input(window, cx);
-                    }
-                },
-            ),
             cx.subscribe_in(
                 &new_ws_name_input,
                 window,
@@ -3949,8 +3984,6 @@ impl ArbiterApp {
             expanded_ro_ref: HashSet::new(),
             box_sizes,
             active_box_resize: None,
-            show_add_project: false,
-            add_project_input,
             show_new_workspace: false,
             new_ws_name_input,
             new_ws_prompt_input,
@@ -4404,6 +4437,8 @@ impl ArbiterApp {
             updater_test_releases_error: None,
             updater_test_panel_expanded: false,
             status_banner: None,
+            status_banner_copy_cmd: None,
+            status_banner_copied: false,
             notice_seq: 0,
             pending_exit_intent: None,
             confirmed_exit_policy: None,
@@ -4448,6 +4483,10 @@ impl ArbiterApp {
                 }
             }),
         ));
+
+        if let Some(err_msg) = initial_project_err {
+            app.set_persistent_notice_with_copy(true, err_msg, None, cx);
+        }
 
         app
     }
@@ -5073,6 +5112,8 @@ impl ArbiterApp {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let seq = self.notice_seq;
         self.status_banner = Some((is_error, msg.into()));
+        self.status_banner_copy_cmd = None;
+        self.status_banner_copied = false;
         cx.notify();
 
         let delay_ms = if is_error { 5000 } else { 2400 };
@@ -5083,6 +5124,8 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| {
                 if app.notice_seq == seq && app.pending_exit_intent.is_none() {
                     app.status_banner = None;
+                    app.status_banner_copy_cmd = None;
+                    app.status_banner_copied = false;
                     cx.notify();
                 }
             });
@@ -5093,6 +5136,22 @@ impl ArbiterApp {
     pub fn clear_notice(&mut self, cx: &mut Context<Self>) {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         self.status_banner = None;
+        self.status_banner_copy_cmd = None;
+        self.status_banner_copied = false;
+        cx.notify();
+    }
+
+    pub fn set_persistent_notice_with_copy(
+        &mut self,
+        is_error: bool,
+        msg: impl Into<String>,
+        copy_cmd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+        self.status_banner = Some((is_error, msg.into()));
+        self.status_banner_copy_cmd = copy_cmd.filter(|s| !s.trim().is_empty());
+        self.status_banner_copied = false;
         cx.notify();
     }
 
@@ -5570,20 +5629,6 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    pub fn add_root_project_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.add_project_input.read(cx).value().to_string();
-        let path = normalize_user_path(&raw);
-        if path.as_os_str().is_empty() {
-            self.set_notice(true, "请输入根项目本地目录路径", cx);
-            return;
-        }
-        if self.import_root_project_path(path, cx) {
-            self.show_add_project = false;
-            self.add_project_input
-                .update(cx, |i, cx| i.set_value("", window, cx));
-        }
-    }
-
     pub fn import_root_project_path(&mut self, raw_path: PathBuf, cx: &mut Context<Self>) -> bool {
         let res = {
             let Ok(mut store) = self.store.lock() else {
@@ -5633,17 +5678,33 @@ impl ArbiterApp {
             prompt: Some("选择根项目本地目录".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(chosen) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                if app.import_root_project_path(chosen, cx) {
-                    app.show_add_project = false;
+            let err_reason = match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    let Some(chosen) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |app, cx| {
+                        app.import_root_project_path(chosen, cx);
+                        cx.notify();
+                    });
+                    return;
                 }
-                cx.notify();
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => format!("打开系统目录选择器失败: {err:#}"),
+                Err(recv_err) => format!("目录选择器回调通道异常关闭: {recv_err}"),
+            };
+            let exe = std::env::current_exe().ok();
+            let cmd = format_project_import_recovery_command(exe.as_deref());
+            #[cfg(windows)]
+            let msg = format!(
+                "{err_reason}。请先正常退出当前 Arbiter 实例，再在终端将 <项目目录路径> 替换为目标项目路径后执行下方命令（若使用 CMD 请去掉开头 & ）"
+            );
+            #[cfg(not(windows))]
+            let msg = format!(
+                "{err_reason}。请先正常退出当前 Arbiter 实例，再在终端将 <项目目录路径> 替换为目标项目路径后执行下方命令"
+            );
+            let _ = this.update(cx, |app, cx| {
+                app.set_persistent_notice_with_copy(true, msg, Some(cmd), cx);
             });
         })
         .detach();
@@ -5871,7 +5932,6 @@ impl ArbiterApp {
             || self.show_sessions_modal
             || self.show_usage_modal
             || self.rename_target.is_some()
-            || self.show_add_project
             || self.show_new_workspace
             || self.pending_specs_modal_project_id.is_some()
             || self.show_new_req_modal
@@ -9242,7 +9302,6 @@ impl ArbiterApp {
         }
         self.bug_modal_open = false;
         self.bug_pending_action = None;
-        self.show_add_project = false;
         self.show_new_workspace = false;
         self.new_ws_spec_hub_branch_preset = None;
         self.pending_repo_remove_confirm = None;
