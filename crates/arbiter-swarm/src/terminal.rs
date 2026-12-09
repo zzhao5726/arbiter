@@ -2721,6 +2721,42 @@ impl ManagedTerminal {
         (message, false)
     }
 
+    /// 复用空闲终端前按需单次独立写入上下文紧缩命令（绝不进 bracketed paste、绝不置脏草稿锁）
+    pub fn try_submit_pre_compact_if_idle(&self, compact_cmd: &str) -> bool {
+        let cmd = compact_cmd.trim();
+        if cmd.is_empty() || cmd.contains('\r') || cmd.contains('\n') {
+            return false;
+        }
+        let Ok(_write_guard) = self.write_queue_lock.acquire() else {
+            return false;
+        };
+        {
+            let Ok(guard) = self.state.lock() else {
+                return false;
+            };
+            let ready = self.is_alive()
+                && !self.draft_dirty_needs_manual_check.load(Ordering::Acquire)
+                && !self.paste_submitting.load(Ordering::Acquire)
+                && guard.state == AgentState::Idle
+                && !guard.waiting_user_cooldown
+                && guard.last_unsubmitted_keystroke_at.is_none()
+                && guard
+                    .stop_idle_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if !ready {
+                return false;
+            }
+        }
+        if let Err(err) = self.writer.write_bytes(format!("{cmd}\r").as_bytes()) {
+            eprintln!(
+                "[arbiter-swarm] 复用终端 @{} 预紧缩命令写入失败: {err:#}",
+                self.agent_name
+            );
+            return false;
+        }
+        true
+    }
+
     /// 通过串行写队列与 Bracketed Paste / 单行落盘指针协议注入消息并动态延迟发送回车
     pub fn inject_bracketed_paste(&self, message: String) -> Result<()> {
         let write_guard = self.write_queue_lock.acquire()?;

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
 use arbiter_swarm::{
     critic_version, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay,
-    FlowTask, StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
+    FlowTask, StageFlowKind, StageSlot, SwarmTaskStatus, WorkspaceFlowConfig,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1058,7 +1058,52 @@ pub fn render_board_view(
                                     .unwrap_or("默认"),
                             )),
                     )
-                    .child(session_selector_el),
+                    .child(session_selector_el)
+                    .child({
+                        let mut pre_compact_btns = h_flex().items_center().gap_1();
+                        for slot in StageSlot::ALL {
+                            let slot_label = match slot {
+                                StageSlot::Planning => "规划",
+                                StageSlot::Critic => "挑刺",
+                                StageSlot::Implement => "实施",
+                            };
+                            let enabled = effective_routes.slot(slot).pre_compact_on_reuse;
+                            let w_pre_compact = w_menu_act.clone();
+                            let btn = Button::new(SharedString::from(format!(
+                                "board-overflow-pre-compact-{}",
+                                slot.as_tag()
+                            )))
+                            .with_size(Size::XSmall)
+                            .label(slot_label)
+                            .tooltip("复用同阶段空闲会话前先发送原生压缩命令（点击独立覆写工作区设置；Critic 含自动复用代码审查）")
+                            .on_click(move |_, _, cx| {
+                                if let Some(ent) = w_pre_compact.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.toggle_ws_stage_slot_pre_compact(ws_id, slot, cx);
+                                    });
+                                }
+                            });
+                            let btn = if enabled {
+                                btn.icon(LucideIcon::Check).primary()
+                            } else {
+                                btn.secondary()
+                            };
+                            pre_compact_btns = pre_compact_btns.child(btn);
+                        }
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("复用前压缩:"),
+                            )
+                            .child(pre_compact_btns)
+                    }),
             );
 
             let w_ext = w_menu_act.clone();

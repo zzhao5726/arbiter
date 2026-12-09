@@ -2011,20 +2011,27 @@ fn find_app_bundle_in_dir(dir: &Path, expected_bundle_name: &str, depth: usize) 
     if depth > 3 {
         return None;
     }
+    let direct = dir.join(expected_bundle_name);
+    if let Ok(meta) = fs::symlink_metadata(&direct)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        return Some(direct);
+    }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            if p.extension().is_some_and(|e| e == "app")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == expected_bundle_name)
-            {
-                return Some(p);
-            }
-            if let Some(found) = find_app_bundle_in_dir(&p, expected_bundle_name, depth + 1) {
-                return Some(found);
-            }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if p.extension().is_some_and(|e| e == "app") {
+            continue;
+        }
+        if let Some(found) = find_app_bundle_in_dir(&p, expected_bundle_name, depth + 1) {
+            return Some(found);
         }
     }
     None
@@ -2217,7 +2224,7 @@ where
             }
             let src_app = find_app_bundle_in_dir(&extract_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("解压包中未找到 {expected_bundle_name}"))?;
-            install_macos_app_bundle(&src_app, &target_app)?;
+            install_macos_app_bundle(&src_app, &extract_dir, &target_app)?;
             let _ = fs::remove_dir_all(&extract_dir);
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2240,7 +2247,7 @@ where
             }
             let src_app = find_app_bundle_in_dir(&extract_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("解压包中未找到 {expected_bundle_name}"))?;
-            install_macos_app_bundle(&src_app, &target_app)?;
+            install_macos_app_bundle(&src_app, &extract_dir, &target_app)?;
             let _ = fs::remove_dir_all(&extract_dir);
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2252,7 +2259,22 @@ where
             });
         } else if low.ends_with(".dmg") {
             let mnt_dir = update_dir.join("mnt");
-            let _ = fs::create_dir_all(&mnt_dir);
+            if fs::symlink_metadata(&mnt_dir).is_ok() {
+                if is_macos_mountpoint(&mnt_dir)? {
+                    let _ = Command::new("hdiutil")
+                        .args(["detach", "-force"])
+                        .arg(&mnt_dir)
+                        .output();
+                    if is_macos_mountpoint(&mnt_dir)? {
+                        bail!(
+                            "残留 DMG 挂载点无法卸载，已中止安装以避免误删数据: {}",
+                            mnt_dir.display()
+                        );
+                    }
+                }
+                let _ = fs::remove_dir_all(&mnt_dir);
+            }
+            fs::create_dir_all(&mnt_dir)?;
             let attach = Command::new("hdiutil")
                 .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
                 .arg(&mnt_dir)
@@ -2260,6 +2282,9 @@ where
                 .output()
                 .context("挂载 DMG 失败")?;
             if !attach.status.success() {
+                if matches!(is_macos_mountpoint(&mnt_dir), Ok(false)) {
+                    let _ = fs::remove_dir_all(&mnt_dir);
+                }
                 bail!(
                     "挂载 DMG 失败: {}",
                     String::from_utf8_lossy(&attach.stderr).trim()
@@ -2267,11 +2292,28 @@ where
             }
             let copy_res = find_app_bundle_in_dir(&mnt_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("DMG 内未找到 {expected_bundle_name}"))
-                .and_then(|src_app| install_macos_app_bundle(&src_app, &target_app));
+                .and_then(|src_app| install_macos_app_bundle(&src_app, &mnt_dir, &target_app));
             let _ = Command::new("hdiutil")
                 .args(["detach", "-force"])
                 .arg(&mnt_dir)
                 .output();
+            match is_macos_mountpoint(&mnt_dir) {
+                Ok(false) => {
+                    let _ = fs::remove_dir_all(&mnt_dir);
+                }
+                Ok(true) => {
+                    eprintln!(
+                        "[arbiter-updater] 警告: 安装后 DMG 挂载点仍未卸载，已跳过删除目录: {}",
+                        mnt_dir.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[arbiter-updater] 警告: 安装后校验 DMG 挂载状态失败，已跳过删除目录 {}: {e}",
+                        mnt_dir.display()
+                    );
+                }
+            }
             copy_res?;
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2405,7 +2447,85 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos_app_bundle(src_app: &Path, target_app: &Path) -> Result<()> {
+fn ensure_bundle_inside_root(src_app: &Path, allowed_root: &Path, target_app: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src_app)
+        .with_context(|| format!("读取更新源包元数据失败: {}", src_app.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("更新源包必须是常规目录而非符号链接: {}", src_app.display());
+    }
+    let src_canon = fs::canonicalize(src_app)
+        .with_context(|| format!("解析更新源包真实路径失败: {}", src_app.display()))?;
+    let root_canon = fs::canonicalize(allowed_root)
+        .with_context(|| format!("解析更新根目录真实路径失败: {}", allowed_root.display()))?;
+    if !src_canon.starts_with(&root_canon) {
+        bail!(
+            "更新源包超出允许根目录范围: {} (root: {})",
+            src_canon.display(),
+            root_canon.display()
+        );
+    }
+    if fs::symlink_metadata(target_app).is_ok()
+        && let Ok(target_canon) = fs::canonicalize(target_app)
+        && (src_canon == target_canon
+            || src_canon.starts_with(&target_canon)
+            || target_canon.starts_with(&src_canon))
+    {
+        bail!(
+            "更新源包与目标应用路径非法重叠: src={}, target={}",
+            src_canon.display(),
+            target_canon.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_mountpoint(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("读取挂载目录状态失败: {}", dir.display()));
+        }
+    }
+    let target_canon = fs::canonicalize(dir)
+        .with_context(|| format!("解析挂载目录真实路径失败: {}", dir.display()))?;
+    let out = Command::new("hdiutil")
+        .arg("info")
+        .output()
+        .context("执行 hdiutil info 查询挂载状态失败")?;
+    if !out.status.success() {
+        bail!(
+            "hdiutil info 查询失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if !line.trim_start().starts_with("/dev/") {
+            continue;
+        }
+        let Some(last_field) = line
+            .split('\t')
+            .rev()
+            .map(|s| s.trim_end_matches('\r'))
+            .find(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if last_field.starts_with('/')
+            && let Ok(mp_canon) = fs::canonicalize(last_field)
+            && mp_canon == target_canon
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_app_bundle(src_app: &Path, allowed_root: &Path, target_app: &Path) -> Result<()> {
+    ensure_bundle_inside_root(src_app, allowed_root, target_app)?;
     let stage_backup = target_app.with_extension("app.old");
     let _ = fs::remove_dir_all(&stage_backup);
     if target_app.exists() {

@@ -30,3 +30,14 @@
 #### Scenario: macOS 移入废纸篓不触发访达 Automation 弹窗且保留失败降级弹窗
 - **WHEN** 用户在 macOS 端通过工作区文件树删除文件或目录触发移入废纸篓
 - **THEN** 系统通过 `NSFileManager` 完成移入废纸篓且不弹出「控制访达」授权弹窗；若因权限或系统异常导致移入废纸篓失败，仍按既有逻辑写入 `trash_failed_err` 并弹出永久删除二次确认
+
+### Requirement: macOS .dmg 自更新镜像包禁跟符号链接安全替换与挂载清理
+`arbiter-app` 执行 macOS `.dmg`/`.tar.gz`/`.zip` 自更新或侧装时，`find_app_bundle_in_dir` MUST 先查直属目标 `.app` 并用 `symlink_metadata` 跳过符号链接与非目标 `.app` 内部目录；`install_macos_app_bundle` 备份前 MUST 经新增 `ensure_bundle_inside_root` 校验源非软链、位于挂载/解压根内且不与 `target_app` 互含；`is_macos_mountpoint` MUST 先对目录 `canonicalize` 并兼容含空格路径，以 `detach` 后重查结果为准；仅挂载前 `detach` 失败中止，收尾失败告警跳过删目录不回退已装。
+
+#### Scenario: 含 /Applications 符号链接的 .dmg/.tar.gz/.zip 准确替换并阻断祖先后代越界
+- **WHEN** 已在 `/Applications` 安装旧版 `Arbiter Test.app`（或 `Arbiter.app`），安装含 `Applications -> /Applications` 软链的 `.dmg`、或经 `.tar.gz`/`.zip` 更新传入位于 `target_app` 任意子目录/互为祖先后代的异常源包路径
+- **THEN** `find_app_bundle_in_dir` 直接命中根目录直属新版 `.app` 并跳过 `Applications` 软链；前置新增 `ensure_bundle_inside_root` 校验在 `.dmg`/`.tar.gz`/`.zip` 三分支（均早于 `fs::rename` 备份旧包）强制断言 `src_canon.starts_with(&root_canon)` 且 `src_canon != target_canon && !src_canon.starts_with(&target_canon) && !target_canon.starts_with(&src_canon)`，越界或自含立即报错中止不破坏现存安装；合规后经 `ditto`、仅清 `com.apple.quarantine` 与重启完成升级，无 `Cannot get the real path` 报错
+
+#### Scenario: 基于 is_macos_mountpoint 精确判定卸载结果与区分挂载前后失败处理
+- **WHEN** `mnt` 路径含空格或处于 `/tmp`（规范化为 `/private/tmp`）并存在普通非挂载脏目录或真实占用 `.dmg` 挂载点（含模拟叠挂下 `hdiutil detach -force` 返回退出码 16 但实际已卸载、以及挂载前 vs 安装完成后 `detach` 真实失败场景）
+- **THEN** `is_macos_mountpoint(&mnt_dir)` 先 `canonicalize(&mnt_dir)` 并安全解析含空格挂载点路径；`hdiutil detach -force` 后统一以重调 `is_macos_mountpoint` 返回 `Ok(false)` 判定卸载成功（不被叠挂退出码 16 误伤）；挂载前若仍处于挂载状态且 `detach` 后重查仍为挂载点则立即报错中止并严禁调用 `fs::remove_dir_all`；安装已完成后的收尾卸载若失败仅记录警告并跳过删除空 `mnt` 目录，绝不令已成功覆盖的新版安装报错或回退

@@ -59,6 +59,7 @@ actions!(
         OpenUsageModal,
         AddRootProject,
         NewWorkspace,
+        ImportFromStandardFlavor,
         OpenSessionsModal,
         NewCodeFile,
         SaveActiveFile,
@@ -921,6 +922,7 @@ impl Render for ArbiterApp {
                     && !this.show_usage_modal
                     && this.rename_target.is_none()
                     && !this.show_new_workspace
+                    && !this.show_import_standard_modal
                     && this.pending_specs_modal_project_id.is_none()
                     && !this.show_new_req_modal
                     && this.pending_delete_fs_target.is_none()
@@ -1066,6 +1068,7 @@ impl Render for ArbiterApp {
                         || this.show_sessions_modal
                         || this.show_usage_modal
                         || this.show_new_workspace
+                        || this.show_import_standard_modal
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
                         || this.show_create_task_modal
@@ -1140,6 +1143,7 @@ impl Render for ArbiterApp {
                         || this.show_usage_modal
                         || this.rename_target.is_some()
                         || this.show_new_workspace
+                        || this.show_import_standard_modal
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
                         || this.pending_delete_fs_target.is_some()
@@ -2288,18 +2292,28 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::action(format!("退出 {app_name}"), QuitApp),
     ]);
 
+    let mut file_items = vec![
+        MenuItem::action("添加根项目...", AddRootProject),
+        MenuItem::action("新建工作区...", NewWorkspace),
+    ];
+    if arbiter_workspace::is_test_flavor() {
+        file_items.push(MenuItem::action(
+            "从正式版导入...",
+            ImportFromStandardFlavor,
+        ));
+    }
+    file_items.extend([
+        MenuItem::action("新建文件...", NewCodeFile),
+        MenuItem::action("会话管理...", OpenSessionsModal),
+        MenuItem::separator(),
+        MenuItem::action("保存文件", SaveActiveFile),
+        MenuItem::action("全部保存", SaveAllFiles),
+        MenuItem::action("开启/关闭自动保存", ToggleAutoSave),
+    ]);
+
     vec![
         Menu::new(app_name).items(app_items),
-        Menu::new("文件").items(vec![
-            MenuItem::action("添加根项目...", AddRootProject),
-            MenuItem::action("新建工作区...", NewWorkspace),
-            MenuItem::action("新建文件...", NewCodeFile),
-            MenuItem::action("会话管理...", OpenSessionsModal),
-            MenuItem::separator(),
-            MenuItem::action("保存文件", SaveActiveFile),
-            MenuItem::action("全部保存", SaveAllFiles),
-            MenuItem::action("开启/关闭自动保存", ToggleAutoSave),
-        ]),
+        Menu::new("文件").items(file_items),
         Menu::new("编辑").items(vec![
             MenuItem::os_action("撤销", gpui_kit::component::input::Undo, OsAction::Undo),
             MenuItem::os_action("重做", gpui_kit::component::input::Redo, OsAction::Redo),
@@ -2409,6 +2423,12 @@ fn register_app_menu_handlers(
                 state.show_new_workspace = true;
                 cx.notify();
             });
+        });
+    }
+    if arbiter_workspace::is_test_flavor() {
+        let a = app.clone();
+        cx.on_action(move |_: &ImportFromStandardFlavor, cx| {
+            a.update(cx, |state, cx| state.open_import_standard_modal(cx));
         });
     }
     {

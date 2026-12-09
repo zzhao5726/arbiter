@@ -306,6 +306,7 @@ pub struct SwarmHub {
     pty_host_bin: RwLock<Option<PathBuf>>,
     pty_host_degraded: AtomicBool,
     provider_approval_patterns: RwLock<HashMap<String, Vec<String>>>,
+    compact_cmds_by_provider: RwLock<HashMap<String, String>>,
     restored_workspaces: Mutex<HashSet<Uuid>>,
     self_weak: OnceLock<Weak<Self>>,
     ui_wakeup: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -337,6 +338,7 @@ impl SwarmHub {
             pty_host_bin: RwLock::new(None),
             pty_host_degraded: AtomicBool::new(false),
             provider_approval_patterns: RwLock::new(HashMap::new()),
+            compact_cmds_by_provider: RwLock::new(HashMap::new()),
             restored_workspaces: Mutex::new(HashSet::new()),
             self_weak: OnceLock::new(),
             ui_wakeup: Arc::new(RwLock::new(None)),
@@ -367,6 +369,37 @@ impl SwarmHub {
         if let Ok(mut g) = self.provider_approval_patterns.write() {
             *g = patterns;
         }
+    }
+
+    pub fn set_provider_compact_cmds(&self, cmds: HashMap<String, String>) {
+        let filtered: HashMap<String, String> = cmds
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+                    None
+                } else {
+                    Some((k, trimmed.to_string()))
+                }
+            })
+            .collect();
+        if let Ok(mut g) = self.compact_cmds_by_provider.write() {
+            *g = filtered;
+        }
+    }
+
+    /// 批量失效指定工作区的磁盘派生缓存（仅清理 session_records / flow_config / flow_overlays，不触发 spec_dirty，不触碰 terminals / inboxes）
+    pub fn invalidate_workspace_disk_caches(&self, workspace_ids: &[Uuid]) {
+        if let Ok(mut map) = self.workspaces.lock() {
+            for ws_id in workspace_ids {
+                if let Some(ws) = map.get_mut(ws_id) {
+                    ws.session_records = None;
+                    ws.flow_config = None;
+                    ws.flow_overlays.clear();
+                }
+            }
+        }
+        self.notify_ui();
     }
 
     pub fn is_workspace_restored(&self, ws_id: Uuid) -> bool {
@@ -3264,6 +3297,7 @@ impl SwarmHub {
         delivered_kind: &str,
         is_auto_hop: bool,
         delivery_meta: Option<PendingDeliveryMeta>,
+        pre_compact_slot: Option<StageSlot>,
     ) -> Result<DeliveryDisposition> {
         #[cfg(test)]
         if std::mem::take(&mut ws.fail_next_delivery) {
@@ -3330,6 +3364,27 @@ impl SwarmHub {
             };
 
         if can_inject_now {
+            if let Some(slot) = pre_compact_slot
+                && term.agent_state() == AgentState::Idle
+            {
+                let effective_routes =
+                    Self::ensure_flow_config_locked(&self.arbiter_home, ws_id, ws)
+                        .stage_agent_routes
+                        .unwrap_or_else(|| {
+                            crate::flow::load_global_stage_agent_routes(&self.arbiter_home)
+                        });
+                if effective_routes.slot(slot).pre_compact_on_reuse {
+                    let compact_cmd = self
+                        .compact_cmds_by_provider
+                        .read()
+                        .ok()
+                        .and_then(|cmds| cmds.get(&term.provider_id).cloned())
+                        .filter(|cmd| !cmd.trim().is_empty());
+                    if let Some(cmd) = compact_cmd {
+                        let _ = term.try_submit_pre_compact_if_idle(&cmd);
+                    }
+                }
+            }
             let injected = format_injected_message(from, &from_header, &payload);
             if let Some(meta) = delivery_meta.clone() {
                 match self.start_cancellable_inject_locked(
@@ -3457,6 +3512,7 @@ impl SwarmHub {
             delivered_kind,
             is_auto_hop,
             None,
+            None,
         )?;
         Ok(!matches!(disp, DeliveryDisposition::QueuedInInbox))
     }
@@ -3468,6 +3524,17 @@ impl SwarmHub {
         target: &str,
         message: String,
     ) -> Result<()> {
+        self.dispatch_system_message_with_pre_compact(workspace_id, target, message, None)
+    }
+
+    /// 后台系统指令派发入口（支持复用空闲终端前按阶段槽位触发预紧缩）
+    pub fn dispatch_system_message_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        target_agent: &str,
+        content: String,
+        pre_compact_slot: Option<StageSlot>,
+    ) -> Result<()> {
         let mut map = self
             .workspaces
             .lock()
@@ -3475,14 +3542,16 @@ impl SwarmHub {
         let ws = map
             .get_mut(&workspace_id)
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
-        self.deliver_or_enqueue_locked(
+        self.deliver_or_enqueue_with_meta_locked(
             workspace_id,
             ws,
-            target,
+            target_agent,
             "system",
-            message,
+            content,
             "system_dispatch",
             false,
+            None,
+            pre_compact_slot,
         )?;
         drop(map);
         self.notify_ui();
@@ -4037,6 +4106,17 @@ impl SwarmHub {
         target: &str,
         message: String,
     ) -> Result<()> {
+        self.dispatch_human_message_with_pre_compact(workspace_id, target, message, None)
+    }
+
+    /// 人类派发消息入口（支持复用空闲终端前按阶段槽位触发预紧缩）
+    pub fn dispatch_human_message_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        target_agent: &str,
+        content: String,
+        pre_compact_slot: Option<StageSlot>,
+    ) -> Result<()> {
         let mut map = self
             .workspaces
             .lock()
@@ -4046,14 +4126,16 @@ impl SwarmHub {
             .with_context(|| format!("工作区 {workspace_id} 尚无活跃终端"))?;
         Self::reset_auto_hop_locked(&self.arbiter_home, workspace_id, ws);
 
-        self.deliver_or_enqueue_locked(
+        self.deliver_or_enqueue_with_meta_locked(
             workspace_id,
             ws,
-            target,
+            target_agent,
             "user",
-            message,
+            content,
             "human_dispatch",
             false,
+            None,
+            pre_compact_slot,
         )?;
         drop(map);
         self.notify_ui();
@@ -6819,6 +6901,7 @@ impl SwarmHub {
             task_key: String,
             actor: String,
             target_rev: Option<String>,
+            auto_reused_reviewer: bool,
             review_msg: String,
             revision: u32,
             review_rounds: u32,
@@ -6927,7 +7010,7 @@ impl SwarmHub {
         let targets: Vec<InterceptedTarget> = raw_targets
             .into_iter()
             .map(|r| {
-                let target_rev = r
+                let (target_rev, auto_reused_reviewer) = if let Some(rev) = r
                     .preferred_reviewer
                     .as_deref()
                     .filter(|rev| {
@@ -6939,17 +7022,22 @@ impl SwarmHub {
                         )
                     })
                     .map(|rev| rev.trim().trim_start_matches('@').to_string())
-                    .or_else(|| {
-                        Self::resolve_code_review_agent_locked(
-                            &ws.terminals,
-                            skey,
-                            r.assignee.as_deref(),
-                        )
-                    });
+                {
+                    (Some(rev), false)
+                } else if let Some(rev) = Self::resolve_code_review_agent_locked(
+                    &ws.terminals,
+                    skey,
+                    r.assignee.as_deref(),
+                ) {
+                    (Some(rev), true)
+                } else {
+                    (None, false)
+                };
                 InterceptedTarget {
                     task_key: r.task_key,
                     actor: r.actor,
                     target_rev,
+                    auto_reused_reviewer,
                     review_msg: r.review_msg,
                     revision: r.revision,
                     review_rounds: r.review_rounds,
@@ -7002,6 +7090,7 @@ impl SwarmHub {
                     "review_handoff",
                     true,
                     Some(PendingDeliveryMeta::CodeReview(identity)),
+                    item.auto_reused_reviewer.then_some(StageSlot::Critic),
                 ) {
                     Self::mark_review_undelivered_in_ws_locked(
                         &self.arbiter_home,
@@ -7582,6 +7671,24 @@ impl SwarmHub {
         actor: &str,
         explicit_assignee: Option<String>,
     ) -> Result<FlowTask> {
+        self.flow_dispatch_task_with_pre_compact(
+            workspace_id,
+            key,
+            actor,
+            explicit_assignee,
+            None,
+        )
+    }
+
+    /// 派发任务至实现终端（支持复用空闲终端前按阶段槽位触发预紧缩）
+    pub fn flow_dispatch_task_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        key: &str,
+        actor: &str,
+        explicit_assignee: Option<String>,
+        pre_compact_slot: Option<StageSlot>,
+    ) -> Result<FlowTask> {
         let prompt_dir = self
             .arbiter_home
             .join("workspaces")
@@ -7605,6 +7712,7 @@ impl SwarmHub {
             actor,
             explicit_assignee,
             &base_heads,
+            pre_compact_slot,
         )?;
         self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
@@ -7622,6 +7730,7 @@ impl SwarmHub {
         actor: &str,
         explicit_assignee: Option<String>,
         base_heads: &HashMap<String, String>,
+        pre_compact_slot: Option<StageSlot>,
     ) -> Result<FlowTask> {
         let arbiter_home = &self.arbiter_home;
         let cfg = Self::ensure_flow_config_locked(arbiter_home, workspace_id, ws);
@@ -7634,7 +7743,7 @@ impl SwarmHub {
         let actor_clean = actor.trim().trim_start_matches('@');
         let actor_exclude = (!is_human_actor(actor_clean)).then_some(actor_clean);
 
-        let (task_group, task_title, task_rev, resolved_target) = {
+        let (task_group, task_title, task_rev, resolved_target, resolved_via_stage_reuse) = {
             let (task_group, task_title, task_assignee, task_reviewer, is_manual) = {
                 let overlay = Self::ensure_overlay_locked(arbiter_home, workspace_id, ws, &skey);
                 let snapshot_tasks = overlay.tasks.clone();
@@ -7664,6 +7773,7 @@ impl SwarmHub {
                 raw.map(|s| s.trim().trim_start_matches('@').to_string())
                     .filter(|s| !s.is_empty() && !is_human_actor(s))
             };
+            let mut resolved_via_stage_reuse = false;
             let target = sanitize_ai_assignee(explicit_assignee)
                 .or_else(|| {
                     sanitize_ai_assignee(task_assignee).filter(|name| {
@@ -7673,6 +7783,7 @@ impl SwarmHub {
                     })
                 })
                 .or_else(|| {
+                    resolved_via_stage_reuse = true;
                     Self::resolve_stage_agent_locked(
                         arbiter_home,
                         ws,
@@ -7698,7 +7809,13 @@ impl SwarmHub {
             } else {
                 None
             };
-            (task_group, task_title, rev, target)
+            (
+                task_group,
+                task_title,
+                rev,
+                target,
+                resolved_via_stage_reuse,
+            )
         };
 
         let (spec_root, active_chg) = if cfg.mode == FlowMode::Scratch {
@@ -7724,11 +7841,23 @@ impl SwarmHub {
             msg.push_str(&arbiter_plugin::openspec_bug_fix_escalate_clause(fix_bug_id));
         }
 
+        let effective_pre_compact = pre_compact_slot.or_else(|| {
+            if !resolved_via_stage_reuse {
+                return None;
+            }
+            let effective_routes = cfg
+                .stage_agent_routes
+                .clone()
+                .unwrap_or_else(|| crate::flow::load_global_stage_agent_routes(arbiter_home));
+            (effective_routes.slot(StageSlot::Implement).session_policy
+                == crate::flow::StageSessionPolicy::ReusePhase)
+                .then_some(StageSlot::Implement)
+        });
         let is_human = is_human_actor(actor);
         if is_human {
             Self::reset_auto_hop_locked(arbiter_home, workspace_id, ws);
         }
-        self.deliver_or_enqueue_locked(
+        self.deliver_or_enqueue_with_meta_locked(
             workspace_id,
             ws,
             &resolved_target,
@@ -7736,6 +7865,8 @@ impl SwarmHub {
             msg,
             "task_assign",
             !is_human,
+            None,
+            effective_pre_compact,
         )?;
 
         let now = now_unix_ts();
@@ -8147,7 +8278,7 @@ impl SwarmHub {
             .then_some(actor_clean.as_str());
         let now = now_unix_ts();
 
-        let (is_manual, effective_rev, review_msg, task_rev, task_rounds) = {
+        let (is_manual, effective_rev, auto_reused_reviewer, review_msg, task_rev, task_rounds) = {
             let terminals_ref = &ws.terminals;
             let overlay = ws
                 .flow_overlays
@@ -8174,29 +8305,33 @@ impl SwarmHub {
                 let clean = name.trim().trim_start_matches('@');
                 task_assignee_clean.as_deref() != Some(clean) && actor_exclude != Some(clean)
             };
-            let effective_rev = if is_manual || !cfg.external_code_review {
-                None
+            let (effective_rev, auto_reused_reviewer) = if is_manual || !cfg.external_code_review {
+                (None, false)
+            } else if let Some(rev) = task
+                .reviewer
+                .as_deref()
+                .filter(|r| {
+                    is_not_excluded(r)
+                        && Self::is_compliant_code_review_terminal(terminals_ref, r, &skey, None)
+                })
+                .map(|r| r.trim().trim_start_matches('@').to_string())
+            {
+                (Some(rev), false)
+            } else if let Some(rev) = terminals_ref
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    t.is_alive()
+                        && t.provider_id != "shell"
+                        && is_not_excluded(&t.agent_name)
+                        && is_code_review_phase_tag(t.phase_tag().as_deref(), &skey)
+                })
+                .max_by_key(|(idx, t)| (t.last_output_at(), *idx))
+                .map(|(_, t)| t.agent_name.clone())
+            {
+                (Some(rev), true)
             } else {
-                task.reviewer
-                    .as_deref()
-                    .filter(|r| {
-                        is_not_excluded(r)
-                            && Self::is_compliant_code_review_terminal(terminals_ref, r, &skey, None)
-                    })
-                    .map(|r| r.trim().trim_start_matches('@').to_string())
-                    .or_else(|| {
-                        terminals_ref
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, t)| {
-                                t.is_alive()
-                                    && t.provider_id != "shell"
-                                    && is_not_excluded(&t.agent_name)
-                                    && is_code_review_phase_tag(t.phase_tag().as_deref(), &skey)
-                            })
-                            .max_by_key(|(idx, t)| (t.last_output_at(), *idx))
-                            .map(|(_, t)| t.agent_name.clone())
-                    })
+                (None, false)
             };
             task.status = SwarmTaskStatus::Review;
             task.stop_hook_hint = false;
@@ -8247,7 +8382,14 @@ impl SwarmHub {
                     &task.note
                 }
             );
-            (is_manual, effective_rev, msg, task.revision, task.review_rounds)
+            (
+                is_manual,
+                effective_rev,
+                auto_reused_reviewer,
+                msg,
+                task.revision,
+                task.review_rounds,
+            )
         };
 
         let mut pending_req_opt: Option<PendingCodeReviewRequest> = None;
@@ -8295,6 +8437,7 @@ impl SwarmHub {
                     "review_handoff",
                     is_auto_hop,
                     Some(PendingDeliveryMeta::CodeReview(identity)),
+                    auto_reused_reviewer.then_some(StageSlot::Critic),
                 )
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
@@ -8520,6 +8663,35 @@ impl SwarmHub {
         expected_review_rounds: Option<u32>,
         is_auto: bool,
     ) -> Result<bool> {
+        self.flow_deliver_code_review_for_change_with_pre_compact(
+            workspace_id,
+            expected_change_key,
+            task_key,
+            target_agent,
+            actor,
+            review_msg,
+            expected_revision,
+            expected_review_rounds,
+            is_auto,
+            None,
+        )
+    }
+
+    /// 按显式 `expected_change_key`、期望修订与轮次投递代码审查包（支持复用空闲终端前按阶段槽位触发预紧缩）
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_deliver_code_review_for_change_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        expected_change_key: &str,
+        task_key: &str,
+        target_agent: &str,
+        actor: &str,
+        review_msg: String,
+        expected_revision: Option<u32>,
+        expected_review_rounds: Option<u32>,
+        is_auto: bool,
+        pre_compact_slot: Option<StageSlot>,
+    ) -> Result<bool> {
         let target_clean = target_agent.trim().trim_start_matches('@').to_string();
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
         let mut map = self
@@ -8620,6 +8792,7 @@ impl SwarmHub {
             "review_handoff",
             is_auto_hop,
             Some(PendingDeliveryMeta::CodeReview(identity)),
+            pre_compact_slot,
         )?;
         self.mark_workspace_spec_dirty_locked(workspace_id, ws);
         drop(map);
@@ -8821,6 +8994,7 @@ impl SwarmHub {
                     &actor_clean,
                     explicit_ai,
                     &base_heads,
+                    None,
                 )
                 .is_ok()
         {
@@ -8960,6 +9134,7 @@ impl SwarmHub {
                     &actor_clean,
                     explicit_ai,
                     &base_heads,
+                    None,
                 )
                 .is_ok()
         {
@@ -10464,6 +10639,7 @@ impl SwarmHub {
             summary: note_text.clone(),
             reporter: actor_display.to_string(),
             at: now_unix_ts(),
+            suppress_auto_replan: false,
         });
         overlay.stage_history.push(StageFlowEvent {
             timestamp: now_unix_ts(),
@@ -10856,7 +11032,23 @@ impl SwarmHub {
         actor: &str,
         explicit_critic: Option<&str>,
     ) -> Result<String> {
-        self.flow_dispatch_design_critic_for_change(
+        self.flow_dispatch_design_critic_with_pre_compact(
+            workspace_id,
+            actor,
+            explicit_critic,
+            None,
+        )
+    }
+
+    /// 派发方案挑刺（Design Critic），支持复用空闲终端前按阶段槽位触发预紧缩
+    pub fn flow_dispatch_design_critic_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        actor: &str,
+        explicit_critic: Option<&str>,
+        pre_compact_slot: Option<StageSlot>,
+    ) -> Result<String> {
+        self.flow_dispatch_design_critic_for_change_with_pre_compact(
             workspace_id,
             actor,
             explicit_critic,
@@ -10864,6 +11056,7 @@ impl SwarmHub {
             None,
             None,
             false,
+            pre_compact_slot,
         )
     }
 
@@ -10878,6 +11071,31 @@ impl SwarmHub {
         expected_change_key: Option<&str>,
         expected_key: Option<(u32, u32)>,
         require_clean_sync: bool,
+    ) -> Result<String> {
+        self.flow_dispatch_design_critic_for_change_with_pre_compact(
+            workspace_id,
+            actor,
+            explicit_critic,
+            expected_spec_root,
+            expected_change_key,
+            expected_key,
+            require_clean_sync,
+            None,
+        )
+    }
+
+    /// 按变更与修订精确锁定派发方案挑刺（支持复用空闲终端前按阶段槽位触发预紧缩）
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_dispatch_design_critic_for_change_with_pre_compact(
+        &self,
+        workspace_id: Uuid,
+        actor: &str,
+        explicit_critic: Option<&str>,
+        expected_spec_root: Option<&Path>,
+        expected_change_key: Option<&str>,
+        expected_key: Option<(u32, u32)>,
+        require_clean_sync: bool,
+        pre_compact_slot: Option<StageSlot>,
     ) -> Result<String> {
         let actor_clean = actor.trim().trim_start_matches('@').to_string();
         let cfg_pre = self.workspace_flow_config(workspace_id);
@@ -11069,6 +11287,7 @@ impl SwarmHub {
             "design_critic",
             is_auto_hop,
             Some(meta),
+            pre_compact_slot,
         )?;
         let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey);
         overlay.design_critic_dispatched_version = Some(pv);
@@ -12897,6 +13116,7 @@ impl SwarmHub {
             summary: summary.trim().to_string(),
             reporter: reporter_clean.clone(),
             at: now,
+            suppress_auto_replan: false,
         };
         let (from_step, to_step, kind, default_note) = match outcome {
             CriticOutcome::Pass => (

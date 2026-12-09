@@ -186,6 +186,18 @@ pub fn render_workspace_rail(
                                     cx.notify();
                                 })),
                         )
+                        .when(arbiter_workspace::is_test_flavor(), |el| {
+                            el.child(
+                                Button::new("rail-import-standard")
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::Download)
+                                    .tooltip("从正式版导入工作区与会话")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_import_standard_modal(cx);
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("rail-new-ws")
                                 .ghost()
@@ -601,7 +613,18 @@ pub fn render_workspace_rail(
                             this.browse_root_project(cx);
                             cx.notify();
                         })),
-                ),
+                )
+                .when(arbiter_workspace::is_test_flavor(), |el| {
+                    el.child(
+                        Button::new("empty-import-standard")
+                            .secondary()
+                            .with_size(Size::Small)
+                            .label("从正式版导入...")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_import_standard_modal(cx);
+                            })),
+                    )
+                }),
         );
     }
 

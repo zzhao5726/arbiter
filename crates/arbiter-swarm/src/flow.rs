@@ -114,6 +114,8 @@ pub struct StageRouteSlot {
     pub effort: Option<String>,
     #[serde(default)]
     pub session_policy: StageSessionPolicy,
+    #[serde(default)]
+    pub pre_compact_on_reuse: bool,
 }
 
 /// 3 能力槽位完整路由表
@@ -831,6 +833,8 @@ pub struct CriticVerdict {
     #[serde(default)]
     pub reporter: String,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_auto_replan: bool,
 }
 
 /// 规范校验结果快照（source 为 `ui` 或 `ctl`）

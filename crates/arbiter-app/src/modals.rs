@@ -146,6 +146,7 @@ pub fn render_modal_overlay(
         && app.batch_merge_summary.is_none()
         && !app.show_updater_modal
         && !app.show_about_modal
+        && !app.show_import_standard_modal
         && !app.show_unsaved_exit_modal
         && !app.show_busy_exit_modal
         && app.attachment_image_preview.is_none()
@@ -201,6 +202,8 @@ pub fn render_modal_overlay(
         Some(render_updater_modal(app, cx))
     } else if app.show_about_modal {
         Some(render_about_modal(app, cx))
+    } else if app.show_import_standard_modal && is_test_flavor() {
+        Some(render_import_standard_modal(app, cx))
     } else if app.show_cli_settings {
         Some(render_cli_settings_modal(app, window, cx))
     } else if app.show_lsp_settings {
@@ -3576,6 +3579,13 @@ fn render_global_stage_routes_card(
             StageSessionPolicy::NewSession => "每次派发新建独立干净会话；点击切换为复用同阶段在线会话",
             StageSessionPolicy::ReusePhase => "优先复用同阶段标签的最近活跃在线会话；点击切换为新建干净会话",
         };
+        let pre_compact = slot_cfg.pre_compact_on_reuse;
+        let pre_compact_tooltip = match slot {
+            StageSlot::Critic => {
+                "复用同阶段空闲会话前先提交原生压缩命令（默认关闭，含自动复用代码审查会话）"
+            }
+            _ => "复用同阶段空闲会话前先提交原生压缩命令（默认关闭）",
+        };
 
         let weak_prov = cx.entity().downgrade();
         let weak_effort = cx.entity().downgrade();
@@ -3743,6 +3753,20 @@ fn render_global_stage_routes_card(
                     .tooltip(policy_tooltip)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_global_stage_slot_policy(slot, cx);
+                    })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "global-stage-pre-compact-{}",
+                        slot.as_tag()
+                    )))
+                    .when(pre_compact, |b| b.primary().icon(LucideIcon::Check))
+                    .when(!pre_compact, |b| b.secondary())
+                    .with_size(Size::XSmall)
+                    .label("复用前压缩")
+                    .tooltip(pre_compact_tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_global_stage_slot_pre_compact(slot, cx);
                     })),
                 ),
         );
@@ -7185,6 +7209,305 @@ fn render_about_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> Any
             "about",
             (440.0, 260.0),
             (360.0, 220.0),
+            &theme,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// 测试版从正式版导入工作区与会话弹窗
+fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+    let (w, h) = app.box_size("import-standard", 560.0, 440.0);
+
+    let total_projects = app
+        .import_standard_preview
+        .as_ref()
+        .map(|p| p.projects.len())
+        .unwrap_or(0);
+    let selected_count = app
+        .import_standard_preview
+        .as_ref()
+        .map(|p| {
+            p.projects
+                .iter()
+                .filter(|item| app.import_standard_selected.contains(&item.project_id))
+                .count()
+        })
+        .unwrap_or(0);
+    let all_selected = total_projects > 0 && selected_count == total_projects;
+    let select_all_label = if all_selected { "取消全选" } else { "全选" };
+
+    let body: AnyElement = if let Some(err) = app.import_standard_error.as_deref() {
+        v_flex()
+            .flex_1()
+            .min_h(px(120.))
+            .child(
+                h_flex()
+                    .p_3()
+                    .gap_2()
+                    .items_start()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(tokens.danger.border)
+                    .bg(tokens.danger.bg)
+                    .child(
+                        Icon::new(LucideIcon::CircleAlert)
+                            .size(px(14.))
+                            .text_color(tokens.danger.fg),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .text_color(tokens.danger.fg)
+                            .child(err.to_string()),
+                    ),
+            )
+            .into_any_element()
+    } else if let Some(preview) = app.import_standard_preview.as_ref() {
+        if preview.projects.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h(px(120.))
+                .items_center()
+                .justify_center()
+                .p_4()
+                .rounded_lg()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .text_center()
+                        .child(format!(
+                            "正式版目录（{}）下暂无可导入项目",
+                            preview.source_home.display()
+                        )),
+                )
+                .into_any_element()
+        } else {
+            let mut list = v_flex()
+                .id("import-standard-project-list")
+                .flex_1()
+                .min_h(px(120.))
+                .overflow_y_scroll()
+                .p_1p5()
+                .gap_1()
+                .rounded_lg()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border);
+
+            for p in &preview.projects {
+                let pid = p.project_id;
+                let selected = app.import_standard_selected.contains(&pid);
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("import-standard-row-{pid}")))
+                        .flex_shrink_0()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2p5()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.primary.opacity(0.14)
+                        } else {
+                            ui_tokens::card_surface_bg(&theme)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme.primary.opacity(0.45)
+                        } else {
+                            theme.border
+                        })
+                        .hover(|s| s.bg(theme.accent.opacity(0.5)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_import_standard_project(pid, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap_2()
+                                .items_center()
+                                .child(render_modern_checkbox(selected, &theme))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(2.))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.foreground)
+                                                        .child(p.name.clone()),
+                                                )
+                                                .when(p.already_imported, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(tokens.warning.bg)
+                                                            .border_1()
+                                                            .border_color(tokens.warning.border)
+                                                            .text_xs()
+                                                            .text_color(tokens.warning.fg)
+                                                            .child("已存在 · 将合并"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(p.root_path.display().to_string()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "工作区 {} · 会话 {}",
+                                    p.workspace_count, p.session_count
+                                )),
+                        ),
+                );
+            }
+
+            v_flex()
+                .flex_1()
+                .min_h(px(120.))
+                .gap_1p5()
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("来源目录：{}", preview.source_home.display())),
+                )
+                .child(list)
+                .into_any_element()
+        }
+    } else {
+        v_flex()
+            .flex_1()
+            .min_h(px(120.))
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("正在扫描正式版目录..."),
+            )
+            .into_any_element()
+    };
+
+    v_flex()
+        .id("modal-import-standard-card")
+        .relative()
+        .occlude()
+        .w(px(w))
+        .h(px(h))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("从正式版导入工作区与会话"),
+                )
+                .child(
+                    Button::new("modal-import-standard-close")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_import_standard_modal = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(body)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("import-standard-select-all")
+                        .secondary()
+                        .with_size(Size::Small)
+                        .disabled(total_projects == 0 || app.import_standard_busy)
+                        .label(select_all_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_import_standard_select_all(cx);
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("import-standard-cancel")
+                                .secondary()
+                                .with_size(Size::Small)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_import_standard_modal = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("import-standard-confirm")
+                                .primary()
+                                .with_size(Size::Small)
+                                .disabled(selected_count == 0 || app.import_standard_busy)
+                                .label(format!("导入所选（{} 个项目）", selected_count))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_import_standard_modal(cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(render_box_resize_grip(
+            "import-standard",
+            (560.0, 440.0),
+            (420.0, 320.0),
             &theme,
             cx,
         ))

@@ -198,6 +198,8 @@ pub struct CliProvider {
     #[serde(default)]
     pub pre_launch_cmd: Option<String>,
     #[serde(default)]
+    pub compact_cmd: Option<String>,
+    #[serde(default)]
     pub model_flag: Option<String>,
     #[serde(default)]
     pub effort_flag: Option<String>,
@@ -302,6 +304,9 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             .with_context(|| format!("读取 Provider 文件失败: {}", path.display()))?;
         let mut provider: CliProvider = toml::from_str(&raw)
             .with_context(|| format!("解析 Provider TOML 失败: {}", path.display()))?;
+        let has_compact_cmd_key = toml::from_str::<toml::Value>(&raw)
+            .ok()
+            .is_some_and(|v| v.as_table().is_some_and(|t| t.contains_key("compact_cmd")));
         if provider.id == "shell" && path.file_name().and_then(|s| s.to_str()) == Some("shell.toml")
         {
             let _ = fs::remove_file(&path);
@@ -427,6 +432,10 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             }
             if provider.effort_flag.is_none() && def.effort_flag.is_some() {
                 provider.effort_flag = def.effort_flag.clone();
+                dirty = true;
+            }
+            if !has_compact_cmd_key && def.compact_cmd.is_some() {
+                provider.compact_cmd = def.compact_cmd.clone();
                 dirty = true;
             }
         }
@@ -1352,6 +1361,7 @@ upgrade_cmd = "agy update"
 uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
 model_flag = "--model"
 effort_flag = "--effort"
+compact_cmd = "/compact"
 
 [prompt_injection]
 mode = "agy_plugin"
@@ -1375,6 +1385,7 @@ upgrade_cmd = "claude update"
 uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
 model_flag = "--model"
 effort_flag = "--effort"
+compact_cmd = "/compact"
 
 [prompt_injection]
 mode = "args"
@@ -1413,6 +1424,7 @@ upgrade_cmd = "codex update"
 uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
 model_flag = "--model"
 effort_flag = "-c model_reasoning_effort="
+compact_cmd = "/compact"
 
 [prompt_injection]
 mode = "args"
@@ -1824,6 +1836,7 @@ pub fn builtin_shell_provider() -> CliProvider {
         resume: None,
         approval_patterns: Vec::new(),
         pre_launch_cmd: None,
+        compact_cmd: None,
         model_flag: None,
         effort_flag: None,
         models_cmd: None,
@@ -3001,6 +3014,7 @@ mod tests {
             resume: None,
             approval_patterns: Vec::new(),
             pre_launch_cmd: None,
+            compact_cmd: None,
             model_flag: model_flag.map(str::to_string),
             effort_flag: None,
             models_cmd: None,

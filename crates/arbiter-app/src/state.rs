@@ -1878,6 +1878,14 @@ pub struct LiveStageTerminalSnapshot {
     pub phase_tag: Option<String>,
 }
 
+/// 阶段派发终端解析结果（含是否新建与是否复用同阶段会话）
+#[derive(Debug, Clone)]
+pub struct StageTerminalResolution {
+    pub agent_name: String,
+    pub newly_spawned: bool,
+    pub reused_phase: bool,
+}
+
 /// 阶段派发目标解析结果
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -2954,6 +2962,11 @@ pub struct ArbiterApp {
     pub session_manual_id_input: Entity<InputState>,
     pub session_manual_provider_id: String,
     pub show_about_modal: bool,
+    pub show_import_standard_modal: bool,
+    pub import_standard_preview: Option<arbiter_workspace::StandardImportScanResult>,
+    pub import_standard_selected: HashSet<Uuid>,
+    pub import_standard_error: Option<String>,
+    pub import_standard_busy: bool,
     pub show_updater_modal: bool,
     pub updater_config: UpdaterConfig,
     pub updater_session_dismissed_tag: Option<String>,
@@ -3058,6 +3071,19 @@ impl ArbiterApp {
             .map(|p| (p.id, p.approval_patterns))
             .collect();
         hub.set_provider_approval_patterns(approval_patterns);
+        let compact_cmds: HashMap<String, String> = plugin_host
+            .providers()
+            .into_iter()
+            .filter_map(|p| {
+                let cmd = p
+                    .compact_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))?;
+                Some((p.id, cmd.to_string()))
+            })
+            .collect();
+        hub.set_provider_compact_cmds(compact_cmds);
 
         match crate::self_check::sync_pty_host_binary(&home) {
             Ok(path) => hub.set_pty_host_binary(path),
@@ -4411,6 +4437,11 @@ impl ArbiterApp {
             session_manual_id_input,
             session_manual_provider_id,
             show_about_modal: false,
+            show_import_standard_modal: false,
+            import_standard_preview: None,
+            import_standard_selected: HashSet::new(),
+            import_standard_error: None,
+            import_standard_busy: false,
             show_updater_modal: false,
             updater_config,
             updater_session_dismissed_tag: None,
@@ -5947,6 +5978,7 @@ impl ArbiterApp {
             || self.batch_merge_summary.is_some()
             || self.show_updater_modal
             || self.show_about_modal
+            || self.show_import_standard_modal
             || self.show_project_spec_settings
             || self.attachment_image_preview.is_some()
             || self.confirming_manual_complete_task.is_some()
@@ -8249,7 +8281,7 @@ impl ArbiterApp {
             if let Some(short_msg) = prepared_msg {
                 let _ = wh.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| {
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
@@ -8275,6 +8307,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -8290,7 +8324,12 @@ impl ArbiterApp {
                                 "[仓库范围已确认，请按最新范围继续生成全套方案]\n{short_msg}"
                             )
                         };
-                        match app.hub.dispatch_human_message(ws_id, &target_agent, msg) {
+                        match app.hub.dispatch_human_message_with_pre_compact(
+                            ws_id,
+                            &target_agent,
+                            msg,
+                            res.reused_phase.then_some(StageSlot::Planning),
+                        ) {
                             Ok(()) => {
                                 let skey = overlay_storage_key(Some(&change_for_title));
                                 app.aborted_plan_reconcile_guard.remove(&(ws_id, skey));
@@ -8885,6 +8924,7 @@ impl ArbiterApp {
         provider.model_source_mode = model_source_mode;
         provider.models = clean_entries;
         self.plugin_host.upsert_provider(provider.clone())?;
+        self.sync_provider_compact_cmds_to_hub();
 
         let user_models = models_from_provider_entries(&provider.models);
         let merged_models = match model_source_mode {
@@ -9344,6 +9384,8 @@ impl ArbiterApp {
         self.git_ops_pending_delete = None;
         self.show_updater_modal = false;
         self.show_about_modal = false;
+        self.show_import_standard_modal = false;
+        self.import_standard_busy = false;
         self.show_unsaved_exit_modal = false;
         self.show_busy_exit_modal = false;
         self.lsp_toolbar_menu_open = false;
@@ -11461,6 +11503,7 @@ impl ArbiterApp {
                 models_probe: None,
                 model_source_mode: ModelSourceMode::default(),
                 models: Vec::new(),
+                compact_cmd: None,
             });
         let install_cmd_raw = self
             .cli_install_cmd_input
@@ -11494,6 +11537,7 @@ impl ArbiterApp {
         match self.plugin_host.upsert_provider(provider) {
             Ok(()) => {
                 self.auto_chain_retry_backoff.clear();
+                self.sync_provider_compact_cmds_to_hub();
                 self.sync_selected_provider();
                 if self
                     .plugin_host
@@ -11521,6 +11565,7 @@ impl ArbiterApp {
         match self.plugin_host.toggle_provider_enabled(&id, enabled) {
             Ok(()) => {
                 self.auto_chain_retry_backoff.clear();
+                self.sync_provider_compact_cmds_to_hub();
                 self.sync_selected_provider();
                 self.set_notice(
                     false,
@@ -11536,6 +11581,7 @@ impl ArbiterApp {
         match self.plugin_host.delete_or_disable_provider(&id) {
             Ok(()) => {
                 self.auto_chain_retry_backoff.clear();
+                self.sync_provider_compact_cmds_to_hub();
                 self.sync_selected_provider();
                 self.set_notice(false, format!("已移除/禁用 CLI: {id}"), cx);
             }
@@ -11543,11 +11589,29 @@ impl ArbiterApp {
         }
     }
 
+    pub fn sync_provider_compact_cmds_to_hub(&self) {
+        let cmds: HashMap<String, String> = self
+            .plugin_host
+            .providers()
+            .into_iter()
+            .filter_map(|p| {
+                let cmd = p
+                    .compact_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))?;
+                Some((p.id, cmd.to_string()))
+            })
+            .collect();
+        self.hub.set_provider_compact_cmds(cmds);
+    }
+
     pub fn refresh_cli_detection(&mut self, cx: &mut Context<Self>) {
         match self.plugin_host.reload_providers() {
             Ok(()) => {
                 self.auto_chain_retry_backoff.clear();
                 set_extra_search_paths(collect_search_paths());
+                self.sync_provider_compact_cmds_to_hub();
                 self.sync_selected_provider();
                 self.check_cli_updates_async(true, cx);
                 let count = self.plugin_host.available_providers().len();
@@ -11675,6 +11739,7 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| {
                 app.cli_task_busy = None;
                 let _ = app.plugin_host.reload_providers();
+                app.sync_provider_compact_cmds_to_hub();
                 app.sync_selected_provider();
                 app.cli_versions.remove(&provider_id);
                 app.cli_version_statuses.remove(&provider_id);
@@ -11784,6 +11849,7 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| {
                 app.cli_task_busy = None;
                 let _ = app.plugin_host.reload_providers();
+                app.sync_provider_compact_cmds_to_hub();
                 app.sync_selected_provider();
                 app.probe_all_cli_versions(cx);
                 match res {
@@ -11914,6 +11980,7 @@ impl ArbiterApp {
             let _ = this.update(cx, |app, cx| {
                 app.cli_task_busy = None;
                 let _ = app.plugin_host.reload_providers();
+                app.sync_provider_compact_cmds_to_hub();
                 app.sync_selected_provider();
                 app.probe_all_cli_versions(cx);
                 let has_err = fail_count > 0;
@@ -17096,7 +17163,7 @@ impl ArbiterApp {
                 let _ = wh.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |app, cx| match res {
                         Ok((_, short_msg)) => {
-                            let Some((planner, newly_spawned)) = app
+                            let Some(res) = app
                                 .resolve_board_dispatch_terminal(
                                     target_ws_id,
                                     BoardDispatchRole::Planner,
@@ -17107,6 +17174,8 @@ impl ArbiterApp {
                             else {
                                 return;
                             };
+                            let planner = res.agent_name;
+                            let newly_spawned = res.newly_spawned;
                             if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                                 app.active_tab = MainTab::Swarm;
                                 app.activate_workspace_terminal(
@@ -17117,10 +17186,11 @@ impl ArbiterApp {
                                     app.ensure_terminal_focus_handle(target_ws_id, &planner, cx);
                                 fh.focus(window, cx);
                             }
-                            if let Err(e) = app.hub.dispatch_human_message(
+                            if let Err(e) = app.hub.dispatch_human_message_with_pre_compact(
                                 target_ws_id,
                                 &planner,
                                 short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
                             ) {
                                 app.set_notice(
                                     true,
@@ -17509,7 +17579,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let Some((planner, newly_spawned)) = app.resolve_board_dispatch_terminal(
+                        let Some(res) = app.resolve_board_dispatch_terminal(
                             target_ws_id,
                             BoardDispatchRole::Planner,
                             &choice,
@@ -17518,6 +17588,8 @@ impl ArbiterApp {
                         ) else {
                             return;
                         };
+                        let planner = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                             app.active_tab = MainTab::Swarm;
                             app.activate_workspace_terminal(target_ws_id, Some(planner.clone()));
@@ -17526,7 +17598,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(target_ws_id, &planner, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                target_ws_id,
+                                &planner,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
+                            )
                         {
                             Ok(()) => {
                                 app.board_req_dispatch_state.insert(
@@ -17919,7 +17996,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Implement,
@@ -17930,6 +18007,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -17941,7 +18020,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Implement),
+                            )
                         {
                             Ok(()) => {
                                 let _ = app.hub.flow_mark_parallel_tasks_doing_ex(
@@ -18059,10 +18143,10 @@ impl ArbiterApp {
         }
 
         let explicit_was_none = explicit_assignee.is_none();
-        let (fallback, newly_spawned) = if let Some(explicit) = explicit_assignee {
-            (Some(explicit), false)
+        let (fallback, newly_spawned, pre_compact_slot) = if let Some(explicit) = explicit_assignee {
+            (Some(explicit), false, None)
         } else {
-            let Some((agent, spawned)) = self.resolve_stage_dispatch_terminal(
+            let Some(res) = self.resolve_stage_dispatch_terminal(
                 ws_id,
                 StageSlot::Implement,
                 None,
@@ -18071,9 +18155,19 @@ impl ArbiterApp {
             ) else {
                 return;
             };
-            (Some(agent), spawned)
+            (
+                Some(res.agent_name),
+                res.newly_spawned,
+                res.reused_phase.then_some(StageSlot::Implement),
+            )
         };
-        match self.hub.flow_dispatch_task(ws_id, &key, "user", fallback) {
+        match self.hub.flow_dispatch_task_with_pre_compact(
+            ws_id,
+            &key,
+            "user",
+            fallback,
+            pre_compact_slot,
+        ) {
             Ok(t) => {
                 if explicit_was_none {
                     self.clear_stage_dispatch_override(ws_id, StageSlot::Implement, cx);
@@ -18313,7 +18407,7 @@ impl ArbiterApp {
             );
             let mut spawn_err: Option<String> = None;
             let target_opt = if let Some(agent) = existing_rev {
-                Some((agent, false))
+                Some((agent, false, true))
             } else if req.is_auto && self.hub.is_circuit_broken(req.workspace_id) {
                 spawn_err = Some("工作区处于自动流转熔断状态，已跳过自动拉起代码审查会话".to_string());
                 None
@@ -18329,7 +18423,7 @@ impl ArbiterApp {
                     Some(code_review_phase_tag(&req.change_key)),
                     cx,
                 ) {
-                    Ok(res) => Some(res),
+                    Ok(res) => Some((res.agent_name, res.newly_spawned, res.reused_phase)),
                     Err(err_msg) => {
                         failed_spawns
                             .insert((req.workspace_id, req.change_key.clone()), err_msg.clone());
@@ -18339,7 +18433,7 @@ impl ArbiterApp {
                 }
             };
             match target_opt {
-                Some((agent, newly_spawned)) => {
+                Some((agent, newly_spawned, reused_review)) => {
                     if newly_spawned {
                         let cfg = self.hub.workspace_flow_config(req.workspace_id);
                         let zh_title = self.resolve_change_display_title(
@@ -18356,7 +18450,7 @@ impl ArbiterApp {
                             ),
                         );
                     }
-                    if let Err(e) = self.hub.flow_deliver_code_review_for_change(
+                    if let Err(e) = self.hub.flow_deliver_code_review_for_change_with_pre_compact(
                         req.workspace_id,
                         &req.change_key,
                         &req.task_key,
@@ -18366,6 +18460,7 @@ impl ArbiterApp {
                         Some(req.expected_revision),
                         Some(req.expected_review_rounds),
                         req.is_auto,
+                        reused_review.then_some(StageSlot::Critic),
                     ) {
                         self.hub.flow_mark_review_undelivered_for_change(
                             req.workspace_id,
@@ -18412,10 +18507,10 @@ impl ArbiterApp {
             return;
         }
         let exclude = task.assignee.as_deref();
-        let (agent, newly_spawned) = if let Some(existing) =
+        let (agent, newly_spawned, reused_review) = if let Some(existing) =
             self.hub.resolve_code_review_agent(ws_id, &skey, exclude)
         {
-            (existing, false)
+            (existing, false, true)
         } else {
             match self.resolve_stage_dispatch_terminal_silent(
                 ws_id,
@@ -18423,7 +18518,7 @@ impl ArbiterApp {
                 Some(code_review_phase_tag(&skey)),
                 cx,
             ) {
-                Ok(res) => res,
+                Ok(res) => (res.agent_name, res.newly_spawned, res.reused_phase),
                 Err(err_msg) => {
                     self.set_notice(true, format!("拉起专属代码审查会话失败: {err_msg}"), cx);
                     cx.notify();
@@ -18462,7 +18557,7 @@ impl ArbiterApp {
             "[Spec 任务待审查 · #{}] {}\n提交说明: {note_txt}{spec_hint}\n请审阅改动：\n- 通过: `arbiter-ctl spec approve {} \"审查通过说明\"`\n- 打回: `arbiter-ctl spec reject {} \"具体修改意见\" [--finding file:line:msg]`{CODE_REVIEW_SCOPE_GUARD}",
             task.key, task.title, task.key, task.key
         );
-        match self.hub.flow_deliver_code_review_for_change(
+        match self.hub.flow_deliver_code_review_for_change_with_pre_compact(
             ws_id,
             &skey,
             &task_key,
@@ -18472,6 +18567,7 @@ impl ArbiterApp {
             Some(task.revision),
             Some(task.review_rounds),
             false,
+            reused_review.then_some(StageSlot::Critic),
         ) {
             Ok(true) => self.set_notice(
                 false,
@@ -18938,14 +19034,20 @@ impl ArbiterApp {
                         let explore_summary_path = prompt_path
                             .parent()
                             .map(|dir| amend_explore_summary_file_path(dir, &change_for_title, rev));
-                        let Some((target_agent, _newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_planner_or_active_non_shell(target_ws_id, &choice, window, cx)
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
                         match app
                             .hub
-                            .dispatch_human_message(target_ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                target_ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
+                            )
                         {
                             Ok(()) => {
                                 // 探索指令成功进入提示词后即解除 UI 对临时草稿目录的销毁所有权
@@ -19268,7 +19370,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        if let Some((target_agent, newly_spawned)) = app
+                        if let Some(res) = app
                             .resolve_planner_or_active_non_shell(
                                 target_ws_id,
                                 &choice,
@@ -19276,6 +19378,8 @@ impl ArbiterApp {
                                 cx,
                             )
                         {
+                            let target_agent = res.agent_name;
+                            let newly_spawned = res.newly_spawned;
                             if newly_spawned && app.active_workspace_id == Some(target_ws_id) {
                                 app.active_tab = MainTab::Swarm;
                                 app.activate_workspace_terminal(
@@ -19289,10 +19393,11 @@ impl ArbiterApp {
                                 );
                                 fh.focus(window, cx);
                             }
-                            let _ = app.hub.dispatch_human_message(
+                            let _ = app.hub.dispatch_human_message_with_pre_compact(
                                 target_ws_id,
                                 &target_agent,
                                 short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
                             );
                             app.board_req_dispatch_state.insert(
                                 target_ws_id,
@@ -20993,7 +21098,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
@@ -21004,6 +21109,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -21014,7 +21121,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
+                            )
                         {
                             Ok(()) => {
                                 app.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
@@ -21234,7 +21346,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
@@ -21245,6 +21357,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -21255,7 +21369,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
+                            )
                         {
                             Ok(()) => {
                                 app.clear_stage_dispatch_override(ws_id, StageSlot::Planning, cx);
@@ -22186,6 +22305,40 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    pub fn toggle_global_stage_slot_pre_compact(
+        &mut self,
+        slot: StageSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let slot_cfg = self.global_stage_routes.slot_mut(slot);
+        slot_cfg.pre_compact_on_reuse = !slot_cfg.pre_compact_on_reuse;
+        let _ = self
+            .hub
+            .save_global_stage_agent_routes(&self.global_stage_routes);
+        self.auto_chain_retry_backoff.clear();
+        cx.notify();
+    }
+
+    pub fn toggle_ws_stage_slot_pre_compact(
+        &mut self,
+        ws_id: WorkspaceId,
+        slot: StageSlot,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.hub.workspace_flow_config(ws_id);
+        let mut routes = cfg
+            .stage_agent_routes
+            .clone()
+            .unwrap_or_else(|| self.hub.effective_stage_agent_routes(ws_id));
+        let slot_cfg = routes.slot_mut(slot);
+        slot_cfg.pre_compact_on_reuse = !slot_cfg.pre_compact_on_reuse;
+        cfg.stage_agent_routes = Some(routes);
+        self.hub.set_workspace_flow_config(ws_id, cfg);
+        self.auto_chain_retry_backoff
+            .retain(|(w, _, _, _), _| *w != ws_id);
+        cx.notify();
+    }
+
     pub fn reset_ws_stage_routes_to_global(
         &mut self,
         ws_id: WorkspaceId,
@@ -22293,7 +22446,7 @@ impl ArbiterApp {
             .collect()
     }
 
-    /// 统一按 4 层阶段策略解析并定位/启动工作区终端；成功时返回 `(agent_name, newly_spawned)`
+    /// 统一按 4 层阶段策略解析并定位/启动工作区终端；成功时返回 `StageTerminalResolution`
     pub fn resolve_stage_dispatch_terminal(
         &mut self,
         ws_id: WorkspaceId,
@@ -22301,7 +22454,7 @@ impl ArbiterApp {
         explicit_override: Option<&StageDispatchOverride>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<StageTerminalResolution> {
         self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             slot,
@@ -22323,7 +22476,7 @@ impl ArbiterApp {
         explicit_override: Option<&StageDispatchOverride>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<StageTerminalResolution> {
         self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             slot,
@@ -22342,7 +22495,7 @@ impl ArbiterApp {
         slot: StageSlot,
         custom_phase_tag: Option<String>,
         cx: &mut Context<Self>,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<StageTerminalResolution, String> {
         self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             slot,
@@ -22364,7 +22517,7 @@ impl ArbiterApp {
         custom_phase_tag: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<StageTerminalResolution, String> {
         let ai_providers: Vec<CliProvider> = self
             .plugin_host
             .available_providers()
@@ -22446,7 +22599,11 @@ impl ArbiterApp {
                         return Err(err_msg);
                     }
                 }
-                Ok((agent_name, false))
+                Ok(StageTerminalResolution {
+                    agent_name,
+                    newly_spawned: false,
+                    reused_phase: false,
+                })
             }
             StageDispatchTarget::ReusePhaseSession { agent_name, .. } => {
                 self.hub.set_terminal_phase_tag_in_workspace(
@@ -22455,7 +22612,11 @@ impl ArbiterApp {
                     Some(effective_target_tag),
                     true,
                 );
-                Ok((agent_name, false))
+                Ok(StageTerminalResolution {
+                    agent_name,
+                    newly_spawned: false,
+                    reused_phase: true,
+                })
             }
             StageDispatchTarget::SpawnNew {
                 provider,
@@ -22508,7 +22669,11 @@ impl ArbiterApp {
                             }
                         }
                         cx.notify();
-                        Ok((term.agent_name.clone(), true))
+                        Ok(StageTerminalResolution {
+                            agent_name: term.agent_name.clone(),
+                            newly_spawned: true,
+                            reused_phase: false,
+                        })
                     }
                     Err(e) => {
                         let err_msg = format!("启动 CLI 终端失败: {e:#}");
@@ -22530,7 +22695,7 @@ impl ArbiterApp {
         choice: &BoardSessionChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<StageTerminalResolution> {
         let slot = role.into_stage_slot();
         let target_phase_tag = match role {
             BoardDispatchRole::Planner => Some(REQUIREMENT_PHASE_TAG.to_string()),
@@ -22650,7 +22815,7 @@ impl ArbiterApp {
         }
 
         let choice = self.board_discovery_session.clone();
-        let Some((agent, newly_spawned)) = self.resolve_board_dispatch_terminal(
+        let Some(res) = self.resolve_board_dispatch_terminal(
             ws_id,
             BoardDispatchRole::Planner,
             &choice,
@@ -22659,6 +22824,8 @@ impl ArbiterApp {
         ) else {
             return;
         };
+        let agent = res.agent_name;
+        let newly_spawned = res.newly_spawned;
 
         self.ensure_discovery_history_loaded(ws_id);
         let rec = DiscoveryRecord {
@@ -22694,7 +22861,12 @@ impl ArbiterApp {
             result_file.display()
         );
 
-        match self.hub.dispatch_human_message(ws_id, &agent, msg) {
+        match self.hub.dispatch_human_message_with_pre_compact(
+            ws_id,
+            &agent,
+            msg,
+            res.reused_phase.then_some(StageSlot::Planning),
+        ) {
             Ok(()) => {
                 let disc_title = if !idea.trim().is_empty() {
                     extract_chinese_proposal_title(&idea, "需求孵化")
@@ -22789,15 +22961,19 @@ impl ArbiterApp {
             return;
         }
 
-        let Some((target_agent, newly_spawned)) =
+        let Some(res) =
             self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Critic, None, window, cx)
         else {
             return;
         };
-        match self
-            .hub
-            .flow_dispatch_design_critic(ws_id, "user", Some(&target_agent))
-        {
+        let target_agent = res.agent_name;
+        let newly_spawned = res.newly_spawned;
+        match self.hub.flow_dispatch_design_critic_with_pre_compact(
+            ws_id,
+            "user",
+            Some(&target_agent),
+            res.reused_phase.then_some(StageSlot::Critic),
+        ) {
             Ok(critic) => {
                 let skey = overlay_storage_key(cfg.active_change.as_deref());
                 self.auto_chain_suppressed.remove(&(ws_id, skey.clone()));
@@ -22955,13 +23131,13 @@ impl ArbiterApp {
             );
             return;
         }
-        let target_agent = match self.resolve_stage_dispatch_terminal_silent(
+        let critic_res = match self.resolve_stage_dispatch_terminal_silent(
             ws_id,
             StageSlot::Critic,
             None,
             cx,
         ) {
-            Ok((agent, _newly_spawned)) => agent,
+            Ok(res) => res,
             Err(err_msg) => {
                 self.record_auto_chain_failure(
                     ws_id,
@@ -22974,14 +23150,15 @@ impl ArbiterApp {
                 return;
             }
         };
-        match self.hub.flow_dispatch_design_critic_for_change(
+        match self.hub.flow_dispatch_design_critic_for_change_with_pre_compact(
             ws_id,
             "auto",
-            Some(&target_agent),
+            Some(&critic_res.agent_name),
             Some(&root),
             Some(&skey),
             Some(key),
             true,
+            critic_res.reused_phase.then_some(StageSlot::Critic),
         ) {
             Ok(critic) => {
                 self.hub
@@ -23338,18 +23515,25 @@ impl ArbiterApp {
                 .unwrap_or_else(|| "-".to_string()),
             item.output_tail
         );
-        let Some((agent, newly_spawned)) =
+        let Some(res) =
             self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Implement, None, window, cx)
         else {
             return;
         };
+        let agent = res.agent_name;
+        let newly_spawned = res.newly_spawned;
         if newly_spawned {
             self.active_tab = MainTab::Swarm;
             self.activate_workspace_terminal(ws_id, Some(agent.clone()));
             let fh = self.ensure_terminal_focus_handle(ws_id, &agent, cx);
             fh.focus(window, cx);
         }
-        match self.hub.dispatch_human_message(ws_id, &agent, msg) {
+        match self.hub.dispatch_human_message_with_pre_compact(
+            ws_id,
+            &agent,
+            msg,
+            res.reused_phase.then_some(StageSlot::Implement),
+        ) {
             Ok(()) => {
                 self.clear_stage_dispatch_override(ws_id, StageSlot::Implement, cx);
                 self.maybe_set_auto_chinese_session_title(
@@ -25739,7 +25923,7 @@ impl ArbiterApp {
         choice: &BoardSessionChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<StageTerminalResolution> {
         self.resolve_board_dispatch_terminal(ws_id, BoardDispatchRole::Planner, choice, window, cx)
     }
 
@@ -25871,7 +26055,7 @@ impl ArbiterApp {
                     Ok((_, short_msg)) => {
                         let target_phase_tag = (phase_for_state == "proposal")
                             .then(|| REQUIREMENT_PHASE_TAG.to_string());
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal_for_phase(
                                 ws_id,
                                 slot,
@@ -25883,6 +26067,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -25894,7 +26080,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(slot),
+                            )
                         {
                             Ok(()) => {
                                 app.clear_stage_dispatch_override(ws_id, slot, cx);
@@ -26093,7 +26284,7 @@ impl ArbiterApp {
             cx.notify();
             return;
         }
-        let (target_agent, newly_spawned) = match self.resolve_stage_dispatch_terminal_inner(
+        let res = match self.resolve_stage_dispatch_terminal_inner(
             ws_id,
             StageSlot::Planning,
             effective_override,
@@ -26125,6 +26316,8 @@ impl ArbiterApp {
                 return;
             }
         };
+        let target_agent = res.agent_name;
+        let newly_spawned = res.newly_spawned;
         if !self.verify_change_dispatch_token(dispatch_token, is_auto_replan, track_replan_in_flight)
         {
             if track_replan_in_flight {
@@ -26153,11 +26346,19 @@ impl ArbiterApp {
             }
         }
         let dispatch_res = if silent_background {
-            self.hub
-                .dispatch_system_message(ws_id, &target_agent, short_msg)
+            self.hub.dispatch_system_message_with_pre_compact(
+                ws_id,
+                &target_agent,
+                short_msg,
+                res.reused_phase.then_some(StageSlot::Planning),
+            )
         } else {
-            self.hub
-                .dispatch_human_message(ws_id, &target_agent, short_msg)
+            self.hub.dispatch_human_message_with_pre_compact(
+                ws_id,
+                &target_agent,
+                short_msg,
+                res.reused_phase.then_some(StageSlot::Planning),
+            )
         };
         match dispatch_res {
             Ok(()) => {
@@ -26780,7 +26981,7 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let Some((target_agent, newly_spawned)) = app
+                        let Some(res) = app
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
@@ -26791,6 +26992,8 @@ impl ArbiterApp {
                         else {
                             return;
                         };
+                        let target_agent = res.agent_name;
+                        let newly_spawned = res.newly_spawned;
                         if newly_spawned {
                             app.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                             if app.active_workspace_id == Some(ws_id) {
@@ -26802,7 +27005,12 @@ impl ArbiterApp {
                         }
                         match app
                             .hub
-                            .dispatch_human_message(ws_id, &target_agent, short_msg)
+                            .dispatch_human_message_with_pre_compact(
+                                ws_id,
+                                &target_agent,
+                                short_msg,
+                                res.reused_phase.then_some(StageSlot::Planning),
+                            )
                         {
                             Ok(()) => {
                                 let skey = overlay_storage_key(Some(&change_for_title));
@@ -31113,7 +31321,7 @@ impl ArbiterApp {
             return;
         }
 
-        let Some((target_agent, newly_spawned)) = self.resolve_stage_dispatch_terminal(
+        let Some(res) = self.resolve_stage_dispatch_terminal(
             ws_id,
             StageSlot::Implement,
             None,
@@ -31122,13 +31330,20 @@ impl ArbiterApp {
         ) else {
             return;
         };
+        let target_agent = res.agent_name;
+        let newly_spawned = res.newly_spawned;
 
         let short_msg = format!(
             "[Git 冲突智能合并 · {repo_name}] 请先读取上下文指引 `{}`，仅编辑解决 `{}` 下冲突文件中的冲突标记并保存，切勿自行 git add / commit（等待人工复核确认）。",
             prompt_file.display(),
             merge_dir.display()
         );
-        match self.hub.dispatch_human_message(ws_id, &target_agent, short_msg) {
+        match self.hub.dispatch_human_message_with_pre_compact(
+            ws_id,
+            &target_agent,
+            short_msg,
+            res.reused_phase.then_some(StageSlot::Implement),
+        ) {
             Ok(()) => {
                 self.maybe_set_auto_chinese_session_title(
                     ws_id,
@@ -31390,6 +31605,144 @@ impl ArbiterApp {
         self.close_all_modals();
         self.show_about_modal = true;
         cx.notify();
+    }
+
+    pub fn open_import_standard_modal(&mut self, cx: &mut Context<Self>) {
+        if !is_test_flavor() {
+            return;
+        }
+        self.close_all_modals();
+        let source_home =
+            arbiter_workspace::arbiter_home_for_flavor(arbiter_workspace::AppFlavor::Standard);
+        let target_home = arbiter_home();
+        let scan_res = self
+            .store
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ProjectStore 锁异常: {e}"))
+            .and_then(|s| {
+                arbiter_workspace::scan_standard_flavor_for_import(
+                    &source_home,
+                    &target_home,
+                    &s.registry,
+                )
+            });
+        match scan_res {
+            Ok(scan) => {
+                self.import_standard_selected =
+                    scan.projects.iter().map(|p| p.project_id).collect();
+                self.import_standard_preview = Some(scan);
+                self.import_standard_error = None;
+            }
+            Err(err) => {
+                self.import_standard_preview = None;
+                self.import_standard_selected.clear();
+                self.import_standard_error = Some(format!("{err:#}"));
+            }
+        }
+        self.show_import_standard_modal = true;
+        self.import_standard_busy = false;
+        cx.notify();
+    }
+
+    pub fn toggle_import_standard_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
+        if !self.import_standard_selected.remove(&project_id) {
+            self.import_standard_selected.insert(project_id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_import_standard_select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(ref preview) = self.import_standard_preview else {
+            return;
+        };
+        let all_selected = !preview.projects.is_empty()
+            && preview
+                .projects
+                .iter()
+                .all(|p| self.import_standard_selected.contains(&p.project_id));
+        if all_selected {
+            self.import_standard_selected.clear();
+        } else {
+            self.import_standard_selected =
+                preview.projects.iter().map(|p| p.project_id).collect();
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_import_standard_modal(&mut self, cx: &mut Context<Self>) {
+        if !is_test_flavor() || self.import_standard_busy {
+            return;
+        }
+        if self.import_standard_selected.is_empty() {
+            self.import_standard_error = Some("请至少选择一个要导入的项目".to_string());
+            cx.notify();
+            return;
+        }
+        self.import_standard_busy = true;
+        let source_home =
+            arbiter_workspace::arbiter_home_for_flavor(arbiter_workspace::AppFlavor::Standard);
+        let target_home = arbiter_home();
+        let selected = self.import_standard_selected.clone();
+        let import_res = self
+            .store
+            .lock()
+            .map_err(|e| anyhow::anyhow!("ProjectStore 锁异常: {e}"))
+            .and_then(|mut store| {
+                arbiter_workspace::import_selected_from_standard(
+                    &source_home,
+                    &target_home,
+                    &mut store,
+                    &selected,
+                )
+            });
+        match import_res {
+            Ok(report) => {
+                self.hub
+                    .invalidate_workspace_disk_caches(&report.affected_workspace_ids);
+                self.rail_sessions_cache_hash = 0;
+                if self.active_workspace_id.is_none() {
+                    let next_ws = report
+                        .first_imported_default_workspace_id
+                        .or_else(|| report.affected_workspace_ids.first().copied());
+                    if let Some(ws_id) = next_ws {
+                        self.active_workspace_id = Some(ws_id);
+                        self.active_project_id =
+                            self.workspace_by_id(ws_id).map(|w| w.project_id);
+                    }
+                    if self.active_project_id.is_none() {
+                        self.active_project_id = self.projects().first().map(|p| p.id);
+                    }
+                }
+                self.refresh_rail_spec_overview(cx);
+                self.show_import_standard_modal = false;
+                self.import_standard_busy = false;
+                self.import_standard_preview = None;
+                self.import_standard_selected.clear();
+                self.import_standard_error = None;
+                let warn_suffix = if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{} 条告警）", report.warnings.len())
+                };
+                self.set_notice(
+                    false,
+                    format!(
+                        "已从正式版导入：新增项目 {} / 合并 {}、新增工作区 {} / 合并 {}、历史会话 {}{warn_suffix}",
+                        report.imported_projects,
+                        report.merged_projects,
+                        report.imported_workspaces,
+                        report.merged_workspaces,
+                        report.imported_sessions
+                    ),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.import_standard_busy = false;
+                self.import_standard_error = Some(format!("{err:#}"));
+                cx.notify();
+            }
+        }
     }
 
     fn effective_updater_channel_and_slug(&self) -> (ReleaseChannel, Option<String>) {
@@ -34246,6 +34599,7 @@ pub(crate) fn should_auto_replan_on_critic_block(
     }
     overlay.design_critic_verdict.as_ref().is_some_and(|v| {
         v.outcome == CriticOutcome::Block
+            && !v.suppress_auto_replan
             && v.version == cur_ver
             && (overlay.design_revision == 0 || v.design_revision == overlay.design_revision)
     })
@@ -35105,6 +35459,7 @@ mod tests {
             model: Some("forced-model".to_string()),
             effort: None,
             session_policy: StageSessionPolicy::NewSession,
+            pre_compact_on_reuse: false,
         };
         let d_global_no_flag = resolve_stage_dispatch_pure(
             StageSlot::Planning,
@@ -35139,6 +35494,7 @@ mod tests {
             model: Some("gpt-5".to_string()),
             effort: None,
             session_policy: StageSessionPolicy::ReusePhase,
+            pre_compact_on_reuse: false,
         };
         let d_ws = resolve_stage_dispatch_pure(
             StageSlot::Critic,
@@ -36515,6 +36871,7 @@ mod tests {
             summary: "need fix".to_string(),
             reporter: "agy-2".to_string(),
             at: 100,
+            suppress_auto_replan: false,
         });
         ov.auto_critic_replan_rounds = 1;
         assert!(should_auto_replan_on_critic_block(

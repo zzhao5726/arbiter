@@ -28,6 +28,9 @@
 | 修订 4 | 方案审核与代码审核严格范围红线 | 方案审核严守 `proposal.md`/`Non-Goals`（多轮复审聚焦上轮阻塞与增量）；代码审核仅审本次改动（未暂存/已暂存/未跟踪新文件），范围外隐患仅可在 `approve` 备注 | 增量更新 `board-stage-workflow-and-delivery` 与 `agent-collab-transparency-and-naming` |
 | 修订 5A | 需求窗口与技术方案窗口硬隔离及标题去撞名 | 引入 `REQUIREMENT_PHASE_TAG = "requirement"` 与 `"planning"` 硬隔离（沿用 3 槽位模型路由零迁移）；窗口名明确区分 `需求孵化`/`需求提案`/`需求探索`/`需求修订` 与 `技术方案`（停用 `方案规划`），侧栏 Tooltip 区分 `需求`/`技术方案` | 增量更新 `agent-collab-transparency-and-naming` 与 `workspace-session-ui-simplification` |
 | 修订 6（1A+2A+3A） | Mermaid 图表缩放防畸变与拖拽平移修复 | 统一深浅主题字号 `14.0` + 校正双倍栅格上限（含 `<25%` 分档） + 全屏 `Fit` 上限 `100%` 并解耦手动 `25%` 下限 + 内联 `Fit` `60%..=100%` 且按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离实例态/ElementId（共享内容缓存） + 修全屏/内联拖拽与指针锚点缩放 | 新增规范 `mermaid-preview-interaction` |
+| 修订 7A | macOS `.dmg` 自更新符号链接越界修复 | `find_app_bundle_in_dir` 先检直接子项 + `symlink_metadata` 禁跟符号链接 + 独立源包/挂载根与目标包祖先后代边界校验 + `is_macos_mountpoint` 精确挂载清理 | 增量更新 `macos-signing-and-tcc-hygiene`，同时覆盖 `Arbiter.app` 与 `Arbiter Test.app` |
+| 修订 7B（2A+2C） | 测试版勾选只读增量导入正式版工作区与会话 | `is_test_flavor()` 专属空态/顶栏/文件菜单入口 + 默认全选轻量化弹窗 + 纯只读加载 `~/.arbiter/` + 幂等去重合并（含 `worktree-bases.json`、按 `flow.rs` 真实字段对 `spec_flow.json`/`flows/*.json` 结构化脱敏保留 `design_critic_verdict`/`tasks[].history` 并为导入 `Block` 写 `CriticVerdict.suppress_auto_replan = true` 保留原 `auto_replan_last_key` 不影响本地同版新 `Block` 自动回流且禁写 `sessions_v2_migrated`）+ 原地热刷新 | 新增规范 `test-flavor-data-import`、增量更新 `workspace-session-ui-simplification`，正式版零展示零侵入 |
+| 修订 7C（3A+3C） | 复用同阶段会话按阶段开关前置原生压缩 | 为 `StageRouteSlot` 新增持久化 `pre_compact_on_reuse: bool` 开关（覆盖 `planning`/`critic`/`implement`，自动复用 `code_review` 归属 `critic`；默认关闭 `false`）及桌面端全局/工作区双层入口；`CliProvider` 新增 `compact_cmd: Option<String>`（仅内置 `claude`/`codex`/`agy` 设为 `"/compact"`，`gemini`/`opencode` 保持 `None` 未验证不默认开启）；仅在命中 `ReusePhaseSession`/自动复用 `code_review:<skey>`、开关开启、声明了 `compact_cmd` 且终端为 `Idle` 时，先单行独立提交 `<cmd>\r` 再直接按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 自行排队；非 `Idle` 不压缩、写入失败/未声明直接发提示词不阻断不弹错，手动 `/compact` 不变 | 增量更新 `board-stage-workflow-and-delivery` 与 `agent-collab-transparency-and-naming`，零客户端状态机与零 PTY Host 协议改动 |
 
 ---
 
@@ -65,6 +68,13 @@
     - 统一 `Theme::dark()` 与 `Theme::modern()` 基准字号为 `14.0`，剥离根 `<svg>` `style="max-width: ..."` 并校正 `render_mermaid_raster` 相对 `gpui-pre` 内置 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 的双倍放大（含 `< 25%` 栅格分档）；重构浮点平滑滚轮缩放移除微小事件强制 `±1%` 步进；
     - 全屏 Lightbox `Fit` 上限锁定 `100%`（1A）、下限（`LIGHTBOX_FIT_MIN_SCALE = 0.01`）与手动缩放 `25%` 解耦并基于实测画布 `canvas_bounds` 计算，超长/超宽大图可缩小至 `< 25%` 完整展示不裁切；移除中间层 `card.occlude()`（仅保留 `backdrop.occlude()`）并在 `backdrop` 常驻 `on_mouse_move`/`on_mouse_up`/`on_mouse_up_out` 彻底修复画布拖不动与松手粘手、补齐 `clamp_pan` 边界钳位、`⌘/Ctrl + 滚轮` 鼠标指针锚点缩放与无修饰键双指/滚轮平滑平移（3A）；
     - Markdown 内联卡片保留内容级 SVG/栅格共享缓存，而实例级容器宽度/缩放态/`thread_local!` `ScrollHandle`/拖拽态与 GPUI `ElementId` 严格按 `(window_id, host_id, doc_byte_offset, source_hash)` 隔离，将极宽图压缩下限由 `25%` 提至 `60%`（上限 `100%`）并补齐左键拖拽平移与窗口级松手兜底（2A）。
+11. **macOS `.dmg` 自更新镜像包禁跟符号链接安全替换与挂载清理（修订 7A）**：
+    - 升级 `updater.rs::find_app_bundle_in_dir` 先检直接子项并使用 `fs::symlink_metadata` 严禁跟随 `mnt/Applications -> /Applications` 符号链接；在 `install_macos_app_bundle` 备份旧包之前强制校验源包非符号链接、`canonicalize` 严格位于挂载/解压根目录内且与 `target_app` 不相等也不互为祖先/后代（拦截图谋落入 `target_app` 子目录）；挂载前先以 `is_macos_mountpoint` 判定真实挂载点，仍挂载时卸载失败即报错中止、仅未挂载或卸载成功后安全清理重建 `mnt_dir`，统一覆盖 `Arbiter.app` 与 `Arbiter Test.app`。
+12. **测试版（`Arbiter Test`）勾选只读增量导入正式版工作区与会话（修订 7B：2A + 2C）**：
+    - 严格以 `is_test_flavor()` 门控无项目空态次按钮、侧栏顶栏按钮与文件菜单入口（正式版零展示零修改，维持 v6 方案 C 空态单按钮「导入项目」）；提供默认全选轻量化弹窗展示正式版项目、工作空间数与去重历史会话数；纯只读读取 `~/.arbiter/`（禁调用写盘 `ProjectStore::load_from_home`，亦禁止写入全局 `~/.arbiter-test/sessions_v2_migrated`）增量幂等去重合并项目、Worktree 与 `worktree-bases.json`、唯一「默认」虚拟空间；按 `flow.rs` 真实 JSON 结构对 `spec_flow.json`/`flows/*.json` 脱敏补缺（保留 `design_critic_verdict`/`tasks[].history`、版本指纹与原 `auto_replan_last_key`，清 `role_bindings`/`critic_dispatch_counts_by_agent`/`design_critic_dispatched_*`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}`，仅对导入的 `Block` 裁决写入 `CriticVerdict.suppress_auto_replan = true` 抑制本条导入裁决自动回流，不影响测试版对同版本重新挑刺产出本地新 `Block` 的自动回流并保留源端真实已回流幂等语义）；将 `sessions.json`/`terminals.json` 非 shell 有效会话归并至测试版 `sessions.json`（严禁复制 `terminals.json`），失效 `SwarmHub` 内存缓存后原地热刷新。
+13. **复用同阶段会话及自动复用代码审查端按阶段开关前置原生压缩（修订 7C：3A + 3C）**：
+    - 为 `StageRouteSlot` 新增可持久化按阶段开关 `pre_compact_on_reuse: bool`（覆盖 `planning`/`critic`/`implement`，其中自动复用的 `code_review:<skey>` 归属 `critic` 槽位；沿用全局 `~/.arbiter/stage_agent_routes.json` 与工作区 `spec_flow.json` 双层配置并在桌面端提供全局弹窗与工作区 Popover 开关入口；**默认关闭（`false`）**）。
+    - 基于 `claude` 2.1.340 实测（`/compact` 进行中提交文本显示 `Queued · ctrl+x ctrl+s to send now`，不打断压缩并在压缩结束后作为新一轮执行）、`codex` PR #15259（v0.117.0 起支持压缩期间输入排队至回合结束，本机 `0.175.0` 列入实机核验）与 `agy` 1.5.27（默认 `Queued Messages = Queue` 排队至当前轮结束，`/compact` 自身算一轮；`queuedMessages=send-immediately` 时除外），`CliProvider` 仅新增 `compact_cmd: Option<String>`（仅内置 `claude`/`codex`/`agy` 设为 `"/compact"`；`gemini`/`opencode` 排队无依据，默认保持 `None` 标明未验证不开启）。当 `ReusePhaseSession` 或自动复用在线 `code_review:<skey>` 派发命中时，仅当阶段开关开启、Provider 声明 `compact_cmd` 且终端严格处于 `AgentState::Idle` 时，通过 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（绝不合入 bracketed paste），随即按既有 `inject_bracketed_paste`（`hub.rs:3207`/`3361` 或 `:3335`）正常发送提示词由 CLI 自行排队；非 `Idle`（`Busy`/`Starting`/`WaitingApproval`）不压缩按现有逻辑处理，写失败或未声明直接发提示词不阻断不弹错，压缩结束绝不当作任务完成，用户手动 `/compact`、手动 `ExistingSession`、显式 `task.reviewer` 与 `SpawnNew` 均不受影响。
 
 ### 2.2 非目标（Non-Goals）
 1. 不调整「归档后合并主干触发构建」或任何 CI/CD 构建触发条件。
@@ -76,6 +86,7 @@
 7. 不将阶段模型路由配置拆分为 4 个独立路由槽位（保持 `planning`/`critic`/`implement` 3 槽位零配置迁移，仅在会话阶段标签与标题层隔离需求与技术方案）。
 8. 不为本次或新增功能拆出或新增单元测试类，不以执行单元测试作为默认编译门禁（编译统一 `cargo check --workspace`）。
 9. 不更换现有离线 `mermaid-rs-renderer` 渲染引擎或引入浏览器/远程渲染依赖，仅修复桌面端预览的缩放、清晰度与拖拽交互体验。
+10. 不在正式版展示测试版数据导入入口，不复制正式版 `terminals.json` 自动拉起运行中终端（防双端同一会话并发冲突），也不复制磁盘业务代码仓；不为排队行为未验证的 CLI（`gemini`/`opencode`）默认声明压缩命令，不引入客户端压缩状态机、正则完成检测或 PTY Host 协议变更，也不在非 `Idle` 终端、`ExistingSession` 手动指定、新建会话或终端内手打输入时触发自动压缩。
 
 ---
 
@@ -122,6 +133,13 @@ flowchart TD
     K2 -->|"选定目录"| K3["import_root_project_path 导入项目"]
     K2 -->|"用户取消 / 空选择"| K4["静默返回 (零导入副作用，不报错误)"]
     K2 -->|"平台报错 / 通道中断"| K5["持久通知保留原始错误 + 基于 current_exe() 生成带引号可复制恢复命令 (先退出当前实例再执行)"]
+    B -->|"macOS .dmg 自更新 (7A)"| L1["is_macos_mountpoint 判挂载清残留; find_app_bundle_in_dir 先检直属且 symlink_metadata 禁跟软链"]
+    L1 -->|"校验 src_canon 在 mnt 内且不与 target_canon 互含"| L2["ditto 替换 Arbiter / Arbiter Test + 仅 detach 成功删空 mnt"]
+    B -->|"测试版导入正式版 (7B)"| M1["仅 is_test_flavor() 开放入口 -> 纯只读扫描 ~/.arbiter/ (禁写全局 sessions_v2_migrated)"]
+    M1 -->|"幂等合并与 flow.rs 结构化脱敏"| M2["保留 design_critic_verdict/tasks[].history 与原 auto_replan_last_key; Block 写 suppress_auto_replan=true -> 原地热刷新"]
+    B -->|"复用同阶段会话/自动复用 code_review:<skey> 前置压缩 (7C)"| N1{"ReusePhaseSession/自动复用code_review + 阶段开关开 + compact_cmd + 终端Idle?"}
+    N1 -->|"命中 (claude/codex/agy)"| N2["单行独立写入 <cmd>+回车 (写错仅告警忽略) -> 走现有 inject_bracketed_paste 路径发送提示词交 CLI 排队"]
+    N1 -->|"开关关闭 / 非Idle / gemini·opencode未验证 / ExistingSession / 手打"| N3["跳过压缩，完全按现有派发与入队逻辑执行 (不阻断、不弹错)"]
 ```
 
 ### 3.2 后台自动流转、派发防丢与 AI 提交说明时序图
@@ -179,6 +197,17 @@ sequenceDiagram
             UI->>UI: "静默降级保留本地规则初稿并轻提示"
         end
     end
+
+    Note over Dev,CLI: 链路 C：复用同阶段会话 / 自动复用 code_review:<skey> 按阶段开关空闲前置压缩（修订 7C：3A + 3C）
+    UI->>Hub: "ReusePhaseSession 或勾 [x]/提交审查自动复用 code_review:<skey> (code_review 归属 critic 槽位)"
+    Hub->>Hub: "检查 effective_stage_agent_routes[slot].pre_compact_on_reuse + compact_cmds_by_provider + term.agent_state() == Idle"
+    alt "开关开启 && Provider 声明 compact_cmd (claude/codex/agy) && 终端严格处于 Idle"
+        Hub->>CLI: "try_submit_pre_compact_if_idle: 单行独立写入 <cmd>+CR (与 prompt 分离; 写入失败仅告警跳过)"
+        Hub->>CLI: "紧接着按既有 start_cancellable_inject_locked / inject_bracketed_paste 发送新提示词"
+        CLI-->>Hub: "CLI 原生队列承接，压缩回合结束后自动开始执行新提示词 (压缩结束绝不触发 Done/Review)"
+    else "开关关闭 / Busy·Starting·WaitingApproval / gemini·opencode / 写失败 / ExistingSession·SpawnNew·手打"
+        Hub->>CLI: "跳过压缩，按现有直发或 ws.inboxes (hub.rs:3207) 入队逻辑投递，不阻断不弹错"
+    end
 ```
 
 ### 3.3 任务状态、分级熔断与静默终端就绪状态机
@@ -209,8 +238,8 @@ stateDiagram-v2
         Starting --> Starting: "收到首帧横幅/加载输出 (全 CLI 禁止误翻 Busy)"
         Starting --> Idle: "显式 Hook 或 BRACKETED_PASTE+1200ms 或 ready_patterns+3500ms"
         Starting --> ColdStartTimedOut: "超过 25s 未就绪 -> 自动审查包回滚待手动; 普通派发保留队列+顶部一键发送"
-        Idle --> Busy: "串行写队列 + 动态延迟 200~500ms (>2KB 落盘单行指针)"
-        Busy --> Idle: "输出静默且子进程空闲/StopHook"
+        Idle --> Busy: "串行写队列 + 动态延迟 200~500ms (>2KB 落盘单行指针); 命中复用且开压缩开关时先单行独立提交 <cmd>+CR 再发提示词由 CLI 排队"
+        Busy --> Idle: "StopHook (含 1s 缓冲) 或常规 Ctrl+C 3s / 无 Hook 15s / 30s 静默兜底 (压缩回合结束绝不当作任务完成)"
     }
 ```
 
@@ -242,6 +271,17 @@ stateDiagram-v2
 5. **CI 双轨、本地验证与升级校验口径**：
    - `.github/workflows/release.yml` 在 `macos` job 中探测 Secrets（`APPLE_CERTIFICATE_P12_BASE64`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_CODESIGN_IDENTITY`、`APPLE_NOTARY_*`），存在时创建临时 Keychain 导入 `.p12` 并传参调用 `package-app.sh`，并在 `if: always()` 步骤清理临时 Keychain；Secrets 缺失时自动回退 ad-hoc 签名不阻断开源/本地构建。
    - Designated Requirement 稳定性必须使用 `codesign -d -r-`（跨两次不同构建对比一致，而非仅看 `codesign -dvv`）；Developer ID 正式公证链必须对打包产物与**经 `updater.rs::install_macos_app_bundle` 从 `.tar.gz` 安装替换后的目标 `.app`** 同时执行 `codesign --verify --strict`、`codesign -dv --verbose=4`、`codesign -d --entitlements -`、`xcrun stapler validate` 与 `spctl --assess --type exec`。
+6. **macOS `.dmg` 自更新镜像包禁跟符号链接安全替换与挂载清理（修订 7A，`crates/arbiter-app/src/updater.rs:2010-2031, 2241-2284, 2408-2438`）**：
+   - **根目录直属优先与禁跟符号链接（`find_app_bundle_in_dir`）**：`scripts/package-app.sh:234-235` 生成的 `.dmg` 根目录固定放置 `<expected_bundle_name>` 与符号链接 `Applications -> /Applications`。原实现 `p.is_dir()` 会跟随符号链接且 `Applications` 字典序排在 `Arbiter.app`/`Arbiter Test.app` 之前，导致误命中宿主 `/Applications/Arbiter Test.app`。修复规则：
+     1. 每层进入目录时先检查直接子项 `dir.join(expected_bundle_name)`，使用 `fs::symlink_metadata` 判定 `!meta.file_type().is_symlink() && meta.is_dir()`，命中即返回；
+     2. 其余遍历严禁使用 `p.is_dir()`，改用 `fs::symlink_metadata(&p)`（或 `entry.file_type()`）严格仅向 `!ft.is_symlink() && ft.is_dir()` 且非 `.app` 的子目录递归（跳过所有符号链接及非目标 `.app` 内部目录），将 `.app` 内多级子目录噪音与软链越界彻底阻断。
+   - **独立源包与挂载/解压根及目标包祖先后代全量边界校验（**新增辅助函数 `ensure_bundle_inside_root`** + `install_macos_app_bundle`）**：在 `.tar.gz`、**`.zip`（`updater.rs:2243`）** 与 `.dmg` 三个 macOS 安装分支执行 `install_macos_app_bundle` 且严格在 **`fs::rename(target_app, &stage_backup)` 之前**（避免自指源在备份后失效报 `Cannot get the real path` 并损坏原安装），必须调用新增 `ensure_bundle_inside_root(src_app, allowed_root, target_app)` 通过三项强校验（任一失败立即 `bail!`）：
+     1. `fs::symlink_metadata(src_app)` 必须存在、`!file_type().is_symlink()` 且为目录；
+     2. 对 `src_app` 与 `allowed_root`（`.dmg` 为 `mnt_dir`，`.tar.gz`/`.zip` 为 `extract_dir`）执行 `fs::canonicalize`，强制断言 `src_canon.starts_with(&root_canon)`；
+     3. 若 `target_app` 存在且可 `canonicalize`，强制断言 `src_canon != target_canon && !src_canon.starts_with(&target_canon) && !target_canon.starts_with(&src_canon)`，同步拦截 `src_app` 落入 `target_app` 任意子目录或互为祖先导致的备份失效与自毁。
+   - **基于真实挂载点判定的防误删清理（新增 `is_macos_mountpoint` + `.dmg` 生命周期）**：新增 helper `is_macos_mountpoint(dir: &Path) -> Result<bool>`：比对前先对 `dir` 自身执行 `fs::canonicalize`（兼容 `/tmp` 实际挂载为 `/private/tmp`），并通过 `hdiutil info -plist`（或对 `mount` 输出行按 ` on <mountpoint> (` 精确匹配，**严禁按空白切分以支持含空格路径**）判定真实挂载态；**卸载成功判定严格以 `hdiutil detach -force <mnt_dir>` 之后再次调用 `is_macos_mountpoint(&mnt_dir)` 返回 `Ok(false)` 为准，绝不仅依赖 `hdiutil` 退出码（实测叠挂场景下卸载成功仍可能返回退出码 16）**。挂载前后严格分阶段处理：
+     1. **挂载前预清理**：若 `mnt_dir` 已存在，先调 `is_macos_mountpoint(&mnt_dir)` 区分普通脏目录与真实挂载点；若为真实挂载点则先执行 `hdiutil detach -force <mnt_dir>` 并复查 `is_macos_mountpoint(&mnt_dir)`——**仅当挂前复查仍为 `true` 时立即 `bail!` 中止本次挂载与安装**，绝不对未卸载目录调用 `fs::remove_dir_all`；仅确认 `Ok(false)` 方允许清理并重建空 `mnt_dir`；
+     2. **安装后收尾清理**：镜像安装与结果组装完成后执行 `hdiutil detach -force <mnt_dir>`，同样**仅当再次调用 `is_macos_mountpoint(&mnt_dir)` 返回 `Ok(false)` 时**才删除空 `mnt_dir`；**若收尾 `detach` 失败（复查仍为 `true`），仅记录告警日志并跳过 `fs::remove_dir_all(&mnt_dir)`，绝不改变已完成替换的安装结果，严禁回退或报错**。本修复同时完整覆盖 `Standard`（`Arbiter.app`）与 `Test`（`Arbiter Test.app`）双风味自更新与侧装流程。
 
 #### 4.1.3 `$HOME` 防盲扫与 `NSFileManager` 废纸篓
 1. **统一父目录精确守卫（`crates/arbiter-workspace/src/lib.rs`）**：紧邻 `is_home_root` 新增：
@@ -678,6 +718,89 @@ stateDiagram-v2
 
 ---
 
+### 4.11 测试版勾选只读增量导入正式版工作区与会话（修订 7B：2A + 2C）
+
+#### 4.11.1 关键结构与风味路径契约
+| 归属模块 | 结构 / 函数 | 类型 / 签名 | 持久化 / 约束 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `arbiter-workspace/lib.rs` | `arbiter_home_for_flavor` | `pub fn arbiter_home_for_flavor(flavor: AppFlavor) -> PathBuf` | 纯路径计算 | 返回对应风味默认目录（Unix `~/.arbiter` / `~/.arbiter-test`；Windows `%APPDATA%/arbiter` / `%APPDATA%/arbiter-test`），不受当前运行风味影响 |
+| `arbiter-workspace/store.rs` | `ProjectStore::load_registry_readonly` | `pub fn load_registry_readonly(home: &Path) -> Result<Option<WorkspaceRegistry>>` | **严格零写入** | 纯只读读取 `projects.json` 与 `worktree-bases.json`，内存补齐 verbatim 前缀与 `base_branch`/`base_origin` 回填；源目录不存在 `projects.json` 返回 `Ok(None)`，**绝不创建目录或写回源文件** |
+| `arbiter-swarm/flow.rs` | `CriticVerdict.suppress_auto_replan` | `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suppress_auto_replan: bool` | 持久化于 `flows/*.json` | 仅标识本条 imported `Block` 裁决免于自动回流（`flow_critic_verdict` 新建裁决一律置 `false`）；不篡改 `auto_replan_last_key` |
+| `arbiter-workspace/standard_import.rs` | `sanitize_imported_spec_flow_json` / `sanitize_imported_flow_overlay_json` | `pub fn sanitize_imported_*_json(raw: &[u8]) -> Result<Vec<u8>>` | **结构化 JSON 脱敏** | 严格对齐 `flow.rs` 真实字段：`spec_flow.json` 清 `role_bindings`/`critic_dispatch_counts_by_agent` 并强制置 `external_code_review = false`、`auto_critic_replan = false`；`flows/*.json` 保留 `design_critic_verdict`/`tasks[].history`/版本指纹/原 `auto_replan_last_key` 与未知兼容字段，清 `design_critic_dispatched_*`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}`（源基线快照缺失或不可复制且目标不存在时置 `proposal_baseline = null`），仅对导入 `Block` 写 `design_critic_verdict.suppress_auto_replan = true` |
+| `arbiter-workspace/standard_import.rs` | `StandardImportProjectPreview` / `StandardImportScanResult` | `{ project_id: Uuid, name: String, root_path: PathBuf, workspace_count: usize, session_count: usize, already_imported: bool }` / `{ source_home: PathBuf, projects: Vec<StandardImportProjectPreview> }` | 纯内存预览 | `session_count` 统计勾选项目下全部有效历史 AI 会话去重计数；`already_imported` 仅提示已有同根项目（仍支持增量合并新增工作区与会话） |
+| `arbiter-workspace/standard_import.rs` | `StandardImportReport` | `{ imported_projects, merged_projects, imported_workspaces, merged_workspaces, imported_sessions, skipped_duplicate_sessions, copied_spec_files, first_imported_default_workspace_id: Option<Uuid>, affected_workspace_ids: Vec<Uuid>, warnings: Vec<String> }` | 纯内存结果 | 返回精确统计、首个导入默认工作区 ID（供无活跃工作区时自动激活）与受影响目标 `WorkspaceId` 列表供 `SwarmHub` 失效磁盘缓存 |
+| `arbiter-swarm/hub.rs` | `SwarmHub::invalidate_workspace_disk_caches` | `pub fn invalidate_workspace_disk_caches(&self, workspace_ids: &[Uuid])` | 纯内存刷新 | 清空指定工作区 `session_records`、`flow_config`、`flow_overlays` 内存缓存并调用 `notify_ui()`（**不主动将导入工作区写入 `dirty_spec_workspaces`**，避免测试版对与正式版共享的 worktree 自动派发），绝不干扰已有在线终端 |
+| `arbiter-app/state.rs` | 测试版导入弹窗状态 | `show_import_standard_modal: bool`, `import_standard_preview: Option<StandardImportScanResult>`, `import_standard_selected: HashSet<Uuid>`, `import_standard_error: Option<String>`, `import_standard_busy: bool` | 纯内存 | 受 `is_test_flavor()` 独占启用；全量接入 `close_all_modals()`、`render_modals()` 与 `main.rs` 模态键盘/Esc 拦截 |
+
+#### 4.11.2 纯只读扫描、增量幂等去重规则与热刷新闭环
+1. **严格风味隔离与同目录自导入防护（2C）**：
+   - `ArbiterApp` 仅在 `arbiter_workspace::is_test_flavor() == true` 时启用导入逻辑与 UI；`Standard` 正式版下：空态卡片严格保持 v6 方案 C 单按钮「导入项目」、侧栏顶栏不增图标、`文件` 菜单不注册 `ImportFromStandardFlavor`。
+   - 入口执行前用 `canonicalize_clean(&standard_home) == canonicalize_clean(&current_home)` 校对（防测试时通过 `ARBITER_HOME` 指到同一目录）：命中直接报错拒绝自导入；随后通过 `ProjectStore::load_registry_readonly(&standard_home)` 只读扫描，绝不调用会写盘的 `ProjectStore::load_from_home`。
+2. **项目、工作空间与 `worktree-bases.json` 幂等映射（严禁另建 `ProjectStore` 实例落盘）**：
+   - **唯一运行中实例合并（`state.rs:2453, 3007-3044` 与 `store.rs:176-224`）**：`ArbiterApp` 内存中的 `self.project_store` 是全应用唯一真源，`ProjectStore::save()` 会整体覆写 `projects.json` 与 `worktree-bases.json`。导入服务函数 MUST 直接接收应用当前的 **`dst_store: &mut ProjectStore`** 原地合并并在最后调用 `dst_store.save()` 落盘——**严禁在 `standard_import.rs` 内另行 `load_from_home` 构造独立 `ProjectStore` 实例落盘**（否则侧栏内存不可见且会在下次任意保存时被抹除）；
+   - **项目去重**：对所选 `src_project` 先计算规范化根路径 `canon_path = canonicalize_clean(&src_project.root_path)`（原路径不存在时回退归一化路径）。若测试版已存在相同路径项目则复用 `dst_pid`（保留测试版别名/自定义属性，补全缺失的 `spec_hub`/`discovered_repos`）；否则优先沿用 `src_project.id`（仅当目标 `registry` 中该 ID 已被其他项目占用时重新分配 `Uuid::new_v4()`）。
+   - **工作空间映射与唯一「默认」虚拟空间**：
+     - 若 `src_ws.is_default_virtual()`：强制映射至目标项目唯一默认虚拟空间（先调用 `dst_store.ensure_default_workspaces()` 确保存在并取得其 `dst_default_ws_id`），**严禁写入第二条默认虚拟空间**（同时记录首个导入项目的 `dst_default_ws_id` 至 `StandardImportReport.first_imported_default_workspace_id`）；
+     - 物理工作空间按规范化 `path` 去重匹配，命名虚拟空间按 `(dst_pid, ws.name)` 精确匹配；未命中时优先保留未冲突 `src_ws.id`（含已从源 `worktree-bases.json` 回填的 `WorktreeSpec.mounted_repos[*].{base_branch, base_origin}`）克隆入目标，最后统一调用应用实例的 `dst_store.save()` 同步落盘 `projects.json` 与 `worktree-bases.json`。
+3. **OpenSpec 结构化脱敏补缺与历史 AI 会话安全归并（禁拷 `terminals.json` 且禁写全局迁移标记）**：
+   - **OpenSpec 结构化脱敏补缺（`spec_flow.json`、`flows/*.json` 与 `flows/<skey>-proposal-baseline.md`）**：**严禁逐字节原样复制 `*.json`**。仅在源为常规非符号链接文件（跳过 `flows/_scratch.json` 与含 `..`/软链条目）且目标对应文件尚不存在时（补缺不覆写测试版已有文件），先用 `serde_json::Value` 解析，并严格对齐 `crates/arbiter-swarm/src/flow.rs:517-566, 605-648, 717-790` 真实序列化 schema 执行脱敏（保留所有未知兼容字段）：
+     - **`sanitize_imported_spec_flow_json`（对应 `WorkspaceFlowConfig` 序列化于 `spec_flow.json`）**：
+       1. **保留**：`mode`、`spec_root`、`store_id`、`active_change`、`advance_mode`、`revision`、`amendments`、`change_id`、`team_preset`、`design_critic_enabled`、`max_auto_review_rounds`、`decisions`、`auto_mount_missing_repos`、`stage_agent_routes`、`flow_bind_gen`、`next_critic_dispatch_id`、`auto_critic_replan_max_rounds`；
+       2. **清除与安全降级**：重置 `role_bindings` 为 `{ "planner": null, "implementers": [], "reviewer": null }`；清空 `critic_dispatch_counts_by_agent` 为 `{}`；**强制置 `external_code_review = false` 与 `auto_critic_replan = false`**（防止导入测试版后自动向与正式版共享的 worktree 发起代码互审或自动回流派发，需用户手动再开启）。
+     - **`sanitize_imported_flow_overlay_json`（对应 `FlowRuntimeOverlay` 序列化于 `flows/<slug>.json`）**：
+       1. **保留**：`next_scratch_id`、`checks`、`next_check_id`、`proposal_version`、`design_synced_version`、`design_revision`、`design_docs_sha256`、`tasks_synced_design_rev`、`proposal_baseline`（见下文快照正文处理）、`proposal_content_drifted`、`last_drift_alert_sha256`、`stage_history`、`design_critic_reviewed_version`、`design_critic_reviewed_design_rev`、`repo_scope_suggestions`、**`design_critic_verdict`**（真实裁决对象：`version`/`design_revision`/`outcome`/`summary`/`reporter`/`at`）、`validate_snapshot`、`bugs`、`next_bug_id`、`deliveries`、**`auto_replan_last_key`**（原样保留源已回流的 `[version, design_revision]` 幂等键，未回流源则保持 `null`/原值）、`auto_critic_replan_rounds`、`precheck_ignored_repos`、`precheck_ignored_migrated`；`tasks[]` 每项保留 `key`/`group`/`title`/`status`/`depends_on`/`note`/`review_rounds`/`updated_at`、**`history`**、`stop_hook_hint`/`revision`/`stale`/`findings`/`escalated`/`submitted_files`/`submitted_commits`/`base_head_commits`；
+       2. **清除**：清空 `design_critic_dispatched_version = null`、`design_critic_dispatched_design_rev = null`（彻底消除 `state.rs:34201` 误判当前版本已派发，允许测试版发起新一轮挑刺）、清空 `design_critic_dispatched_agent = null`（消除 `hub.rs:12875` 源终端名校验拦截）、清空 `active_critic_dispatch = null`、`pending_auto_critic_key = null`、`auto_critic_last_key = null`；若旧样本残存 `design_sync_in_progress` 键则移除或置 `false`；对 `tasks[]` 每项仅清除 `assignee = null`、`reviewer = null`、`review_delivered = false`（完整保留 `tasks[].history`、`status`、`findings`）；
+       3. **配套基线快照正文（`flows/<skey>-proposal-baseline.md`）处理**：`hub.rs:9443-9448` 与 `:9502-9521` 将正文快照读写在受限相对路径 `flows/<skey>-proposal-baseline.md`。补缺复制 `flows/<skey>.json` 时，若其 `proposal_baseline` 存在且 `snapshot_rel_path` 通过安全路径校验（相对 `flows/<skey>-proposal-baseline.md`，无 `..` 且非软链）且源快照为常规非符号链接文件、目标尚缺失，**一并复制该 `.md` 快照文件**；若源快照文件缺失或不可安全复制（且目标不存在），则在脱敏 JSON 中显式置 **`proposal_baseline = null`** 并记入 `warnings`（杜绝测试版打开基线对比误将整篇 `proposal.md` 显示为新增，或点「恢复基线」报「未找到快照文件」）；
+       4. **按导入裁决实例抑制自动回流且不污染 `auto_replan_last_key`**：在 `crates/arbiter-swarm/src/flow.rs:824–834` 的 `CriticVerdict` 新增向后兼容字段 `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suppress_auto_replan: bool`（同步在全仓 3 处字面量构造 `hub.rs:10460, 12893`、`state.rs:36511` 显式置 `false`）；`sanitize_imported_flow_overlay_json` **严禁伪造 `auto_replan_last_key = [verdict.version, overlay.design_revision]`**（保留源端已有或 `null` 的真实 `auto_replan_last_key` 幂等语义），而是当导入 `design_critic_verdict` 存在且 `outcome == "block"` 时，仅在该裁决对象内写入 **`suppress_auto_replan = true`**；同时在 `crates/arbiter-app/src/state.rs:34247–34251` `should_auto_replan_on_critic_block` 匹配条件中增加 **`&& !v.suppress_auto_replan`**。效果：当正式版源 `Block` 尚未触发自动回流时，导入测试版仅抑制该条历史导入裁决绝不自动派发回流（不消耗 `auto_critic_replan_rounds`）；当用户在测试版打开自动回流并对**同一 `(proposal_version, design_revision)`** 发起新一轮挑刺后，`flow_critic_verdict`（`hub.rs:12918`）以 `suppress_auto_replan = false` 的本地新 `CriticVerdict` 替换旧裁决，因未被伪造的 `auto_replan_last_key` 误伤，该本地新 `Block` 可按配置与轮次上限正常触发一次自动回流，而源端若原本已真实回流过该 `(ver, rev)` 则继续受保留的 `auto_replan_last_key` 幂等保护。
+   - **历史 AI 会话双源抽取与强去重（严禁复制 `terminals.json`）**：
+     - 严格对齐 `hub.rs:190-236` 真实 struct 字段：读取源 `workspaces/<src_ws_id>/sessions.json`（`WorkspaceSessionRecord`）全量历史记录，同时只读扫描源 `workspaces/<src_ws_id>/terminals.json`（`SavedTerminalEntry`）中 `provider_id != "shell"` 且 `session_id` 非空条目，按真实字段确定性映射为 `WorkspaceSessionRecord { provider_id: entry.provider_id, session_id, title: entry.session_title.clone().unwrap_or_default(), custom_title: entry.custom_title.clone(), auto_titled: entry.auto_titled, cwd: None, updated_at: entry.created_at_unix }`（`SavedTerminalEntry` 无 `updated_at`/`title`，`WorkspaceSessionRecord` 无 `model`/`effort`/`phase_tag`）；
+     - 归并至目标 `workspaces/<dst_ws_id>/sessions.json`：按 `(provider_id, session_id)` 去重（缺失 `session_id` 时跳过，避免引入不可恢复幽灵条目）；命中目标已有记录时**保留目标 `custom_title`**、取较新 `updated_at` 并在目标标题为空时补全非空标题；
+     - **统一显式禁止复制的运行态文件与全局标记**：绝不复制 `terminals.json`（防止在测试版自动拉起或抢占正式版同 `session_id` 终端）、`inboxes.json`、`run/`、`session-configs/`、`git_cache.json`、`updater*.json`、`last_run.json`、`cache/`、`prompts/`、`handoffs/`、`swarm-timeline.jsonl`、`flows/_scratch.json`；同时**严禁向测试版主目录写入全局 `~/.arbiter-test/sessions_v2_migrated`（区别于 `state.rs:14234` 的全局首迁标记）**，保证分批或部分项目增量导入不破坏测试版全局迁移状态。
+   - **原地热刷新**：对全部 `affected_workspace_ids` 调用 `hub.invalidate_workspace_disk_caches(&report.affected_workspace_ids)`（不主动写入 `dirty_spec_workspaces`），重置 `app.rail_sessions_cache_hash = 0` 并调用 **`app.refresh_rail_spec_overview(cx)`**，若 `app.active_workspace_id.is_none()` 则自动激活 `report.first_imported_default_workspace_id`（优先默认工作区，回退首个受影响工作区）并触发 `cx.notify()`，实现无需重启的即时可用。
+4. **测试版 UI 入口与弹窗交互（2C）**：
+   - `workspace_rail.rs:578-606`（空态仅在 `is_test_flavor()` 追加次按钮 `empty-import-standard`「从正式版导入...」）、`workspace_rail.rs:159-213`（顶栏新增仅测试版可见导入按钮）与 `main.rs:2291-2302`（文件菜单 `ImportFromStandardFlavor`）；
+   - 弹窗打开立即完成扫描并**默认全选**所有正式版项目，每行显示勾选框、项目名、截断路径、工作空间数与去重会话数（已有同根项目显示轻量「已存在 · 将合并」徽标），底部提供「全选 / 取消全选」「取消」「导入所选（N 个项目）」，支持用户取消零副作用关闭。
+
+---
+
+### 4.12 复用同阶段会话按阶段开关前置原生压缩（修订 7C：3A + 3C）
+
+**方案前提依据（CLI 原生输入排队事实）**：
+1. **`claude` 2.1.340（实测确认）**：`/compact` 压缩进行中输入新提示词并回车，界面显示 `Queued · ctrl+x ctrl+s to send now`，不会打断压缩，压缩结束后作为新一轮自动执行。
+2. **`codex`（官方 PR #15259，本机 `0.175.0` 列入实机核验）**：自 v0.117.0 起，手动压缩期间提交的输入排队到压缩回合结束再执行。
+3. **`agy` 1.5.27（默认 `Queued Messages = Queue`，列入实机核验）**：排队到当前轮结束（`/compact` 自身算一轮）；当用户配置为 `queuedMessages=send-immediately` 时除外（第二条会并入当前轮）。
+
+> **开关默认口径（已确认）**：各阶段复用前压缩开关 `StageRouteSlot.pre_compact_on_reuse` 默认值为 **`false`（默认关闭）**（覆盖 `planning`、`critic`、`implement`；其中自动复用的 `code_review:<skey>` 归属 `critic` 槽位）。
+
+#### 4.12.1 关键结构、持久化开关与桌面端入口
+| 归属模块 | 结构 / 函数 / 字段 | 类型 / 默认值 | 持久化 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `arbiter-plugin/provider.rs` | `CliProvider.compact_cmd` | `#[serde(default)] pub compact_cmd: Option<String>` | `providers/*.toml` | 仅在 `builtin_provider_files()` 为 **`claude.toml`、`codex.toml`、`agy.toml`** 内置 `compact_cmd = "/compact"`（**严禁修改内置 `codex.toml` 追加多余启动参数**）；**`gemini.toml`（`/compress`）与 `opencode.toml`（`/compact`）排队行为缺乏验证依据，内置保持 `None`（标明未验证 / 默认不压缩）**；`ensure_and_load_providers` 对存量 TOML 仅在 `!table.contains_key("compact_cmd")` 时回填内置命令，严格尊重用户显式配置的 `""`（禁用） |
+| `arbiter-swarm/flow.rs` | `StageRouteSlot.pre_compact_on_reuse` | `#[serde(default)] pub pre_compact_on_reuse: bool`（默认 `false` 关闭） | `~/.arbiter/stage_agent_routes.json` & 工作区 `spec_flow.json`（`WorkspaceFlowConfig.stage_agent_routes`） | 按阶段独立控制是否开启复用前压缩，天然覆盖 **`planning` / `critic` / `implement`**（`StageSlot::ALL`），其中外部代码互审自动复用的 `code_review:<skey>` 终端归属 **`StageSlot::Critic`** 控制；沿用工作区无覆写即继承全局、一键「恢复全局」复位 `stage_agent_routes = None` 语义 |
+| `arbiter-swarm/terminal.rs` | `ManagedTerminal::try_submit_pre_compact_if_idle(&self, compact_cmd: &str) -> bool` | 独立单行前置提交辅助 | 纯运行期行为 | ① 先校验 `let cmd = compact_cmd.trim()` 非空且 `!cmd.contains('\r') && !cmd.contains('\n')`（单行）；② 获取 `write_queue_lock`（严禁持锁外等待阻塞）；③ 在 `self.state` 锁内再次严格核验 `self.is_alive() && !self.draft_dirty_needs_manual_check.load(Ordering::Acquire) && !self.paste_submitting.load(Ordering::Acquire) && guard.state == AgentState::Idle && !guard.waiting_user_cooldown && guard.last_unsubmitted_keystroke_at.is_none() && guard.stop_idle_at.is_none_or(\|t\| t.elapsed() >= Duration::from_secs(1))`；④ 仅单次独立调用 `self.writer.write_bytes(format!("{cmd}\r").as_bytes())` 写入 `<cmd>\r`（绝不与提示词合并放进同段 bracketed paste），写入失败仅 `tracing::warn!` 返回 `false`，绝不置 `draft_dirty_needs_manual_check`、不抛错阻断、不回退提示词派发 |
+| `arbiter-swarm/hub.rs` | `SwarmHub.compact_cmds_by_provider` / `set_provider_compact_cmds` / `deliver_or_enqueue_with_meta_locked(..., pre_compact_slot: Option<StageSlot>)` | `RwLock<HashMap<String, String>>` + 派发透传 | 纯内存查找表（真源在 `providers/*.toml` 与 `StageRouteSlot`） | 仅维护当前有效非空单行 `compact_cmd` 映射（配置保存/插件重载后即时调用 `set_provider_compact_cmds` 刷新）；`deliver_or_enqueue_with_meta_locked`（`hub.rs:3257–3393`）仅在命中直发窗口 `if can_inject_now` 且 `term.agent_state() == AgentState::Idle`（针对 `human_sender` 同步收紧为仅 `Idle` 时触发，**`Busy` / `Starting` / `WaitingApproval` 一律不发压缩命令**），并确认 `pre_compact_slot` 对应有效路由 `pre_compact_on_reuse == true`（直接在已持 `ws` 上按无锁配置读取，不重锁 `self.workspaces`）且 `compact_cmds_by_provider` 存在非空命令时，调用 `term.try_submit_pre_compact_if_idle(&cmd)`；无论返回 `true` 或 `false`，**紧接着直接走既有 `start_cancellable_inject_locked`（`hub.rs:3335`）或 `term.inject_bracketed_paste`（`hub.rs:3361`）发送提示词**，由 CLI 原生队列承接。非 `Idle` 时不压缩，直接按现有 `ws.inboxes` 排队，后续由 `try_dispatch_queued_message_locked`（`hub.rs:2993`，注入点 `:3207`）出队发送，不污染 `PendingMessage`。`enqueue_or_deliver_intercepted_reviews_locked`（`hub.rs:6793`）、`flow_submit_task_with_scope`（`:8104`）、`flow_deliver_code_review_for_change`（`:8511`）仅在由 `resolve_code_review_agent_locked` 自动复用在线 `code_review:<skey>` 时传 `Some(StageSlot::Critic)`（显式 `task.reviewer`/`preferred_reviewer` 或新建端传 `None`） |
+| `arbiter-app/{state,modals,board/mod}.rs` | `StageTerminalResolution` / `toggle_global_stage_slot_pre_compact` / `toggle_ws_stage_slot_pre_compact` | `{ pub agent_name: String, pub newly_spawned: bool, pub reused_phase: bool }` | 持久化经 `StageAgentRoutes` | ① `resolve_stage_dispatch_terminal_inner` 及其全部封装（`state.rs:22358`）与 `resolve_board_dispatch_terminal`（`:22526`）统一返回 `StageTerminalResolution`，仅当命中 `StageDispatchTarget::ReusePhaseSession` 时置 `reused_phase = true`，并在调用 `dispatch_human_message` / `dispatch_system_message` 等复用派发入口时透传对应 `StageSlot`（`ExistingSession`、`SpawnNew` 置 `false` 传 `None`）；② **桌面端两处开关入口**：a) 全局 CLI/Agent 设置弹窗 `modals.rs:3532–3749` 每阶段行（规划 / 挑刺审查 / 实施）新增「复用前压缩」Toggle/Chip 按钮（触发 `toggle_global_stage_slot_pre_compact(slot)` 写入 `~/.arbiter/stage_agent_routes.json`）；b) 工作区看板顶栏阶段 Popover `board/mod.rs:978–1062` 新增各阶段「复用前压缩」独立覆写开关（触发 `toggle_ws_stage_slot_pre_compact(ws_id, slot)` 写入 `spec_flow.json`，点击「恢复全局」一并清回全局默认） |
+
+#### 4.12.2 七条明确边界与实机验证要求
+1. **仅在终端 `Idle` 时发送压缩命令**：
+   - 当复用终端处于 `Busy`、`Starting` 或 `WaitingApproval` 时（包括 `human_sender` 在非 `Idle` 时点下派发，以及 `codex` 在任务进行中禁用 `/compact` 的场景），一律不发送压缩命令，完全走现有队列或派发逻辑；不会在运行中盲发斜杠命令污染输出或报错。
+2. **压缩命令必须单行独立提交**：
+   - 先独立调用 `self.writer.write_bytes(b"/compact\r")` 一次完整写入并释放临时状态，**严禁将压缩命令与业务提示词合并进同一次 `\x1b[200~...\x1b[201~` bracketed paste 或同一文本消息**；同时在构造 `inject_bracketed_paste`（200~500ms）或 `start_cancellable_inject_locked` 正文发送时保留独立写入边界，确保 CLI 将第一条识别为独立 `/compact` 命令回合并将第二条提示词放入原生输入队列（实机验证若快速连续写入在特定 PTY 下存在输入缓冲粘连风险，仅按需增加极短微秒级间隔或沿用现有串行 `write_queue_lock` 分次提交，绝不引入客户端状态机）。此外，自动审查走可取消注入路径（`start_cancellable_inject_locked`）时，若恰好在注入后约 `0.2s` 窗口内发生取消，而压缩界面的刷新动画导致屏幕无法恢复到注入前的样子，会按现有逻辑进入「草稿待人工确认」（`draft_dirty_needs_manual_check`）锁定；该情况概率极低，沿用现有顶部确认恢复方式即可。
+3. **写入失败或 Provider 未声明压缩命令时不阻断、不弹错**：
+   - 若 `compact_cmds_by_provider` 无对应 Provider 条目（或被用户设为 `""`），直接跳过；若 `try_submit_pre_compact_if_idle` 返回 `false`（如 `write_bytes` 报错、或持锁复核时状态刚好离开 `Idle`、或存在未提交草稿），仅记录诊断日志并直接发送业务提示词，绝不阻塞派发、不弹出错误提示条、不置 `draft_dirty_needs_manual_check`。
+4. **压缩回合结束绝不当作任务完成（含 `claude`/`agy` Stop Hook 与 `codex` 短暂空闲行为边界）**：
+   - **架构不变量**：`arbiter-swarm` 中任务完成（`Done`）、拦截入审（`Review`）与自动派审**仅由显式 `arbiter-ctl spec` 命令或磁盘 `tasks.md` 勾 `[x]` 写入触发**；`IpcRequest::NotifyState { state: AgentState::Idle }`（`hub.rs:4399–4428`）在后端仅更新 `term.set_explicit_state(Idle)`、启动 1 秒 `stop_idle_grace` 缓冲、以及置纯视觉提示 `stop_hook_hint = true`（一旦下一条提示词进入或下一次 `NotifyState { state: Busy }` 到达，经 `clear_stop_hook_hint_for_agent_locked` 自动清回 `false`），**从不把一次 `Idle` 回合当作任务完成或自动触发审查**。
+   - **`claude` / `agy`（实测收窄 + 实机核验）**：本会话日志实测表明，`claude` 2.1.340 执行 `/compact` 时仅触发一次「忙碌」通知，压缩结束时不单独触发完成通知，完成通知仅在排队的业务提示词回答完后出现一次，因此 `claude` 压缩结束时不会被判为空闲；`agy`（1.5.27）仍须实机测试 `/compact` 结束时是否会触发 `Stop` Hook（发 `NotifyState(Idle)`）置终端为 `Idle`。若 `agy` 在压缩结束后（且业务提示词尚未让 CLI 切回 `Busy` 的短暂窗口内）发出 `Idle`：即便超过 1 秒缓冲引起工作区 `ws.inboxes` 中该终端后续排队消息提前出队注入，因 CLI 已支持输入排队且随后业务提示词接管执行会发 `Busy`（同时清除 `stop_hook_hint`），不会产生任务误判，须将 `agy` 实机观察到的 Stop Hook 行为及调度的可接受性结论明确记入 `test-plan.md` 与验收记录。
+   - **`codex`（无 Stop Hook，本机 `0.175.0` 实机核验）**：`codex` 依赖输出静默 15s（无子进程）/ 30s（活跃子进程）判闲（见 §4.2.2 表）。正常压缩回合结束到已排队业务提示词开始执行的间隔通常为毫秒至秒级，远小于 15s/30s 静默窗口；若 `codex` 实际仍在执行任务而只是暂时无输出（被误判为空闲），此时发送的 `/compact` 会被 `codex` 拒绝并显示一行提示，后续提示词仍按现有方式送达，属可接受的降级；若回合切换瞬间极偶然短暂判为 `Idle`（若此刻调度器出队下一条排队消息，`codex` 原生队列仍可顺序承接，且从不触发任务完成），设计上判定可接受，并通过本机 `codex 0.175.0` 实机验证确认。
+5. **`agy` `queuedMessages=send-immediately` 模式边界（必须实机核验）**：
+   - `agy` 1.5.27 仅在默认 `Queued Messages = Queue` 时将第二条消息排队至 `/compact` 回合结束后执行；若用户在 `~/.agy` / `agy` 配置中启用了 `queuedMessages=send-immediately`，第二条消息会被并入 `/compact` 当前轮一并消费。须对 `agy` 默认 `Queue` 与 `send-immediately` 两种模式执行实机对比测试并记录结论（在启用 `send-immediately` 的环境中，建议关闭对应阶段 `pre_compact_on_reuse` 或置 `compact_cmd = ""`）。
+6. **`gemini`（`/compress`）与 `opencode`（`/compact`）未验证默认不开启**：
+   - 因二者压缩期间提交输入的排队行为目前缺少实证依据，本方案**严禁为 `gemini` 和 `opencode` 默认开启**——在 `builtin_provider_files()` 中保持 `compact_cmd = None` 并标注「排队行为未验证 · 默认不压缩」（若用户确需实验性启用，由用户自行在本地 Provider TOML 中显式声明并自担兼容性）。
+7. **用户手动 `/compact` 与非复用路径完全不变**：
+   - 用户直接在终端内输入 `/compact` 提交、下拉框手动指定 `ExistingSession`、显式指定 `task.reviewer`/`preferred_reviewer` 或新建 `SpawnNew` 会话，完全走原有终端路径，零拦截、零改写。
+
+---
+
 ## 5. 边界条件与风险降级
 
 | 场景 / 风险点 | 边界处理与降级策略 |
@@ -695,4 +818,7 @@ stateDiagram-v2
 | 挑刺自动回流次数解耦、并行交接包边界与工作区级会话隔离（修订 4B+4+5A） | `auto_critic_replan_max_rounds` 默认 `2` 次（`1..=10`）独立落盘；`write_handoff_packet` 区分已确认任务改动范围（`--files`/`--commits`）与共享工作区候选参考快照；`restore_saved_terminal` 仅对 `auto_titled` 按受信任前缀迁移或清 `None`，首次绑定与 `ReusePhase` 严格使用按 `WorkspaceId` 作用域 API 防跨工作区同名串台且保持 3 槽模型配置 |
 | Mermaid 预览字号/栅格上限与全屏/内联拖拽防粘手（修订 6） | 深浅主题统一 `font_size = 14.0`；`render_mermaid_raster` 计入 `gpui-pre` 内置 `2.0` 倍率与 `< 25%` 栅格分档防撞 `8192px` 上限，且剥离根 `<svg>` `style="max-width: ..."`；全屏 `Fit` 基于实测 `canvas_bounds` 与 `LIGHTBOX_FIT_MIN_SCALE = 0.01` 完整展示超大图，进入手动模式锁定 `manual_min_scale` 不随帧上移并与按钮限位统一；移除 `card.occlude()` 保留 `backdrop.occlude()` + `on_mouse_up_out` 与 `!event.dragging()` 绝不粘手，渲染期及 `canvas_bounds` 尺寸变化均即时执行 `clamp_pan`（缩窗零操作仍保留可拾取区域）；内联卡片共享 SVG/栅格缓存并按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离 `ScrollHandle`/宽度/缩放态/`ElementId`，经 `main.rs` 窗口级松手兜底 |
 | 移除「导入项目」中转弹窗后的取消、选择器报错与跨平台恢复（v6 方案 C） | 正常流程由空态单按钮「导入项目」、顶栏图标与系统菜单直接调用 `browse_root_project` 拉起系统原生目录选择器（macOS 支持 `⌘⇧G` 输路径，Windows/Linux 原生框支持地址栏输入）；用户取消（`Ok(Ok(None))` 或空路径）静默结束零导入副作用；平台选择器报错（`Ok(Err(err))`）或回调通道异常关闭（`Err(recv_err)`）严禁静默吞错，基于 `std::env::current_exe()` 生成含空格安全转义的可复制真实可执行命令（Unix POSIX 单引号；Windows 剥离 `\\?\` 后 PowerShell `& "..." "..."` 并附注 CMD 差异）通过常驻通知条（不 5 秒自动消失）保留原始错误原因、提供「复制命令」按钮并明确指引先正常退出当前 Arbiter 实例再执行（防止双进程并发覆写 `projects.json`），且启动参数 `initial_project` 导入成功优先激活目标项目、失败显式提示 |
-| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更 |
+| macOS `.dmg` 自更新镜像包禁跟符号链接与挂载异常残留（修订 7A） | `find_app_bundle_in_dir` 先检查根目录直属目标 `.app` 且严格使用 `fs::symlink_metadata` 跳过符号链接，完全免疫 `/Applications` 软链越界；`install_macos_app_bundle` 在 `.dmg`/`.tar.gz`/`.zip` 全部解压与挂载分支备份旧包之前强制通过独立 `ensure_bundle_inside_root` 校验 `src_app` 非符号链接、`canonicalize` 在挂载/解压根内且 `src_canon != target_canon && !src_canon.starts_with(&target_canon) && !target_canon.starts_with(&src_canon)`（同步拦截目标包内部/祖先自包含），校验失败提前中止；基于 `is_macos_mountpoint`（源与 `hdiutil info` 挂载点双方 `canonicalize` 并按末尾 `\t/dev/...` + `\t<mount_point>` 制表符切分防空格路径截断）区分普通残留目录与真实挂载点，`hdiutil detach` 后二次查验卸载状态，安装前挂点卸载失败报错中止（零 `remove_dir_all`），**安装成功后清理卸载失败仅记录告警并跳过清理而不回滚已安装新包** |
+| 测试版仅从正式版导入时的风味越界、同目录误触发与双端会话/绑定冲突（修订 7B：2A+2C） | `is_test_flavor() == false` 下空态仅单按钮「导入项目」且 3 处导入入口与菜单完全不渲染、不注册；同目录直接拒绝自导入；使用纯只读 `load_registry_readonly` 加载 `~/.arbiter/` 零写入，并直接在应用当前唯一活跃 **`&mut ProjectStore` 实例上合并与保存**（严禁另建临时 `ProjectStore`）；`spec_flow.json`/`flows/*.json` 严格对齐 `flow.rs` 真实字段经 `sanitize_imported_*_json` 剥离 `role_bindings`/`critic_dispatch_counts_by_agent`/`design_critic_dispatched_version`/`design_critic_dispatched_design_rev`/`design_critic_dispatched_agent`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}` 并按配置强制 `external_code_review = false`、`auto_critic_replan = false`，保留 `design_critic_verdict`/`tasks[].history`/原 `auto_replan_last_key` 仅对导入 `Block` 写 `suppress_auto_replan = true`，并同步只读复制 `flows/<skey>-proposal-baseline.md`（缺失则将 `proposal_baseline` 置空）后调 `refresh_rail_spec_overview(cx)` 热刷新；严格映射 `SavedTerminalEntry` -> `WorkspaceSessionRecord`、禁写全局 `sessions_v2_migrated` 且统一禁止复制 `terminals.json`/`inboxes.json`/`run/`/`session-configs/`/`git_cache.json`/`updater*.json` 等运行态，并保留既有 `custom_title` |
+| 复用同阶段会话/`tasks.md` 勾 `[x]` 自动复用按阶段开关前置压缩与原生排队边界（修订 7C：3A+3C） | 仅针对 `ReusePhaseSession` 与自动复用 `code_review:<skey>`（归属 `critic`）；按 `StageRouteSlot.pre_compact_on_reuse`（默认 `false` 关闭）控制，内置仅 `claude`/`codex`/`agy` 声明 `compact_cmd = "/compact"`（`gemini`/`opencode` 保持 `None` 未验证默认不压缩）；仅 `Idle` 时由 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（失败仅告警直接发提示词不阻断不置脏锁），随后按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 原生队列排队；非 `Idle` 不发压缩命令走既有排队；压缩结束 `NotifyState(Idle)` 仅置 `1s` 缓冲与视觉提示不误判任务完成；`claude`/`agy` Stop Hook、`codex 0.175.0` 短暂空闲与 `agy queuedMessages=send-immediately` 并入行为均列入实机验证与降级说明；手动 `/compact`、选端及新建不变 |
+| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑 |

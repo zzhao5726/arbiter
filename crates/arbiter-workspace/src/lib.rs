@@ -2,6 +2,7 @@
 
 pub mod model;
 pub mod scanner;
+pub mod standard_import;
 pub mod store;
 pub mod worktree_ops;
 
@@ -194,6 +195,11 @@ pub use model::{
     WorkspaceKind, WorkspaceRegistry, WorktreeSpec,
 };
 pub use scanner::{discover_project, refresh_project};
+pub use standard_import::{
+    StandardImportProjectPreview, StandardImportReport, StandardImportScanResult,
+    import_selected_from_standard, sanitize_imported_flow_overlay_json,
+    sanitize_imported_spec_flow_json, scan_standard_flavor_for_import,
+};
 pub use store::ProjectStore;
 pub use worktree_ops::{
     RemoveGuardError, RemoveSubRepoOptions, RepoMountPlan, RepoRemoveReadiness,
@@ -300,20 +306,15 @@ pub fn is_protected_home_subdir(path: &Path) -> bool {
         && path.parent().is_some_and(is_home_root)
 }
 
-/// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖，否则按编译期风味隔离）
-pub fn arbiter_home() -> PathBuf {
-    if let Some(custom) = std::env::var_os("ARBITER_HOME")
-        && !custom.is_empty()
-    {
-        return PathBuf::from(custom);
-    }
-    let dot_dir = match current_app_flavor() {
+/// 返回指定风味的默认持久化根目录（不受 `current_app_flavor()` 与 `ARBITER_HOME` 环境变量影响）
+pub fn arbiter_home_for_flavor(flavor: AppFlavor) -> PathBuf {
+    let dot_dir = match flavor {
         AppFlavor::Standard => ".arbiter",
         AppFlavor::Test => ".arbiter-test",
     };
     #[cfg(target_os = "windows")]
     {
-        let appdata_dir = match current_app_flavor() {
+        let appdata_dir = match flavor {
             AppFlavor::Standard => "arbiter",
             AppFlavor::Test => "arbiter-test",
         };
@@ -328,6 +329,16 @@ pub fn arbiter_home() -> PathBuf {
         return PathBuf::from(home).join(dot_dir);
     }
     std::env::temp_dir().join(dot_dir)
+}
+
+/// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖，否则按编译期风味隔离）
+pub fn arbiter_home() -> PathBuf {
+    if let Some(custom) = std::env::var_os("ARBITER_HOME")
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    arbiter_home_for_flavor(current_app_flavor())
 }
 
 fn list_repo_remotes_sorted(repo_dir: &Path) -> Vec<String> {

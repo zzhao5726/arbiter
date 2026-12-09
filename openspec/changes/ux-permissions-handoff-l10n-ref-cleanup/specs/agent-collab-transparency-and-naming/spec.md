@@ -38,7 +38,22 @@
 
 #### Scenario: 展示名隔离、单 Provider 禁用探测与 Paseo 可编辑选择器安全启动
 - **WHEN** 用户配置 `ModelSourceMode::UserOnly`、解析含展示名（如原生配置 `"Orchestrator (Neon)"`）或代理条目的 CLI 模型列表、使用「✎ 编辑模型」维护条目、或在 Paseo 选择器输入关键词并按回车选择模型与推理强度
-- **THEN** 未核验为真实 ID 的展示名与未配路由代理条目严禁注入 `--model`，切换 `ANTHROPIC_BASE_URL` 网关立即失效旧 `claude` 缓存；`UserOnly` 禁用探测仅展示用户条目；选择器双行展示「展示名 + 等宽真实 ID」与可选 `efforts`，回车仅选中匹配项而不透传自由搜索词，编辑保存写回 `~/.arbiter/providers/<id>.toml` 并即时刷新下拉，启动命令按 `effort_flag` 安全注入可选推理强度
+- **THEN** 切换 `ANTHROPIC_BASE_URL` 立即失效旧 `claude` 缓存；`UserOnly` 禁用探测仅展示用户条目；选择器双行展示「展示名 + 等宽真实 ID」与可选 `efforts`，回车仅选中匹配项而不透传自由搜索词，编辑保存写回 `~/.arbiter/providers/<id>.toml` 并即时刷新下拉，启动命令按 `effort_flag` 安全注入可选推理强度
+
+### Requirement: 三能力槽位双层白盒阶段协同策略与单次微调
+系统 MUST 提供仅包含 `planning`（需求/方案规划）、`critic`（挑刺与审查）、`implement`（开发实施）的 3 能力槽位白盒协同策略，支持全局默认（`~/.arbiter/stage_agent_routes.json`）与工作区覆盖（`WorkspaceFlowConfig.stage_agent_routes`）双层持久化及一键恢复跟随全局默认；每个槽位 MUST 支持持久化 `pre_compact_on_reuse` 开关（自动复用 `code_review:<skey>` 归属 `critic` 槽位，默认关闭 `false`），并在桌面端全局设置与工作区弹窗提供开关入口；主推进按钮旁 MUST 透出落点摘要与单次微调（不改写持久化配置）。
+
+#### Scenario: 全局默认与工作区覆写双层策略持久化及一键恢复
+- **WHEN** 用户在「Agent 管理」弹窗配置全局默认阶段策略，随后在某工作区看板顶栏轻量 Popover 中覆写 `critic` 槽位的 Provider/模型/复用策略，最后点击「恢复跟随全局默认」
+- **THEN** 全局配置持久化至 `~/.arbiter/stage_agent_routes.json`，工作区覆写以 `#[serde(default)]` 兼容字段持久化至 `spec_flow.json`，点击恢复后工作区 `stage_agent_routes` 清空并立即继承全局默认配置
+
+#### Scenario: 主推进按钮旁透出白盒落点摘要与单次临时微调
+- **WHEN** 用户查看「一键生成方案」「增量更新方案」「派给审查做方案挑刺」或「一键并行开发」主推进按钮，并通过旁侧 `▾` 临时切换为某已有在线会话或指定 Provider/模型后派发（含触发 v5 预检确认条后再继续的场景）
+- **THEN** 主按钮旁实时展示截断后的预期落点摘要（完整 `Provider · 模型 · 策略` 展示于 Tooltip），本次派发（含通过 `PlanPrecheckPrompt` 确认继续后）严格按单次微调目标执行，且 `~/.arbiter/stage_agent_routes.json` 与工作区 `spec_flow.json` 原有策略均不被改写
+
+#### Scenario: 按阶段持久化复用前压缩开关与桌面端全局/工作区双层入口
+- **WHEN** 用户在 CLI/Agent 设置弹窗为全局 `planning` / `critic` / `implement` 分别切换「复用前压缩」开关，或在某工作区看板顶栏阶段 Popover 中独立覆写 `critic` 开关（随后重开应用或点击「恢复全局」）
+- **THEN** 全局开关持久化至 `~/.arbiter/stage_agent_routes.json`，工作区覆写持久化至 `spec_flow.json` 并在重启后保持生效；点击「恢复全局」后清除工作区 `stage_agent_routes` 并恢复继承全局开关值；开启 `critic` 开关同时作用于自动复用的 `code_review:<skey>` 审查终端
 
 ## ADDED Requirements
 
