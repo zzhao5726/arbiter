@@ -267,6 +267,7 @@ pub fn render_modal_overlay(
     Some(
         deferred(
             div()
+                .image_cache(app.image_cache.clone())
                 .id("arbiter-modal-backdrop")
                 .occlude()
                 .absolute()
@@ -281,7 +282,7 @@ pub fn render_modal_overlay(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         if this.attachment_image_preview.is_some() {
-                            this.attachment_image_preview = None;
+                            this.clear_attachment_image_preview();
                         } else if this.show_cli_edit_modal {
                             this.show_cli_edit_modal = false;
                         } else if this.provider_models_editor.is_some() {
@@ -481,7 +482,7 @@ fn render_attachment_image_lightbox(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.attachment_image_preview = None;
+                this.clear_attachment_image_preview();
                 cx.notify();
             }),
         )
@@ -532,7 +533,7 @@ fn render_attachment_image_lightbox(
                                 .with_size(Size::XSmall)
                                 .icon(LucideIcon::X)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.attachment_image_preview = None;
+                                    this.clear_attachment_image_preview();
                                     cx.notify();
                                 })),
                         ),
@@ -11917,7 +11918,11 @@ fn render_rich_brief_editor(
             let can_thumb = is_image_preview_file(path) && path.is_file();
             let preview_path = path.clone();
             let leading: AnyElement = if can_thumb {
-                img(ImageSource::from(path.clone()))
+                img(crate::image_cache::thumbnail_image_source(
+                    path.clone(),
+                    48,
+                    48,
+                ))
                     .id(SharedString::from(format!("{prefix}-att-thumb-{idx}")))
                     .w(px(18.))
                     .h(px(18.))
@@ -13142,7 +13147,7 @@ fn render_amend_requirement_modal(
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_amend_modal = false;
                             this.amend_modal_target = None;
-                            this.attachment_image_preview = None;
+                            this.clear_attachment_image_preview();
                             cx.notify();
                         })),
                 ),

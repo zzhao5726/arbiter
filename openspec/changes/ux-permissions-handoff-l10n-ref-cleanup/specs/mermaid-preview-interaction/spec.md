@@ -7,11 +7,11 @@
 ## ADDED Requirements
 
 ### Requirement: Mermaid 基准字号统一、高倍清晰度保障与全屏解耦 Fit 自适应
-系统 MUST 统一深浅色主题下 `mermaid-rs-renderer` 的基准字号（`14.0`），剥离根 `<svg>` `style="max-width: ..."` 并校正 `gpui-pre` 内置 `2.0` 倍率与 `< 25%` 低档栅格；全屏 Lightbox 的 `Fit` MUST 基于实测画布将上限锁 `100%`、下限 `0.01` 与手动缩放下限解耦，且从 `Fit` 进入手动缩放时锁定 `manual_min_scale` 不随当前倍率上移并与 `-` 按钮限位统一。
+系统 MUST 统一深浅色主题下 `mermaid-rs-renderer` 的基准字号（`14.0`），剥离根 `<svg>` `style="max-width: ..."` 并基于 `SvgSize::ExactSize` 实际输出像素预算保障高倍清晰度；全屏 Lightbox 的 `Fit` MUST 基于实测画布将上限锁 `100%`、下限 `0.01` 与手动缩放下限解耦，且从 `Fit` 进入手动缩放时锁定 `manual_min_scale` 不随当前倍率上移并与 `-` 按钮限位统一。
 
 #### Scenario: 切换深浅主题与高倍放大时字号逻辑尺寸稳定且不模糊
 - **WHEN** 在桌面端分别渲染流程图与带 `style="max-width: ..."` 的特殊 Mermaid 图表（`pie`/`mindmap`/`gitGraph`/`c4`），并切换深色/浅色主题或放大至 `200%`–`400%`
-- **THEN** 切换主题后图表逻辑尺寸与节点文字大小保持一致不跳变；`render_mermaid_raster` 校正与 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 的叠加倍率并移除根 `<svg>` `max-width` 限制，高倍显示依然清晰锐利
+- **THEN** 切换主题后图表逻辑尺寸与节点文字大小保持一致不跳变；基于 `SvgSize::ExactSize` 精准光栅化（无 GPUI 额外 `2.0` 倍率叠加）并移除根 `<svg>` `max-width` 限制，高倍显示依然清晰锐利
 
 #### Scenario: 全屏 Lightbox 低倍率 Fit 完整展示超大图且进入手动缩放后下限不随帧上移
 - **WHEN** 在全屏 Lightbox 中打开以下两类图表：(a) 小于视口的中小图表；(b) 小窗口下的超长或超宽大图（例如在约 `960×540` 画布打开 `2000×3000` 图表，完整显示所需倍率约 `18%`），随后通过 `⌘/Ctrl + 滚轮` 从 `18% Fit` 小幅放大至仍低于 `25%`（如 `19%`/`22%`）再反向向下滚动，或操作 `-`/`+` 按钮
@@ -45,3 +45,14 @@ Markdown 内联卡片的 `Fit` MUST 约束在 `60%..=100%`，在保留内容级 
 #### Scenario: Markdown 内联卡片溢出时支持左键拖拽平移并保留滚动条浏览
 - **WHEN** 内联 Mermaid 卡片在 `1:1`、手动放大或 `60%` 下限压缩后内容超出预览容器宽高，用户使用左键拖拽或使用滚动条/滚轮浏览
 - **THEN** 溢出时鼠标悬停展示 `OpenHand`，左键按下拖动同步更新关联 `ScrollHandle` 偏移并在容器内及窗口级松手时可靠结束拖拽；原有滚动条与双指滚动继续正常生效
+
+### Requirement: Mermaid 实际像素双预算约束与有界 LRU 纹理回收
+Mermaid 矢量栅格化 MUST 脱离 `ImageSource::Image`（避免写入全局无界 `App::assets`），改由 `SvgRenderer::render_parsed(..., SvgSize::ExactSize(...))` 与 `ImageSource::Custom`（`in_flight` 去重、有界失败标记、窗口关闭 `Err` 清理）接入共享全局有界 LRU `MermaidRenderCache`；单张实际输出单边 MUST `≤ 3072 px` 且总像素面积 `≤ 4M px`（`.floor().clamp(1.0, 3072.0)` 取整，单张 CPU+GPU 合计 `≤ 32 MB`），8 档实际像素分档 MUST 保留 2× Retina 高倍清晰度并严格按最终输出尺寸 `(source_hash, is_dark, out_w, out_h)` 建键，缓存预算 `≤ 128 MB`（`24` 条），淘汰、关 Lightbox/弹窗、删/关 Markdown Tab（按 `MERMAID_HOST_INDEX`）及切工作区/移项目时均入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行 `cx.drop_image(..., Some(window))`（并在 `cx.observe_release` 兜底）。
+
+#### Scenario: 大图与高倍缩放严格受实际单边 3072px 与总像素 4M 双预算约束且按输出尺寸建键
+- **WHEN** 渲染超大图或近方形复杂 Mermaid 图表及 2× Retina 屏中小图并从 `Fit` 缩放至 `1:1` / `200%`–`400%`
+- **THEN** 栅格化使用 8 档实际像素分档（`&[25, 50, 100, 150, 200, 300, 400, 800]`）经 `SvgSize::ExactSize`（`image_scale_factor = 1.0`，中小图在 2× Retina 下可达原生高倍清晰度），对大图按 `.floor().clamp(1.0, 3072.0)` 夹紧输出单边 `≤ 3072 px` 与面积 `≤ 4,000,000 px`（单张 CPU+GPU `≤ 32 MB`），并按 `(source_hash, is_dark, out_w, out_h)` 建键防止大图在多个撞上限档位重复缓存多份纹理打满 128 MB 池
+
+#### Scenario: 连续浏览、关闭 Lightbox、关闭或删除 Markdown Tab 与切工作区安全回收 CPU/GPU 纹理
+- **WHEN** 连续浏览 `15+` 张复杂 Mermaid 图表、经 `close_mermaid_lightbox`/`close_all_modals`/`reset_cross_workspace_modal_and_draft_state` 关闭 Lightbox、关闭或删除 Markdown Tab，或切换工作区/移除项目/清空工作区
+- **THEN** 不再通过 `ImageSource::Image` 写入 `App::assets`；`MermaidRenderCache` 按 LRU（`24` 条 / `128 MB`）淘汰旧项，`MERMAID_SVG_CACHE` 受 `64` 条 LRU 约束并预剥离 `max-width`；`MERMAID_HOST_INDEX` 支持按 `host_id`（如 `doc-preview-<path>`）精准清理 Markdown 视图状态、宽度、滚动句柄与无活跃引用的渲染纹理；所有淘汰及清理纹理均统一压入 `pending_drop_images` 于下一帧 `ArbiterApp::render` 首行持 `Some(window)` 释放，彻底规避同帧 `MetalAtlas` 覆写

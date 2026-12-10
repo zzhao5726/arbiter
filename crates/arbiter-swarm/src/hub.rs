@@ -51,6 +51,7 @@ use crate::protocol::{
     SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 use crate::terminal::{
+    BACKGROUND_SCROLLBACK_LINES, BACKGROUND_TRIM_GRACE_SECS, DEFAULT_SCROLLBACK_LINES,
     HostedAttachConfig, ManagedTerminal, PasteCommitToken, PasteInjectError, TerminalSpawnConfig,
     collect_descendant_pids, empty_process_tree, refresh_process_tree,
 };
@@ -254,6 +255,7 @@ struct WorkspaceSwarmState {
     in_flight_critic_tokens: HashMap<u64, (ActiveCriticDispatch, PasteCommitToken)>,
     saved_terminals: Option<Vec<SavedTerminalEntry>>,
     session_records: Option<Vec<WorkspaceSessionRecord>>,
+    backgrounded_at: Option<Instant>,
     #[cfg(test)]
     fail_next_delivery: bool,
 }
@@ -299,6 +301,7 @@ pub struct SwarmHub {
     ipc_token: String,
     store: Mutex<Option<Arc<Mutex<ProjectStore>>>>,
     workspaces: Mutex<HashMap<Uuid, WorkspaceSwarmState>>,
+    active_workspace_id: Mutex<Option<Uuid>>,
     running: Arc<AtomicBool>,
     scheduler_active: AtomicBool,
     detached_on_shutdown: AtomicBool,
@@ -331,6 +334,7 @@ impl SwarmHub {
             ipc_token: token,
             store: Mutex::new(None),
             workspaces: Mutex::new(HashMap::new()),
+            active_workspace_id: Mutex::new(None),
             running: Arc::new(AtomicBool::new(true)),
             scheduler_active: AtomicBool::new(false),
             detached_on_shutdown: AtomicBool::new(false),
@@ -398,6 +402,47 @@ impl SwarmHub {
     pub fn mark_workspace_restored(&self, ws_id: Uuid) {
         if let Ok(mut g) = self.restored_workspaces.lock() {
             g.insert(ws_id);
+        }
+    }
+
+    /// 查询当前前台活跃工作区 ID（短锁即放，禁止与 `workspaces` 嵌套持锁）
+    pub fn active_workspace_id(&self) -> Option<Uuid> {
+        self.active_workspace_id
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    /// 同步当前前台活跃工作区：切离工作区记录后台计时并清空快照，切入工作区即时恢复 5,000 行回滚上限
+    pub fn set_active_workspace(&self, active_ws_id: Option<Uuid>) {
+        if let Ok(mut guard) = self.active_workspace_id.lock() {
+            *guard = active_ws_id;
+        }
+        let mut restore_terms: Vec<Arc<ManagedTerminal>> = Vec::new();
+        let mut bg_terms: Vec<Arc<ManagedTerminal>> = Vec::new();
+        if let Ok(mut map) = self.workspaces.lock() {
+            let now = Instant::now();
+            for (&ws_id, ws_state) in map.iter_mut() {
+                if Some(ws_id) == active_ws_id {
+                    ws_state.backgrounded_at = None;
+                    for term in &ws_state.terminals {
+                        if term.max_scrollback() < DEFAULT_SCROLLBACK_LINES {
+                            restore_terms.push(term.clone());
+                        }
+                    }
+                } else if !ws_state.terminals.is_empty() {
+                    if ws_state.backgrounded_at.is_none() {
+                        ws_state.backgrounded_at = Some(now);
+                    }
+                    bg_terms.extend(ws_state.terminals.iter().cloned());
+                }
+            }
+        }
+        for term in bg_terms {
+            term.clear_cached_snapshot();
+        }
+        for term in restore_terms {
+            term.set_scrollback_limit(DEFAULT_SCROLLBACK_LINES);
         }
     }
 
@@ -954,6 +999,43 @@ impl SwarmHub {
                         }
                         if inbox_dirty {
                             Self::save_inboxes_disk_locked(&hub.arbiter_home, *ws_id, ws_state);
+                        }
+                    }
+                }
+
+                // 每 15s 巡检后台非活跃工作区（独立于 sys_ref，覆盖全终端 Idle 或仅 shell 场景），宽限满 120s 后锁外 TOCTOU 双检裁剪至 500 行
+                if ticks % 50 == 0 {
+                    let cur_active = hub.active_workspace_id();
+                    let mut trim_targets: Vec<(Uuid, Arc<ManagedTerminal>)> = Vec::new();
+                    if let Ok(mut map) = hub.workspaces.lock() {
+                        let now = Instant::now();
+                        for (&ws_id, ws_state) in map.iter_mut() {
+                            if Some(ws_id) != cur_active && !ws_state.terminals.is_empty() {
+                                if ws_state.backgrounded_at.is_none() {
+                                    ws_state.backgrounded_at = Some(now);
+                                }
+                                if ws_state.backgrounded_at.is_some_and(|bg_at| {
+                                    now.saturating_duration_since(bg_at)
+                                        >= Duration::from_secs(BACKGROUND_TRIM_GRACE_SECS)
+                                }) {
+                                    for term in &ws_state.terminals {
+                                        if term.max_scrollback() > BACKGROUND_SCROLLBACK_LINES
+                                            && !term.is_paste_submitting()
+                                        {
+                                            trim_targets.push((ws_id, term.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (ws_id, term) in trim_targets {
+                        if hub.active_workspace_id() == Some(ws_id) || term.is_paste_submitting() {
+                            continue;
+                        }
+                        term.set_scrollback_limit(BACKGROUND_SCROLLBACK_LINES);
+                        if hub.active_workspace_id() == Some(ws_id) {
+                            term.set_scrollback_limit(DEFAULT_SCROLLBACK_LINES);
                         }
                     }
                 }
@@ -1734,6 +1816,7 @@ impl SwarmHub {
             )?
         };
 
+        let is_active_ws = self.active_workspace_id() == Some(workspace_id);
         let mut conflict = false;
         let mut extra_old: Vec<Arc<ManagedTerminal>> = Vec::new();
         {
@@ -1758,6 +1841,9 @@ impl SwarmHub {
                     }
                 });
                 ws_state.terminals.push(term.clone());
+                if !is_active_ws && ws_state.backgrounded_at.is_none() {
+                    ws_state.backgrounded_at = Some(Instant::now());
+                }
                 self.save_terminals_disk(workspace_id, ws_state);
                 if provider.id != "shell"
                     && let Some(sid) = term.session_id()
@@ -6266,6 +6352,7 @@ impl SwarmHub {
         if from_ws == to_ws {
             return Ok(None);
         }
+        let to_is_active = self.active_workspace_id() == Some(to_ws);
         let Ok(mut map) = self.workspaces.lock() else {
             anyhow::bail!("工作区状态锁异常");
         };
@@ -6337,6 +6424,9 @@ impl SwarmHub {
                 self.upsert_session_record_in_state(to_ws, to_state, rec);
             }
             to_state.terminals.push(moved_term);
+            if !to_is_active && to_state.backgrounded_at.is_none() {
+                to_state.backgrounded_at = Some(Instant::now());
+            }
             self.save_terminals_disk(to_ws, to_state);
             Self::save_inboxes_disk_locked(&self.arbiter_home, to_ws, to_state);
         }
@@ -12585,6 +12675,7 @@ impl SwarmHub {
             .map(|g| g.clone())
             .unwrap_or_default();
         let wakeup_cb = self.make_wakeup_cb();
+        let active_ws = self.active_workspace_id();
         let mut attached_workspaces: HashSet<Uuid> = HashSet::new();
         let mut attached_any = false;
 
@@ -12656,6 +12747,12 @@ impl SwarmHub {
             });
 
             let attach_stop_hook = provider_has_stop_hook(&info.meta.provider_id);
+            let is_active_ws = active_ws == Some(ws_id);
+            let scrollback_lines = if is_active_ws {
+                DEFAULT_SCROLLBACK_LINES
+            } else {
+                BACKGROUND_SCROLLBACK_LINES
+            };
             match ManagedTerminal::attach_hosted(HostedAttachConfig {
                 info,
                 client: client.clone(),
@@ -12663,7 +12760,7 @@ impl SwarmHub {
                 fallback_cwd,
                 approval_patterns,
                 has_stop_hook: attach_stop_hook,
-                scrollback_lines: crate::terminal::DEFAULT_SCROLLBACK_LINES,
+                scrollback_lines,
                 on_wakeup: wakeup_cb.clone(),
             }) {
                 Ok(term) => {
@@ -12674,6 +12771,9 @@ impl SwarmHub {
                             duplicate_raced = true;
                         } else {
                             ws_state.terminals.push(term);
+                            if !is_active_ws && ws_state.backgrounded_at.is_none() {
+                                ws_state.backgrounded_at = Some(Instant::now());
+                            }
                             attached_workspaces.insert(ws_id);
                             attached_any = true;
                         }

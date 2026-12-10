@@ -20,7 +20,9 @@ use alacritty_terminal::vte::ansi::{
     PrivateMode, Rgb, StandardCharset, TabulationClearMode,
 };
 
-pub const DEFAULT_SCROLLBACK_LINES: usize = 30_000;
+pub const DEFAULT_SCROLLBACK_LINES: usize = 5_000;
+pub const BACKGROUND_SCROLLBACK_LINES: usize = 500;
+pub const BACKGROUND_TRIM_GRACE_SECS: u64 = 120;
 const OSC52_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,6 +238,7 @@ struct PtyEventListener {
     pty_write_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
     pending_clipboard: Arc<Mutex<Option<String>>>,
     replaying: Arc<AtomicBool>,
+    suppress_title_events: Arc<AtomicBool>,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -254,6 +257,9 @@ impl EventListener for PtyEventListener {
         let is_replaying = self.replaying.load(Ordering::Acquire);
         match event {
             TermEvent::Title(raw) => {
+                if self.suppress_title_events.load(Ordering::Acquire) {
+                    return;
+                }
                 let clean = normalize_osc_title(&raw);
                 if let Ok(mut g) = self.title_state.lock() {
                     let keep_existing_cjk = g.osc_title.as_deref().is_some_and(contains_cjk)
@@ -265,6 +271,9 @@ impl EventListener for PtyEventListener {
                 }
             }
             TermEvent::ResetTitle => {
+                if self.suppress_title_events.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Ok(mut g) = self.title_state.lock()
                     && g.osc_title.is_some()
                     && !g.osc_title.as_deref().is_some_and(contains_cjk)
@@ -1300,6 +1309,7 @@ struct TermRuntimeInit {
     pending_clipboard: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<TermState>>,
     revision: Arc<AtomicU64>,
+    suppress_title_events: Arc<AtomicBool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,12 +1339,14 @@ fn build_term_runtime(
     let (pty_write_tx_raw, pty_write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
     let pty_write_tx = Arc::new(Mutex::new(Some(pty_write_tx_raw)));
     let pending_clipboard = Arc::new(Mutex::new(None));
+    let suppress_title_events = Arc::new(AtomicBool::new(false));
     let listener = PtyEventListener {
         title_state: title_state.clone(),
         revision: revision.clone(),
         pty_write_tx: pty_write_tx.clone(),
         pending_clipboard: pending_clipboard.clone(),
         replaying,
+        suppress_title_events: suppress_title_events.clone(),
         on_wakeup,
     };
     let term = Term::new(term_config_with_scrollback(max_scrollback), &dims, listener);
@@ -1365,6 +1377,7 @@ fn build_term_runtime(
         pending_clipboard,
         state,
         revision,
+        suppress_title_events,
     }
 }
 
@@ -1399,6 +1412,7 @@ pub struct ManagedTerminal {
     alive: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
+    suppress_title_events: Arc<AtomicBool>,
     cold_start_timed_out: Arc<AtomicBool>,
     expects_bracketed_paste: bool,
     ready_patterns: Vec<Regex>,
@@ -1561,6 +1575,7 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
             expects_bracketed_paste,
             ready_patterns: Vec::new(),
@@ -1714,6 +1729,7 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
             expects_bracketed_paste,
             ready_patterns: Vec::new(),
@@ -1932,6 +1948,7 @@ impl ManagedTerminal {
             alive,
             detached,
             revision: rt.revision,
+            suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
             expects_bracketed_paste,
             ready_patterns: Vec::new(),
@@ -2113,6 +2130,60 @@ impl ManagedTerminal {
 
     pub fn is_paste_submitting(&self) -> bool {
         self.paste_submitting.load(Ordering::Acquire)
+    }
+
+    pub fn max_scrollback(&self) -> usize {
+        self.state
+            .lock()
+            .map(|st| st.max_scrollback)
+            .unwrap_or(DEFAULT_SCROLLBACK_LINES)
+    }
+
+    pub fn clear_cached_snapshot(&self) {
+        if let Ok(mut cache) = self.cached_snapshot.lock() {
+            *cache = None;
+        }
+    }
+
+    /// 动态调整终端回滚上限（用于前台 5,000 行与后台非活跃 500 行切换）
+    pub fn set_scrollback_limit(&self, new_limit: usize) {
+        struct SuppressTitleGuard<'a>(&'a AtomicBool);
+        impl Drop for SuppressTitleGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            if st.max_scrollback == new_limit {
+                return;
+            }
+            let in_alt = st.term.mode().contains(TermMode::ALT_SCREEN);
+            let before_hist = if in_alt {
+                st.primary_history_before_alt
+            } else {
+                st.term.grid().history_size()
+            };
+
+            self.suppress_title_events.store(true, Ordering::Release);
+            let _guard = SuppressTitleGuard(&self.suppress_title_events);
+            st.term.set_options(term_config_with_scrollback(new_limit));
+            drop(_guard);
+
+            st.max_scrollback = new_limit;
+            let after_hist = before_hist.min(new_limit);
+            st.evicted_lines = st
+                .evicted_lines
+                .saturating_add(before_hist.saturating_sub(after_hist) as u64);
+            if in_alt {
+                st.primary_history_before_alt = after_hist;
+            }
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        self.clear_cached_snapshot();
     }
 
     pub fn last_inject_elapsed_ms(&self) -> Option<u64> {
@@ -4789,6 +4860,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: Arc::new(Mutex::new(None)),
             replaying: Arc::new(AtomicBool::new(false)),
+            suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
         let cfg = TermConfig {
@@ -4876,9 +4948,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
 
     #[test]
     fn default_config_uses_30k_scrollback_and_osc52_only_copy() {
-        assert_eq!(DEFAULT_SCROLLBACK_LINES, 30_000);
+        assert_eq!(DEFAULT_SCROLLBACK_LINES, 5_000);
         let cfg = default_term_config();
-        assert_eq!(cfg.scrolling_history, 30_000);
+        assert_eq!(cfg.scrolling_history, 5_000);
         assert_eq!(cfg.osc52, Osc52::OnlyCopy);
 
         let (tx, rx) = mpsc::sync_channel(16);
@@ -4889,6 +4961,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: pending_clipboard.clone(),
             replaying: Arc::new(AtomicBool::new(false)),
+            suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
         let mut term = Term::new(cfg, &PtyDimensions { cols: 20, rows: 4 }, listener);
@@ -4903,13 +4976,13 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             Some("hello")
         );
 
-        // 验证可容纳超过默认 10,000 行的历史（达到 30,000 行）
-        let mut big_chunk = String::with_capacity(120_000);
-        for i in 0..10_500 {
+        // 验证可容纳 5,000 行回滚上限
+        let mut big_chunk = String::with_capacity(64_000);
+        for i in 0..5_500 {
             big_chunk.push_str(&format!("line-{i}\r\n"));
         }
         proc.advance(&mut term, big_chunk.as_bytes());
-        assert_eq!(term.grid().history_size(), 10_497);
+        assert_eq!(term.grid().history_size(), 5_000);
     }
 
     #[test]
@@ -5170,6 +5243,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: pty_write_tx.clone(),
             pending_clipboard: pending_clipboard.clone(),
             replaying: Arc::new(AtomicBool::new(false)),
+            suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: Some(wake_cb),
         };
 

@@ -1718,7 +1718,11 @@ fn render_bug_detail_pane(
                                 .overflow_hidden()
                                 .bg(ui_tokens::surface_sidebar(theme))
                                 .child(
-                                    img(ImageSource::from(path.clone()))
+                                    img(crate::image_cache::thumbnail_image_source(
+                                        path.clone(),
+                                        320,
+                                        200,
+                                    ))
                                         .id(SharedString::from(format!(
                                             "bug-{bug_id}-img-el-{idx}"
                                         )))

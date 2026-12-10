@@ -226,6 +226,7 @@ dependencies = [
  "arbiter-swarm",
  "arbiter-workspace",
  "gpui-kit",
+ "image",
  "lsp-types",
  "mermaid-rs-renderer",
  "regex",

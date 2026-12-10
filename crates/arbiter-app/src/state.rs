@@ -2763,6 +2763,8 @@ pub struct ArbiterApp {
     pub bug_reason_input: Entity<InputState>,
     pub bug_pending_action: Option<(u32, BugPendingAction)>,
     pub attachment_image_preview: Option<PathBuf>,
+    pub image_cache: Entity<crate::image_cache::BoundedLruImageCache>,
+    pub pending_image_evict_paths: Vec<PathBuf>,
     last_brief_paste_at: Option<std::time::Instant>,
     pub external_proposal_drift: Option<ExternalProposalDriftState>,
     pub external_drift_probing: bool,
@@ -3054,8 +3056,10 @@ impl ArbiterApp {
         });
 
         let store = Arc::new(Mutex::new(raw_store));
+        let image_cache = crate::image_cache::BoundedLruImageCache::new(cx);
         let hub = SwarmHub::new(home.clone(), ctl_bin_dir);
         hub.attach_project_store(store.clone());
+        hub.set_active_workspace(active_workspace_id);
         let ui_wakeup_signal = Arc::new(UiWakeupSignal::new());
         {
             let sig = ui_wakeup_signal.clone();
@@ -4248,6 +4252,8 @@ impl ArbiterApp {
             bug_reason_input,
             bug_pending_action: None,
             attachment_image_preview: None,
+            image_cache,
+            pending_image_evict_paths: Vec::new(),
             last_brief_paste_at: None,
             external_proposal_drift: None,
             external_drift_probing: false,
@@ -5438,7 +5444,7 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_workspace_id = Some(ws_id);
+        self.set_active_workspace_id(Some(ws_id));
         self.active_tab = MainTab::Swarm;
         self.activate_workspace_terminal(ws_id, Some(agent_name.to_string()));
         let fh = self.ensure_terminal_focus_handle(ws_id, agent_name, cx);
@@ -5491,7 +5497,7 @@ impl ArbiterApp {
             }
         }
         self.active_project_id = Some(project_id);
-        self.active_workspace_id = Some(workspace_id);
+        self.set_active_workspace_id(Some(workspace_id));
         self.rail_sessions_expanded
             .entry(workspace_id)
             .or_insert(true);
@@ -5619,6 +5625,7 @@ impl ArbiterApp {
             self.batch_merge_summary = None;
             self.ws_search_summary = None;
             self.ws_replace_confirm_pending = false;
+            self.clear_media_caches_on_workspace_change(cx);
             self.refresh_openspec_snapshot(cx);
             if let Some((cached_tabs, cached_active)) =
                 self.ws_open_files_cache.remove(&workspace_id)
@@ -5687,7 +5694,7 @@ impl ArbiterApp {
                     })
                     .unwrap_or_else(|| raw_path.display().to_string());
                 self.active_project_id = Some(pid);
-                self.active_workspace_id = ws_id;
+                self.set_active_workspace_id(ws_id);
                 self.base_indexes.retain(|&k, _| k == pid);
                 self.overlay_indexes.retain(|&k, _| Some(k) == ws_id);
                 if matches!(self.active_tab, MainTab::Code | MainTab::Diff)
@@ -6029,13 +6036,15 @@ impl ArbiterApp {
         self.indexing_projects.remove(&pid);
         if self.active_project_id == Some(pid) {
             self.active_project_id = self.projects().first().map(|p| p.id);
-            self.active_workspace_id = self
+            let next_ws_id = self
                 .active_project_id
                 .and_then(|next_pid| self.workspaces_for_project(next_pid).first().map(|w| w.id));
+            self.set_active_workspace_id(next_ws_id);
             self.current_file = None;
             self.diff_groups.clear();
             self.current_diff = None;
             self.clear_transient_board_context();
+            self.clear_media_caches_on_workspace_change(cx);
         }
         self.set_notice(false, "已从列表移除该项目（本地文件未删除）", cx);
     }
@@ -6429,7 +6438,7 @@ impl ArbiterApp {
                             if let Some(nw) = next_ws {
                                 app.select_workspace(pid, nw, cx);
                             } else {
-                                app.active_workspace_id = None;
+                                app.set_active_workspace_id(None);
                                 app.active_terminal = None;
                                 app.board_selected_artifact_id = None;
                                 app.board_selected_artifact_file = None;
@@ -6442,6 +6451,7 @@ impl ArbiterApp {
                                 app.archive_modal_confirm_step = ArchiveConfirmStep::default();
                                 app.archive_irreversible_executed = false;
                                 app.clear_transient_board_context();
+                                app.clear_media_caches_on_workspace_change(cx);
                                 cx.notify();
                             }
                         }
@@ -9359,7 +9369,7 @@ impl ArbiterApp {
         self.show_amend_modal = false;
         self.amend_modal_target = None;
         self.show_create_task_modal = false;
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         self.show_external_drift_diff_modal = false;
         self.show_full_regenerate_confirm_modal = false;
         self.board_tasks_group_dropdown_open = false;
@@ -9374,7 +9384,9 @@ impl ArbiterApp {
         if self.confirming_manual_complete_task.take().is_some() {
             self.pending_manual_accept_note_clear = true;
         }
-        self.mermaid_lightbox = None;
+        if self.mermaid_lightbox.take().is_some() {
+            crate::mermaid_plugin::clear_mermaid_lightbox_cache();
+        }
         self.rename_target = None;
         self.show_cli_settings = false;
         self.show_cli_edit_modal = false;
@@ -9405,8 +9417,141 @@ impl ArbiterApp {
     }
 
     pub fn close_mermaid_lightbox(&mut self, cx: &mut Context<Self>) {
-        self.mermaid_lightbox = None;
+        if self.mermaid_lightbox.take().is_some() {
+            crate::mermaid_plugin::clear_mermaid_lightbox_cache();
+        }
         cx.notify();
+    }
+
+    pub fn enqueue_image_evict_path(&mut self, path: PathBuf) {
+        if !self.pending_image_evict_paths.contains(&path) {
+            self.pending_image_evict_paths.push(path);
+        }
+    }
+
+    pub fn clear_attachment_image_preview(&mut self) {
+        if let Some(prev) = self.attachment_image_preview.take() {
+            self.enqueue_image_evict_path(prev);
+        }
+    }
+
+    pub fn flush_pending_image_evictions(&mut self, cx: &mut Context<Self>) {
+        if self.pending_image_evict_paths.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_image_evict_paths);
+        let mut still_referenced: HashSet<PathBuf> = HashSet::new();
+        if let Some(p) = &self.attachment_image_preview {
+            still_referenced.insert(p.clone());
+        }
+        for tab in &self.open_files {
+            if matches!(tab.kind, OpenFileKind::Image { .. }) {
+                still_referenced.insert(tab.path.clone());
+            }
+        }
+        for (tabs, _) in self.ws_open_files_cache.values() {
+            for tab in tabs {
+                if matches!(tab.kind, OpenFileKind::Image { .. }) {
+                    still_referenced.insert(tab.path.clone());
+                }
+            }
+        }
+        let to_evict: Vec<PathBuf> = pending
+            .into_iter()
+            .filter(|p| !still_referenced.contains(p))
+            .collect();
+        if !to_evict.is_empty() {
+            self.image_cache.update(cx, |cache, _| {
+                for p in &to_evict {
+                    cache.evict_path(p);
+                }
+            });
+        }
+    }
+
+    pub fn set_active_workspace_id(&mut self, next: Option<WorkspaceId>) {
+        self.active_workspace_id = next;
+        self.hub.set_active_workspace(next);
+    }
+
+    fn is_markdown_doc_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+    }
+
+    fn is_path_still_open_in_tabs(&self, path: &Path) -> bool {
+        self.open_files.iter().any(|t| t.path == path)
+            || self
+                .ws_open_files_cache
+                .values()
+                .any(|(tabs, _)| tabs.iter().any(|t| t.path == path))
+    }
+
+    fn cleanup_closed_tab_media(&mut self, path: &Path, kind: &OpenFileKind) {
+        match kind {
+            OpenFileKind::Image { .. } => {
+                self.enqueue_image_evict_path(path.to_path_buf());
+            }
+            OpenFileKind::Text if Self::is_markdown_doc_path(path) => {
+                if !self.is_path_still_open_in_tabs(path) {
+                    let host_id = format!("doc-preview-{}", path.display());
+                    let active_lb_src = self
+                        .mermaid_lightbox
+                        .as_ref()
+                        .map(|lb| lb.source.as_str());
+                    crate::mermaid_plugin::cleanup_mermaid_host(&host_id, active_lb_src);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cleanup_deleted_path_media(&mut self, target: &Path, match_prefix: bool, hit_tabs: Vec<(PathBuf, OpenFileKind)>) {
+        let is_hit = |p: &Path| p == target || (match_prefix && p.starts_with(target));
+        if self.attachment_image_preview.as_deref().is_some_and(&is_hit) {
+            self.clear_attachment_image_preview();
+        }
+        crate::image_cache::evict_thumbnail_path(target, match_prefix);
+        if !match_prefix && crate::state::is_image_preview_file(target) {
+            self.enqueue_image_evict_path(target.to_path_buf());
+        }
+        let mut md_paths: HashSet<PathBuf> = HashSet::new();
+        if !match_prefix && Self::is_markdown_doc_path(target) {
+            md_paths.insert(target.to_path_buf());
+        }
+        for (p, kind) in hit_tabs {
+            match kind {
+                OpenFileKind::Image { .. } => self.enqueue_image_evict_path(p),
+                OpenFileKind::Text if Self::is_markdown_doc_path(&p) => {
+                    md_paths.insert(p);
+                }
+                _ => {}
+            }
+        }
+        if !md_paths.is_empty() {
+            let active_lb_src = self
+                .mermaid_lightbox
+                .as_ref()
+                .map(|lb| lb.source.as_str());
+            for p in md_paths {
+                crate::mermaid_plugin::cleanup_mermaid_host(
+                    &format!("doc-preview-{}", p.display()),
+                    active_lb_src,
+                );
+                crate::mermaid_plugin::cleanup_mermaid_host(
+                    &format!("design-doc-preview-{}", p.display()),
+                    active_lb_src,
+                );
+            }
+        }
+    }
+
+    fn clear_media_caches_on_workspace_change(&mut self, cx: &mut Context<Self>) {
+        self.image_cache.update(cx, |cache, _| cache.clear());
+        crate::image_cache::clear_thumbnail_cache();
+        self.mermaid_lightbox = None;
+        crate::mermaid_plugin::clear_all_mermaid_inline_and_render_caches();
     }
 
     pub fn update_mermaid_lightbox(
@@ -12921,6 +13066,19 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         let is_hit = |p: &Path| p == target || (match_prefix && p.starts_with(target));
+        let mut hit_tabs: Vec<(PathBuf, OpenFileKind)> = self
+            .open_files
+            .iter()
+            .filter(|t| is_hit(&t.path))
+            .map(|t| (t.path.clone(), t.kind))
+            .collect();
+        for (tabs, _) in self.ws_open_files_cache.values() {
+            for t in tabs {
+                if is_hit(&t.path) {
+                    hit_tabs.push((t.path.clone(), t.kind));
+                }
+            }
+        }
         self.auto_save_seq = self.auto_save_seq.wrapping_add(1);
         self.open_files.retain(|t| !is_hit(&t.path));
         for (tabs, active_opt) in self.ws_open_files_cache.values_mut() {
@@ -12929,6 +13087,7 @@ impl ArbiterApp {
                 *active_opt = tabs.first().map(|t| t.path.clone());
             }
         }
+        self.cleanup_deleted_path_media(target, match_prefix, hit_tabs);
         if let Some(Some(p)) = &self.pending_ws_file_restore
             && is_hit(p)
         {
@@ -12976,6 +13135,19 @@ impl ArbiterApp {
 
         // 1-3: 作废防抖定时器并一次性批量清理所有匹配 Tab，避开切 Tab 同步写回
         let is_hit = |p: &Path| p == target.as_path() || (is_dir && p.starts_with(&target));
+        let mut hit_tabs: Vec<(PathBuf, OpenFileKind)> = self
+            .open_files
+            .iter()
+            .filter(|t| is_hit(&t.path))
+            .map(|t| (t.path.clone(), t.kind))
+            .collect();
+        for (tabs, _) in self.ws_open_files_cache.values() {
+            for t in tabs {
+                if is_hit(&t.path) {
+                    hit_tabs.push((t.path.clone(), t.kind));
+                }
+            }
+        }
         self.auto_save_seq = self.auto_save_seq.wrapping_add(1);
         self.open_files.retain(|t| !is_hit(&t.path));
         for (tabs, active_opt) in self.ws_open_files_cache.values_mut() {
@@ -12984,6 +13156,7 @@ impl ArbiterApp {
                 *active_opt = tabs.first().map(|t| t.path.clone());
             }
         }
+        self.cleanup_deleted_path_media(&target, is_dir, hit_tabs);
         if let Some(Some(p)) = &self.pending_ws_file_restore
             && is_hit(p)
         {
@@ -19344,7 +19517,7 @@ impl ArbiterApp {
         }
         self.amend_modal_attachments.clear();
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         self.amend_modal_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.amend_draft_has_text = false;
@@ -20698,7 +20871,7 @@ impl ArbiterApp {
         self.promoting_discovery_id = None;
         self.board_discovery_selected_id = None;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         self.discard_uncommitted_discovery_draft_dir();
         cx.notify();
     }
@@ -20709,7 +20882,7 @@ impl ArbiterApp {
         self.amend_draft_has_text = false;
         self.amend_modal_attachments.clear();
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         self.discard_uncommitted_amend_draft_dir();
         cx.notify();
     }
@@ -20797,7 +20970,7 @@ impl ArbiterApp {
         }
         self.bug_modal_open = false;
         self.show_amend_modal = false;
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         cx.notify();
     }
 
@@ -20813,7 +20986,7 @@ impl ArbiterApp {
         self.bug_modal_attachments.clear();
         self.bug_modal_view_mode = DiscoveryEditorViewMode::Edit;
         self.bug_modal_severity = BugSeverity::default();
-        self.attachment_image_preview = None;
+        self.clear_attachment_image_preview();
         self.discard_uncommitted_bug_draft_dir();
         cx.notify();
     }
@@ -20862,7 +21035,7 @@ impl ArbiterApp {
                 self.bug_modal_severity = BugSeverity::default();
                 self.bug_modal_open = false;
                 self.show_amend_modal = false;
-                self.attachment_image_preview = None;
+                self.clear_attachment_image_preview();
                 self.bug_fold_expanded = true;
                 self.board_bug_filter.insert(ws_id, BugFilterTab::All);
                 self.board_selected_bug_id.insert(ws_id, bug.id);
@@ -21604,7 +21777,7 @@ impl ArbiterApp {
         let removed_opt = (idx < list.len()).then(|| list.remove(idx));
         if let Some(removed) = removed_opt {
             if self.attachment_image_preview.as_ref() == Some(&removed) {
-                self.attachment_image_preview = None;
+                self.clear_attachment_image_preview();
             }
             let input = match target {
                 RichBriefTarget::Discovery => &self.board_discovery_input,
@@ -21637,10 +21810,12 @@ impl ArbiterApp {
             RichBriefTarget::Amend => std::mem::take(&mut self.amend_modal_attachments),
             RichBriefTarget::Bug => std::mem::take(&mut self.bug_modal_attachments),
         };
-        if let Some(preview_p) = &self.attachment_image_preview
-            && removed_all.contains(preview_p)
+        if self
+            .attachment_image_preview
+            .as_ref()
+            .is_some_and(|preview_p| removed_all.contains(preview_p))
         {
-            self.attachment_image_preview = None;
+            self.clear_attachment_image_preview();
         }
         if !removed_all.is_empty() {
             let input = match target {
@@ -22007,11 +22182,15 @@ impl ArbiterApp {
         self.board_overview_changes.clear();
         self.pending_amend_input_clear = true;
         self.pending_discovery_input_clear = true;
+        if self.mermaid_lightbox.take().is_some() {
+            crate::mermaid_plugin::clear_mermaid_lightbox_cache();
+        }
         self.clear_transient_board_context();
     }
 
     /// 切换工作区或同工作空间改绑变更时统一清理看板临时上下文（不抹除按 `WorkspaceId` 隔离的视图状态）
     pub fn clear_transient_board_context(&mut self) {
+        let prev_preview = self.attachment_image_preview.clone();
         clear_transient_board_context_pure(
             &mut self.deliver_selected_files,
             &mut self.amend_source_bug_ids,
@@ -22024,6 +22203,9 @@ impl ArbiterApp {
             &mut self.show_create_task_modal,
             &mut self.create_task_assignee,
         );
+        if let Some(prev) = prev_preview {
+            self.enqueue_image_evict_path(prev);
+        }
         self.cached_mounted_biz_repos_with_remote.clear();
         self.archive_target_base_overrides.clear();
         self.cached_archive_base_probes.clear();
@@ -27927,8 +28109,9 @@ impl ArbiterApp {
                 .iter()
                 .any(|t| t.virtual_uri.is_none() && t.path == removed.path)
         {
-            self.notify_lsp_did_close_paths(vec![removed.path]);
+            self.notify_lsp_did_close_paths(vec![removed.path.clone()]);
         }
+        self.cleanup_closed_tab_media(&removed.path, &removed.kind);
         if was_active {
             if self.open_files.is_empty() {
                 self.clear_active_editor(window, cx);
@@ -27950,6 +28133,12 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.sync_current_tab_state(cx);
+        let closed_tabs: Vec<(PathBuf, OpenFileKind)> = self
+            .open_files
+            .iter()
+            .filter(|t| !(t.path == keep_path && t.virtual_uri == keep_virtual_uri))
+            .map(|t| (t.path.clone(), t.kind))
+            .collect();
         let closed_paths: Vec<PathBuf> = self
             .open_files
             .iter()
@@ -27963,6 +28152,9 @@ impl ArbiterApp {
         self.open_files
             .retain(|t| t.path == keep_path && t.virtual_uri == keep_virtual_uri);
         self.notify_lsp_did_close_paths(closed_paths);
+        for (p, kind) in closed_tabs {
+            self.cleanup_closed_tab_media(&p, &kind);
+        }
         if self.current_file.as_ref() != Some(&keep_path)
             || self.current_virtual_uri != keep_virtual_uri
         {
@@ -27972,14 +28164,16 @@ impl ArbiterApp {
     }
 
     pub fn close_all_file_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let closed_paths: Vec<PathBuf> = self
-            .open_files
+        let closed_tabs = std::mem::take(&mut self.open_files);
+        let closed_paths: Vec<PathBuf> = closed_tabs
             .iter()
             .filter(|t| t.virtual_uri.is_none() && t.kind == OpenFileKind::Text)
             .map(|t| t.path.clone())
             .collect();
-        self.open_files.clear();
         self.notify_lsp_did_close_paths(closed_paths);
+        for tab in closed_tabs {
+            self.cleanup_closed_tab_media(&tab.path, &tab.kind);
+        }
         self.clear_active_editor(window, cx);
         cx.notify();
     }
@@ -31714,7 +31908,7 @@ impl ArbiterApp {
                         .first_imported_default_workspace_id
                         .or_else(|| report.affected_workspace_ids.first().copied());
                     if let Some(ws_id) = next_ws {
-                        self.active_workspace_id = Some(ws_id);
+                        self.set_active_workspace_id(Some(ws_id));
                         self.active_project_id =
                             self.workspace_by_id(ws_id).map(|w| w.project_id);
                     }

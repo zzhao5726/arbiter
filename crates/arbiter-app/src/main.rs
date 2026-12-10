@@ -6,6 +6,7 @@
 mod board;
 mod code_view;
 mod diff_view;
+mod image_cache;
 mod inline_peek;
 mod light_index;
 mod lsp_ui;
@@ -97,6 +98,8 @@ impl ArbiterApp {
 
 impl Render for ArbiterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_image_evictions(cx);
+        crate::image_cache::flush_all_pending_image_drops(window, cx);
         let cur_spec_seq = self.hub.spec_change_seq();
         if cur_spec_seq != self.last_seen_spec_seq {
             self.last_seen_spec_seq = cur_spec_seq;
@@ -604,6 +607,7 @@ impl Render for ArbiterApp {
         };
 
         let mut shell = v_flex()
+            .image_cache(self.image_cache.clone())
             .relative()
             .size_full()
             .bg(theme.background)
@@ -648,7 +652,7 @@ impl Render for ArbiterApp {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     if this.attachment_image_preview.is_some() {
-                        this.attachment_image_preview = None;
+                        this.clear_attachment_image_preview();
                         cx.notify();
                         cx.stop_propagation();
                     } else if this.mermaid_lightbox.is_some() {
@@ -1097,7 +1101,7 @@ impl Render for ArbiterApp {
                         || this.has_active_ws_terminal_search_open(cx))
                 {
                     if this.attachment_image_preview.is_some() {
-                        this.attachment_image_preview = None;
+                        this.clear_attachment_image_preview();
                     } else if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
                     } else if this.symbol_search.is_some() {

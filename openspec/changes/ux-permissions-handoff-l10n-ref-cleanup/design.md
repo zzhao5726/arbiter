@@ -34,6 +34,7 @@
 | 修订 8（1A+2A+3A） | 检查更新弹窗防溢出与发布说明排版 | 统一更新弹窗默认尺寸 `720×580`（最小 `580×460`）；外框 `.p_4().gap_2p5()`（保持 `.overflow_hidden()` 不整体滚动）；顶栏拆精简标题+可截断版本徽章锁右侧控件；测试版去冗余静态需求线徽章并限宽截断选择器、正式版发布通道改双行可折行、状态行折行并精简为 `"发布于 "` + 紧凑北京时间（UTC+8）；发布说明剥离首行重复大标题、配置紧凑 `TextViewStyle` 与表格横向滚动（`Overflow::Scroll` + `table_cell` `WhiteSpace::Nowrap`）、采用 `.flex_1().min_h(px(0.))` 弹性占满并结合测试版列表响应式限高（`110px`/`72px`）保障收起 `≥ 180px`、展开底栏 100% 可见 | 增量更新 `workspace-session-ui-simplification`，纯前端 UI 尺寸与排版治理，零持久化 schema 变更 |
 | 修订 9（1A+2A+3A+4A） | 正式版与测试版全链路数据目录与运行态硬隔离 | `HostedAttachConfig.arbiter_home` 去硬编码 + `arbiter_home()` 对端默认目录污染回退（含桌面首帧通知与 `self_check` 收口） + 区分旁路跨端清理 `ARBITER_*` 与同端自更新保留合法自定义 `ARBITER_HOME`；`LastRunRecord.flavor`（缺失即回填，冲突阻断窗含恢复指引）/ `ActiveIpcRecord.flavor`（`IpcFlavorMismatchError`）/ `IpcRequestEnvelope.client_flavor`（全仓显式构造，`IPC_ERR_FLAVOR_MISMATCH`）三道硬校验；`{{arbiter_ctl}}` 单条字面量 Hook 迁移（含 `merge_claude_user_prompt_submit_hook`）+ 平台渲染（Unix 优先 `ARBITER_CTL`、Windows Claude/Gemini 暂保）+ 全局 Agy 插件 5 态防覆盖（`plugin.json`/`hooks.json` 同写同跳）；导入新工作区全新 `Uuid::new_v4()`；7 处共享物理仓边界提示（1A）+ 条件化两行原生 CLI 会话删除警示（2A+4A）；OpenSpec `*_with_prompt_dir` 重载收口工作区 `prompts/` + 基于 `arbiter_home()` 的 LSP 路径文案 | 新增规范 `flavor-runtime-and-data-isolation`、增量更新 `test-flavor-data-import` |
 | 修订 10（rev7：1A+2A） | 正式版与测试版导入完全隔离与会话禁导 | 确立正式版与测试版数据完全隔离：删除 `standard_import.rs` 全量会话扫描/合并与 `spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json` 复制脱敏链路及 `lib.rs` 对应重导出，收口为纯项目+工作空间+基准分支增量去重导入（新建工作区直接生成全新 `Uuid::new_v4()`，左侧栏刷新磁盘 `openspec/` 变更概览，看板绑定变更后读取）；保留「会话管理」按需发现原生 CLI 历史及两行条件化删除警示（2A），忽略旧版存量导入会话兼容处理 | 原地收敛 `test-flavor-data-import`、`flavor-runtime-and-data-isolation`、`design.md §4.11 & §4.14.4` 与 `tasks.md` |
+| 修订 11（1A+2A+3A） | 长时间运行内存与显存生命周期治理 | Mermaid 实际输出单边 `≤ 3072px` + 总像素 `≤ 4M px`（`≤ 32MB`/张）+ 8 档（含 2× Retina 高倍）+ 按最终输出尺寸 `(source_hash, is_dark, out_w, out_h)` 建键 + `SvgSize::ExactSize` + 共享句柄 `MermaidRenderCache`（`24` 条/`128MB`）+ `ImageSource::Custom` + `MERMAID_HOST_INDEX` 按宿主清理；`Div::image_cache` 零额外布局盒双挂载根壳层与 `modals.rs` `deferred` 弹层 `BoundedLruImageCache`（`64` 条/`96MB`）+ 复用 `image = "0.25.10"` 后台下采样缩略图（EXIF 旋转 + Straight 非预乘 BGRA + 轻量 `<svg>` 尺寸解析 + `>= 1` 钳位）；所有 LRU 淘汰与无 `cx` 路径（`pending_image_evict_paths`）统一入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行 `cx.drop_image(..., Some(window))` 防同帧 `MetalAtlas` 覆写；活跃终端默认回滚 `30_000 -> 5_000`（同步 `terminal.rs:4878` 断言与 4 处 `PtyEventListener` 字面量），全仓 7 处 `active_workspace_id` 统一同步 + 后台建端/迁移补置 `backgrounded_at` + `sys.as_ref()` 外 15s 巡检锁外裁剪前后双检防 TOCTOU + 零嵌套锁 + Drop Guard + 锁内 `revision` 递增，零 PTY Host 协议改造 | 增量更新 `mermaid-preview-interaction`、新增 `runtime-memory-and-resource-lifecycle`、`design.md §4.10 & §4.15`、`test-plan.md §17` 与 `tasks.md` 分组 21 |
 
 ---
 
@@ -88,6 +89,10 @@
     - `LastRunRecord.flavor`（缺省即自动回填，冲突阻断窗展示风味/路径及恢复指引）、`ActiveIpcRecord.flavor`（非瞬态 `IpcFlavorMismatchError`）与 `IpcRequestEnvelope.client_flavor`（全仓所有构造点显式填写，服务端返回 `IPC_ERR_FLAVOR_MISMATCH`）构成三道跨风味硬校验。
     - `claude.toml`/`gemini.toml` 通过 `{{arbiter_ctl}}` 共享常量 + 按单条 `command` 字面量迁移（含 `merge_claude_user_prompt_submit_hook`）+ `provider.rs:1199` 平台渲染（Unix 替换为 `"${ARBITER_CTL:-arbiter-ctl}"`，Windows 确认 Shell 前暂保 `arbiter-ctl`）；Windows Agy/Cursor 分支同步优先 `ARBITER_CTL`；全局 Agy 插件按 5 态矩阵严格同写同跳 `plugin.json` 与 `hooks.json`。
     - 测试版导入新建工作区直接生成全新 `Uuid::new_v4()`（完成通知仅汇总项目与工作区计数），**取消原 `bugs[].attachments` 与 `discoveries.json` 迁移及 `board_discovery_history` 重载逻辑（严禁复制任何正式版会话或工作区私有运行文件）**；在 7 处确定 UI 入口展示共享物理仓风险并引导切换独立 Worktree/测试分支；保留「会话管理」按需发现本机原生 CLI 历史调试能力，按 `supports_native_session_delete` 与非空 `session_id` 在两行布局内条件化展示删除底层原生 CLI 会话跨风味警示（2A）；OpenSpec 新增 `*_with_prompt_dir` 重载全面收口至工作区 `prompts/`，且 LSP 安装提示基于 `arbiter_home()` 动态生成展示路径。
+16. **长时间运行内存与显存生命周期治理（修订 11：1A + 2A + 3A）**：
+    - **Mermaid 实际像素双预算与共享有界 LRU 回收（1A）**：`mermaid_plugin.rs` 放弃 `ImageSource::Image`（规避绕过 `ImageCache` 写入全局无界 `App::assets`）与 `Image::from_bytes` 256 条全量清理，改用 `SvgRenderer::render_parsed(..., SvgSize::ExactSize(...))` + `ImageSource::Custom`（`in_flight` 去重、有界失败标记、窗口关闭 `Err` 清理）接入共享句柄 `MermaidRenderCache`（`24` 条 / `128 MB`），实施实际输出单边 `≤ 3072 px` 且总像素面积 `≤ 4M px`（单张 `≤ 32 MB`，`.floor().clamp(1.0, 3072.0)` 取整）、8 档分档（含 2× Retina 高倍）与按 `(source_hash, is_dark, out_w, out_h)` 建键；新增 `MERMAID_HOST_INDEX` 支持按 `host_id` 清理 Markdown Tab，补齐全部弹窗/工作区/项目清理路径并将淘汰/清理纹理统一入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行 `cx.drop_image(..., Some(window))`；`MERMAID_SVG_CACHE` 收口为 64 条 LRU 并预剥离 `max-width`。
+    - **全应用 `Div::image_cache` 双挂载有界 LRU 与缩略图下采样（2A）**：使用零额外布局盒的 `Div::image_cache` 直接挂载于 `main.rs:606` 根壳层 `v_flex()` 与 `modals.rs:269` `deferred(div().image_cache(...).id("arbiter-modal-backdrop"))` 托管 `BoundedLruImageCache`（`64` 条 / `96 MB`，含异步完成字节对账与 `cx.observe_release` 兜底）；复用 `Cargo.lock` 既有 `image = "0.25.10"`（最小解码特性）在后台线程将 `18×18` / `144×90` 缩略图下采样至 `≤ 48×48` / `≤ 320×200`（EXIF 旋转 + Straight 非预乘 BGRA 仅 `swap(0, 2)`、轻量解析 `<svg>` 尺寸 + `>= 1` 钳位调 `SvgSize::ExactSize`、GIF 首帧、文件 `mtime/len` 键与有界坏图标记），通过共享 `ThumbnailCache` + `ImageSource::Custom` 适配 `render_rich_brief_editor` 等无 `&ArbiterApp` 视图；全部 LRU 淘汰与无 `cx` 入口（`close_all_modals`/`clear_transient_board_context`/`pending_image_evict_paths`）及文件删除路径统一入队并于下帧 `ArbiterApp::render` 首行释放 `MetalAtlas`（严禁在 `load`/`paint` 同步释放引起同帧丢图/错图）。
+    - **多工作区终端回滚上限收敛与后台动态裁剪（3A，零 PTY Host 协议改造）**：`DEFAULT_SCROLLBACK_LINES` 由 `30_000` 降至 `5_000`（同步 `terminal.rs:4878` 单测与 4 处 `PtyEventListener` 构造点），复用既有 `ManagedTerminal::is_paste_submitting`；全仓 7 处 `active_workspace_id` 写入点统一同步至 `SwarmHub`，后台建端/跨区迁移及 15s 巡检自动补置 `backgrounded_at`；切离前台立即清空 `cached_snapshot`，`sys.as_ref()` 之外的 15s 巡检在释放 `workspaces` 锁后经前后 TOCTOU 双检（零嵌套锁）调用 `set_scrollback_limit(500)`（Drop Guard 保护 `suppress_title_events` 屏蔽 `Event::Title`、兼容 `ALT_SCREEN`、释放 `st` 锁前递增 `revision` 并同步 `evicted_lines` 与 `primary_history_before_alt`），切回前台恢复 `5_000` 上限。
 
 ### 2.2 非目标（Non-Goals）
 1. 不调整「归档后合并主干触发构建」或任何 CI/CD 构建触发条件。
@@ -102,6 +107,7 @@
 10. 不在正式版展示测试版数据导入入口，严禁在跨风味导入时读取或导入正式版任何历史会话（`sessions.json`/`terminals.json`）及工作区私有运行/看板/基线/附件/孵化数据（`spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json`/`prompts/`），也不复制磁盘业务代码仓库；不为排队行为未验证的 CLI（`gemini`/`opencode`）默认声明压缩命令，不引入客户端压缩状态机、正则完成检测或 PTY Host 协议变更，也不在非 `Idle` 终端、`ExistingSession` 手动指定、新建会话或终端内手打输入时触发自动压缩。
 11. 不改动检查更新的网络请求超时策略、重试机制或 GitHub API 探测逻辑，仅治理更新弹窗尺寸、布局防溢出与发布说明排版（忽略截图中的网络超时报错）。
 12. 不强制将测试版导入项目的业务 Git 仓或 Worktree 复制为独立磁盘物理副本，也不拆分或重构底层 AI CLI 的全局原生会话历史存储；测试版保留在「会话管理」按需发现本机原生 CLI 历史（配两行条件化删除警示），不为早期旧版导入存量会话提供兼容迁移或自动清理，通过隔离 Arbiter 自身全链路数据与运行态并向用户显式告知共享物理边界来防止误操作。
+13. 不改动 `arbiter-pty-host` 协议、不引入后台已裁剪旧行的按需历史重放 RPC，也不新增单元测试类（仅同步更新受 `DEFAULT_SCROLLBACK_LINES` 收敛影响的既有 `terminal.rs:4878` 断言及因 `PtyEventListener` 新增 `suppress_title_events` 字段产生的 `terminal.rs:4786, 4886, 5167` 既有单测字面量，以保障 `--all-targets` 编译通过）。
 
 ---
 
@@ -141,8 +147,10 @@ flowchart TD
 
     B -->|"需求与技术方案窗口隔离 (5A)"| I1["需求侧 phase_tag=requirement vs 方案侧 phase_tag=planning"]
     I1 --> I2["同阶段复用与后台回流互不串台; 窗口名区分 需求* / 技术方案"]
-    B -->|"Mermaid 图表预览与交互 (修订 6)"| J1["统一字号 14.0 + 校正双倍栅格上限 + 浮点平滑滚轮"]
-    J1 --> J2["全屏 Fit<=100%/修拖拽/钳位/指针锚点/滚轮平移; 内联 Fit 60%~100% + 左键拖拽"]
+    B -->|"Mermaid 图表预览与交互 (修订 6 + 修订 11)"| J1["统一字号 14.0 + 输出单边<=3072px且面积<=4M + 8档ExactSize + 浮点平滑滚轮"]
+    J1 --> J2["共享MermaidRenderCache(24条/128MB, 输出尺寸建键) + MERMAID_HOST_INDEX + 下帧首行drop_image"]
+    B -->|"长时间运行内存与显存治理 (修订 11)"| Q1["Div::image_cache双挂载LRU(64条/96MB) + image 0.25.10缩略图(EXIF+Straight BGRA+轻量SVG解析) + pending_drop_images首帧回收"]
+    Q1 --> Q2["终端默认回滚30k->5000; 7处同步+后台补置+sys外15s巡检双检裁500(ALT_SCREEN/DropGuard静音Title), 零PTY Host改造"]
     B -->|"导入根项目 (v6 方案 C)"| K1["空态单按钮 导入项目 / 顶栏图标 / 菜单 AddRootProject"]
     K1 --> K2{"browse_root_project 原生选择器结果"}
     K2 -->|"选定目录"| K3["import_root_project_path 导入项目"]
@@ -260,6 +268,39 @@ stateDiagram-v2
         Idle --> Busy: "串行写队列 + 动态延迟 200~500ms (>2KB 落盘单行指针); 命中复用且开压缩开关时先单行独立提交 <cmd>+CR 再发提示词由 CLI 排队"
         Busy --> Idle: "StopHook (含 1s 缓冲) 或常规 Ctrl+C 3s / 无 Hook 15s / 30s 静默兜底 (压缩回合结束绝不当作任务完成)"
     }
+```
+
+### 3.4 渲染纹理生命周期与后台终端回滚裁剪状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: "启动或新建 (max_scrollback=5000)"
+    Active --> BackgroundGrace: "切离前台工作区 (立即清 cached_snapshot, 记录 backgrounded_at)"
+    BackgroundGrace --> Active: "120s 内切回前台 (清 backgrounded_at, 保持 5000)"
+    BackgroundGrace --> BackgroundTrimmed: "后台静默满 120s 且非 paste_submitting (set_scrollback_limit(500), 静音 Title, 累加 evicted_lines)"
+    BackgroundTrimmed --> Active: "切回前台 (set_scrollback_limit(5000), 不重放已裁旧行)"
+```
+
+```mermaid
+sequenceDiagram
+    participant UI as "UI渲染层 (Div::image_cache 根壳层 / deferred 弹层)"
+    participant Cache as "BoundedLruImageCache / MermaidRenderCache / ThumbnailCache"
+    participant Worker as "background_executor"
+    participant Frame as "下帧 ArbiterApp::render 首行"
+    participant GPU as "GPUI Window / MetalAtlas"
+
+    UI->>Cache: "请求图片(Resource) / Mermaid或缩略图(Custom, in_flight去重)"
+    alt 缓存命中
+        Cache-->>UI: "提升LRU顺序并返回 Arc<RenderImage>"
+    else 缓存未命中
+        Cache->>Worker: "后台 EXIF+Straight BGRA / 轻量SVG尺寸+ExactSize"
+        Worker-->>Cache: "返回 RenderImage 并按 2*w*h*4 记账"
+        Cache->>Cache: "超出条数或字节上限触发 LRU 淘汰 (禁同步 drop_image 防同帧覆写)"
+        Cache->>Frame: "淘汰项压入 pending_drop_images 并触发 window.refresh()"
+    end
+    Note over UI,GPU: "关闭 Lightbox / 关大图弹窗 / 删文件 / 关图片或Markdown Tab / 切换工作区"
+    UI->>Frame: "入队 pending_image_evict_paths 或 pending_drop_images"
+    Frame->>GPU: "在新帧任意 paint_image 前持 Some(window) 统一 cx.drop_image 释放 MTLTexture"
 ```
 
 ---
@@ -686,7 +727,7 @@ stateDiagram-v2
 1. **基准字号统一、根 `<svg>` 清理与栅格倍率校正（`crates/arbiter-app/src/mermaid_plugin.rs`）**：
    - 新增常量 `MERMAID_BASE_FONT_SIZE: f32 = 14.0`，在 `render_mermaid_to_svg` 中对 `Theme::dark()`（原默认 `16.0`）与 `Theme::modern()`（原默认 `14.0`）统一显式设置 `theme.font_size = MERMAID_BASE_FONT_SIZE`，消除切换深浅主题导致的字号与图表逻辑宽高跳变。
    - 升级 `scale_root_svg_dimensions`：改写根 `<svg ...>` 开标签 `width`/`height` 时同步清理 `mermaid-rs-renderer` 为 `C4`/`GitGraph`/`Mindmap`/`Pie` 注入的 `style="max-width: ..."` 约束（剥离 `max-width` 或移除空 `style` 属性），防止与目标缩放尺寸冲突。
-   - 校正 `render_mermaid_raster` 与 `gpui-pre` 的重复倍率并支持 `< 25%` 缩小档：`gpui-pre 0.3.14` 内部 `SvgRenderer::render_single_frame` 会固定乘以 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 并以 `8192.0` 钳位。扩展 `RASTER_BUCKETS` 低档为 `&[5, 10, 15, 20, 25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 800]`，`quantize_raster_bucket` 按 `effective_raster_factor = (display_scale * hidpi_scale / 2.0).max(0.05)` 并在 `(5.0..=800.0)` 查表分档，叠加 `MAX_RASTER_PIXEL_SIDE = 4096.0` 乘以内部 `2.0` 恰好安全贴合 `8192.0` 上限，既避免高倍放大提前降质模糊，也让 `< 25%` `Fit` 超大图按需生成轻量高清栅格。
+   - 演进至 `§4.15.1`（修订 11 预算收口）：此前通过 `Image::from_bytes(ImageFormat::Svg, ...)` + `MAX_RASTER_PIXEL_SIDE = 4096.0` + 19 档 `RASTER_BUCKETS` + 256 条 `HashMap::clear()` 的方案虽校正了部分 `2.0` 逻辑倍率，但因 `ImageSource::Image(Arc<Image>)` 直接写入全局无界 `App::assets` 绕过 `ImageCache`，且 `4096px` 经 GPUI 内部 `SMOOTH_SVG_SCALE_FACTOR = 2.0` 仍可生成 `8192px`（单张 CPU+GPU 超 `350 MB`）位图，本次统一收口为 `§4.15.1` 的 `SvgRenderer::render_parsed(..., SvgSize::ExactSize(...))`（无 `2.0` 叠加）+ 输出单边 `≤ 3072px` & 总像素 `≤ 4M px` 双预算 + 8 档分档（含 2× Retina 高倍）+ 按最终输出尺寸 `(source_hash, is_dark, out_w, out_h)` 建键的共享 `ImageSource::Custom` 有界 LRU（`24` 条 / `128 MB`）+ `MERMAID_HOST_INDEX` 按宿主清理与下帧首行 `cx.drop_image`；既有 `MERMAID_BASE_FONT_SIZE = 14.0`、剥离 `max-width`、全屏解耦 `Fit`、指针锚点缩放、拖拽边界钳位与四元组隔离不变量全部原样保留。
 
 2. **浮点平滑滚轮缩放与二维滚动增量提取（`crates/arbiter-app/src/mermaid_plugin.rs`）**：
    - 移除 `compute_zoom_pct_from_scroll` 对单次微小 `ScrollEvent` 强行 `raw.ceil().max(current + 1.0)` / `raw.floor().min(current - 1.0)` 的强制 `±1%` 步进逻辑。
@@ -974,6 +1015,89 @@ stateDiagram-v2
 
 ---
 
+### 4.15 长时间运行内存与显存生命周期治理（修订 11：1A + 2A + 3A）
+
+#### 4.15.1 Mermaid 实际像素双预算与共享有界 LRU `RenderImage` 治理（1A）
+1. **根治 `ImageSource::Image` 绕过缓存与 `8192px` 双重放大漏洞**：
+   - 核实 `gpui-pre 0.3.14`（`elements/img.rs:530-541`）：`ImageSource::Image(Arc<Image>)` 直接写入全局无界 `App::assets`（完全忽略 `.image_cache(...)` 与 `window.image_cache_stack`），且 `ImageAssetLoader` 对 SVG 调用 `SvgRenderer::render_single_frame` 会再乘 `SMOOTH_SVG_SCALE_FACTOR = 2.0`（导致 `MAX_RASTER_PIXEL_SIDE = 4096.0` 变成 `8192px` 级，单张 CPU+GPU 超 `350 MB`）。
+   - 修改 `crates/arbiter-app/src/mermaid_plugin.rs`，彻底移除 `Image::from_bytes(ImageFormat::Svg, ...)` 与 `img(image)`（`:878, :1601` 改为 `img(mermaid_image_source(...))` 即 `ImageSource::Custom`），脱离 `App::assets` 改由共享句柄（`App Global` / `Arc<Mutex<...>>`）`image_cache::MermaidRenderCache` 托管 `Arc<RenderImage>`。
+   - **渲染无 `&ArbiterApp` 架构衔接**：鉴于 `MermaidPlugin::render`（`mermaid_plugin.rs:1278`）仅接收 `(&self, node, window, cx)`、`render_mermaid_lightbox_overlay`（`:659`）仅接收 `window: &Window`，由 `ImageSource::Custom(Arc::new(move |window, cx| ...))` 在 GPUI 绘制回调内直接读取共享全局 `MermaidRenderCache` 并在后台完成后触发 `cx.update_window(window_handle, ...)` 刷新；`MERMAID_SVG_CACHE`（`MAX_SVG_CACHE_ENTRIES = 64`）改造为 64 条最近访问有序 LRU（取代全量 `clear()`），并在构造 `CachedMermaidSvg` 时即执行 `strip_max_width_from_svg_style` 预处理根 `<svg>` 的 `style="max-width: ..."`。
+2. **双预算常量、8 档 Retina 分档与最终输出尺寸建键**：
+   - **预算与分档常量**：`MAX_MERMAID_OUTPUT_PIXEL_SIDE: f32 = 3072.0`（等价原 SVG 侧 `≤ 1536px`）、`MAX_MERMAID_OUTPUT_PIXELS: f32 = 4_000_000.0`（单张 CPU+GPU 合计 `≤ 32 MB`）、`RASTER_BUCKETS: &[u16] = &[25, 50, 100, 150, 200, 300, 400, 800]`（以实际输出像素倍率计，保留 2× Retina 屏对中小图 `300%–400%` 手动放大时的原生清晰度）、`MAX_MERMAID_CACHE_ENTRIES: usize = 24`、`MAX_MERMAID_CACHE_BYTES: usize = 128 * 1024 * 1024`（按 `2 * w * h * 4` 估算 CPU `RenderImage` + GPU `MetalAtlas` 合计字节）、`MAX_MERMAID_FAILED_ENTRIES: usize = 32`（有界失败标记集合）。
+   - **尺寸计算与取整公式**：`compute_mermaid_target_pixels(logical_w, logical_h, display_scale, hidpi_scale)` 先取 `bucket = quantize_raster_bucket(display_scale * hidpi_scale)`（查 8 档表，无额外 `÷ 2.0` 失真），算得 `raw_w = logical_w * bucket_scale`、`raw_h = logical_h * bucket_scale`，再取 `clamp_ratio = (MAX_MERMAID_OUTPUT_PIXEL_SIDE / raw_w.max(raw_h)).min((MAX_MERMAID_OUTPUT_PIXELS / (raw_w * raw_h)).sqrt()).min(1.0)`，使用 **`.floor().clamp(1.0, MAX_MERMAID_OUTPUT_PIXEL_SIDE) as u32`** 计算 `(out_w, out_h)`，严格保证 `1 <= out_w <= 3072`、`1 <= out_h <= 3072` 且 `out_w * out_h <= 4_000_000`（不因 `.round()` 越界或归零）。
+   - **按最终输出尺寸建键与重入/失败防抖**：缓存键统一定义为 `MermaidRenderKey { source_hash: u64, is_dark: bool, out_w: u32, out_h: u32 }`（严禁按 `scale_bucket_pct` 建键，防止大图在多个撞 `4M px` 上限的档位重复缓存多份 32 MB 纹理打满 128 MB 池）。`ImageSource::Custom` 闭包同一帧会被 GPUI `request_layout` 与 `paint` 连续调用两次，必须维护 `in_flight: HashSet<MermaidRenderKey>` 严格去重；后台通过 `cx.background_executor()` + 克隆 `cx.svg_renderer()` 调用 `parse_svg` + `render_parsed(..., SvgSize::ExactSize(Size::new(DevicePixels(out_w as i32), DevicePixels(out_h as i32))))`（`image_scale_factor = 1.0`）；完成后移除 `in_flight` 标记（失败写入有界 `failed_keys` 防无限重算），若写入缓存触发淘汰则将淘汰项压入全局共用 `pending_drop_images`（**严禁在渲染/绘制中同步 `cx.drop_image`**），并通过 `cx.update_window(window_handle, |_, window, _| { window.refresh(); Ok(()) })` 刷新（若窗口已关闭返回 `Err` 则安全忽略不 panic）。后台解码期间若同 `(source_hash, is_dark)` 已有相近尺寸缓存则暂作过渡展示防止缩放白闪。
+3. **宿主索引与全路径主动回收**：
+   - 针对 `MERMAID_VIEW_STATES`、`MERMAID_CONTAINER_WIDTHS`、`MERMAID_INLINE_SCROLL_HANDLES` 键为不可逆 `u64` 哈希的问题，新增 `MERMAID_HOST_INDEX: Mutex<HashMap<String, MermaidHostIndexEntry>>` 记录 `host_id -> { instance_keys, width_keys, source_hashes }`，提供：
+     - `cleanup_mermaid_host(host_id: &str)`：按 `host_id`（如 `doc-preview-<path>`）精准清除对应实例视图状态、宽度、滚动句柄，并回收不再被其他活跃宿主或 Lightbox 引用的 `(source_hash, ...)` 渲染缓存（出队入 `pending_drop_images`）；
+     - `clear_mermaid_lightbox_cache()`：清除 `from_lightbox == true` 且非活跃内联态的纹理（`from_lightbox` 命中内联即置 `false` 防误杀）；
+     - `clear_all_mermaid_inline_and_render_caches()`：切换工作区或移除/清空项目时统一清理非活跃视觉缓存并入 `pending_drop_images`（在 `ArbiterApp::observe_release` 回调中释放全部剩余纹理）。
+   - **全清理入口补齐**：在 `state.rs` 的 `close_mermaid_lightbox`（`:9407`）、`close_all_modals`（`:9377`，同时置 `mermaid_lightbox = None` 与清理 Lightbox 纹理）、`reset_cross_workspace_modal_and_draft_state`（`:21983`，补充清理 `mermaid_lightbox`）、`select_workspace`（`:5449`，`ws_changed == true` 时）、`remove_project_by_id`（`:6030`）、`delete_workspace_by_id`（`:6431` 空工作区分支）及关闭/删除 Markdown Tab（`close_open_tab`/`close_other_tabs`/`close_all_file_tabs`/`cleanup_deleted_workspace_path_state`/`execute_delete_workspace_path`）全链路触发上述清理，并在下一帧 `ArbiterApp::render` 首行持 `Some(window)` 释放。
+
+#### 4.15.2 全应用 `Div::image_cache` 有界 LRU 与缩略图下采样（2A）
+1. **零新增重依赖复用 `image = "0.25.10"`**：
+   - 核实 `Cargo.lock:3584` 已包含 `image 0.25.10`。在根 `Cargo.toml` `[workspace.dependencies]` 新增 `image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }`，并在 `crates/arbiter-app/Cargo.toml` 引入 `image.workspace = true`，供缩略图在后台线程解码与下采样。
+2. **新增 `crates/arbiter-app/src/image_cache.rs` 核心缓存契约**：
+   - **`BoundedLruImageCache`（`Entity<BoundedLruImageCache>`，实现 `gpui::ImageCache`）**：
+     - 上限 `MAX_APP_IMAGE_CACHE_ENTRIES = 64`、`MAX_APP_IMAGE_CACHE_BYTES = 96 * 1024 * 1024`（CPU+GPU 合计按 `2 * sum_frames(w * h * 4)` 计）。
+     - **同帧 `MetalAtlas` 防覆写（关键修复）**：核实 `gpui-pre 0.3.14` `Img` 在同帧 `request_layout`（`elements/img.rs:304`）与 `paint`（`:476`）均会调用 `ImageCache::load`；若在 `paint` 阶段 `load` 淘汰前一张同帧已写入 `scene` 的图并同步调用 `cx.drop_image(evicted, Some(window))`，`MetalAtlas::remove`（`gpui-pre-apple-0.3.14/src/metal_atlas.rs:79-105`）会在提交 GPU 命令前立即释放/复用该 tile 导致当帧丢图或错图。**硬规则**：`BoundedLruImageCache::load` 及任意绘制/状态路径**严禁同步调用 `cx.drop_image(..., Some(window))`**；所有因 LRU 淘汰或主动 `evict_path`/`clear` 移出的 `Arc<RenderImage>` 必须统一压入 `pending_drop_images`（当队列由空变非空时触发一次 `window.refresh()` 确保后续帧回收），并在**下一帧 `ArbiterApp::render` 入口首行**（上一帧已提交且新帧尚未调用任何 `paint_image`）统一执行 `flush_pending_image_evictions` 与 `flush_all_pending_image_drops(window, cx)` 持 `Some(window)` 完成释放；同时通过 `cx.observe_release` 回调释放窗口关闭后的剩余纹理。
+     - **异步字节对账与防自驱逐**：`ImageCacheItem::new(resource, cx)` 刚入表时处于加载中（字节记 `0`），当 `use_image(window)` 返回 `Some(Ok(render_img))` 时立即按真实像素帧尺寸回填条目字节并更新 LRU 序，再按总量淘汰历史最久未使用项（严格跳过本次正在访问的键），淘汰项入 `pending_drop_images`。
+   - **`Div::image_cache` 零额外布局盒双挂载（防挤垮主界面）**：
+     - 核实 `gpui-pre 0.3.14/src/window.rs:4941-4952`：`DeferredDraw` 不快照 `image_cache_stack`；同时 `main.rs:606` 为 `v_flex()` 且 `modals.rs:268` 的 `deferred(...)` 仍在父 Flex 树参与 `request_layout`，而 `ImageCacheElement`（`image_cache.rs:71-134`）默认 `position: Relative` 且 `prepaint` 不压栈，若用 `image_cache(...).size_full()` 包裹 `deferred` 会挤占 100% 高度压垮主界面。
+     - **正确挂载点**：改用自带三阶段栈保护且零额外布局盒的 `Div::image_cache`（`gpui-pre-0.3.14/src/elements/div.rs:1927`）：
+       1. `main.rs:606` 根壳层：`v_flex().image_cache(self.image_cache.clone()).relative().size_full()...`；
+       2. `modals.rs:269` 模态弹层：`deferred(div().image_cache(app.image_cache.clone()).id("arbiter-modal-backdrop")...)`（**必须在 `.id(...)` 之前调用**，避免 `.id` 将 `Div` 转为未提供该方法的 `Stateful<Div>`）。
+       其余 `deferred` 弹层（`main.rs:1501/1639`、`merge_resolver_modal.rs`、`lsp_ui.rs`、`symbol_nav.rs`）不含图片；`mermaid_plugin.rs:1211` 全屏 Lightbox 走 `ImageSource::Custom` 不经 `ImageCache`。
+   - **共享句柄 `ThumbnailCache`（`128` 条 / `16 MB` CPU+GPU 合计，`ImageSource::Custom`）**：
+     - 替换 `modals.rs:11920`（`18×18` 芯片缩略图 -> 上限 `48×48` 物理像素，适配无 `&ArbiterApp` 与 `&mut Window` 的 `render_rich_brief_editor`（`modals.rs:11650`））与 `board/bugs_view.rs:1721`（`144×90` 卡片缩略图 -> 上限 `320×200` 物理像素）。通过全局共享句柄 + `thumbnail_image_source(path, max_w, max_h) -> ImageSource::Custom(...)` 在渲染回调中获取 `(window, cx)`，执行 `in_flight` 去重、后台解码与 `cx.update_window(window_handle, ...)` 刷新（窗口关闭返回 `Err` 时安全清理 `in_flight` 不 panic）。
+     - 缓存键：`ThumbnailKey { path: PathBuf, mtime_nanos: u128, file_len: u64, max_w: u32, max_h: u32 }`（由 `std::fs::metadata` 取修改时间与长度，防同名文件原位覆写命中陈旧缩略图）。
+     - 多格式后台解码契约：
+       1. 光栅图（`png`/`jpg`/`jpeg`/`webp`/`bmp`/`ico`）：后台线程用 `image::ImageReader` 打开解码器，**先读取 `decoder.orientation()`**，解码后执行 **`img.apply_orientation(orientation)`** 修正 EXIF 旋转；原图宽高均 `<= (max_w, max_h)` 时不放大，否则按 `resize_to_fill` 缩小；转 `RgbaImage` 后**仅做 `pixel.swap(0, 2)` 转换为 Straight（非预乘）BGRA**（核实 `gpui-pre` `platform.rs:3474-3479` 与 `svg_renderer.rs:270-272` 均要求非预乘 BGRA，**严禁做 Alpha 预乘**，消除半透明 PNG/WebP/ICO 黑边）构造单帧 `RenderImage`；
+       2. `gif`：使用 `image::codecs::gif::GifDecoder` 仅解首帧生成静态缩略图并按同款 `swap(0, 2)` Straight BGRA 构造，避免几十帧动图驻留显存；
+       3. `svg`：核实 `gpui-pre 0.3.14/src/svg_renderer.rs:106` `pub struct ParsedSvg(usvg::Tree)` 字段私有且无尺寸查询方法、`arbiter-app` 亦未直连 `usvg`。新增纯 Rust 轻量解析函数 `parse_svg_root_dimensions(svg_bytes: &[u8]) -> Option<(f32, f32)>`，解析根 `<svg ...>` 的 `viewBox`（空格/逗号分隔取 `w, h`）或 `width`/`height`（支持可选 `px` 后缀、忽略 `%`）；缺失或非法时回退安全方框 `(max_w.min(max_h) as f32, max_w.min(max_h) as f32)`；算得 `scale = (max_w as f32 / svg_w).min(max_h as f32 / svg_h).min(1.0)` 后，使用 **`.floor().clamp(1.0, max_side as f32) as i32`** 计算 `(target_w, target_h)` 确保 **`target_w >= 1 && target_h >= 1`**（防极端长宽比图触发 `Pixmap::new` `InvalidSize`），随后调用 `svg_renderer.parse_svg(&bytes)` + `svg_renderer.render_parsed(&parsed, SvgSize::ExactSize(Size::new(DevicePixels(target_w), DevicePixels(target_h))))`；
+       4. 坏图/解码失败：记录有界错误条目（共享 128 条 LRU 容量，按 `mtime/len` 键防重复后台解码）。
+3. **零 `cx` 兼容清理队列与全路径主动回收接入点**：
+   - 在 `ArbiterApp` 新增 `pending_image_evict_paths: Vec<PathBuf>` 与无 `cx` 辅助方法 `clear_attachment_image_preview(&mut self)`（置 `None` 同时把原路径压入 `pending_image_evict_paths`）与 `enqueue_image_evict_path(&mut self, path: PathBuf)`：
+     - 不改动 `state.rs:9362` `close_all_modals(&mut self)` 与 `state.rs:22014` `clear_transient_board_context(&mut self)` 签名（保留 35+ 处调用与既有一致性单测 `test_clear_transient_board_context_preserves_workspace_isolated_views`）；
+     - `main.rs:651, 1100`、`modals.rs:284, 484, 535, 13145` 及 `state.rs:9362, 19347, 20701, 20712, 20800, 20816, 20865, 21607, 21643` 全部改调 `clear_attachment_image_preview()`；`clear_transient_board_context` 在调 `_pure` 前暂存预览路径并在之后入队；
+     - `state.rs` `close_open_tab` / `close_other_tabs` / `close_all_file_tabs` 关闭 `OpenFileKind::Image` 时入队待淘汰路径（若其他 Tab 或缓存仍引用同路径则在首帧消费时跳过），关闭 Markdown Tab 时调用 `cleanup_mermaid_host`；
+     - `cleanup_deleted_workspace_path_state`（`state.rs:12925`）与 `execute_delete_workspace_path`（`state.rs:12980`）在 `open_files.retain` 前收集全部命中的 `OpenFileKind::Image` 路径（含 `ws_open_files_cache`）入队 `pending_image_evict_paths`、清理 `ThumbnailCache` 中匹配路径并清理已删 Markdown 的 Mermaid 宿主态；
+     - `select_workspace`（`ws_changed == true`）、`remove_project_by_id` 与 `delete_workspace_by_id` 同步清理图片缓存、Mermaid 缓存与缩略图缓存；
+     - `ArbiterApp::render` 首行先消费 `pending_image_evict_paths`（校验当前活跃引用后再从 `image_cache` 移出），紧接着执行 `flush_all_pending_image_drops(window, cx)` 持 `Some(window)` 释放全部待销毁 `RenderImage`。
+
+#### 4.15.3 多工作区终端回滚上限收敛与后台非活跃动态裁剪（3A，零 PTY Host 协议改造）
+1. **常量、既有单测与 `PtyEventListener` 全构造点对齐（`crates/arbiter-swarm/src/terminal.rs`）**：
+   - 将 `DEFAULT_SCROLLBACK_LINES`（`:23`）从 `30_000` 降至 `5_000`；新增 `pub const BACKGROUND_SCROLLBACK_LINES: usize = 500;` 与 `pub const BACKGROUND_TRIM_GRACE_SECS: u64 = 120;`；
+   - 同步更新 `crates/arbiter-swarm/src/terminal.rs:4878` 既有单元测试 `default_config_uses_30k_scrollback_and_osc52_only_copy`（调整 `5_000` 断言与填充行数，保持 OSC 52 验证完整）；
+   - 在 `PtyEventListener`（`:233`）与 `ManagedTerminal` 新增 `suppress_title_events: Arc<AtomicBool>`，**同步更新全仓全部 4 处 `PtyEventListener` 结构体字面量**（生产 `:1332` 与测试 `:4786, :4886, :5167`）。
+2. **`ManagedTerminal` 动态调整回滚上限契约（`terminal.rs`）**：
+   - 当 `suppress_title_events.load(Ordering::Acquire)` 为 `true` 时，`PtyEventListener::send_event` 中 `TermEvent::Title` 与 `TermEvent::ResetTitle` 直接早退忽略（消除 `alacritty_terminal::Term::set_options` 重发 `Event::Title` 副作用）。
+   - **复用既有方法**：直接复用 `terminal.rs:2114` 已存在的 `pub fn is_paste_submitting(&self) -> bool`，**严禁重复定义**；新增：
+     - `pub fn max_scrollback(&self) -> usize`：读取 `TermState.max_scrollback`；
+     - `pub fn clear_cached_snapshot(&self)`：清空 `self.cached_snapshot` 立即释放 `Arc<TerminalSnapshot>`；
+     - `pub fn set_scrollback_limit(&self, new_limit: usize)`：
+       1. 锁定 `self.state`；若 `st.max_scrollback == new_limit` 直接返回；
+       2. 记录裁剪前历史行数 `before_hist = if st.term.mode().contains(TermMode::ALT_SCREEN) { st.primary_history_before_alt } else { st.term.grid().history_size() }`；
+       3. 创建栈上 **RAII Drop Guard** 将 `self.suppress_title_events` 置 `true`（确保即使发生异常也必定在退出作用域时复位为 `false`），调用 `st.term.set_options(term_config_with_scrollback(new_limit))`（核实 `alacritty_terminal 0.26.0` `term/mod.rs:512-516`：`ALT_SCREEN` 下更新 `inactive_grid.update_history(new_limit)`、主屏更新 `grid.update_history(new_limit)`，触发 `Storage::shrink_lines` 在超 `MAX_CACHE_SIZE(1000)` 行时 `truncate()` 真实释放 `Vec<Cell>` 内存），随即 drop Guard 恢复 `false`；
+       4. 更新 `st.max_scrollback = new_limit`；计算 `after_hist = before_hist.min(new_limit)`，将 `before_hist.saturating_sub(after_hist)` 累加至 `st.evicted_lines`，若处于 `ALT_SCREEN` 同步将 `st.primary_history_before_alt = after_hist`；
+       5. **在释放 `st` 锁之前**执行 `self.revision.fetch_add(1, Ordering::Relaxed)`，随后释放 `st` 锁并调用 `self.clear_cached_snapshot()`，保证选区与搜索绝对行号零错位且并发读不会在快照清空后缓存旧行号。
+3. **`SwarmHub` 活跃工作区追踪、全写入点同步与锁外 TOCTOU 双检裁剪（`hub.rs` & `state.rs`）**：
+   - `SwarmHub` 新增 `active_workspace_id: Mutex<Option<Uuid>>` 及短锁读辅助方法 `active_workspace_id(&self) -> Option<Uuid>`（**零嵌套锁铁律**：严禁同时持有 `active_workspace_id` 与 `workspaces` 两把锁，彻底杜绝死锁）；`WorkspaceSwarmState`（`:239`）新增运行态字段 `backgrounded_at: Option<Instant>`（不持久化）。
+   - **后台建端/跨区迁移补置 `backgrounded_at`**：在 `spawn_terminal_inner`（`hub.rs:1744-1760`）与 `move_terminal_to_workspace`（`hub.rs:6321-6339`）通过 `map.entry(ws_id).or_default()` 获取非活跃工作区写入终端时，若 `self.active_workspace_id() != Some(ws_id)`（先于获取 `workspaces` 锁读取）且 `ws_state.backgrounded_at.is_none()`，立即置 `Some(Instant::now())`，消除新建/迁移后台工作区永远不裁剪漏洞。
+   - **全仓 7 处 `active_workspace_id` 统一收口同步**：
+     - 在 `crates/arbiter-app/src/state.rs` 新增 `ArbiterApp::set_active_workspace_id(&mut self, next: Option<WorkspaceId>)`（变更时同步调用 `self.hub.set_active_workspace(next)`），覆盖并收口全部 7 处写入点：`ArbiterApp::new`（`state.rs:3040`，在重连托管终端前直调 `hub.set_active_workspace(active_workspace_id)`）、`focus_workspace_terminal`（`:5441`）、`select_workspace`（`:5494`）、`import_root_project_path`（`:5690`）、`remove_project_by_id`（`:6032`，确保移除项目切入曾裁剪工作区时立即恢复 5,000）、`delete_workspace_by_id` 空工作区分支（`:6432`）与 `confirm_import_standard_modal`（`:31717`）。
+   - **`set_active_workspace` 与启动重连**：
+     - `set_active_workspace(&self, active_ws_id: Option<Uuid>)` 先更新 `self.active_workspace_id`（短锁并立即释放），再加锁 `workspaces`：对切入的 `active_ws_id` 置 `backgrounded_at = None` 并收集需要从 `< DEFAULT_SCROLLBACK_LINES` 恢复至 `DEFAULT_SCROLLBACK_LINES`（`5_000`）的终端列表；对切离的非活跃工作区（若 `backgrounded_at.is_none()` 且非空）置 `backgrounded_at = Some(Instant::now())` 并对其终端调用 `clear_cached_snapshot()`；释放 `workspaces` 锁后对切入终端调用 `set_scrollback_limit(DEFAULT_SCROLLBACK_LINES)`。
+     - `SwarmHub::attach_all_live_host_terminals`（`:12666`）：预先调用 `self.active_workspace_id()` 取当前活跃工作区，活跃工作区按 `DEFAULT_SCROLLBACK_LINES`（`5_000`）附着，非活跃后台工作区按 `BACKGROUND_SCROLLBACK_LINES`（`500`）附着并在入表时置 `backgrounded_at = Some(Instant::now())`。
+   - **15s 巡检独立位置与锁外 TOCTOU 双检裁剪（`start_scheduler_loop`，`hub.rs:702`）**：
+     - 15s（`ticks % 50 == 0`）裁剪分支**必须放在 `if let Some(sys_ref) = sys.as_ref()`（`hub.rs:757`）之外**独立执行（保证全终端 `Idle` 或仅 `shell` 时 `sys` 为 `None` 仍正常裁剪）。
+     - 先调用 `let cur_active = hub.active_workspace_id();`（单独短锁），随后锁 `workspaces`：对 `Some(ws_id) != cur_active && !ws_state.terminals.is_empty() && ws_state.backgrounded_at.is_none()` 自动补置 `Some(Instant::now())`；收集满足 `Some(ws_id) != cur_active`、`backgrounded_at` 距今 `>= BACKGROUND_TRIM_GRACE_SECS (120s)`、`term.max_scrollback() > BACKGROUND_SCROLLBACK_LINES` 且 `!term.is_paste_submitting()` 的 **`(ws_id, term)`** 列表；**释放 `workspaces` 锁后**对每项执行前后双检：
+       1. 裁剪前复查 `hub.active_workspace_id() != Some(ws_id) && !term.is_paste_submitting()`；
+       2. 执行 `term.set_scrollback_limit(BACKGROUND_SCROLLBACK_LINES)`；
+       3. 裁剪后二次复查若 `hub.active_workspace_id() == Some(ws_id)`（期间被 UI 切回前台导致 TOCTOU），立即补调 `term.set_scrollback_limit(DEFAULT_SCROLLBACK_LINES)` 恢复 5,000 行上限。
+     - 全程零改动 `crates/arbiter-pty-host/` 协议与文件。
+
+---
+
 ## 5. 边界条件与风险降级
 
 | 场景 / 风险点 | 边界处理与降级策略 |
@@ -996,4 +1120,5 @@ stateDiagram-v2
 | 复用同阶段会话/`tasks.md` 勾 `[x]` 自动复用按阶段开关前置压缩与原生排队边界（修订 7C：3A+3C） | 仅针对 `ReusePhaseSession` 与自动复用 `code_review:<skey>`（归属 `critic`）；按 `StageRouteSlot.pre_compact_on_reuse`（默认 `false` 关闭）控制，内置仅 `claude`/`codex`/`agy` 声明 `compact_cmd = "/compact"`（`gemini`/`opencode` 保持 `None` 未验证默认不压缩）；仅 `Idle` 时由 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（失败仅告警直接发提示词不阻断不置脏锁），随后按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 原生队列排队；非 `Idle` 不发压缩命令走既有排队；压缩结束 `NotifyState(Idle)` 仅置 `1s` 缓冲与视觉提示不误判任务完成；`claude`/`agy` Stop Hook、`codex 0.175.0` 短暂空闲与 `agy queuedMessages=send-immediately` 并入行为均列入实机验证与降级说明；手动 `/compact`、选端及新建不变 |
 | 检查更新弹窗超长版本号、窄窗缩放与异常发布说明/时间格式降级（修订 8：1A+2A+3A） | 最小拖拽尺寸锁定 `580×460` 配合外框 `.p_4().gap_2p5().overflow_hidden()`、`content_area` `.flex_1().min_h(px(0.))` 与测试版列表响应式 `max_h(110/72px)` 保证列表展开时底栏 100% 可见、列表收起时自然 `≥ 180px`；全链路 `min_w(px(0.))` 与右侧控件 `flex_shrink_0()` 保证超长测试版号/分支名仅截断（悬停可见完整原文）而不挤出复选框、关闭按钮或操作按钮；`strip_redundant_release_notes_heading` 仅移除匹配 `Arbiter` 与 `发布说明` 的首个 1–3 级 ATX 标题，非标准格式或剥离为空时原样保留；`format_updater_published_at` 零依赖统一转换为北京时间（UTC+8）并在解析异常时原样回退；`TextViewStyle` 与 `.dropdown_caret` 以编译结果为准按同等效果兜底且保留深浅主题色与语法高亮；不改动网络探测或超时逻辑 |
 | 双风味跨目录污染、共享物理仓与原生 CLI 会话边界降级（修订 9 + 修订 10） | `arbiter_home()`（含 `self_check`）按提升至 `lib.rs` 的 `normalize_compare_path` 判等对端默认目录（即使目录尚未创建），命中记录一次性 stderr 告警及桌面首帧可见通知并自动回退；`relaunch_app` 保留合法非对端自定义 `ARBITER_HOME` 而 `launch_installed_app` 清空全部 `ARBITER_*`（macOS `open` 环境隔离需实机核验）；`LastRunRecord.flavor` 缺失即自动回填，冲突弹窗给出路径/风味与恢复指引；`ActiveIpcRecord.flavor`（`IpcFlavorMismatchError` 非瞬态零重试）与 `IpcRequestEnvelope.client_flavor`（`IPC_ERR_FLAVOR_MISMATCH`）对 `None` 旧格式兼容；`claude`/`gemini` 按 `{{arbiter_ctl}}` 共享常量（含 `merge_claude_user_prompt_submit_hook`）单条字面量迁移并保留自定义命令，Windows Claude/Gemini Shell 在未实机确认前保持 `arbiter-ctl` 不变；全局 Agy 插件按 5 态决策表同写同跳 `plugin.json`/`hooks.json`；导入新工作区直接生成全新 `Uuid::new_v4()` 且确认导入后绑定变更前零会话/零私有文件写入，忽略早期存量会话兼容处理；7 处共享物理仓入口与「会话管理」按需发现 + 条件化两行删除原生 CLI 会话警示（2A）均不阻断正常操作 |
-| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑；检查更新弹窗排版与尺寸改动仅集中于 `state.rs:3491` 与 `modals.rs` 的 `render_updater_modal`，零配置变更可独立回滚；修订 9 全链路隔离与风味校验均为 `#[serde(default)]` 加法扩充且仅增校验不改核心持久化格式，各子点可按模块独立回滚而不影响既有数据兼容 |
+| 长时间运行内存与显存治理边界（修订 11：1A+2A+3A） | **`DeferredDraw` 不快照 `image_cache_stack` 且禁额外 Flex 盒**：使用 `Div::image_cache` 零额外布局盒直接挂载于 `main.rs:606` `v_flex()` 与 `modals.rs:269` `div().image_cache(...).id("arbiter-modal-backdrop")`（严禁外包 `image_cache(...).size_full()` 挤垮主界面）；**同帧 `MetalAtlas` 防覆写**：所有缓存（`BoundedLruImageCache`/`MermaidRenderCache`/`ThumbnailCache`）严禁在 `load`/`paint` 内同步 `cx.drop_image(..., Some(window))`，淘汰与清理纹理统一压入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行统一释放，并在 `observe_release` 兜底；无 `cx` 路径（`close_all_modals`/`clear_transient_board_context`/删除文件）经 `pending_image_evict_paths` 异步消费；光栅缩略图保留 EXIF 方向且使用 **Straight（非预乘）BGRA** 仅 `swap(0, 2)`，SVG 轻量解析根 `<svg>` `viewBox`/`width`/`height` 并 `.floor().clamp(1.0, max_side)` 防 `ParsedSvg` 私有不可读与 `InvalidSize`；Mermaid 按 `(source_hash, is_dark, out_w, out_h)` 建键、8 档保留 2× Retina 高倍、`in_flight` 去重+窗口关闭 `Err` 清理+有界失败标记及 `MERMAID_HOST_INDEX` 按宿主清理；全仓 7 处 `active_workspace_id` 统一同步至 `SwarmHub`，后台建端/迁移补置 `backgrounded_at`，`sys.as_ref()` 之外 15s 巡检锁外裁剪前后双检防 TOCTOU，零嵌套锁，复用既有 `is_paste_submitting`，Drop Guard 保护 `suppress_title_events`，`revision` 在释放 `st` 锁前递增并同步 4 处 `PtyEventListener` 字面量与 `terminal.rs:4878` 断言；不改 `arbiter-pty-host` 协议 |
+| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑；检查更新弹窗排版与尺寸改动仅集中于 `state.rs:3491` 与 `modals.rs` 的 `render_updater_modal`，零配置变更可独立回滚；修订 9 全链路隔离与风味校验均为 `#[serde(default)]` 加法扩充且仅增校验不改核心持久化格式；修订 11 的 `image_cache.rs`、Mermaid 像素双预算及终端 `5_000`/`500` 裁剪均属纯运行态与常量收敛，零持久化 schema 变更，可按子模块独立回滚 |

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,21 +15,18 @@ use gpui_kit::*;
 use crate::ui_tokens::UiTokens;
 
 const NODE_NAME: &str = "mermaid";
-const MAX_SVG_CACHE_ENTRIES: usize = 128;
-const MAX_RASTER_CACHE_ENTRIES: usize = 256;
+const MAX_SVG_CACHE_ENTRIES: usize = 64;
 const MAX_VIEW_STATE_ENTRIES: usize = 512;
-const MAX_RASTER_PIXEL_SIDE: f32 = 4096.0;
+const MAX_MERMAID_OUTPUT_PIXEL_SIDE: f32 = 3072.0;
+const MAX_MERMAID_OUTPUT_PIXELS: f32 = 4_000_000.0;
 const MERMAID_BASE_FONT_SIZE: f32 = 14.0;
-const GPUI_SVG_INTERNAL_SCALE: f32 = 2.0;
 const ZOOM_MIN_SCALE: f32 = 0.25;
 const ZOOM_MAX_SCALE: f32 = 4.0;
 const LIGHTBOX_FIT_MIN_SCALE: f32 = 0.01;
 const INLINE_FIT_MIN_SCALE: f32 = 0.60;
 const ZOOM_MAX_PCT: u16 = 400;
 const ZOOM_STEPS: &[u16] = &[25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400];
-const RASTER_BUCKETS: &[u16] = &[
-    5, 10, 15, 20, 25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 800,
-];
+const RASTER_BUCKETS: &[u16] = &[25, 50, 100, 150, 200, 300, 400, 800];
 const CJK_FONT_STACK: &str = "\"PingFang SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", \"Noto Sans CJK SC\", Inter, system-ui, sans-serif";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,9 +37,54 @@ struct MermaidDiagramData {
 
 #[derive(Clone)]
 struct CachedMermaidSvg {
-    raw_svg: String,
+    svg_bytes: Arc<[u8]>,
     logical_width: f32,
     logical_height: f32,
+}
+
+#[derive(Default)]
+struct SvgLruCache {
+    map: HashMap<(u64, bool), Option<CachedMermaidSvg>>,
+    order: VecDeque<(u64, bool)>,
+}
+
+impl SvgLruCache {
+    fn touch(&mut self, key: (u64, bool)) {
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn get(&mut self, key: &(u64, bool)) -> Option<Option<CachedMermaidSvg>> {
+        let val = self.map.get(key).cloned()?;
+        self.touch(*key);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: (u64, bool), value: Option<CachedMermaidSvg>) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            self.touch(key);
+            return;
+        }
+        while self.map.len() >= MAX_SVG_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+#[derive(Default)]
+struct MermaidHostIndexEntry {
+    instance_keys: HashSet<u64>,
+    width_keys: HashSet<u64>,
+    source_hashes: HashSet<u64>,
 }
 
 /// Mermaid 预览卡片缩放模式
@@ -67,9 +109,8 @@ thread_local! {
     static LIGHTBOX_DRAGGING_HINT: Cell<bool> = const { Cell::new(false) };
 }
 
-static MERMAID_SVG_CACHE: OnceLock<Mutex<HashMap<(u64, bool), Option<CachedMermaidSvg>>>> =
-    OnceLock::new();
-static MERMAID_RASTER_CACHE: OnceLock<Mutex<HashMap<(u64, bool, u16), Arc<Image>>>> =
+static MERMAID_SVG_CACHE: OnceLock<Mutex<SvgLruCache>> = OnceLock::new();
+static MERMAID_HOST_INDEX: OnceLock<Mutex<HashMap<String, MermaidHostIndexEntry>>> =
     OnceLock::new();
 static MERMAID_VIEW_STATES: OnceLock<Mutex<HashMap<u64, MermaidViewMode>>> = OnceLock::new();
 static MERMAID_CONTAINER_WIDTHS: OnceLock<Mutex<HashMap<u64, f32>>> = OnceLock::new();
@@ -228,8 +269,8 @@ fn update_container_width_if_changed(id_hash: u64, measured_w: f32) -> bool {
     false
 }
 
-/// 仅修改根 `<svg ...>` 开标签内的 width/height 属性（保留 viewBox）并清理 `style` 中的 `max-width` 约束
-fn scale_root_svg_dimensions(svg: &str, width: f32, height: f32) -> String {
+/// 剥离根 `<svg ...>` 开标签 `style` 中的 `max-width` 约束
+fn strip_root_svg_max_width(svg: &str) -> String {
     let Some(svg_pos) = svg.find("<svg") else {
         return svg.to_string();
     };
@@ -237,32 +278,13 @@ fn scale_root_svg_dimensions(svg: &str, width: f32, height: f32) -> String {
         return svg.to_string();
     };
     let tag_end = svg_pos + rel_end;
-    let mut open_tag = svg[svg_pos..tag_end].to_string();
-    open_tag = replace_svg_attr(&open_tag, "width", &format!("{width:.1}"));
-    open_tag = replace_svg_attr(&open_tag, "height", &format!("{height:.1}"));
-    open_tag = strip_max_width_from_svg_style(&open_tag);
+    let open_tag = strip_max_width_from_svg_style(&svg[svg_pos..tag_end]);
 
-    let mut out = String::with_capacity(svg.len() + 32);
+    let mut out = String::with_capacity(svg.len());
     out.push_str(&svg[..svg_pos]);
     out.push_str(&open_tag);
     out.push_str(&svg[tag_end..]);
     out
-}
-
-fn replace_svg_attr(tag: &str, attr_name: &str, new_val: &str) -> String {
-    let needle = format!(" {attr_name}=\"");
-    if let Some(start) = tag.find(&needle) {
-        let val_start = start + needle.len();
-        if let Some(rel_quote) = tag[val_start..].find('"') {
-            let val_end = val_start + rel_quote;
-            let mut out = String::with_capacity(tag.len());
-            out.push_str(&tag[..val_start]);
-            out.push_str(new_val);
-            out.push_str(&tag[val_end..]);
-            return out;
-        }
-    }
-    format!("{tag} {attr_name}=\"{new_val}\"")
 }
 
 fn strip_max_width_from_svg_style(tag: &str) -> String {
@@ -321,18 +343,15 @@ fn strip_max_width_from_svg_style(tag: &str) -> String {
 
 fn render_mermaid_svg_cached(source: &str, is_dark: bool) -> Option<CachedMermaidSvg> {
     let key = (hash_source(source), is_dark);
-    let cache = MERMAID_SVG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
+    let cache = MERMAID_SVG_CACHE.get_or_init(|| Mutex::new(SvgLruCache::default()));
+    if let Ok(mut guard) = cache.lock()
         && let Some(hit) = guard.get(&key)
     {
-        return hit.clone();
+        return hit;
     }
 
     let rendered = render_mermaid_to_svg(source, is_dark);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_SVG_CACHE_ENTRIES {
-            guard.clear();
-        }
         guard.insert(key, rendered.clone());
     }
     rendered
@@ -375,8 +394,9 @@ fn render_mermaid_to_svg(source: &str, is_dark: bool) -> Option<CachedMermaidSvg
         return None;
     }
 
+    let clean_svg = strip_root_svg_max_width(&svg);
     Some(CachedMermaidSvg {
-        raw_svg: svg,
+        svg_bytes: Arc::from(clean_svg.into_bytes()),
         logical_width: dims.width,
         logical_height: dims.height,
     })
@@ -393,8 +413,9 @@ fn quantize_raster_bucket(display_scale: f32, hidpi_scale: f32) -> u16 {
     } else {
         1.0
     };
-    let effective_raster_factor = (safe_display * safe_hidpi / GPUI_SVG_INTERNAL_SCALE).max(0.05);
-    let raw_pct = (effective_raster_factor * 100.0).clamp(5.0, 800.0).ceil() as u16;
+    let raw_pct = (safe_display * safe_hidpi * 100.0)
+        .clamp(25.0, 800.0)
+        .ceil() as u16;
     RASTER_BUCKETS
         .iter()
         .copied()
@@ -402,52 +423,142 @@ fn quantize_raster_bucket(display_scale: f32, hidpi_scale: f32) -> u16 {
         .unwrap_or(800)
 }
 
-/// 按显示缩放倍率与 HiDPI 倍率分档重栅格化 Mermaid SVG（单边严格夹紧 4096px 防 OOM）
-pub fn render_mermaid_raster(
-    source: &str,
-    is_dark: bool,
+fn compute_mermaid_target_pixels(
+    logical_w: f32,
+    logical_h: f32,
     display_scale: f32,
     hidpi_scale: f32,
-) -> Option<(Arc<Image>, f32, f32)> {
-    let svg_entry = render_mermaid_svg_cached(source, is_dark)?;
-    let source_hash = hash_source(source);
-    let scale_bucket_pct = quantize_raster_bucket(display_scale, hidpi_scale);
-    let key = (source_hash, is_dark, scale_bucket_pct);
+) -> (u32, u32) {
+    let bucket = quantize_raster_bucket(display_scale, hidpi_scale);
+    let bucket_scale = (bucket as f32) / 100.0;
+    let raw_w = (logical_w * bucket_scale).max(1.0);
+    let raw_h = (logical_h * bucket_scale).max(1.0);
+    let clamp_ratio = (MAX_MERMAID_OUTPUT_PIXEL_SIDE / raw_w.max(raw_h))
+        .min((MAX_MERMAID_OUTPUT_PIXELS / (raw_w * raw_h)).sqrt())
+        .min(1.0);
+    let out_w = (raw_w * clamp_ratio)
+        .floor()
+        .clamp(1.0, MAX_MERMAID_OUTPUT_PIXEL_SIDE) as u32;
+    let out_h = (raw_h * clamp_ratio)
+        .floor()
+        .clamp(1.0, MAX_MERMAID_OUTPUT_PIXEL_SIDE) as u32;
+    (out_w, out_h)
+}
 
-    let cache = MERMAID_RASTER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&key)
-    {
-        return Some((
-            hit.clone(),
-            svg_entry.logical_width,
-            svg_entry.logical_height,
-        ));
+fn register_mermaid_host_index(
+    host_id: &str,
+    instance_key: u64,
+    host_width_key: u64,
+    source_hash: u64,
+) {
+    let index = MERMAID_HOST_INDEX.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = index.lock() {
+        let entry = guard.entry(host_id.to_string()).or_default();
+        entry.instance_keys.insert(instance_key);
+        entry.width_keys.insert(host_width_key);
+        entry.source_hashes.insert(source_hash);
     }
+}
 
-    let bucket_scale = (scale_bucket_pct as f32) / 100.0;
-    let mut raster_w = svg_entry.logical_width * bucket_scale;
-    let mut raster_h = svg_entry.logical_height * bucket_scale;
-    let max_side = raster_w.max(raster_h);
-    if max_side > MAX_RASTER_PIXEL_SIDE {
-        let clamp_ratio = MAX_RASTER_PIXEL_SIDE / max_side;
-        raster_w *= clamp_ratio;
-        raster_h *= clamp_ratio;
-    }
-    raster_w = raster_w.max(1.0);
-    raster_h = raster_h.max(1.0);
-
-    let scaled_svg = scale_root_svg_dimensions(&svg_entry.raw_svg, raster_w, raster_h);
-    let image = Arc::new(Image::from_bytes(ImageFormat::Svg, scaled_svg.into_bytes()));
-
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= MAX_RASTER_CACHE_ENTRIES {
-            guard.clear();
+/// 按宿主 ID 清理内联 Mermaid 视图状态，并驱逐不再被任何活跃宿主或 Lightbox 引用的渲染纹理
+#[allow(dead_code)]
+pub fn cleanup_mermaid_host(host_id: &str, active_lightbox_source: Option<&str>) {
+    let Some(index) = MERMAID_HOST_INDEX.get() else {
+        return;
+    };
+    let (removed, dead_hashes) = {
+        let Ok(mut guard) = index.lock() else {
+            return;
+        };
+        let Some(removed) = guard.remove(host_id) else {
+            return;
+        };
+        let mut live_hashes: HashSet<u64> = guard
+            .values()
+            .flat_map(|entry| entry.source_hashes.iter().copied())
+            .collect();
+        if let Some(src) = active_lightbox_source {
+            live_hashes.insert(hash_source(src));
         }
-        guard.insert(key, image.clone());
-    }
+        let dead_hashes: Vec<u64> = removed
+            .source_hashes
+            .iter()
+            .copied()
+            .filter(|h| !live_hashes.contains(h))
+            .collect();
+        (removed, dead_hashes)
+    };
 
-    Some((image, svg_entry.logical_width, svg_entry.logical_height))
+    if let Some(states) = MERMAID_VIEW_STATES.get()
+        && let Ok(mut guard) = states.lock()
+    {
+        for key in &removed.instance_keys {
+            guard.remove(key);
+        }
+    }
+    if let Some(widths) = MERMAID_CONTAINER_WIDTHS.get()
+        && let Ok(mut guard) = widths.lock()
+    {
+        for key in &removed.instance_keys {
+            guard.remove(key);
+        }
+        for key in &removed.width_keys {
+            guard.remove(key);
+        }
+    }
+    MERMAID_INLINE_SCROLL_HANDLES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        for key in &removed.instance_keys {
+            map.remove(key);
+        }
+    });
+    MERMAID_INLINE_DRAG_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard
+            .as_ref()
+            .is_some_and(|drag| removed.instance_keys.contains(&drag.instance_key))
+        {
+            *guard = None;
+        }
+    });
+    if !dead_hashes.is_empty() {
+        crate::image_cache::evict_mermaid_source_hashes(&dead_hashes);
+    }
+}
+
+/// 清理全屏 Mermaid Lightbox 专属渲染纹理缓存
+#[allow(dead_code)]
+pub fn clear_mermaid_lightbox_cache() {
+    LIGHTBOX_DRAGGING_HINT.set(false);
+    crate::image_cache::clear_mermaid_lightbox_render_cache();
+}
+
+/// 清空全部内联 Mermaid 宿主索引、视图状态及共享渲染缓存
+#[allow(dead_code)]
+pub fn clear_all_mermaid_inline_and_render_caches() {
+    LIGHTBOX_DRAGGING_HINT.set(false);
+    if let Some(index) = MERMAID_HOST_INDEX.get()
+        && let Ok(mut guard) = index.lock()
+    {
+        guard.clear();
+    }
+    if let Some(states) = MERMAID_VIEW_STATES.get()
+        && let Ok(mut guard) = states.lock()
+    {
+        guard.clear();
+    }
+    if let Some(widths) = MERMAID_CONTAINER_WIDTHS.get()
+        && let Ok(mut guard) = widths.lock()
+    {
+        guard.clear();
+    }
+    MERMAID_INLINE_SCROLL_HANDLES.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+    MERMAID_INLINE_DRAG_STATE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    crate::image_cache::clear_all_mermaid_render_cache();
 }
 
 fn compute_lightbox_fit_scale(
@@ -693,12 +804,14 @@ pub fn render_mermaid_lightbox_overlay(
             (est_vp_w, est_vp_h, est_cx, est_cy)
         };
 
-    let effective_dark = if render_mermaid_svg_cached(&lightbox.source, is_dark).is_some() {
-        is_dark
-    } else {
-        !is_dark
-    };
-    let svg_opt = render_mermaid_svg_cached(&lightbox.source, effective_dark);
+    let (effective_dark, svg_opt) =
+        if let Some(entry) = render_mermaid_svg_cached(&lightbox.source, is_dark) {
+            (is_dark, Some(entry))
+        } else if let Some(entry) = render_mermaid_svg_cached(&lightbox.source, !is_dark) {
+            (!is_dark, Some(entry))
+        } else {
+            (is_dark, None)
+        };
 
     let on_update: Arc<dyn Fn(Box<dyn FnOnce(&mut MermaidLightboxState)>, &mut Window, &mut App)> =
         Arc::new(on_update);
@@ -720,192 +833,188 @@ pub fn render_mermaid_lightbox_overlay(
         let eff_pct = (eff_scale * 100.0).round().clamp(1.0, ZOOM_MAX_PCT as f32) as u16;
         let dim_text = format!("{logical_w:.0}×{logical_h:.0}");
 
-        if let Some((image, _, _)) =
-            render_mermaid_raster(&lightbox.source, effective_dark, eff_scale, hidpi_scale)
-        {
-            let disp_w = (logical_w * eff_scale).max(1.0);
-            let disp_h = (logical_h * eff_scale).max(1.0);
-            let (clamped_pan_x, clamped_pan_y) = clamp_pan(
-                lightbox.pan_x,
-                lightbox.pan_y,
-                disp_w,
-                disp_h,
-                canvas_vp_w,
-                canvas_vp_h,
-            );
-            let cursor = if lightbox.dragging {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::OpenHand
-            };
-            let upd_down = on_update.clone();
-            let upd_scroll = on_update.clone();
-            let upd_bounds = on_update.clone();
-            let prev_bounds = lightbox.canvas_bounds;
+        let source_hash = hash_source(&lightbox.source);
+        let (out_w, out_h) =
+            compute_mermaid_target_pixels(logical_w, logical_h, eff_scale, hidpi_scale);
+        let render_key = crate::image_cache::MermaidRenderKey {
+            source_hash,
+            is_dark: effective_dark,
+            out_w,
+            out_h,
+        };
+        let image_source =
+            crate::image_cache::mermaid_image_source(render_key, svg_entry.svg_bytes.clone(), true);
 
-            let canvas_el = div()
-                .id("mermaid-lightbox-canvas")
-                .relative()
-                .flex_1()
-                .w_full()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor(cursor)
-                .bg(if is_dark {
-                    theme.secondary.opacity(0.25)
-                } else {
-                    theme.background
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    move |event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        LIGHTBOX_DRAGGING_HINT.set(true);
+        let disp_w = (logical_w * eff_scale).max(1.0);
+        let disp_h = (logical_h * eff_scale).max(1.0);
+        let (clamped_pan_x, clamped_pan_y) = clamp_pan(
+            lightbox.pan_x,
+            lightbox.pan_y,
+            disp_w,
+            disp_h,
+            canvas_vp_w,
+            canvas_vp_h,
+        );
+        let cursor = if lightbox.dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        };
+        let upd_down = on_update.clone();
+        let upd_scroll = on_update.clone();
+        let upd_bounds = on_update.clone();
+        let prev_bounds = lightbox.canvas_bounds;
+
+        let canvas_el = div()
+            .id("mermaid-lightbox-canvas")
+            .relative()
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(cursor)
+            .bg(if is_dark {
+                theme.secondary.opacity(0.25)
+            } else {
+                theme.background
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    LIGHTBOX_DRAGGING_HINT.set(true);
+                    let pos = event.position;
+                    upd_down(
+                        Box::new(move |lb| {
+                            let (vp_w, vp_h) = lightbox_viewport_dims(lb, est_vp_w, est_vp_h);
+                            let s = lb.effective_scale(vp_w, vp_h, logical_w, logical_h);
+                            let dw = (logical_w * s).max(1.0);
+                            let dh = (logical_h * s).max(1.0);
+                            let (bx, by) = clamp_pan(lb.pan_x, lb.pan_y, dw, dh, vp_w, vp_h);
+                            lb.pan_x = bx;
+                            lb.pan_y = by;
+                            lb.dragging = true;
+                            lb.drag_last_pos = Some(pos);
+                        }),
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .on_scroll(move |event: &ScrollEvent, window, cx| {
+                if event.modifiers.platform || event.modifiers.control {
+                    let (_, dy) = scroll_delta_xy(event);
+                    if dy.abs() > 0.01 {
                         let pos = event.position;
-                        upd_down(
+                        upd_scroll(
                             Box::new(move |lb| {
-                                let (vp_w, vp_h) = lightbox_viewport_dims(lb, est_vp_w, est_vp_h);
-                                let s = lb.effective_scale(vp_w, vp_h, logical_w, logical_h);
-                                let dw = (logical_w * s).max(1.0);
-                                let dh = (logical_h * s).max(1.0);
-                                let (bx, by) = clamp_pan(lb.pan_x, lb.pan_y, dw, dh, vp_w, vp_h);
-                                lb.pan_x = bx;
-                                lb.pan_y = by;
-                                lb.dragging = true;
-                                lb.drag_last_pos = Some(pos);
+                                apply_lightbox_zoom(
+                                    lb,
+                                    LightboxZoomOp::Scroll(dy),
+                                    Some(pos),
+                                    est_vp_w,
+                                    est_vp_h,
+                                    est_cx,
+                                    est_cy,
+                                    logical_w,
+                                    logical_h,
+                                );
                             }),
                             window,
                             cx,
                         );
-                    },
-                )
-                .on_scroll(move |event: &ScrollEvent, window, cx| {
-                    if event.modifiers.platform || event.modifiers.control {
-                        let (_, dy) = scroll_delta_xy(event);
-                        if dy.abs() > 0.01 {
-                            let pos = event.position;
-                            upd_scroll(
-                                Box::new(move |lb| {
-                                    apply_lightbox_zoom(
-                                        lb,
-                                        LightboxZoomOp::Scroll(dy),
-                                        Some(pos),
-                                        est_vp_w,
-                                        est_vp_h,
-                                        est_cx,
-                                        est_cy,
-                                        logical_w,
-                                        logical_h,
-                                    );
-                                }),
-                                window,
-                                cx,
-                            );
-                        }
-                    } else {
-                        let (dx, dy) = scroll_delta_xy(event);
-                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                            upd_scroll(
-                                Box::new(move |lb| {
-                                    let (vp_w, vp_h) =
-                                        lightbox_viewport_dims(lb, est_vp_w, est_vp_h);
-                                    let s = lb.effective_scale(vp_w, vp_h, logical_w, logical_h);
-                                    let dw = (logical_w * s).max(1.0);
-                                    let dh = (logical_h * s).max(1.0);
-                                    let (bx, by) =
-                                        clamp_pan(lb.pan_x, lb.pan_y, dw, dh, vp_w, vp_h);
-                                    let (nx, ny) = clamp_pan(bx + dx, by + dy, dw, dh, vp_w, vp_h);
-                                    lb.pan_x = nx;
-                                    lb.pan_y = ny;
-                                }),
-                                window,
-                                cx,
-                            );
-                        }
                     }
-                    cx.stop_propagation();
-                })
-                .child(
-                    canvas(
-                        move |bounds, window, cx| {
-                            let bw = f32::from(bounds.size.width);
-                            let bh = f32::from(bounds.size.height);
-                            if bw <= 1.0 || bh <= 1.0 {
-                                return;
-                            }
-                            let changed = match prev_bounds {
-                                None => true,
-                                Some(prev) => {
-                                    (f32::from(prev.origin.x) - f32::from(bounds.origin.x)).abs()
+                } else {
+                    let (dx, dy) = scroll_delta_xy(event);
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        upd_scroll(
+                            Box::new(move |lb| {
+                                let (vp_w, vp_h) =
+                                    lightbox_viewport_dims(lb, est_vp_w, est_vp_h);
+                                let s = lb.effective_scale(vp_w, vp_h, logical_w, logical_h);
+                                let dw = (logical_w * s).max(1.0);
+                                let dh = (logical_h * s).max(1.0);
+                                let (bx, by) =
+                                    clamp_pan(lb.pan_x, lb.pan_y, dw, dh, vp_w, vp_h);
+                                let (nx, ny) = clamp_pan(bx + dx, by + dy, dw, dh, vp_w, vp_h);
+                                lb.pan_x = nx;
+                                lb.pan_y = ny;
+                            }),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.stop_propagation();
+            })
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let bw = f32::from(bounds.size.width);
+                        let bh = f32::from(bounds.size.height);
+                        if bw <= 1.0 || bh <= 1.0 {
+                            return;
+                        }
+                        let changed = match prev_bounds {
+                            None => true,
+                            Some(prev) => {
+                                (f32::from(prev.origin.x) - f32::from(bounds.origin.x)).abs()
+                                    > 1.0
+                                    || (f32::from(prev.origin.y) - f32::from(bounds.origin.y))
+                                        .abs()
                                         > 1.0
-                                        || (f32::from(prev.origin.y) - f32::from(bounds.origin.y))
-                                            .abs()
-                                            > 1.0
-                                        || (f32::from(prev.size.width) - bw).abs() > 1.0
-                                        || (f32::from(prev.size.height) - bh).abs() > 1.0
-                                }
-                            };
-                            if changed {
-                                let upd = upd_bounds.clone();
-                                window.defer(cx, move |window, cx| {
-                                    upd(
-                                        Box::new(move |lb| {
-                                            lb.canvas_bounds = Some(bounds);
-                                            let new_scale =
-                                                lb.effective_scale(bw, bh, logical_w, logical_h);
-                                            let dw = (logical_w * new_scale).max(1.0);
-                                            let dh = (logical_h * new_scale).max(1.0);
-                                            let (nx, ny) =
-                                                clamp_pan(lb.pan_x, lb.pan_y, dw, dh, bw, bh);
-                                            lb.pan_x = nx;
-                                            lb.pan_y = ny;
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                });
+                                    || (f32::from(prev.size.width) - bw).abs() > 1.0
+                                    || (f32::from(prev.size.height) - bh).abs() > 1.0
                             }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0()
-                    .size_full(),
+                        };
+                        if changed {
+                            let upd = upd_bounds.clone();
+                            window.defer(cx, move |window, cx| {
+                                upd(
+                                    Box::new(move |lb| {
+                                        lb.canvas_bounds = Some(bounds);
+                                        let new_scale =
+                                            lb.effective_scale(bw, bh, logical_w, logical_h);
+                                        let dw = (logical_w * new_scale).max(1.0);
+                                        let dh = (logical_h * new_scale).max(1.0);
+                                        let (nx, ny) =
+                                            clamp_pan(lb.pan_x, lb.pan_y, dw, dh, bw, bh);
+                                        lb.pan_x = nx;
+                                        lb.pan_y = ny;
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
                 )
-                .child(
-                    img(image)
-                        .relative()
-                        .left(px(clamped_pan_x))
-                        .top(px(clamped_pan_y))
-                        .w(px(disp_w))
-                        .h(px(disp_h))
-                        .flex_shrink_0(),
-                )
-                .into_any_element();
-
-            (
-                eff_scale,
-                manual_min,
-                eff_pct,
-                dim_text,
-                Some((logical_w, logical_h)),
-                canvas_el,
+                .absolute()
+                .inset_0()
+                .size_full(),
             )
-        } else {
-            let fallback = div()
-                .id("mermaid-lightbox-fallback-raster")
-                .flex_1()
-                .w_full()
-                .p_4()
-                .overflow_scroll()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(lightbox.source.clone())
-                .into_any_element();
-            (eff_scale, manual_min, eff_pct, dim_text, None, fallback)
-        }
+            .child(
+                img(image_source)
+                    .relative()
+                    .left(px(clamped_pan_x))
+                    .top(px(clamped_pan_y))
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .flex_shrink_0(),
+            )
+            .into_any_element();
+
+        (
+            eff_scale,
+            manual_min,
+            eff_pct,
+            dim_text,
+            Some((logical_w, logical_h)),
+            canvas_el,
+        )
     } else {
         let fallback = div()
             .id("mermaid-lightbox-fallback-svg")
@@ -1283,12 +1392,17 @@ impl MarkdownPlugin for MermaidPlugin {
         let is_dark = theme.mode.is_dark();
         let hidpi_scale = window.scale_factor();
 
-        let effective_dark = if render_mermaid_svg_cached(&data.source, is_dark).is_some() {
-            is_dark
-        } else {
-            self.is_dark
-        };
-        let svg_entry = render_mermaid_svg_cached(&data.source, effective_dark);
+        let (effective_dark, svg_entry) =
+            if let Some(entry) = render_mermaid_svg_cached(&data.source, is_dark) {
+                (is_dark, Some(entry))
+            } else if self.is_dark != is_dark {
+                (
+                    self.is_dark,
+                    render_mermaid_svg_cached(&data.source, self.is_dark),
+                )
+            } else {
+                (is_dark, None)
+            };
 
         let Some(svg_entry) = svg_entry else {
             return v_flex()
@@ -1316,6 +1430,12 @@ impl MarkdownPlugin for MermaidPlugin {
             source_hash,
         );
         let host_width_key = hash_host_width_key(window_id, self.host_id.as_ref());
+        register_mermaid_host_index(
+            self.host_id.as_ref(),
+            instance_key,
+            host_width_key,
+            source_hash,
+        );
 
         let mode = get_view_mode(instance_key);
         let est_container_w = (f32::from(window.viewport_size().width) * 0.45).max(320.0);
@@ -1337,22 +1457,19 @@ impl MarkdownPlugin for MermaidPlugin {
             .round()
             .clamp(1.0, ZOOM_MAX_PCT as f32) as u16;
 
-        let Some((image, _, _)) =
-            render_mermaid_raster(&data.source, effective_dark, display_scale, hidpi_scale)
-        else {
-            return v_flex()
-                .w_full()
-                .my_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(data.source.clone())
-                .into_any_element();
+        let (out_w, out_h) =
+            compute_mermaid_target_pixels(logical_w, logical_h, display_scale, hidpi_scale);
+        let render_key = crate::image_cache::MermaidRenderKey {
+            source_hash,
+            is_dark: effective_dark,
+            out_w,
+            out_h,
         };
+        let image_source = crate::image_cache::mermaid_image_source(
+            render_key,
+            svg_entry.svg_bytes.clone(),
+            false,
+        );
 
         let disp_w = (logical_w * display_scale).max(1.0);
         let disp_h = (logical_h * display_scale).max(1.0);
@@ -1598,7 +1715,7 @@ impl MarkdownPlugin for MermaidPlugin {
                             cx.stop_propagation();
                         }
                     })
-                    .child(img(image).w(px(disp_w)).h(px(disp_h)).flex_shrink_0()),
+                    .child(img(image_source).w(px(disp_w)).h(px(disp_h)).flex_shrink_0()),
             )
             .into_any_element()
     }
