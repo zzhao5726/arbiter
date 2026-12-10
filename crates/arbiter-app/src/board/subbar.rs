@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{DiscoveredModel, detect_native_default_model};
-use arbiter_swarm::{AgentState, REQUIREMENT_PHASE_TAG, StageSlot, phase_tag_display_label};
+use arbiter_swarm::{AgentState, StageSlot, phase_tag_display_label};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
@@ -671,11 +671,23 @@ pub(crate) fn render_board_session_selector(
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    target_slot: StageSlot,
+    target_phase_tag: Option<&'static str>,
     choice: &BoardSessionChoice,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
-    render_board_session_selector_weak(id, size, app, ws_id, choice, on_select, cx.weak_entity())
+    render_board_session_selector_weak(
+        id,
+        size,
+        app,
+        ws_id,
+        target_slot,
+        target_phase_tag,
+        choice,
+        on_select,
+        cx.weak_entity(),
+    )
 }
 
 pub(crate) fn render_board_session_selector_weak(
@@ -683,6 +695,8 @@ pub(crate) fn render_board_session_selector_weak(
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    target_slot: StageSlot,
+    target_phase_tag: Option<&'static str>,
     choice: &BoardSessionChoice,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     app_weak: WeakEntity<ArbiterApp>,
@@ -699,11 +713,7 @@ pub(crate) fn render_board_session_selector_weak(
         })
         .collect();
     let live_ai_terms: Vec<(String, String, String)> = app
-        .collect_compatible_live_stage_snapshots(
-            ws_id,
-            StageSlot::Planning,
-            Some(REQUIREMENT_PHASE_TAG),
-        )
+        .collect_compatible_live_stage_snapshots(ws_id, target_slot, target_phase_tag)
         .into_iter()
         .map(|t| (t.agent_name, t.provider_id, t.display_title))
         .collect();
@@ -727,6 +737,14 @@ pub(crate) fn render_board_session_selector_weak(
         BoardSessionChoice::Existing(name) => live_ai_terms.iter().find(|(n, _, _)| n == name),
         BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession { .. } => None,
     };
+
+    let target_phase_label = phase_tag_display_label(target_phase_tag).unwrap_or_else(|| {
+        match target_slot {
+            StageSlot::Planning => "规划",
+            StageSlot::Critic => "挑刺",
+            StageSlot::Implement => "实施",
+        }
+    });
 
     let (
         btn_icon,
@@ -767,7 +785,7 @@ pub(crate) fn render_board_session_selector_weak(
                     Some(phase_lbl) => (
                         format!("@{name} ({phase_lbl}) ▾"),
                         format!(
-                            "会话 @{name} 当前属于「{phase_lbl}」阶段，与需求阶段不兼容，请改选已有兼容会话或新建会话"
+                            "会话 @{name} 当前属于「{phase_lbl}」阶段，与{target_phase_label}阶段不兼容，请改选已有兼容会话或新建会话"
                         ),
                     ),
                     None => (
@@ -1089,11 +1107,9 @@ pub(crate) fn render_board_session_selector_weak(
 
                         if let Some(pid_sel) = active_new_pid.clone() {
                             let pid_for_model = pid_sel.clone();
-                            let pid_for_edit = pid_sel.clone();
                             let cur_model = active_new_model.clone();
                             let cur_effort = active_new_effort.clone();
                             let cb_model = on_select.clone();
-                            let w_edit = app_weak.clone();
                             let picker_bundle = app_weak.upgrade().map(|ent| {
                                 ent.update(cx, |this, app_cx| {
                                     let cached_models = this.cached_models_for_provider(&pid_sel);
@@ -1132,14 +1148,8 @@ pub(crate) fn render_board_session_selector_weak(
                                 let lookup_id = cur_model
                                     .clone()
                                     .or_else(|| detect_native_default_model(&pid_sel));
-                                let (model_display_name, mut efforts, default_effort) =
+                                let (model_display_name, _, _) =
                                     resolve_model_paseo_meta(&cached_models, lookup_id.as_deref());
-                                if let Some(ref ce) = cur_effort
-                                    && !efforts.is_empty()
-                                    && !efforts.iter().any(|e| e == ce)
-                                {
-                                    efforts.push(ce.clone());
-                                }
 
                                 let mut model_section = v_flex()
                                     .w_full()
@@ -1157,34 +1167,6 @@ pub(crate) fn render_board_session_selector_weak(
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.muted_foreground)
                                                     .child("模型"),
-                                            )
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "{id}-edit-models"
-                                                )))
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("✎ 编辑模型")
-                                                .tooltip(
-                                                    "编辑当前 CLI 的模型清单与推理强度",
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |pop_state: &mut PopoverState,
-                                                          _,
-                                                          window,
-                                                          cx| {
-                                                        pop_state.dismiss(window, cx);
-                                                        if let Some(ent) = w_edit.upgrade() {
-                                                            ent.update(cx, |this, app_cx| {
-                                                                this.open_provider_models_editor(
-                                                                    pid_for_edit.clone(),
-                                                                    window,
-                                                                    app_cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    },
-                                                )),
                                             ),
                                     )
                                     .child(div().w_full().min_w(px(0.)).child(picker_el));
@@ -1222,101 +1204,6 @@ pub(crate) fn render_board_session_selector_weak(
                                                     .child(mid.to_string()),
                                             ),
                                     );
-                                }
-
-                                if active_new_supports_effort
-                                    && (!efforts.is_empty() || cur_effort.is_some())
-                                {
-                                    let mut chips = h_flex().w_full().flex_wrap().gap_1();
-                                    let is_default_eff = cur_effort.is_none();
-                                    let w_eff_def = app_weak.clone();
-                                    let cb_eff_def = on_select.clone();
-                                    let pid_eff_def = pid_sel.clone();
-                                    let model_eff_def = cur_model.clone();
-                                    chips =
-                                        chips.child(
-                                            Button::new(SharedString::from(format!(
-                                                "{id}-effort-default"
-                                            )))
-                                            .with_size(Size::XSmall)
-                                            .when(is_default_eff, |b| b.primary())
-                                            .when(!is_default_eff, |b| b.secondary())
-                                            .label("跟随 CLI")
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(ent) = w_eff_def.upgrade() {
-                                                    ent.update(cx, |this, app_cx| {
-                                                        cb_eff_def(
-                                                            this,
-                                                            BoardSessionChoice::NewSession {
-                                                                provider_id: Some(
-                                                                    pid_eff_def.clone(),
-                                                                ),
-                                                                model: model_eff_def.clone(),
-                                                                effort: None,
-                                                            },
-                                                            app_cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
-                                        );
-
-                                    for (eff_idx, eff_val) in efforts.iter().enumerate() {
-                                        let is_eff_cur =
-                                            cur_effort.as_deref() == Some(eff_val.as_str());
-                                        let eff_for_cb = eff_val.clone();
-                                        let pid_eff = pid_sel.clone();
-                                        let model_eff = cur_model.clone();
-                                        let w_eff = app_weak.clone();
-                                        let cb_eff = on_select.clone();
-                                        chips = chips.child(
-                                            Button::new(SharedString::from(format!(
-                                                "{id}-effort-{eff_idx}"
-                                            )))
-                                            .with_size(Size::XSmall)
-                                            .when(is_eff_cur, |b| b.primary())
-                                            .when(!is_eff_cur, |b| b.secondary())
-                                            .label(eff_val.clone())
-                                            .on_click(move |_, _, cx| {
-                                                if let Some(ent) = w_eff.upgrade() {
-                                                    ent.update(cx, |this, app_cx| {
-                                                        cb_eff(
-                                                            this,
-                                                            BoardSessionChoice::NewSession {
-                                                                provider_id: Some(pid_eff.clone()),
-                                                                model: model_eff.clone(),
-                                                                effort: Some(eff_for_cb.clone()),
-                                                            },
-                                                            app_cx,
-                                                        );
-                                                    });
-                                                }
-                                            }),
-                                        );
-                                    }
-
-                                    let effort_header = h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted_foreground)
-                                                .child("推理强度"),
-                                        )
-                                        .when_some(default_effort, |el, def_eff| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!("默认: {def_eff}")),
-                                            )
-                                        });
-
-                                    model_section = model_section.child(effort_header).child(chips);
                                 }
 
                                 col = col

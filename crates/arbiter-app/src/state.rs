@@ -2540,6 +2540,8 @@ pub struct ArbiterApp {
     pub openspec_cli_status: Option<OpenSpecCliStatus>,
     pub openspec_cli_config: OpenSpecCliConfig,
     pub openspec_cli_checking: bool,
+    pub openspec_cli_checking_remote: bool,
+    pub openspec_pending_remote_check: bool,
     pub openspec_cli_show_custom: bool,
     pub openspec_install_cmd_input: Entity<InputState>,
     pub openspec_upgrade_cmd_input: Entity<InputState>,
@@ -2599,6 +2601,8 @@ pub struct ArbiterApp {
     pub cli_versions: HashMap<String, String>,
     pub cli_version_statuses: HashMap<String, CliVersionStatus>,
     pub cli_checking_updates: bool,
+    pub cli_checking_remote: bool,
+    pub cli_pending_remote_check: bool,
     pub cli_task_busy: Option<(String, String)>,
     pub cli_task_log: Option<(bool, String, String)>,
     pub cli_last_failed_cmd: Option<(String, String)>,
@@ -4051,6 +4055,8 @@ impl ArbiterApp {
             openspec_cli_status: None,
             openspec_cli_config,
             openspec_cli_checking: false,
+            openspec_cli_checking_remote: false,
+            openspec_pending_remote_check: false,
             openspec_cli_show_custom: false,
             openspec_install_cmd_input,
             openspec_upgrade_cmd_input,
@@ -4104,6 +4110,8 @@ impl ArbiterApp {
             cli_versions: initial_cli_versions,
             cli_version_statuses: cached_cli_statuses,
             cli_checking_updates: false,
+            cli_checking_remote: false,
+            cli_pending_remote_check: false,
             cli_task_busy: None,
             cli_task_log: None,
             cli_last_failed_cmd: None,
@@ -9917,9 +9925,13 @@ impl ArbiterApp {
 
     pub fn refresh_openspec_cli_status(&mut self, check_remote: bool, cx: &mut Context<Self>) {
         if self.openspec_cli_checking {
+            if check_remote && !self.openspec_cli_checking_remote {
+                self.openspec_pending_remote_check = true;
+            }
             return;
         }
         self.openspec_cli_checking = true;
+        self.openspec_cli_checking_remote = check_remote;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let status = cx
@@ -9928,8 +9940,12 @@ impl ArbiterApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.openspec_cli_checking = false;
+                app.openspec_cli_checking_remote = false;
                 app.openspec_cli_status = Some(status);
                 cx.notify();
+                if std::mem::take(&mut app.openspec_pending_remote_check) {
+                    app.refresh_openspec_cli_status(true, cx);
+                }
             });
         })
         .detach();
@@ -11765,6 +11781,7 @@ impl ArbiterApp {
                 self.sync_provider_compact_cmds_to_hub();
                 self.sync_selected_provider();
                 self.check_cli_updates_async(true, cx);
+                self.refresh_openspec_cli_status(true, cx);
                 let count = self.plugin_host.available_providers().len();
                 self.set_notice(
                     false,
@@ -11797,6 +11814,9 @@ impl ArbiterApp {
     /// 异步探测所有已安装 CLI 本地版本并与远端最新稳定版比对（支持强制刷新远端）
     pub fn check_cli_updates_async(&mut self, force_remote: bool, cx: &mut Context<Self>) {
         if self.cli_checking_updates {
+            if force_remote && !self.cli_checking_remote {
+                self.cli_pending_remote_check = true;
+            }
             return;
         }
         let ready: Vec<CliProvider> = self
@@ -11807,6 +11827,7 @@ impl ArbiterApp {
             .map(|(p, _)| p)
             .collect();
         self.cli_checking_updates = true;
+        self.cli_checking_remote = force_remote;
         cx.notify();
         let home = arbiter_home();
 
@@ -11817,12 +11838,16 @@ impl ArbiterApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.cli_checking_updates = false;
+                app.cli_checking_remote = false;
                 app.cli_versions = statuses
                     .iter()
                     .map(|(k, st)| (k.clone(), st.current_clean.clone()))
                     .collect();
                 app.cli_version_statuses = statuses;
                 cx.notify();
+                if std::mem::take(&mut app.cli_pending_remote_check) {
+                    app.check_cli_updates_async(true, cx);
+                }
             });
         })
         .detach();
@@ -18766,6 +18791,7 @@ impl ArbiterApp {
         match self.hub.flow_approve_task(ws_id, &key, "user", None) {
             Ok((t, next_opt)) => {
                 self.refresh_openspec_snapshot(cx);
+                self.refresh_rail_spec_overview(cx);
                 let extra = next_opt
                     .as_deref()
                     .map(|n| format!("，已自动续派 #{n}"))
@@ -19990,7 +20016,17 @@ impl ArbiterApp {
                     Ok(msg) => {
                         app.refresh_openspec_snapshot(cx);
                         app.check_external_proposal_drift(false, cx);
-                        app.show_external_drift_diff_modal = true;
+                        let in_requirement_history = app.active_tab == MainTab::Board
+                            && app.board_sub_view_for(ws_id) == BoardSubView::Requirement
+                            && app
+                                .board_req_subtab
+                                .get(&ws_id)
+                                .copied()
+                                .unwrap_or_default()
+                                == ReqSubTab::History;
+                        if !in_requirement_history {
+                            app.show_external_drift_diff_modal = true;
+                        }
                         let tip = if msg.trim().is_empty() {
                             "已安全拉取规范仓库最新变更".to_string()
                         } else {

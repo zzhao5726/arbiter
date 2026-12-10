@@ -35,6 +35,7 @@
 | 修订 9（1A+2A+3A+4A） | 正式版与测试版全链路数据目录与运行态硬隔离 | `HostedAttachConfig.arbiter_home` 去硬编码 + `arbiter_home()` 对端默认目录污染回退（含桌面首帧通知与 `self_check` 收口） + 区分旁路跨端清理 `ARBITER_*` 与同端自更新保留合法自定义 `ARBITER_HOME`；`LastRunRecord.flavor`（缺失即回填，冲突阻断窗含恢复指引）/ `ActiveIpcRecord.flavor`（`IpcFlavorMismatchError`）/ `IpcRequestEnvelope.client_flavor`（全仓显式构造，`IPC_ERR_FLAVOR_MISMATCH`）三道硬校验；`{{arbiter_ctl}}` 单条字面量 Hook 迁移（含 `merge_claude_user_prompt_submit_hook`）+ 平台渲染（Unix 优先 `ARBITER_CTL`、Windows Claude/Gemini 暂保）+ 全局 Agy 插件 5 态防覆盖（`plugin.json`/`hooks.json` 同写同跳）；导入新工作区全新 `Uuid::new_v4()`；7 处共享物理仓边界提示（1A）+ 条件化两行原生 CLI 会话删除警示（2A+4A）；OpenSpec `*_with_prompt_dir` 重载收口工作区 `prompts/` + 基于 `arbiter_home()` 的 LSP 路径文案 | 新增规范 `flavor-runtime-and-data-isolation`、增量更新 `test-flavor-data-import` |
 | 修订 10（rev7：1A+2A） | 正式版与测试版导入完全隔离与会话禁导 | 确立正式版与测试版数据完全隔离：删除 `standard_import.rs` 全量会话扫描/合并与 `spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json` 复制脱敏链路及 `lib.rs` 对应重导出，收口为纯项目+工作空间+基准分支增量去重导入（新建工作区直接生成全新 `Uuid::new_v4()`，左侧栏刷新磁盘 `openspec/` 变更概览，看板绑定变更后读取）；保留「会话管理」按需发现原生 CLI 历史及两行条件化删除警示（2A），忽略旧版存量导入会话兼容处理 | 原地收敛 `test-flavor-data-import`、`flavor-runtime-and-data-isolation`、`design.md §4.11 & §4.14.4` 与 `tasks.md` |
 | 修订 11（1A+2A+3A） | 长时间运行内存与显存生命周期治理 | Mermaid 实际输出单边 `≤ 3072px` + 总像素 `≤ 4M px`（`≤ 32MB`/张）+ 8 档（含 2× Retina 高倍）+ 按最终输出尺寸 `(source_hash, is_dark, out_w, out_h)` 建键 + `SvgSize::ExactSize` + 共享句柄 `MermaidRenderCache`（`24` 条/`128MB`）+ `ImageSource::Custom` + `MERMAID_HOST_INDEX` 按宿主清理；`Div::image_cache` 零额外布局盒双挂载根壳层与 `modals.rs` `deferred` 弹层 `BoundedLruImageCache`（`64` 条/`96MB`）+ 复用 `image = "0.25.10"` 后台下采样缩略图（EXIF 旋转 + Straight 非预乘 BGRA + 轻量 `<svg>` 尺寸解析 + `>= 1` 钳位）；所有 LRU 淘汰与无 `cx` 路径（`pending_image_evict_paths`）统一入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行 `cx.drop_image(..., Some(window))` 防同帧 `MetalAtlas` 覆写；活跃终端默认回滚 `30_000 -> 5_000`（同步 `terminal.rs:4878` 断言与 4 处 `PtyEventListener` 字面量），全仓 7 处 `active_workspace_id` 统一同步 + 后台建端/迁移补置 `backgrounded_at` + `sys.as_ref()` 外 15s 巡检锁外裁剪前后双检防 TOCTOU + 零嵌套锁 + Drop Guard + 锁内 `revision` 递增，零 PTY Host 协议改造 | 增量更新 `mermaid-preview-interaction`、新增 `runtime-memory-and-resource-lifecycle`、`design.md §4.10 & §4.15`、`test-plan.md §17` 与 `tasks.md` 分组 21 |
+| 修订 12（Q1-A+Q2-A+Q3-A+Q4-A） | CLI 管理弹窗与全看板重复按钮/条幅全量去重治理 | CLI 管理弹窗顶栏「检测更新」联动检测 AI CLI 与 OpenSpec CLI、`updatable_cnt == 0` 隐藏「全部已是最新」、OpenSpec 卡片移「检测版本」且无更新隐藏常驻「升级」（缩为轻量 `RotateCw` 强制升级图标对齐 AI CLI）；「阶段协同设置」仅留全局默认挑刺自动回流步进器并移除独立推理强度下拉；全量清理看板 5 视图与终端区 P0（11 项）+ P1（9 项及 2 处顺带缺陷），保留 P2 跨级快捷入口与既有规范红线；测试版共享物理仓紧凑横幅上提收口至 `board/mod.rs` 顶栏下单点渲染 | 增量更新 `workspace-session-ui-simplification`、`board-stage-workflow-and-delivery`、`flavor-runtime-and-data-isolation`、`design.md §4.3 / §4.7 / §4.14.5 / §4.16`、`test-plan.md §18` 与 `tasks.md` 分组 22，纯前端 UI 收敛零持久化 schema 变更 |
 
 ---
 
@@ -93,6 +94,10 @@
     - **Mermaid 实际像素双预算与共享有界 LRU 回收（1A）**：`mermaid_plugin.rs` 放弃 `ImageSource::Image`（规避绕过 `ImageCache` 写入全局无界 `App::assets`）与 `Image::from_bytes` 256 条全量清理，改用 `SvgRenderer::render_parsed(..., SvgSize::ExactSize(...))` + `ImageSource::Custom`（`in_flight` 去重、有界失败标记、窗口关闭 `Err` 清理）接入共享句柄 `MermaidRenderCache`（`24` 条 / `128 MB`），实施实际输出单边 `≤ 3072 px` 且总像素面积 `≤ 4M px`（单张 `≤ 32 MB`，`.floor().clamp(1.0, 3072.0)` 取整）、8 档分档（含 2× Retina 高倍）与按 `(source_hash, is_dark, out_w, out_h)` 建键；新增 `MERMAID_HOST_INDEX` 支持按 `host_id` 清理 Markdown Tab，补齐全部弹窗/工作区/项目清理路径并将淘汰/清理纹理统一入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行 `cx.drop_image(..., Some(window))`；`MERMAID_SVG_CACHE` 收口为 64 条 LRU 并预剥离 `max-width`。
     - **全应用 `Div::image_cache` 双挂载有界 LRU 与缩略图下采样（2A）**：使用零额外布局盒的 `Div::image_cache` 直接挂载于 `main.rs:606` 根壳层 `v_flex()` 与 `modals.rs:269` `deferred(div().image_cache(...).id("arbiter-modal-backdrop"))` 托管 `BoundedLruImageCache`（`64` 条 / `96 MB`，含异步完成字节对账与 `cx.observe_release` 兜底）；复用 `Cargo.lock` 既有 `image = "0.25.10"`（最小解码特性）在后台线程将 `18×18` / `144×90` 缩略图下采样至 `≤ 48×48` / `≤ 320×200`（EXIF 旋转 + Straight 非预乘 BGRA 仅 `swap(0, 2)`、轻量解析 `<svg>` 尺寸 + `>= 1` 钳位调 `SvgSize::ExactSize`、GIF 首帧、文件 `mtime/len` 键与有界坏图标记），通过共享 `ThumbnailCache` + `ImageSource::Custom` 适配 `render_rich_brief_editor` 等无 `&ArbiterApp` 视图；全部 LRU 淘汰与无 `cx` 入口（`close_all_modals`/`clear_transient_board_context`/`pending_image_evict_paths`）及文件删除路径统一入队并于下帧 `ArbiterApp::render` 首行释放 `MetalAtlas`（严禁在 `load`/`paint` 同步释放引起同帧丢图/错图）。
     - **多工作区终端回滚上限收敛与后台动态裁剪（3A，零 PTY Host 协议改造）**：`DEFAULT_SCROLLBACK_LINES` 由 `30_000` 降至 `5_000`（同步 `terminal.rs:4878` 单测与 4 处 `PtyEventListener` 构造点），复用既有 `ManagedTerminal::is_paste_submitting`；全仓 7 处 `active_workspace_id` 写入点统一同步至 `SwarmHub`，后台建端/跨区迁移及 15s 巡检自动补置 `backgrounded_at`；切离前台立即清空 `cached_snapshot`，`sys.as_ref()` 之外的 15s 巡检在释放 `workspaces` 锁后经前后 TOCTOU 双检（零嵌套锁）调用 `set_scrollback_limit(500)`（Drop Guard 保护 `suppress_title_events` 屏蔽 `Event::Title`、兼容 `ALT_SCREEN`、释放 `st` 锁前递增 `revision` 并同步 `evicted_lines` 与 `primary_history_before_alt`），切回前台恢复 `5_000` 上限。
+17. **CLI 管理弹窗与全看板重复按钮/条幅全量去重治理（修订 12：Q1-A + Q2-A + Q3-A + Q4-A）**：
+    - 顶栏「检测更新」联动检测 AI CLI 与 OpenSpec CLI，无更新时隐藏顶栏灰置「全部已是最新」与 OpenSpec 卡片独立「检测版本」/常驻「升级」（无更新缩为轻量 `RotateCw` 强制升级图标对齐 AI CLI，有更新展示「立即升级」）；「阶段协同设置」仅留全局默认挑刺回流上限步进器（移除同排工作区步进器）并移除独立推理强度下拉与外层重复模型编辑入口。
+    - 全量清理看板 5 大视图与终端区 P0（11 项明确同屏重复按钮/冲突横幅/错位提示）与 P1（9 项重复摘要/胶囊/开关/双屏顶栏及 2 处顺带小缺陷），保留 P2 跨级快捷入口与既有规范红线。
+    - 将测试版共享物理仓紧凑横幅由需求/方案/BUG 3 子视图上提收口至 `board/mod.rs` 顶栏下方单点渲染（覆盖全部 5 主 Tab 与未绑定态，写操作弹窗完整提示维持不变）。
 
 ### 2.2 非目标（Non-Goals）
 1. 不调整「归档后合并主干触发构建」或任何 CI/CD 构建触发条件。
@@ -108,6 +113,7 @@
 11. 不改动检查更新的网络请求超时策略、重试机制或 GitHub API 探测逻辑，仅治理更新弹窗尺寸、布局防溢出与发布说明排版（忽略截图中的网络超时报错）。
 12. 不强制将测试版导入项目的业务 Git 仓或 Worktree 复制为独立磁盘物理副本，也不拆分或重构底层 AI CLI 的全局原生会话历史存储；测试版保留在「会话管理」按需发现本机原生 CLI 历史（配两行条件化删除警示），不为早期旧版导入存量会话提供兼容迁移或自动清理，通过隔离 Arbiter 自身全链路数据与运行态并向用户显式告知共享物理边界来防止误操作。
 13. 不改动 `arbiter-pty-host` 协议、不引入后台已裁剪旧行的按需历史重放 RPC，也不新增单元测试类（仅同步更新受 `DEFAULT_SCROLLBACK_LINES` 收敛影响的既有 `terminal.rs:4878` 断言及因 `PtyEventListener` 新增 `suppress_title_events` 字段产生的 `terminal.rs:4786, 4886, 5167` 既有单测字面量，以保障 `--all-targets` 编译通过）。
+14. 不移除 P2 跨级快捷入口（顶栏 `[···]` 跨级快捷动作、终端空态居中按钮、归档步骤 1「切回阶段交付」），不取消全局默认与工作区独立覆写双层配置能力，不改造业务状态机或跨阶段流转，不破坏既有顶栏 5 主 Tab、单行活跃派发条、离线 `Doing` 告警原文单测、历史过期结论 `stale_verdict_pill_label` 单测及破坏性二次确认。
 
 ---
 
@@ -167,6 +173,9 @@ flowchart TD
     O1 --> O2["测试版去静态徽章限宽下拉 + 正式版双行通道 + 状态行折行与发布于北京时间(UTC+8); 发布说明首行去重+紧凑排版+表格横滚+弹性占满与测试列表限高(110/72px)保底栏完整可见"]
     B -->|"双风味并存与运行态硬隔离 (修订 9+10)"| P1["HostedAttachConfig 透传 arbiter_home + ARBITER_HOME 对端回退 + updater 剥离 ARBITER_* + 启动/IPC/请求三道 flavor 硬校验"]
     P1 --> P2["Hook 优先 ARBITER_CTL 与全局插件防降级 + 导入新 UUID(禁会话与私有文件) + 7 处共享仓与 2A 删原生会话提示 + 工作区 prompts 收口与 LSP 路径风味化"]
+    B -->|"CLI 弹窗与全看板去重 (修订 12)"| R1["CLI 弹窗检测联动+隐藏无更新按钮+仅留全局回流步进器与内层模型/强度选择"]
+    R1 --> R2["看板5视图+终端区 P0(11项)+P1(9项+2小缺陷)去重; 保留P2入口与既有红线"]
+    R2 --> R3["测试版共享物理仓紧凑条上提 board/mod.rs 顶栏下单点渲染(弹窗完整提示不变)"]
 ```
 
 ### 3.2 后台自动流转、派发防丢与 AI 提交说明时序图
@@ -493,6 +502,7 @@ sequenceDiagram
    - **P2（设置与管理弹窗）**：
      - `modals.rs`：删除 `L4764` `~/.arbiter/tmp-merge-worktrees/` 路径泄露、修正 `L10509` 过期「② 方案」为「方案」页、移除 `L1602` `model_flag` 与 `L812` `change_id` 内部字段名泄露；删减各弹窗顶栏解释性副标题，将字段括号注释下沉至 `InputState` placeholder 或 Tooltip；彻底删除 `render_add_project_modal`（`modals.rs:523-606`）、模块注释 `L97` 及分发判空（`L125`/`L197-198`）；同步移除 `state.rs` 的 `show_add_project`（`L2458, L3952, L5644, L5874, L9245`）、`add_project_input`（`L2459, L3114-3115, L3430-3436, L3953`）、`box_sizes.insert("add-project", ...)`（`L3412`）与 `add_root_project_from_input`（`L5573-5585`），保留 `browse_root_project`、`import_root_project_path` 与仍有 3 处引用的 `normalize_user_path`；改造 `state.rs:5628-5650` `browse_root_project`（消除 `let Ok(Ok(Some(paths))) = rx.await else { return; }` 静默吞错）为显式 `match rx.await` 4 分支处理：`Ok(Ok(Some(paths)))` 非空时调用 `import_root_project_path(chosen, cx)` 并 `cx.notify()`、`Ok(Ok(None))` 或空路径静默返回（零导入副作用且不报错误）、`Ok(Err(err))` 与 `Err(recv_err)` 严禁静默吞错且不假设 `PATH` 中存在裸命令 `arbiter`（`scripts/package-app.sh:86-95` macOS 安装在 `.app/Contents/MacOS/arbiter`，Windows 在 `%LOCALAPPDATA%` 均未注册 `PATH`）——在 `state.rs` 新增 `format_project_import_recovery_command(exe: Option<&Path>) -> String` 基于 `std::env::current_exe()` 生成真实可复制恢复命令（Unix POSIX 单引号转义 `'`→`'\''` 生成 `'<escaped_exe>' '<项目目录路径>'`；Windows 先剥离 `\\?\UNC\`/`\\?\` 前缀并按 PowerShell 双引号转义 `` ` ``/`"`/`$` 生成 `& "<escaped_exe>" "<项目目录路径>"` 且附注 CMD 去掉开头 `& `，仅 `current_exe()` 失败时回退裸命令名），并在 `state.rs` 新增 `pub status_banner_copy_cmd: Option<String>` 与 `set_persistent_notice_with_copy`（不启动 5 秒自动消失定时器，普通 `set_notice`/`clear_notice` 同步清空）配合 `main.rs:1575-1635` `arbiter-floating-toast` 渲染等宽命令块与「复制命令」按钮（`cx.write_to_clipboard`），通知明确保留 `{err:#}`/`{recv_err}` 原始原因并**指引用户先正常退出当前 Arbiter 实例再在终端执行复制的命令**（防止双进程并发读写时旧进程内存覆写 `projects.json`，`store.rs:214-222`）；同时加固 `state.rs:2974-2978` `ArbiterApp::new(initial_project, ...)` 保留 `register_or_refresh_project(&dir)` 结果，成功时优先将 `active_project_id` 设为新导入项目（而非盲取 `projects.first()`），失败时在启动后经通知栏显式暴露原始错误；移除 `main.rs:923/1069/1144` `show_add_project` 模态拦截并将 `AddRootProject`（`main.rs:2351-2358`）改为 `state.close_all_modals(); state.browse_root_project(cx);`。
      - `lsp_ui.rs`：移除 `L3818` `env_probe.json`、`L1759/L4495` `~/.arbiter/lsp_servers.toml`、`L2199/L2479/L2497` `java.configuration.runtimes`/`-javaagent`/`autobuild` 等内部配置键泄露（保留 Spec 要求的托管根目录展示与卸载确认真实路径），压缩引导长句与括号注释。
+3. **修订 12 增量收口索引**：在 3A 文案减噪基线上，修订 12 进一步完成 CLI 工具管理弹窗更新联动去重及看板 5 大视图与终端区 P0（11 项）/P1（9 项 + 2 处顺带缺陷）同屏重复按钮、冲突横幅与冗余摘要全量收口（详见 `§4.16`）。
 
 ---
 
@@ -679,8 +689,8 @@ sequenceDiagram
    - 新增 `global_auto_critic_replan_max_rounds(&self) -> u32`、`save_global_auto_critic_replan_max_rounds(&self, max_rounds: u32) -> Result<()>`、`effective_auto_critic_replan_max_rounds(&self, ws_id: Uuid) -> u32`、`flow_set_auto_critic_replan_max_rounds(&self, ws_id: Uuid, max_rounds: Option<u32>) -> Result<()>`；
    - 当工作区或全局回流次数被调高，且当前激活变更已用 `auto_replan_rounds < new_effective_max` 时，自动清除该工作区针对 `AutoChainKind::Replan` 的上限退避计数（触发 `mark_workspace_spec_dirty`），使因达旧上限而停止的方案自动恢复回流闭环。
 3. **UI 控件（`board/design_view.rs` & `modals.rs`）**：
-   - `design_view.rs:1315-1344`「挑刺阻塞自动回流修订」控制条右侧：当 `auto_critic_replan == true` 时展示紧凑工作区级调节控件（`-` / `{n} 次`（若 `None` 轻提示跟随全局）/ `+` 及工作区覆写态「恢复全局」微按钮）；
-   - `modals.rs` 全局「阶段协同设置」卡片补充全局默认回流次数调节控件（`1..=10`，默认 `2` 次），遵守 `§4.3` 减噪口径无多余小字。
+   - `design_view.rs:1315-1344`「挑刺阻塞自动回流修订」控制条右侧：当 `auto_critic_replan == true` 时展示紧凑工作区级调节控件（`-` / `{n} 次`（若 `None` 轻提示跟随全局）/ `+` 及工作区覆写态「恢复全局」微按钮），**作为工作区独立覆写的唯一归属入口**；
+   - `modals.rs` 全局「阶段协同设置」卡片**仅保留全局默认回流次数调节控件**（`1..=10`，默认 `2` 次；修订 12 移除原同排渲染的当前工作区步进器 `ws-replan-max-dec/inc/reset`，消除跨层级并排重复），遵守 `§4.3` 减噪口径无多余小字。
 
 ---
 
@@ -992,11 +1002,11 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | 1 | 测试版导入 | `modals.rs::render_import_standard_modal` | 项目列表上方渲染轻量完整版告警条（替换或补强当前通用导言） |
 | 2 | 新建 Worktree | `modals.rs::render_new_workspace_modal` | 底部操作按钮上方渲染完整版告警条 |
-| 3 | 需求定稿 | `board/req_view.rs::render_req_view`（需求定稿引导区）与需求孵化定稿弹窗 | 定稿动作触发区域旁/弹窗底部操作区上方挂载紧凑版/完整版提示 |
+| 3 | 需求定稿 | `board/mod.rs::render_board_view`（紧凑版）与需求孵化定稿弹窗（完整版） | 看板内原 `board/req_view.rs:419` 紧凑提示上提至 `board/mod.rs` 顶栏 `top_bar` 下方单点渲染（覆盖全部 5 主 Tab 及未绑定态）；孵化定稿弹窗保留底部操作区上方完整版提示 |
 | 4 | 拍板修订 | `modals.rs::render_amend_requirement_modal` | 底部操作按钮上方渲染完整版提示条 |
-| 5 | 增量重算方案 | `board/design_view.rs::render_design_view` | 增量重算提醒与触发条下方挂载紧凑版提示条 |
+| 5 | 增量重算方案 | `board/mod.rs::render_board_view` | 原 `board/design_view.rs:581` 紧凑提示已合并至 `board/mod.rs` 顶栏下方单点渲染，消除方案页多层横幅叠放 |
 | 6 | 创建缺陷文档 | `modals.rs::render_bug_modal` | 提交按钮区上方渲染完整版提示条 |
-| 7 | 缺陷归因与批量方案修订 | `board/bugs_view.rs::render_bugs_view` | 顶部归因/批量修订操作条下方挂载紧凑版提示条 |
+| 7 | 缺陷归因与批量方案修订 | `board/mod.rs::render_board_view` | 原 `board/bugs_view.rs:888` 紧凑提示已合并至 `board/mod.rs` 顶栏下方单点渲染 |
 
 2. **保留按需发现宿主机原生 CLI 历史及删除底层原生 CLI 会话条件化两行警示（2A + 4A）**：
    - **保留按需发现调试能力（2A）**：测试版严禁在跨风味导入时读取或导入任何正式版会话，但「会话管理」弹窗（`modals.rs::render_sessions_modal` 与 `discover_native_sessions`）继续保留用户主动按需发现宿主机原生 CLI 历史以便调试的能力。
@@ -1098,6 +1108,73 @@ sequenceDiagram
 
 ---
 
+### 4.16 CLI 管理弹窗与全看板重复按钮/条幅全量去重治理（修订 12：Q1-A + Q2-A + Q3-A + Q4-A）
+
+#### 4.16.1 CLI 工具管理弹窗更新联动与阶段协同控件去重（Q1-A + Q2-A + M-3）
+1. **M-1（更新按钮联动去重、首开本地探测防跳过与既有 AI CLI 一键升级口径）**：
+   - `crates/arbiter-app/src/state.rs:11760` `refresh_cli_detection` 在触发 `self.check_cli_updates_async(true, cx)` 时同步调用 `self.refresh_openspec_cli_status(true, cx)`，实现顶栏「检测更新」一键联动检测所有已启用 AI CLI 与核心引擎 OpenSpec CLI。
+   - **首开本地探测防 busy guard 跳过远程刷新**：`state.rs:9568` `open_cli_settings` 首开并发触发 `check_cli_updates_async(false, cx)` 与 `refresh_openspec_cli_status(false, cx)`；为防止用户紧接着点击顶栏「检测更新」（`force_remote = true` / `check_remote = true`）被 `state.rs:11799`（`self.cli_checking_updates`）与 `state.rs:9919`（`self.openspec_cli_checking`）静默跳过，在 `ArbiterApp` 新增运行态字段 `cli_checking_remote: bool`、`cli_pending_remote_check: bool`、`openspec_cli_checking_remote: bool`、`openspec_pending_remote_check: bool`（默认 `false`）：
+     - `check_cli_updates_async(force_remote, cx)`：若 `self.cli_checking_updates` 为 `true`，当 `force_remote && !self.cli_checking_remote` 时置 `self.cli_pending_remote_check = true` 后返回；空闲启动时置 `self.cli_checking_updates = true; self.cli_checking_remote = force_remote;`；异步完成回调复位 `app.cli_checking_updates = false; app.cli_checking_remote = false;`，若 `std::mem::take(&mut app.cli_pending_remote_check)` 为 `true` 则立即链式调用 `app.check_cli_updates_async(true, cx)`。
+     - `refresh_openspec_cli_status(check_remote, cx)`：完全对称——当 `self.openspec_cli_checking && check_remote && !self.openspec_cli_checking_remote` 时置 `self.openspec_pending_remote_check = true` 后返回；完成回调复位 `openspec_cli_checking`/`openspec_cli_checking_remote` 并在 `std::mem::take(&mut app.openspec_pending_remote_check)` 为 `true` 时链式调用 `app.refresh_openspec_cli_status(true, cx)`。
+   - `crates/arbiter-app/src/modals.rs:3340-3349` 顶栏 `modal-cli-recheck`「检测更新」按钮以 `let remote_checking = (app.cli_checking_updates && app.cli_checking_remote) || app.cli_pending_remote_check || (app.openspec_cli_checking && app.openspec_cli_checking_remote) || app.openspec_pending_remote_check;` 控制禁用与 `"检测中..."` 文案（首开仅做本地探测时允许立即点击并自动排入远程刷新；远程检测进行中或已排队时禁用并提示 `"检测中..."`）。
+   - **顶栏「一键升级 (N)」沿用既有 AI CLI 批量升级口径**：`updatable_cli_count(&self)`（`state.rs:11780`）与 `run_cli_upgrade_all(&mut self, cx)`（`state.rs:12031`）保持既有口径（仅统计和批量升级已启用、已安装且检测到新版本的 AI CLI，不计入 OpenSpec CLI）；`modals.rs:3322-3338` `modal-cli-upgrade-all` 仅在 `updatable_cnt > 0` 时渲染 Primary「一键升级 (`{updatable_cnt}`)」，`updatable_cnt == 0` 时完全不渲染（消除灰置「全部已是最新」按钮）。仅 OpenSpec CLI 有更新时，顶栏不计入该项，直接由 OpenSpec CLI 卡片 Primary「立即升级」调用 `run_openspec_cli_action("upgrade", cx)` 单独升级。
+   - `modals.rs:4148-4183` OpenSpec CLI 卡片移除独立的 `openspec-cli-check`「检测版本」按钮；`openspec-cli-upgrade` 仅在 `status.update_available` 时展示 Primary「立即升级」按钮，无新版本时不再渲染常驻文字「升级」按钮，而是收缩为与下方 AI CLI 卡片（`modals.rs:3036-3060`）一致的轻量纯图标 `.ghost().icon(LucideIcon::RotateCw).tooltip(...)` 强制升级按钮。
+2. **M-2（挑刺自动回流上限归属收口）**：
+   - 删除 `modals.rs:3829-3842` 冗余 `ws_replan_info` 计算与 `modals.rs:3902-3970` `render_global_stage_routes_card` 中的当前工作区步进器（`ws-replan-max-dec/inc/reset`）；全局弹窗仅保留 `modals.rs:3853-3900`「挑刺自动回流上限（全局默认）」，工作区独立覆写统一留在看板「方案 → 挑刺与校验」（`board/design_view.rs:1338-1398`）。
+3. **M-3（移除独立推理强度重复下拉与默认强度可逆恢复）**：
+   - 删除 `modals.rs:3675-3732` 独立 `global-stage-effort-{slot}` 下拉按钮（同步清理不再使用的局部变量 `cur_model_efforts`、`cur_model_for_eff`、`cur_effort`、`weak_effort` 避免编译警告），推理强度统一由左侧 `render_searchable_model_and_effort_picker` 弹层内嵌 effort 胶囊承接。
+   - 同步确保 `render_searchable_model_and_effort_picker` 的模型内嵌 `eff_row`（`modals.rs:2175-2238`）支持点击当前已激活的 effort 胶囊切换回默认强度（`None`），避免移除外层下拉后丢失将已选模型恢复默认强度的入口。
+
+#### 4.16.2 看板五大视图与终端区 P0 重复按钮与冲突横幅清理（11 项，Q3-A）
+1. **方案挑刺阻塞双 Primary「修订方案」**：保留顶栏 `board/mod.rs:809-818`（`board-primary-design-revise`），删除结论卡片底部的 `board/design_view.rs:1544-1562`（`design-critic-revise-plan`）。
+2. **方案挑刺同屏「方案挑刺」+「重新挑刺」**：`board/design_view.rs:1234-1243`（`design-critic-rerun`）仅当顶栏主 CTA 不是「方案挑刺」且已存在方案时显示（精确条件：`has_existing_plan && (critic_in.verdict_ok() || is_cur_block)`，从 `render_design_view` 向 `render_critic_subtab` / `render_critic_detail_pane` 透传 `has_existing_plan`），消除未审查/结论过期时与顶栏撞车及无方案时错显「重新挑刺」。
+3. **规范校验错位只读仓提示**：删除 `board/design_view.rs:1690-1696` 错贴的「聚合根其余未挂载子仓天然只读可读，仅需改动代码时再挂载。」提示（仅保留在涉及仓库 `board/design_view.rs:2272-2278`）。
+4. **需求「变更记录」顶部横幅重复「拉取同步」+ 拉取后叠弹旧 Diff 弹窗**：为 `board/req_view.rs:345` 补齐 `&& subtab != ReqSubTab::History`；`state.rs:19993` `safe_pull_external_spec_repo` 判断当前已位于「看板 → 需求 → 变更记录」（`app.active_tab == MainTab::Board && app.board_sub_view_for(ws_id) == BoardSubView::Requirement && app.board_req_subtab.get(&ws_id).copied().unwrap_or_default() == ReqSubTab::History`）时原地刷新快照与漂移状态，不再置 `app.show_external_drift_diff_modal = true` 叠弹重复 Diff 弹窗。
+5. **需求孵化/未绑定空态双主按钮、误导文案与未绑定开发页「开始执行」**：
+   - `board/mod.rs:739-898` 将 `primary_cta` 收敛为 `Option<AnyElement>`（顶栏右侧 `.when_some(primary_cta, ...)`）：
+     - `BoardSubView::Requirement` 下：`!has_active_change` 且 `ready_discovery_id.is_none()` 时，顶栏主按钮展示「新建需求」（不再将触发 `NewRequirementMode::Incubate` 的按钮误标为「定稿需求」）；`ready_discovery_id.is_some()` 时维持「定稿需求」并调用 `quick_promote_discovery_now`；
+     - `BoardSubView::Tasks` 下：`needs_change_bind`（`cfg.mode != FlowMode::Scratch && cfg.active_change.is_none()`）时返回 `None`，彻底移除点击仅跳回需求页的可用「开始执行」按钮。
+   - 空态去重：`board/req_view.rs:1281-1289` 孵化空态删除重复的 `req-disc-empty-new`（「新建孵化」）；`board/mod.rs:1452-1460` 未绑定空态与 `board/req_view.rs:673-681` 提案空态删除重复的 `board-empty-new-req` / `req-prop-new-req`（「新建需求」，未绑定空态保留「绑定变更」`bind_popover`，提案空态在 `has_unpromoted_discovery` 时保留「查看孵化记录」）。
+6. **方案涉及仓库「主仓: X ▾」与「设为主仓」重复**：保留详情顶栏 `board/design_view.rs:2223-2253`（`design-repos-primary-select`），删除卡片内 `design-repo-set-primary-btn`（`board/design_view.rs:2318-2330`）。
+7. **开发任务详情 3 处告警条重复顶栏按钮**：
+   - 删除空闲提示条 `task-detail-stop-hint-submit`（`board/tasks_view.rs:1547-1554`，保留「查看终端」「× 忽略」与 `stop_hook_hint_message` 原文）；
+   - 删除离线告警条 `task-detail-offline-reopen`（`board/tasks_view.rs:1606-1613`，**严格保留单测锁死的 `offline_doing_banner_message` 原文及「重新派发」**）；
+   - 待审任务熔断升级态：`board/tasks_view.rs:778-788` 详情顶栏通过主按钮在 `task.escalated` 时切换为「拍板通过」并调用 `this.board_resolve_escalation(key_adv.clone(), true, cx)`（非 `escalated` 维持「通过勾选」调用 `board_approve_task`，并确保 `state.rs::board_approve_task` 与 `board_resolve_escalation` 一致调用 `self.refresh_rail_spec_overview(cx)`），删除底部熔断告警条 `task-detail-esc-pass`（`board/tasks_view.rs:1473-1480`），告警条仅留提示与「重置轮次」（`task-detail-esc-continue`）。
+8. **BUG 筛选为空 3 处「重置 / 重置筛选」收口为 1 处**：保留左栏列表头 `bugs-reset-filters-mini`（「重置」，`board/bugs_view.rs:686-700`），删除左栏空态 `bugs-empty-reset-filter`（`:760-774`）与右栏空态 `bugs-detail-reset-filter`（`:861-875`）。
+9. **BUG 外部需求更新双「一键关联 / 拉取关联」去重**：`ext_update_detected` 为 `true` 时顶部 `top_banner`（`:933-949`）展示「一键关联 / 拉取关联」，详情头（`:1025-1048`）仅在 `!ext_update_detected` 时渲染 `bug-{bug_id}-hdr-link-ext`（保留「检查更新」与其它入口）。
+10. **交付归档目标分支报错三处复读 + 弹层按钮重复**：
+    - `board/deliver_drawer.rs:3421-3435` 顶部红条精简为汇总计数（`format!("有 {} 个仓库的目标分支无效（阻断归档），请在下方对应仓库改选有效分支或恢复默认。", invalid_target_reasons.len())`），具体目标分支与阻断原因仅留在对应仓库行（`:3663-3671`）；同步精简核验中三处复读；
+    - `render_archive_base_picker` 输入自定义分支时保留搜索栏右侧「应用」（`:2526-2550`），删除列表中重复的「按输入设置」（`:2590-2635`）；「恢复默认」保留仓库行外显的 `drawer-archive-reset-base-*`（`:3614-3632`），删除弹层首行重复的「恢复默认目标基准」（`:2558-2588`）。
+11. **终端区 `swarm_view.rs` 脏锁定红条与排队蓝条叠放冲突**：
+    - `swarm_view.rs:233-239` 保留完整 `all_queued_peers` 专供草稿脏锁定红条（`:1268-1277`）统计并展示脏锁定终端积压待发消息条数（`{target_queued} 条消息等待发送`，绝不漏显积压数量）；
+    - 派生 `non_dirty_queued_peers`（过滤掉 `dirty_locked_agents` 中的终端）专供蓝色「一键立即发送」排队横幅（`:1383-1471`），彻底杜绝脏锁定终端同屏叠放蓝条与展示点击必报错按钮，同时清理蓝条内不可达的 `target_dirty_locked` 分支。
+
+#### 4.16.3 看板与终端区 P1 重复摘要、开关、双屏顶栏及 2 处顺带缺陷收口（9 项 + Q4-A）
+1. **「外部代码交叉互审」Switch 单点收口**：保留开发副栏 `board/tasks_view.rs:332-339`，删除顶栏 `[···]` 菜单内的 `board-overflow-external-code-review-switch`（`board/mod.rs:1109-1130`）。
+2. **交付页顶部摘要复读、雷达重复自检与等价重选按钮**：
+   - 收口 `board/deliver_drawer.rs:303-369` 副栏右侧 `summary_text` 与 `scope_summary`（`:527-548`）及归档步骤 1/2 卡片（`:3061`、`:3368`、`:3646`）重复展示的待交付仓数、任务进度、变更标识与目标分支名（副栏保留协作模式与变更标识，不再与作用域栏/步骤卡复读同一计数；步骤 2 卡片头省略重复的 `slug` 胶囊）；
+   - `render_consistency_radar`（`:675-746`）新增 `include_checks: bool` 参数，调用处（`:578-587`）传入 `!matches!(scope, DeliverScope::Tasks | DeliverScope::Bugs | DeliverScope::All)`，在已展示「本地自检」折叠卡的作用域隐藏雷达自检失败/需重验胶囊（若无其它雷达异常则返回 `None` 隐藏）；
+   - `board/deliver_drawer.rs:1609-1635` 当 `scope == DeliverScope::All || repo.is_main_direct_spec_hub` 时隐藏与「全选」完全等价的「按作用域重选」按钮。
+3. **方案挑刺卡片胶囊、回流黄条与错位校验按钮**：
+   - `board/design_view.rs:1465-1471`：移除无条件渲染的 `outcome_label` 胶囊，仅在 `!version_aligned` 时渲染 `stale_verdict_pill_label(verdict.outcome)`（`version_aligned == true` 时仅由顶栏唯一 `status_pill` 表达通过/阻塞语义；完整保留 `stale_verdict_pill_label` 与单测 `:2969-2971`）；
+   - `board/design_view.rs:1508-1565`：移除重复「修订方案」按钮后，卡片底部黄条仅在异常阻断态（`overlay.auto_critic_replan_rounds >= max_rounds || auto_suppressed`）渲染提示，普通态不再重复输出；
+   - 删除「方案挑刺」详情头错位的 `design-critic-validate`「重新校验」按钮（`board/design_view.rs:1245-1256`）。
+4. **方案涉及仓库左栏双黄点与重复角色行**：移除 `board/design_view.rs:2091-2099` 左栏待处理行右侧多余黄点，移除 `:2337` 卡片内重复的 `meta_kv("仓库角色", ...)`。
+5. **方案副栏右侧 `design-subbar-critic-status` 与活跃派发条去重**：将 `board/design_view.rs:409-424` `dispatch_bar` 计算提前至 `right_slot`（`:348-375`）之前，仅在 `cur_subtab != DesignSubTab::Critic && dispatch_bar.is_none()` 时渲染 `design-subbar-critic-status`。
+6. **BUG 详情页重复胶囊与时间线头芯片去重**：`board/bugs_view.rs:1474-1480` 改为 `Option<AnyElement>`，当 `bug.triage.is_none()` 时返回 `None` 不重复展示「待归因」胶囊；`:2013-2046` 移除时间线头与 `header_card`（`:1238-1285`）重复的 `原任务` / `修复任务` / `提案` 芯片（将修复任务状态与提案修订号按需并入顶部 `header_card` 已有芯片内）。
+7. **测试版「共享物理仓提示」紧凑横幅单点上提（Q4-A）**：删除 `board/req_view.rs:418-419, 427`、`board/design_view.rs:25, 580-581, 592`、`board/bugs_view.rs:23, 887-888, 894` 三处分散挂载与无用 import，在 `board/mod.rs:1599` `top_bar` 下方单点渲染 `render_shared_physical_repo_compact_banner("board-shared-physical-repo-banner", &tokens)`（仅 `is_test_flavor()` 渲染，覆盖全部 5 主 Tab 及未绑定态，消除方案页多层横幅叠放）。
+8. **模型选择器内外层重复「✎ 编辑模型」与「推理强度」收口**：移除 `swarm_view.rs:855-873, 921`（外层 `swarm-launch-edit-models`）与 `:923-980`（外层推理强度胶囊行），以及 `board/subbar.rs:1161-1188`（外层 `{id}-edit-models`）与 `:1227-1305`（外层推理强度按钮行），统一由内层模型选择器弹层承接。
+9. **双屏模式 `swarm_view.rs` 顶栏与窗格头去重 + 2 处顺带缺陷修复**：
+   - 双屏模式（`visible_terms.len() >= 2`，即 `show_pane_header == true`）精简 `swarm_view.rs:269-474` 顶栏左区，隐藏与下方窗格头（`:1661-1750`）重复的标题、模型胶囊、复制会话 ID 与关闭按钮，仅保留双屏状态与当前焦点指示；
+   - 参数化 `board/subbar.rs:669-709` `render_board_session_selector` / `render_board_session_selector_weak` 并明确 `board/mod.rs:957` 顶栏 `[···]` 会话选择器各页面行为：新增 `(target_slot: StageSlot, target_phase_tag: Option<&'static str>)` 参数，并将 `:770` 不兼容 tooltip 中写死的 `"需求"` 改为按 `phase_tag_display_label(target_phase_tag)` / `target_slot` 动态格式化；4 处需求入口（`board/req_view.rs:1488`、`modals.rs:12622/13255/14258`）显式传入 `(StageSlot::Planning, Some(REQUIREMENT_PHASE_TAG))`。全仓 `board_dispatch_session` 仅由需求侧三处派发消费（`state.rs:17729/19378/22294`），因此 `board/mod.rs:957` 顶栏 `[···]` 菜单仅在 `cur_sub_view == BoardSubView::Requirement`（需求派发页）渲染 `board-overflow-session-selector` 并传入 `(StageSlot::Planning, Some(REQUIREMENT_PHASE_TAG))`；在 `Design` / `Tasks` / `Bugs`（由上方三槽位 `stage_agent_routes` 与页内专属派发入口驱动、不消费 `board_dispatch_session`）与 `Deliver`（非 AI 派发页）隐藏该选择器，既彻底消除非需求页按需求阶段过滤导致的兼容性误报，又严禁将 `planning`/`implement`/`critic` 终端写入需求专属 `board_dispatch_session` 破坏 `§4.9` 需求/技术方案阶段硬隔离。
+   - 修正 `board/req_view.rs:1718` 方位指代文案，将 `"点击右上角「刷新探测」..."` 改为 `"点击左侧列表顶部的「刷新探测」..."`。
+
+#### 4.16.4 保留 P2 跨级快捷入口与既有规范红线
+- 保留 P2 跨级快捷入口：顶栏 `[···]` 跨级快捷动作、终端空态居中按钮、归档步骤 1「切回阶段交付」。
+- 严守既有规范红线：顶栏 5 主 Tab（`需求 | 方案 | 开发 | BUG | 交付`）、单行活跃派发条、终端空闲提示条（`stop_hook_hint_message`）、离线 `Doing` 恢复横幅原文及单测（`offline_doing_banner_message`）、历史过期结论区分语义及单测（`stale_verdict_pill_label`）、全局默认与工作区覆写双层开关及破坏性二次确认。
+
+---
+
 ## 5. 边界条件与风险降级
 
 | 场景 / 风险点 | 边界处理与降级策略 |
@@ -1119,6 +1196,7 @@ sequenceDiagram
 | 测试版仅从正式版纯结构导入时的风味越界、同目录误触发与零会话/零私有文件隔离（修订 7B + 修订 10：1A） | `is_test_flavor() == false` 下空态仅单按钮「导入项目」且 3 处导入入口与菜单完全不渲染、不注册；`ensure_distinct_homes`（复用 `lib.rs::normalize_compare_path`）作为库级防线直接拒绝同路径自导入（桌面端污染 `ARBITER_HOME` 由风味守卫提前回退）；使用纯只读 `load_registry_readonly` 加载 `~/.arbiter/` 零写入，并直接在应用当前唯一活跃 **`&mut ProjectStore` 实例上合并与保存**（严禁另建临时 `ProjectStore`）；为新工作区直接生成全新 `Uuid::new_v4()`，唯一「默认」虚拟空间 1:1 映射；**彻底移除 `standard_import.rs` 中全部会话与工作区私有文件复制/脱敏函数、`alloc_non_conflicting_ws_id`、`warnings` 字段及 `lib.rs` 对应重导出，亦移除无用 `SwarmHub::invalidate_workspace_disk_caches`；确认导入后、绑定变更或开启会话前严禁读取或写入 `sessions.json`/`terminals.json`/`spec_flow.json`/`flows/*.json`/`flows/*-proposal-baseline.md`/`discoveries.json`/`bugs[].attachments`/`prompts/` 及运行态文件，禁写全局 `sessions_v2_migrated`**；`CriticVerdict.suppress_auto_replan` 仅作 `#[serde(default)]` 历史只读兼容字段保留；`refresh_rail_spec_overview(cx)` 刷新左侧栏磁盘 `openspec/` 概览（看板在手动绑定变更后加载） |
 | 复用同阶段会话/`tasks.md` 勾 `[x]` 自动复用按阶段开关前置压缩与原生排队边界（修订 7C：3A+3C） | 仅针对 `ReusePhaseSession` 与自动复用 `code_review:<skey>`（归属 `critic`）；按 `StageRouteSlot.pre_compact_on_reuse`（默认 `false` 关闭）控制，内置仅 `claude`/`codex`/`agy` 声明 `compact_cmd = "/compact"`（`gemini`/`opencode` 保持 `None` 未验证默认不压缩）；仅 `Idle` 时由 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（失败仅告警直接发提示词不阻断不置脏锁），随后按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 原生队列排队；非 `Idle` 不发压缩命令走既有排队；压缩结束 `NotifyState(Idle)` 仅置 `1s` 缓冲与视觉提示不误判任务完成；`claude`/`agy` Stop Hook、`codex 0.175.0` 短暂空闲与 `agy queuedMessages=send-immediately` 并入行为均列入实机验证与降级说明；手动 `/compact`、选端及新建不变 |
 | 检查更新弹窗超长版本号、窄窗缩放与异常发布说明/时间格式降级（修订 8：1A+2A+3A） | 最小拖拽尺寸锁定 `580×460` 配合外框 `.p_4().gap_2p5().overflow_hidden()`、`content_area` `.flex_1().min_h(px(0.))` 与测试版列表响应式 `max_h(110/72px)` 保证列表展开时底栏 100% 可见、列表收起时自然 `≥ 180px`；全链路 `min_w(px(0.))` 与右侧控件 `flex_shrink_0()` 保证超长测试版号/分支名仅截断（悬停可见完整原文）而不挤出复选框、关闭按钮或操作按钮；`strip_redundant_release_notes_heading` 仅移除匹配 `Arbiter` 与 `发布说明` 的首个 1–3 级 ATX 标题，非标准格式或剥离为空时原样保留；`format_updater_published_at` 零依赖统一转换为北京时间（UTC+8）并在解析异常时原样回退；`TextViewStyle` 与 `.dropdown_caret` 以编译结果为准按同等效果兜底且保留深浅主题色与语法高亮；不改动网络探测或超时逻辑 |
-| 双风味跨目录污染、共享物理仓与原生 CLI 会话边界降级（修订 9 + 修订 10） | `arbiter_home()`（含 `self_check`）按提升至 `lib.rs` 的 `normalize_compare_path` 判等对端默认目录（即使目录尚未创建），命中记录一次性 stderr 告警及桌面首帧可见通知并自动回退；`relaunch_app` 保留合法非对端自定义 `ARBITER_HOME` 而 `launch_installed_app` 清空全部 `ARBITER_*`（macOS `open` 环境隔离需实机核验）；`LastRunRecord.flavor` 缺失即自动回填，冲突弹窗给出路径/风味与恢复指引；`ActiveIpcRecord.flavor`（`IpcFlavorMismatchError` 非瞬态零重试）与 `IpcRequestEnvelope.client_flavor`（`IPC_ERR_FLAVOR_MISMATCH`）对 `None` 旧格式兼容；`claude`/`gemini` 按 `{{arbiter_ctl}}` 共享常量（含 `merge_claude_user_prompt_submit_hook`）单条字面量迁移并保留自定义命令，Windows Claude/Gemini Shell 在未实机确认前保持 `arbiter-ctl` 不变；全局 Agy 插件按 5 态决策表同写同跳 `plugin.json`/`hooks.json`；导入新工作区直接生成全新 `Uuid::new_v4()` 且确认导入后绑定变更前零会话/零私有文件写入，忽略早期存量会话兼容处理；7 处共享物理仓入口与「会话管理」按需发现 + 条件化两行删除原生 CLI 会话警示（2A）均不阻断正常操作 |
+| 双风味跨目录污染、共享物理仓与原生 CLI 会话边界降级（修订 9 + 修订 10） | `arbiter_home()`（含 `self_check`）按提升至 `lib.rs` 的 `normalize_compare_path` 判等对端默认目录（即使目录尚未创建），命中记录一次性 stderr 告警及桌面首帧可见通知并自动回退；`relaunch_app` 保留合法非对端自定义 `ARBITER_HOME` 而 `launch_installed_app` 清空全部 `ARBITER_*`（macOS `open` 环境隔离需实机核验）；`LastRunRecord.flavor` 缺失即自动回填，冲突弹窗给出路径/风味与恢复指引；`ActiveIpcRecord.flavor`（`IpcFlavorMismatchError` 非瞬态零重试）与 `IpcRequestEnvelope.client_flavor`（`IPC_ERR_FLAVOR_MISMATCH`）对 `None` 旧格式兼容；`claude`/`gemini` 按 `{{arbiter_ctl}}` 共享常量（含 `merge_claude_user_prompt_submit_hook`）单条字面量迁移并保留自定义命令，Windows Claude/Gemini Shell 在未实机确认前保持 `arbiter-ctl` 不变；全局 Agy 插件按 5 态决策表同写同跳 `plugin.json`/`hooks.json`；导入新工作区直接生成全新 `Uuid::new_v4()` 且确认导入后绑定变更前零会话/零私有文件写入，忽略早期存量会话兼容处理；测试版看板顶栏下单点紧凑提示（覆盖 5 主 Tab + 未绑定态）与 5 处写操作/导入弹窗完整版提示，以及「会话管理」按需发现 + 条件化两行删除原生 CLI 会话警示（2A）均不阻断正常操作 |
 | 长时间运行内存与显存治理边界（修订 11：1A+2A+3A） | **`DeferredDraw` 不快照 `image_cache_stack` 且禁额外 Flex 盒**：使用 `Div::image_cache` 零额外布局盒直接挂载于 `main.rs:606` `v_flex()` 与 `modals.rs:269` `div().image_cache(...).id("arbiter-modal-backdrop")`（严禁外包 `image_cache(...).size_full()` 挤垮主界面）；**同帧 `MetalAtlas` 防覆写**：所有缓存（`BoundedLruImageCache`/`MermaidRenderCache`/`ThumbnailCache`）严禁在 `load`/`paint` 内同步 `cx.drop_image(..., Some(window))`，淘汰与清理纹理统一压入 `pending_drop_images` 于下帧 `ArbiterApp::render` 首行统一释放，并在 `observe_release` 兜底；无 `cx` 路径（`close_all_modals`/`clear_transient_board_context`/删除文件）经 `pending_image_evict_paths` 异步消费；光栅缩略图保留 EXIF 方向且使用 **Straight（非预乘）BGRA** 仅 `swap(0, 2)`，SVG 轻量解析根 `<svg>` `viewBox`/`width`/`height` 并 `.floor().clamp(1.0, max_side)` 防 `ParsedSvg` 私有不可读与 `InvalidSize`；Mermaid 按 `(source_hash, is_dark, out_w, out_h)` 建键、8 档保留 2× Retina 高倍、`in_flight` 去重+窗口关闭 `Err` 清理+有界失败标记及 `MERMAID_HOST_INDEX` 按宿主清理；全仓 7 处 `active_workspace_id` 统一同步至 `SwarmHub`，后台建端/迁移补置 `backgrounded_at`，`sys.as_ref()` 之外 15s 巡检锁外裁剪前后双检防 TOCTOU，零嵌套锁，复用既有 `is_paste_submitting`，Drop Guard 保护 `suppress_title_events`，`revision` 在释放 `st` 锁前递增并同步 4 处 `PtyEventListener` 字面量与 `terminal.rs:4878` 断言；不改 `arbiter-pty-host` 协议 |
-| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑；检查更新弹窗排版与尺寸改动仅集中于 `state.rs:3491` 与 `modals.rs` 的 `render_updater_modal`，零配置变更可独立回滚；修订 9 全链路隔离与风味校验均为 `#[serde(default)]` 加法扩充且仅增校验不改核心持久化格式；修订 11 的 `image_cache.rs`、Mermaid 像素双预算及终端 `5_000`/`500` 裁剪均属纯运行态与常量收敛，零持久化 schema 变更，可按子模块独立回滚 |
+| CLI 管理弹窗与全看板重复按钮/条幅去重边界（修订 12：Q1-A+Q2-A+Q3-A+Q4-A） | `state.rs` 通过 `cli_checking_remote`/`cli_pending_remote_check` 与 `openspec_cli_checking_remote`/`openspec_pending_remote_check` 区分首开本地探测与手动远程探测并自动链式补跑，防止并发点击「检测更新」被 busy guard 跳过；顶栏「一键升级 (N)」沿用既有 `updatable_cli_count` 与 `run_cli_upgrade_all` 的 AI CLI 批量升级口径（不含 OpenSpec CLI，仅 OpenSpec 有更新时由卡片「立即升级」升级、顶栏不计入）；`board/subbar.rs` 参数化目标阶段且 `board/mod.rs` 顶栏 `[···]` 会话选择器仅在 `BoardSubView::Requirement` 渲染（其余 Tab 隐藏），严格消除跨页误报并守住需求/技术方案阶段硬隔离；`swarm_view.rs` 将排队列表拆为完整 `all_queued_peers`（专供脏锁定红条准确展示待发条数防漏显）与过滤 `dirty_locked_agents` 后的 `non_dirty_queued_peers`（专供排队蓝条防叠放及必报错按钮）；`tasks_view.rs` 熔断通过主按钮复用 `board_resolve_escalation(..., true)` 并使 `board_approve_task` 对齐刷新 `refresh_rail_spec_overview`；`modals.rs` 弹层内嵌 effort 胶囊支持点击已激活项切回默认（`None`）防移除外层下拉后不可恢复默认；`design_view.rs` 前置 `dispatch_bar` 计算并透传 `has_existing_plan` 防错显「重新挑刺」；严格守护 `offline_doing_banner_message`、`stale_verdict_pill_label` 既有单测、P2 跨级快捷入口与测试版/正式版风味隔离边界 |
+| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑；检查更新弹窗排版与尺寸改动仅集中于 `state.rs:3491` 与 `modals.rs` 的 `render_updater_modal`，零配置变更可独立回滚；修订 9 全链路隔离与风味校验均为 `#[serde(default)]` 加法扩充且仅增校验不改核心持久化格式；修订 11 的 `image_cache.rs`、Mermaid 像素双预算及终端 `5_000`/`500` 裁剪均属纯运行态与常量收敛，零持久化 schema 变更，可按子模块独立回滚；修订 12 为纯前端控件去重与交互收敛，零持久化格式变更，可按视图独立回滚 |

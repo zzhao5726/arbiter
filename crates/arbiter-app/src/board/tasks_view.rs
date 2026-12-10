@@ -776,7 +776,16 @@ fn render_task_detail_header(
             }
         }
         SwarmTaskStatus::Review => {
-            right = right.child(
+            right = right.child(if task.escalated {
+                Button::new("task-detail-advance")
+                    .primary()
+                    .with_size(Size::XSmall)
+                    .icon(LucideIcon::Check)
+                    .label("拍板通过")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.board_resolve_escalation(key_adv.clone(), true, cx);
+                    }))
+            } else {
                 Button::new("task-detail-advance")
                     .primary()
                     .with_size(Size::XSmall)
@@ -784,8 +793,8 @@ fn render_task_detail_header(
                     .label("通过勾选")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.board_approve_task(key_adv.clone(), cx);
-                    })),
-            );
+                    }))
+            });
             if is_manual {
                 let key_reopen = key.clone();
                 right = right.child(
@@ -1448,7 +1457,6 @@ fn render_task_detail_pane(
 
     // 1. 按需状态告警（超轮次升级 / 终端停止提示 / 人工完成二次确认）
     if task.escalated {
-        let key_esc_pass = key.clone();
         let key_esc_cont = key.clone();
         body = body.child(
             v_flex()
@@ -1469,15 +1477,6 @@ fn render_task_detail_pane(
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(
-                            Button::new("task-detail-esc-pass")
-                                .primary()
-                                .with_size(Size::XSmall)
-                                .label("拍板通过")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.board_resolve_escalation(key_esc_pass.clone(), true, cx);
-                                })),
-                        )
                         .child(
                             Button::new("task-detail-esc-continue")
                                 .secondary()
@@ -1503,7 +1502,6 @@ fn render_task_detail_pane(
         let hint_msg = stop_hook_hint_message(&assign_name);
         let assign_focus = assign_name.clone();
         let focus_tooltip = format!("跳转并聚焦 @{assign_name} 终端");
-        let key_hint = key.clone();
         let key_dismiss = key.clone();
         body = body.child(
             h_flex()
@@ -1544,15 +1542,6 @@ fn render_task_detail_pane(
                                 })),
                         )
                         .child(
-                            Button::new("task-detail-stop-hint-submit")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .label("提交审查")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.board_submit_task(key_hint.clone(), cx);
-                                })),
-                        )
-                        .child(
                             Button::new("task-detail-stop-hint-dismiss")
                                 .ghost()
                                 .with_size(Size::XSmall)
@@ -1564,7 +1553,6 @@ fn render_task_detail_pane(
                 ),
         );
     } else if should_show_offline_doing_banner(task, target_alive) {
-        let key_offline_reopen = key.clone();
         let key_offline_redispatch = key.clone();
         let offline_msg = offline_doing_banner_message(task.assignee.as_deref());
         body = body.child(
@@ -1602,15 +1590,6 @@ fn render_task_detail_pane(
                         .gap_1p5()
                         .items_center()
                         .flex_shrink_0()
-                        .child(
-                            Button::new("task-detail-offline-reopen")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .label("退回待办")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.board_reopen_task(key_offline_reopen.clone(), cx);
-                                })),
-                        )
                         .child(
                             Button::new("task-detail-offline-redispatch")
                                 .primary()

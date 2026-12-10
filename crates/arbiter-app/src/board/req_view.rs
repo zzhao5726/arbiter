@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
-use arbiter_swarm::{is_proposal_design_drifted, FlowMode, FlowRuntimeOverlay, WorkspaceFlowConfig};
+use arbiter_swarm::{
+    is_proposal_design_drifted, FlowMode, FlowRuntimeOverlay, WorkspaceFlowConfig,
+    REQUIREMENT_PHASE_TAG, StageSlot,
+};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,7 +21,7 @@ use crate::board::subbar::{
 };
 use crate::state::{
     extract_amend_short_summary, ArbiterApp, BoardSubView, DiscoveryRecord,
-    ExternalProposalDriftState, NewRequirementMode, ReqSubTab, SpecCollabMode,
+    ExternalProposalDriftState, ReqSubTab, SpecCollabMode,
 };
 use crate::ui_tokens::{self, UiTokens};
 
@@ -342,7 +345,10 @@ pub(crate) fn render_req_view(
         .as_ref()
         .is_some_and(|d| d.local_drifted || !d.diff_unified.trim().is_empty());
 
-    let drift_banner = if can_safe_pull && dispatch_bar.is_none() {
+    let drift_banner = if can_safe_pull
+        && dispatch_bar.is_none()
+        && subtab != ReqSubTab::History
+    {
         Some(render_drift_banner(
             "req-external-drift-banner",
             &tokens.warning,
@@ -415,16 +421,12 @@ pub(crate) fn render_req_view(
         ),
     };
 
-    let shared_repo_banner =
-        render_shared_physical_repo_compact_banner("req-shared-physical-repo-banner", &tokens);
-
     v_flex()
         .size_full()
         .overflow_hidden()
         .child(subbar)
         .when_some(dispatch_bar, |el, bar| el.child(bar))
         .when_some(drift_banner, |el, bar| el.child(bar))
-        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
         .into_any_element()
 }
@@ -668,17 +670,7 @@ fn render_proposal_subtab(
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        Button::new("req-prop-new-req")
-                            .secondary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Plus)
-                            .label("新建需求")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-                            })),
-                    ),
+                    }),
             )
             .into_any_element()
     } else if app.openspec_loading && snap.is_none() {
@@ -1277,16 +1269,6 @@ fn render_discovery_subtab(
                 "",
                 theme,
             ))
-            .child(
-                Button::new("req-disc-empty-new")
-                    .primary()
-                    .with_size(Size::Small)
-                    .icon(LucideIcon::Plus)
-                    .label("新建孵化")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-                    })),
-            )
             .into_any_element()
     };
 
@@ -1490,6 +1472,8 @@ fn render_history_subtab(
                         Size::XSmall,
                         app,
                         ws_id,
+                        StageSlot::Planning,
+                        Some(REQUIREMENT_PHASE_TAG),
                         &explore_choice,
                         |this, choice, cx| {
                             this.set_amend_explore_session_choice(choice, cx);
@@ -1715,7 +1699,7 @@ fn render_probe_status_card(
                 div()
                     .text_xs()
                     .text_color(tokens.text_secondary)
-                    .child("点击右上角「刷新探测」可检查远端上游分支与默认分支的需求更新。"),
+                    .child("点击左侧列表顶部的「刷新探测」可检查远端上游分支与默认分支的需求更新。"),
             )
             .into_any_element();
     };

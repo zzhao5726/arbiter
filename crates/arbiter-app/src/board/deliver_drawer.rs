@@ -283,7 +283,6 @@ pub(crate) fn render_deliver_view(
     let ws_id = ws.id;
     let collab_mode = app.current_spec_collab_mode();
     let cfg = app.hub.workspace_flow_config(ws_id);
-    let overlay = app.hub.flow_get_overlay(ws_id);
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
     let active_slug = has_active_change
         .then(|| {
@@ -298,47 +297,6 @@ pub(crate) fn render_deliver_view(
         "Scratch 模式".to_string()
     } else {
         "未绑定变更".to_string()
-    };
-
-    let summary_text = match active_tab {
-        DeliverDrawerTab::StageDeliver => {
-            let scope = app.deliver_modal_scope;
-            let spec_root = app.resolve_active_spec_root_and_change(ws_id).map(|(r, _)| r);
-            let repos = app.collect_deliver_repo_summaries(scope);
-            let pending_cnt = repos
-                .iter()
-                .filter(|r| {
-                    repo_is_pending_for_deliver(
-                        r,
-                        collab_mode,
-                        spec_root.as_deref(),
-                        active_slug.as_deref(),
-                    )
-                })
-                .count();
-            if pending_cnt > 0 {
-                format!("待交付 {pending_cnt} 仓 · 交付记录 {}", overlay.deliveries.len())
-            } else {
-                format!("全部已同步 · 交付记录 {}", overlay.deliveries.len())
-            }
-        }
-        DeliverDrawerTab::Archive => {
-            let tasks = app.active_flow_tasks(ws_id);
-            let auto_total = tasks.iter().filter(|t| !is_manual_acceptance_task(t)).count();
-            let auto_done = tasks
-                .iter()
-                .filter(|t| !is_manual_acceptance_task(t) && t.status == SwarmTaskStatus::Done)
-                .count();
-            let archived = app.has_executed_irreversible_archive_action()
-                || crate::board::is_overlay_archived(&overlay);
-            if archived {
-                "已归档".to_string()
-            } else if !has_active_change {
-                String::new()
-            } else {
-                format!("任务 {auto_done}/{auto_total}")
-            }
-        }
     };
 
     let right_slot = Some(
@@ -357,14 +315,6 @@ pub(crate) fn render_deliver_view(
                     .text_color(tokens.text_secondary)
                     .child(change_badge),
             )
-            .when(!summary_text.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(tokens.text_secondary)
-                        .child(summary_text),
-                )
-            })
             .into_any_element(),
     );
 
@@ -581,6 +531,10 @@ fn render_stage_deliver_tab(
             &overlay,
             &tasks,
             &checks,
+            !matches!(
+                scope,
+                DeliverScope::Tasks | DeliverScope::Bugs | DeliverScope::All
+            ),
             tokens,
         ),
         |el, radar| el.child(radar),
@@ -677,6 +631,7 @@ fn render_consistency_radar(
     overlay: &FlowRuntimeOverlay,
     tasks: &[FlowTask],
     checks: &[FlowCheckItem],
+    include_checks: bool,
     tokens: &UiTokens,
 ) -> Option<AnyElement> {
     let open_bug_cnt = overlay.bugs.iter().filter(|b| b.closed_at.is_none()).count();
@@ -686,14 +641,22 @@ fn render_consistency_radar(
         .count();
     let tasks_need_check =
         has_active_change && !tasks.is_empty() && overlay.design_revision > overlay.tasks_synced_design_rev;
-    let failed_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Failed)
-        .count();
-    let stale_checks = checks
-        .iter()
-        .filter(|c| c.status == FlowCheckStatus::Stale)
-        .count();
+    let failed_checks = if include_checks {
+        checks
+            .iter()
+            .filter(|c| c.status == FlowCheckStatus::Failed)
+            .count()
+    } else {
+        0
+    };
+    let stale_checks = if include_checks {
+        checks
+            .iter()
+            .filter(|c| c.status == FlowCheckStatus::Stale)
+            .count()
+    } else {
+        0
+    };
 
     if !tasks_need_check
         && review_cnt == 0
@@ -1606,42 +1569,47 @@ fn render_deliver_repo_card(
                                 }
                             })),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "drawer-repo-rescope-{}",
-                                repo.repo_name
-                            )))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .label("按作用域重选")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                USER_CLEARED_FILES_WS.with(|set| {
-                                    set.borrow_mut().remove(&ws_id);
-                                });
-                                this.set_deliver_repo_all_files_selected(
-                                    &rp_reselect,
-                                    &scope_files_for_reselect,
-                                    !scope_files_for_reselect.is_empty(),
-                                    cx,
-                                );
-                                if this.deliver_ai_commit_auto {
-                                    let selected =
-                                        this.deliver_selected_files_for_repo(&rp_reselect);
-                                    if !selected.is_empty() {
-                                        this.trigger_ai_commit_message(
-                                            ws_id,
-                                            CommitAiSurface::Deliver,
-                                            rname_reselect.clone(),
-                                            rp_reselect.clone(),
-                                            selected,
-                                            Some(scope),
-                                            false,
-                                            Some(window.window_handle()),
+                        .when(
+                            scope != DeliverScope::All && !repo.is_main_direct_spec_hub,
+                            |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "drawer-repo-rescope-{}",
+                                        repo.repo_name
+                                    )))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .label("按作用域重选")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        USER_CLEARED_FILES_WS.with(|set| {
+                                            set.borrow_mut().remove(&ws_id);
+                                        });
+                                        this.set_deliver_repo_all_files_selected(
+                                            &rp_reselect,
+                                            &scope_files_for_reselect,
+                                            !scope_files_for_reselect.is_empty(),
                                             cx,
                                         );
-                                    }
-                                }
-                            })),
+                                        if this.deliver_ai_commit_auto {
+                                            let selected =
+                                                this.deliver_selected_files_for_repo(&rp_reselect);
+                                            if !selected.is_empty() {
+                                                this.trigger_ai_commit_message(
+                                                    ws_id,
+                                                    CommitAiSurface::Deliver,
+                                                    rname_reselect.clone(),
+                                                    rp_reselect.clone(),
+                                                    selected,
+                                                    Some(scope),
+                                                    false,
+                                                    Some(window.window_handle()),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    })),
+                                )
+                            },
                         ),
                 ),
         );
@@ -2555,85 +2523,6 @@ fn render_archive_base_picker(
                         .overflow_y_scroll()
                         .gap(px(2.));
 
-                    if is_overridden {
-                        let weak_reset = weak_for_content.clone();
-                        let rname_reset = rname_for_content.clone();
-                        let rpath_reset = rpath_for_content.clone();
-                        list_col = list_col.child(
-                            h_flex()
-                                .id(SharedString::from(format!("{id_for_content}-reset")))
-                                .h(px(24.))
-                                .flex_shrink_0()
-                                .px_2()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tokens.row_hover))
-                                .text_xs()
-                                .text_color(theme.primary)
-                                .child("恢复默认目标基准")
-                                .on_click(cx.listener(move |state, _, window, cx| {
-                                    state.dismiss(window, cx);
-                                    if let Some(ent) = weak_reset.upgrade() {
-                                        ent.update(cx, |this, cx| {
-                                            this.reset_archive_repo_target_base(
-                                                &rname_reset,
-                                                rpath_reset.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })),
-                        );
-                    }
-
-                    if !trimmed_query.is_empty()
-                        && let Some((parsed_origin, parsed_branch)) =
-                            parse_archive_target_input(&trimmed_query, catalog.as_ref())
-                    {
-                        let weak_custom = weak_for_content.clone();
-                        let rname_custom = rname_for_content.clone();
-                        let rpath_custom = rpath_for_content.clone();
-                        let custom_label = match &parsed_origin {
-                            Some(BaseRefOrigin::Local) => {
-                                format!("按输入设置: local/{parsed_branch}")
-                            }
-                            Some(BaseRefOrigin::Remote { remote }) => {
-                                format!("按输入设置: {remote}/{parsed_branch}")
-                            }
-                            None => format!("按输入设置: {parsed_branch}"),
-                        };
-                        list_col = list_col.child(
-                            h_flex()
-                                .id(SharedString::from(format!("{id_for_content}-custom")))
-                                .h(px(24.))
-                                .flex_shrink_0()
-                                .px_2()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tokens.row_hover))
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(tokens.info.fg)
-                                .child(custom_label)
-                                .on_click(cx.listener(move |state, _, window, cx| {
-                                    state.dismiss(window, cx);
-                                    if let Some(ent) = weak_custom.upgrade() {
-                                        ent.update(cx, |this, cx| {
-                                            this.set_archive_repo_target_base(
-                                                rname_custom.clone(),
-                                                rpath_custom.clone(),
-                                                parsed_branch.clone(),
-                                                parsed_origin.clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })),
-                        );
-                    }
-
                     if is_loading && catalog.is_none() {
                         list_col = list_col.child(
                             div()
@@ -3363,10 +3252,7 @@ fn render_archive_tab(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
                                 .child("2. OpenSpec 归档 & 知识沉淀"),
-                        )
-                        .when_some(slug.clone(), |el, chg| {
-                            el.child(ui_tokens::status_pill(chg, &tokens.info))
-                        }),
+                        ),
                 )
                 .child(
                     Button::new("drawer-archive-run-all")
@@ -3429,21 +3315,9 @@ fn render_archive_tab(
                 .text_xs()
                 .text_color(tokens.danger.fg)
                 .child(format!(
-                    "目标分支无效（阻断归档）：{}。请点击对应仓库右侧改选有效目标分支或恢复默认。",
-                    invalid_target_reasons.join("；")
+                    "有 {} 个仓库的目标分支无效（阻断归档），请在下方对应仓库改选有效分支或恢复默认。",
+                    invalid_target_reasons.len()
                 )),
-        );
-    } else if any_probe_busy {
-        step2 = step2.child(
-            div()
-                .p_2()
-                .rounded(px(ui_tokens::RADIUS_SM))
-                .border_1()
-                .border_color(tokens.info.border)
-                .bg(tokens.info.bg)
-                .text_xs()
-                .text_color(tokens.info.fg)
-                .child("正在核验目标分支与领先提交数，核验完成前已暂禁归档操作…"),
         );
     }
 
@@ -3470,7 +3344,7 @@ fn render_archive_tab(
             let mut status_pills = h_flex().gap_1().items_center().flex_wrap();
             if view.is_probe_busy {
                 status_pills = status_pills
-                    .child(ui_tokens::status_pill("正在核验目标分支…", &tokens.info));
+                    .child(ui_tokens::status_pill("核验中…", &tokens.info));
             } else {
                 match &view.probe {
                     Some(ArchiveBaseProbeResult::NonGitLocal) => {
@@ -3520,7 +3394,7 @@ fn render_archive_tab(
                                 .child(ui_tokens::status_pill("本地归档（非 Git）", &tokens.info));
                         } else if app.diff_scan_inflight {
                             status_pills = status_pills
-                                .child(ui_tokens::status_pill("正在核验目标分支…", &tokens.info));
+                                .child(ui_tokens::status_pill("核验中…", &tokens.info));
                         } else if has_change_dir {
                             status_pills = status_pills
                                 .child(ui_tokens::status_pill("含变更目录", &tokens.success));
