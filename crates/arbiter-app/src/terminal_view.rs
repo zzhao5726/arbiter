@@ -2055,7 +2055,11 @@ impl Render for TerminalView {
                         let need_resize = view_prepaint.update(cx, |this, _| {
                             this.cell_metrics = (cell_w, line_h, pad_x, pad_y);
                             this.last_bounds = Some(bounds);
-                            if this.last_pty_size != (target_cols, target_rows) {
+                            // 注入临界窗口及注入后 300ms 冷却窗内跳过 SIGWINCH，避免破坏回显检测与快照比对；保持 last_pty_size 待冷却结束后同步
+                            if this.last_pty_size != (target_cols, target_rows)
+                                && !this.term.is_paste_submitting()
+                                && this.term.last_inject_elapsed_ms().is_none_or(|ms| ms > 300)
+                            {
                                 this.last_pty_size = (target_cols, target_rows);
                                 true
                             } else {

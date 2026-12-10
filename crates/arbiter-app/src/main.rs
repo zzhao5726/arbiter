@@ -6,6 +6,7 @@
 mod board;
 mod code_view;
 mod diff_view;
+mod image_cache;
 mod inline_peek;
 mod light_index;
 mod lsp_ui;
@@ -59,6 +60,7 @@ actions!(
         OpenUsageModal,
         AddRootProject,
         NewWorkspace,
+        ImportFromStandardFlavor,
         OpenSessionsModal,
         NewCodeFile,
         SaveActiveFile,
@@ -96,6 +98,8 @@ impl ArbiterApp {
 
 impl Render for ArbiterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_image_evictions(cx);
+        crate::image_cache::flush_all_pending_image_drops(window, cx);
         let cur_spec_seq = self.hub.spec_change_seq();
         if cur_spec_seq != self.last_seen_spec_seq {
             self.last_seen_spec_seq = cur_spec_seq;
@@ -559,12 +563,6 @@ impl Render for ArbiterApp {
                                             .size(px(12.))
                                             .text_color(theme.muted_foreground),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("搜索"),
-                                    )
                                     .child(ui_tokens::kbd_badge("⌘P", &theme)),
                             )
                             .child(
@@ -609,11 +607,13 @@ impl Render for ArbiterApp {
         };
 
         let mut shell = v_flex()
+            .image_cache(self.image_cache.clone())
             .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                crate::mermaid_plugin::handle_inline_mermaid_mouse_move(ev, window);
                 this.update_box_resize(ev.position, window, cx);
                 let selecting_views: Vec<_> = this
                     .terminal_views
@@ -633,7 +633,8 @@ impl Render for ArbiterApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    crate::mermaid_plugin::end_inline_mermaid_drag(window);
                     this.end_box_resize();
                     let selecting_views: Vec<_> = this
                         .terminal_views
@@ -651,7 +652,7 @@ impl Render for ArbiterApp {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     if this.attachment_image_preview.is_some() {
-                        this.attachment_image_preview = None;
+                        this.clear_attachment_image_preview();
                         cx.notify();
                         cx.stop_propagation();
                     } else if this.mermaid_lightbox.is_some() {
@@ -924,8 +925,8 @@ impl Render for ArbiterApp {
                     && !this.show_sessions_modal
                     && !this.show_usage_modal
                     && this.rename_target.is_none()
-                    && !this.show_add_project
                     && !this.show_new_workspace
+                    && !this.show_import_standard_modal
                     && this.pending_specs_modal_project_id.is_none()
                     && !this.show_new_req_modal
                     && this.pending_delete_fs_target.is_none()
@@ -1070,8 +1071,8 @@ impl Render for ArbiterApp {
                         || this.rename_target.is_some()
                         || this.show_sessions_modal
                         || this.show_usage_modal
-                        || this.show_add_project
                         || this.show_new_workspace
+                        || this.show_import_standard_modal
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
                         || this.show_create_task_modal
@@ -1100,7 +1101,7 @@ impl Render for ArbiterApp {
                         || this.has_active_ws_terminal_search_open(cx))
                 {
                     if this.attachment_image_preview.is_some() {
-                        this.attachment_image_preview = None;
+                        this.clear_attachment_image_preview();
                     } else if this.mermaid_lightbox.is_some() {
                         this.close_mermaid_lightbox(cx);
                     } else if this.symbol_search.is_some() {
@@ -1145,8 +1146,8 @@ impl Render for ArbiterApp {
                         || this.show_sessions_modal
                         || this.show_usage_modal
                         || this.rename_target.is_some()
-                        || this.show_add_project
                         || this.show_new_workspace
+                        || this.show_import_standard_modal
                         || this.pending_specs_modal_project_id.is_some()
                         || this.show_new_req_modal
                         || this.pending_delete_fs_target.is_some()
@@ -1479,95 +1480,17 @@ impl Render for ArbiterApp {
                             )
                             .child(div().flex_1().child(Input::new(&self.search_input).small())),
                     )
-                    .child(cols)
-                    .child(
-                        h_flex()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(tokens.border_subtle)
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(tokens.text_muted)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("↑↓", &theme))
-                                            .child("选择"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Tab", &theme))
-                                            .child("切换分栏"),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Enter", &theme))
-                                            .child("打开定位"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(ui_tokens::kbd_badge("Esc", &theme))
-                                    .child("关闭"),
-                            ),
-                    );
+                    .child(cols);
             } else {
-                card = card
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(160.))
-                            .overflow_hidden()
-                            .child(crate::search_replace::render_workspace_search_modal_pane(
-                                self, cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .pt_1p5()
-                            .border_t_1()
-                            .border_color(tokens.border_subtle)
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(tokens.text_muted)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(ui_tokens::kbd_badge("Enter", &theme))
-                                            .child("搜索"),
-                                    )
-                                    .child("单击匹配结果关闭弹窗并跳转定位"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(ui_tokens::kbd_badge("Esc", &theme))
-                                    .child("关闭"),
-                            ),
-                    );
+                card = card.child(
+                    div()
+                        .flex_1()
+                        .min_h(px(160.))
+                        .overflow_hidden()
+                        .child(crate::search_replace::render_workspace_search_modal_pane(
+                            self, cx,
+                        )),
+                );
             }
 
             card = card.child(render_box_resize_grip(
@@ -1655,12 +1578,67 @@ impl Render for ArbiterApp {
 
         // 右下角轻量自动消失 Toast（不挤压界面布局）
         if let Some((is_err, msg)) = &self.status_banner {
-            let tone = if *is_err { &tokens.danger } else { &tokens.success };
-            let icon = if *is_err {
+            let (is_err, msg, copy_cmd, copied) = (
+                *is_err,
+                msg.clone(),
+                self.status_banner_copy_cmd.clone(),
+                self.status_banner_copied,
+            );
+            let tone = if is_err { &tokens.danger } else { &tokens.success };
+            let icon = if is_err {
                 LucideIcon::CircleAlert
             } else {
                 LucideIcon::CircleCheck
             };
+            let max_w = if copy_cmd.is_some() { px(560.) } else { px(440.) };
+            let mut body = v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(tokens.text_primary)
+                        .child(msg),
+                );
+            if let Some(cmd) = copy_cmd {
+                body = body
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(ui_tokens::RADIUS_SM))
+                            .bg(tokens.surface_elevated)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .font_family("Menlo")
+                            .text_xs()
+                            .line_height(px(16.))
+                            .text_color(tokens.text_primary)
+                            .child(cmd.clone()),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("banner-copy-cmd")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(if copied {
+                                    LucideIcon::Check
+                                } else {
+                                    LucideIcon::Copy
+                                })
+                                .label(if copied { "已复制" } else { "复制命令" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                                    this.status_banner_copied = true;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
             shell = shell.child(
                 deferred(
                     h_flex()
@@ -1669,7 +1647,7 @@ impl Render for ArbiterApp {
                         .absolute()
                         .bottom(px(56.))
                         .right_4()
-                        .max_w(px(440.))
+                        .max_w(max_w)
                         .px_3()
                         .py_2p5()
                         .gap_2p5()
@@ -1685,15 +1663,7 @@ impl Render for ArbiterApp {
                                 .flex_shrink_0()
                                 .child(Icon::new(icon).size(px(15.)).text_color(tone.fg)),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .line_height(px(17.))
-                                .text_color(tokens.text_primary)
-                                .child(msg.clone()),
-                        )
+                        .child(body)
                         .child(
                             div()
                                 .id("banner-dismiss")
@@ -1797,9 +1767,17 @@ impl gpui_kit::AssetSource for ArbiterAssets {
     }
 }
 
-/// 数据目录架构版本不兼容时的轻量阻断提示视图
+/// 数据目录架构版本不兼容或风味冲突时的轻量阻断提示视图
 struct StartupBlockView {
     error: arbiter_workspace::StartupGuardError,
+}
+
+fn format_startup_flavor_label(flavor_id: &str) -> String {
+    match flavor_id {
+        "standard" => "正式版 (standard)".to_string(),
+        "test" => "测试版 (test)".to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl Render for StartupBlockView {
@@ -1808,6 +1786,39 @@ impl Render for StartupBlockView {
         let tokens = ui_tokens::UiTokens::from_theme(&theme);
         let app_name = arbiter_workspace::app_display_name();
         let err = &self.error;
+        let (heading, subtitle, row1_label, row1_value, row2_label, row2_value, hint_text) =
+            match &err.reason {
+                arbiter_workspace::StartupGuardReason::SchemaTooNew => (
+                    "数据目录版本不兼容",
+                    "检测到数据目录架构版本高于当前程序支持范围，已阻止降级运行。",
+                    "当前程序版本",
+                    format!("v{} (schema v{})", err.current_version, err.current_schema_version),
+                    "数据目录版本",
+                    format!("v{} (schema v{})", err.stored_version, err.stored_schema_version),
+                    format!(
+                        "请升级 {app_name} 到兼容或更高版本（v{} 及以上）后重新启动。",
+                        err.stored_version
+                    ),
+                ),
+                arbiter_workspace::StartupGuardReason::FlavorMismatch {
+                    stored_flavor,
+                    current_flavor,
+                } => {
+                    let guard_file = err.home_path.join("last_run.json");
+                    (
+                        "数据目录风味冲突",
+                        "检测到数据目录所属应用风味与当前运行程序不一致，已阻止混用启动。",
+                        "当前程序风味",
+                        format_startup_flavor_label(current_flavor),
+                        "目录记录风味",
+                        format_startup_flavor_label(stored_flavor),
+                        format!(
+                            "建议取消自定义 ARBITER_HOME 环境变量，或在确认数据归属无误后手动删除 {} 再重启。",
+                            guard_file.display()
+                        ),
+                    )
+                }
+            };
 
         v_flex()
             .size_full()
@@ -1871,13 +1882,13 @@ impl Render for StartupBlockView {
                                                     .text_base()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("数据目录版本不兼容"),
+                                                    .child(heading),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("检测到数据目录架构版本高于当前程序支持范围，已阻止降级运行。"),
+                                                    .child(subtitle),
                                             ),
                                     ),
                             )
@@ -1897,16 +1908,12 @@ impl Render for StartupBlockView {
                                             .child(
                                                 div()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("当前程序版本"),
+                                                    .child(row1_label),
                                             )
                                             .child(
-                                                div().font_weight(FontWeight::MEDIUM).child(
-                                                    format!(
-                                                        "v{} (schema v{})",
-                                                        err.current_version,
-                                                        err.current_schema_version
-                                                    ),
-                                                ),
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(row1_value),
                                             ),
                                     )
                                     .child(
@@ -1916,17 +1923,13 @@ impl Render for StartupBlockView {
                                             .child(
                                                 div()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("数据目录版本"),
+                                                    .child(row2_label),
                                             )
                                             .child(
                                                 div()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(tokens.danger.fg)
-                                                    .child(format!(
-                                                        "v{} (schema v{})",
-                                                        err.stored_version,
-                                                        err.stored_schema_version
-                                                    )),
+                                                    .child(row2_value),
                                             ),
                                     )
                                     .child(
@@ -1951,10 +1954,7 @@ impl Render for StartupBlockView {
                                 div()
                                     .text_xs()
                                     .text_color(tokens.text_secondary)
-                                    .child(format!(
-                                        "请升级 {app_name} 到兼容或更高版本（v{} 及以上）后重新启动。",
-                                        err.stored_version
-                                    )),
+                                    .child(hint_text),
                             ),
                     )
                     .child(
@@ -1989,18 +1989,25 @@ fn run_startup_block_window(guard_err: arbiter_workspace::StartupGuardError) {
                 QuitApp,
             )])]);
 
+            let (block_title, window_height) = match &guard_err.reason {
+                arbiter_workspace::StartupGuardReason::SchemaTooNew => {
+                    ("数据目录版本不兼容", px(380.))
+                }
+                arbiter_workspace::StartupGuardReason::FlavorMismatch { .. } => {
+                    ("数据目录风味冲突", px(430.))
+                }
+            };
+
             let mut options = TitleBar::window_options();
             options.app_id = Some(arbiter_workspace::app_id().to_string());
             options.is_resizable = false;
             options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(560.), px(380.)),
+                size(px(560.), window_height),
                 cx,
             )));
             if let Some(tb) = options.titlebar.as_mut() {
-                tb.title = Some(SharedString::from(format!(
-                    "{app_name} - 数据目录版本不兼容"
-                )));
+                tb.title = Some(SharedString::from(format!("{app_name} - {block_title}")));
                 tb.traffic_light_position = Some(point(px(12.0), px(12.0)));
             }
             let err_for_view = guard_err.clone();
@@ -2013,7 +2020,7 @@ fn run_startup_block_window(guard_err: arbiter_workspace::StartupGuardError) {
                     error: err_for_view,
                 })
             })
-            .expect("打开数据目录版本不兼容提示窗口失败");
+            .expect("打开数据目录阻断提示窗口失败");
         });
 }
 
@@ -2326,18 +2333,28 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::action(format!("退出 {app_name}"), QuitApp),
     ]);
 
+    let mut file_items = vec![
+        MenuItem::action("添加根项目...", AddRootProject),
+        MenuItem::action("新建工作区...", NewWorkspace),
+    ];
+    if arbiter_workspace::is_test_flavor() {
+        file_items.push(MenuItem::action(
+            "从正式版导入...",
+            ImportFromStandardFlavor,
+        ));
+    }
+    file_items.extend([
+        MenuItem::action("新建文件...", NewCodeFile),
+        MenuItem::action("会话管理...", OpenSessionsModal),
+        MenuItem::separator(),
+        MenuItem::action("保存文件", SaveActiveFile),
+        MenuItem::action("全部保存", SaveAllFiles),
+        MenuItem::action("开启/关闭自动保存", ToggleAutoSave),
+    ]);
+
     vec![
         Menu::new(app_name).items(app_items),
-        Menu::new("文件").items(vec![
-            MenuItem::action("添加根项目...", AddRootProject),
-            MenuItem::action("新建工作区...", NewWorkspace),
-            MenuItem::action("新建文件...", NewCodeFile),
-            MenuItem::action("会话管理...", OpenSessionsModal),
-            MenuItem::separator(),
-            MenuItem::action("保存文件", SaveActiveFile),
-            MenuItem::action("全部保存", SaveAllFiles),
-            MenuItem::action("开启/关闭自动保存", ToggleAutoSave),
-        ]),
+        Menu::new("文件").items(file_items),
         Menu::new("编辑").items(vec![
             MenuItem::os_action("撤销", gpui_kit::component::input::Undo, OsAction::Undo),
             MenuItem::os_action("重做", gpui_kit::component::input::Redo, OsAction::Redo),
@@ -2433,7 +2450,7 @@ fn register_app_menu_handlers(
         cx.on_action(move |_: &AddRootProject, cx| {
             a.update(cx, |state, cx| {
                 state.close_all_modals();
-                state.show_add_project = true;
+                state.browse_root_project(cx);
                 cx.notify();
             });
         });
@@ -2447,6 +2464,12 @@ fn register_app_menu_handlers(
                 state.show_new_workspace = true;
                 cx.notify();
             });
+        });
+    }
+    if arbiter_workspace::is_test_flavor() {
+        let a = app.clone();
+        cx.on_action(move |_: &ImportFromStandardFlavor, cx| {
+            a.update(cx, |state, cx| state.open_import_standard_modal(cx));
         });
     }
     {

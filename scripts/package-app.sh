@@ -28,7 +28,7 @@ esac
 
 VERSION="${TAG#v}"
 BUNDLE_VERSION="${VERSION%%-*}"
-DEB_VERSION="${VERSION/-/~}"
+DEB_VERSION="$(printf '%s' "${VERSION}" | sed 's/-/~/')"
 
 if [[ "${VARIANT}" == "test" ]]; then
   ASSET_PREFIX="arbiter-test"
@@ -137,15 +137,101 @@ case "${PLATFORM}" in
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Arbiter needs local network access to communicate with local agent services and developer tools.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Arbiter needs access to the Desktop folder when opening or inspecting projects inside it.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Arbiter needs access to the Documents folder when opening or inspecting projects inside it.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Arbiter needs access to the Downloads folder when opening or inspecting projects inside it.</string>
 </dict>
 </plist>
 PLIST
 
-    codesign --force --deep --sign - "${APP_DIR}"
+    ENTITLEMENTS_PLIST="${ROOT_DIR}/scripts/macos/entitlements.plist"
+    CODESIGN_IDENTITY="${ARBITER_CODESIGN_IDENTITY:-}"
+    if [[ -z "${CODESIGN_IDENTITY}" ]]; then
+      CODESIGN_IDENTITY="-"
+    fi
+
+    HAS_NOTARY=0
+    NOTARY_ARGS=()
+    if [[ -n "${ARBITER_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+      HAS_NOTARY=1
+      NOTARY_ARGS=(--keychain-profile "${ARBITER_NOTARY_KEYCHAIN_PROFILE}")
+    elif [[ -n "${ARBITER_NOTARY_APPLE_ID:-}" || -n "${ARBITER_NOTARY_PASSWORD:-}" || -n "${ARBITER_NOTARY_TEAM_ID:-}" ]]; then
+      if [[ -z "${ARBITER_NOTARY_APPLE_ID:-}" || -z "${ARBITER_NOTARY_PASSWORD:-}" || -z "${ARBITER_NOTARY_TEAM_ID:-}" ]]; then
+        echo "错误: 公证需同时配置 ARBITER_NOTARY_APPLE_ID、ARBITER_NOTARY_PASSWORD 与 ARBITER_NOTARY_TEAM_ID（或配置 ARBITER_NOTARY_KEYCHAIN_PROFILE）" >&2
+        exit 1
+      fi
+      HAS_NOTARY=1
+      NOTARY_ARGS=(
+        --apple-id "${ARBITER_NOTARY_APPLE_ID}"
+        --password "${ARBITER_NOTARY_PASSWORD}"
+        --team-id "${ARBITER_NOTARY_TEAM_ID}"
+      )
+    fi
+
+    if [[ "${HAS_NOTARY}" == "1" && "${CODESIGN_IDENTITY}" == "-" ]]; then
+      echo "错误: 已配置 Apple 公证凭据，但未设置有效的 ARBITER_CODESIGN_IDENTITY（不能对 ad-hoc 签名提交公证）" >&2
+      exit 1
+    fi
+
+    USE_HARDENED_RUNTIME=0
+    if [[ "${ARBITER_CODESIGN_HARDENED:-}" == "1" ]]; then
+      USE_HARDENED_RUNTIME=1
+    elif [[ "${ARBITER_CODESIGN_HARDENED:-}" == "0" ]]; then
+      USE_HARDENED_RUNTIME=0
+    elif [[ "${CODESIGN_IDENTITY}" == Developer\ ID* || "${HAS_NOTARY}" == "1" ]]; then
+      USE_HARDENED_RUNTIME=1
+    fi
+
+    BIN_CODESIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}")
+    DMG_CODESIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}")
+    if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
+      if [[ "${CODESIGN_IDENTITY}" == Developer\ ID* || "${HAS_NOTARY}" == "1" || "${CODESIGN_IDENTITY}" == Apple\ Development* || "${CODESIGN_IDENTITY}" == Mac\ Developer* ]]; then
+        BIN_CODESIGN_ARGS+=(--timestamp)
+        DMG_CODESIGN_ARGS+=(--timestamp)
+      else
+        BIN_CODESIGN_ARGS+=(--timestamp=none)
+        DMG_CODESIGN_ARGS+=(--timestamp=none)
+      fi
+    fi
+
+    if [[ "${USE_HARDENED_RUNTIME}" == "1" ]]; then
+      if [[ ! -f "${ENTITLEMENTS_PLIST}" ]]; then
+        echo "错误: 未找到 entitlements 文件: ${ENTITLEMENTS_PLIST}" >&2
+        exit 1
+      fi
+      BIN_CODESIGN_ARGS+=(--options runtime --entitlements "${ENTITLEMENTS_PLIST}")
+    fi
+
+    codesign "${BIN_CODESIGN_ARGS[@]}" "${CONTENTS}/MacOS/arbiter-ctl"
+    codesign "${BIN_CODESIGN_ARGS[@]}" "${CONTENTS}/MacOS/arbiter-pty-host"
+    codesign "${BIN_CODESIGN_ARGS[@]}" "${CONTENTS}/MacOS/arbiter"
+    codesign "${BIN_CODESIGN_ARGS[@]}" "${APP_DIR}"
+    codesign --verify --strict "${APP_DIR}"
+
+    if [[ "${HAS_NOTARY}" == "1" ]]; then
+      NOTARY_ZIP="${STAGE_DIR}/${ASSET_PREFIX}-notary.zip"
+      rm -f "${NOTARY_ZIP}"
+      ditto -c -k --keepParent "${APP_DIR}" "${NOTARY_ZIP}"
+      xcrun notarytool submit "${NOTARY_ZIP}" "${NOTARY_ARGS[@]}" --wait
+      rm -f "${NOTARY_ZIP}"
+      xcrun stapler staple "${APP_DIR}"
+      xcrun stapler validate "${APP_DIR}"
+    fi
+
+    TAR_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
+    rm -f "${TAR_PATH}"
+    COPYFILE_DISABLE=1 tar -C "${STAGE_DIR}" -czf "${TAR_PATH}" "${APP_BUNDLE_NAME}"
+    write_sha256 "${TAR_PATH}"
 
     DMG_STAGE="${STAGE_DIR}/dmg"
+    rm -rf "${DMG_STAGE}"
     mkdir -p "${DMG_STAGE}"
-    cp -R "${APP_DIR}" "${DMG_STAGE}/${APP_BUNDLE_NAME}"
+    ditto "${APP_DIR}" "${DMG_STAGE}/${APP_BUNDLE_NAME}"
     ln -s /Applications "${DMG_STAGE}/Applications"
 
     DMG_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.dmg"
@@ -156,12 +242,19 @@ PLIST
       -ov \
       -format UDZO \
       "${DMG_PATH}" >/dev/null
-    write_sha256 "${DMG_PATH}"
 
-    TAR_PATH="${OUT_DIR}/${ASSET_PREFIX}-${TAG}-${PLATFORM}.tar.gz"
-    rm -f "${TAR_PATH}"
-    tar -C "${STAGE_DIR}" -czf "${TAR_PATH}" "${APP_BUNDLE_NAME}"
-    write_sha256 "${TAR_PATH}"
+    if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
+      codesign "${DMG_CODESIGN_ARGS[@]}" "${DMG_PATH}"
+      codesign --verify --strict "${DMG_PATH}"
+    fi
+
+    if [[ "${HAS_NOTARY}" == "1" ]]; then
+      xcrun notarytool submit "${DMG_PATH}" "${NOTARY_ARGS[@]}" --wait
+      xcrun stapler staple "${DMG_PATH}"
+      xcrun stapler validate "${DMG_PATH}"
+    fi
+
+    write_sha256 "${DMG_PATH}"
     ;;
 
   linux-x86_64)

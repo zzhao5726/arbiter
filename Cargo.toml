@@ -66,6 +66,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 [profile.dev]
 debug = "limited"

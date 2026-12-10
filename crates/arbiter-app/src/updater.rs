@@ -2011,20 +2011,27 @@ fn find_app_bundle_in_dir(dir: &Path, expected_bundle_name: &str, depth: usize) 
     if depth > 3 {
         return None;
     }
+    let direct = dir.join(expected_bundle_name);
+    if let Ok(meta) = fs::symlink_metadata(&direct)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        return Some(direct);
+    }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            if p.extension().is_some_and(|e| e == "app")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == expected_bundle_name)
-            {
-                return Some(p);
-            }
-            if let Some(found) = find_app_bundle_in_dir(&p, expected_bundle_name, depth + 1) {
-                return Some(found);
-            }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if p.extension().is_some_and(|e| e == "app") {
+            continue;
+        }
+        if let Some(found) = find_app_bundle_in_dir(&p, expected_bundle_name, depth + 1) {
+            return Some(found);
         }
     }
     None
@@ -2217,7 +2224,7 @@ where
             }
             let src_app = find_app_bundle_in_dir(&extract_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("解压包中未找到 {expected_bundle_name}"))?;
-            install_macos_app_bundle(&src_app, &target_app)?;
+            install_macos_app_bundle(&src_app, &extract_dir, &target_app)?;
             let _ = fs::remove_dir_all(&extract_dir);
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2240,7 +2247,7 @@ where
             }
             let src_app = find_app_bundle_in_dir(&extract_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("解压包中未找到 {expected_bundle_name}"))?;
-            install_macos_app_bundle(&src_app, &target_app)?;
+            install_macos_app_bundle(&src_app, &extract_dir, &target_app)?;
             let _ = fs::remove_dir_all(&extract_dir);
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2252,7 +2259,22 @@ where
             });
         } else if low.ends_with(".dmg") {
             let mnt_dir = update_dir.join("mnt");
-            let _ = fs::create_dir_all(&mnt_dir);
+            if fs::symlink_metadata(&mnt_dir).is_ok() {
+                if is_macos_mountpoint(&mnt_dir)? {
+                    let _ = Command::new("hdiutil")
+                        .args(["detach", "-force"])
+                        .arg(&mnt_dir)
+                        .output();
+                    if is_macos_mountpoint(&mnt_dir)? {
+                        bail!(
+                            "残留 DMG 挂载点无法卸载，已中止安装以避免误删数据: {}",
+                            mnt_dir.display()
+                        );
+                    }
+                }
+                let _ = fs::remove_dir_all(&mnt_dir);
+            }
+            fs::create_dir_all(&mnt_dir)?;
             let attach = Command::new("hdiutil")
                 .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
                 .arg(&mnt_dir)
@@ -2260,6 +2282,9 @@ where
                 .output()
                 .context("挂载 DMG 失败")?;
             if !attach.status.success() {
+                if matches!(is_macos_mountpoint(&mnt_dir), Ok(false)) {
+                    let _ = fs::remove_dir_all(&mnt_dir);
+                }
                 bail!(
                     "挂载 DMG 失败: {}",
                     String::from_utf8_lossy(&attach.stderr).trim()
@@ -2267,11 +2292,28 @@ where
             }
             let copy_res = find_app_bundle_in_dir(&mnt_dir, &expected_bundle_name, 0)
                 .ok_or_else(|| anyhow!("DMG 内未找到 {expected_bundle_name}"))
-                .and_then(|src_app| install_macos_app_bundle(&src_app, &target_app));
+                .and_then(|src_app| install_macos_app_bundle(&src_app, &mnt_dir, &target_app));
             let _ = Command::new("hdiutil")
                 .args(["detach", "-force"])
                 .arg(&mnt_dir)
                 .output();
+            match is_macos_mountpoint(&mnt_dir) {
+                Ok(false) => {
+                    let _ = fs::remove_dir_all(&mnt_dir);
+                }
+                Ok(true) => {
+                    eprintln!(
+                        "[arbiter-updater] 警告: 安装后 DMG 挂载点仍未卸载，已跳过删除目录: {}",
+                        mnt_dir.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[arbiter-updater] 警告: 安装后校验 DMG 挂载状态失败，已跳过删除目录 {}: {e}",
+                        mnt_dir.display()
+                    );
+                }
+            }
             copy_res?;
             return Ok(match mode {
                 InstallMode::ReplaceSelf => InstallOutcome::ReplacedReadyToRelaunch {
@@ -2405,7 +2447,85 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos_app_bundle(src_app: &Path, target_app: &Path) -> Result<()> {
+fn ensure_bundle_inside_root(src_app: &Path, allowed_root: &Path, target_app: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src_app)
+        .with_context(|| format!("读取更新源包元数据失败: {}", src_app.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("更新源包必须是常规目录而非符号链接: {}", src_app.display());
+    }
+    let src_canon = fs::canonicalize(src_app)
+        .with_context(|| format!("解析更新源包真实路径失败: {}", src_app.display()))?;
+    let root_canon = fs::canonicalize(allowed_root)
+        .with_context(|| format!("解析更新根目录真实路径失败: {}", allowed_root.display()))?;
+    if !src_canon.starts_with(&root_canon) {
+        bail!(
+            "更新源包超出允许根目录范围: {} (root: {})",
+            src_canon.display(),
+            root_canon.display()
+        );
+    }
+    if fs::symlink_metadata(target_app).is_ok()
+        && let Ok(target_canon) = fs::canonicalize(target_app)
+        && (src_canon == target_canon
+            || src_canon.starts_with(&target_canon)
+            || target_canon.starts_with(&src_canon))
+    {
+        bail!(
+            "更新源包与目标应用路径非法重叠: src={}, target={}",
+            src_canon.display(),
+            target_canon.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_mountpoint(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("读取挂载目录状态失败: {}", dir.display()));
+        }
+    }
+    let target_canon = fs::canonicalize(dir)
+        .with_context(|| format!("解析挂载目录真实路径失败: {}", dir.display()))?;
+    let out = Command::new("hdiutil")
+        .arg("info")
+        .output()
+        .context("执行 hdiutil info 查询挂载状态失败")?;
+    if !out.status.success() {
+        bail!(
+            "hdiutil info 查询失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if !line.trim_start().starts_with("/dev/") {
+            continue;
+        }
+        let Some(last_field) = line
+            .split('\t')
+            .rev()
+            .map(|s| s.trim_end_matches('\r'))
+            .find(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if last_field.starts_with('/')
+            && let Ok(mp_canon) = fs::canonicalize(last_field)
+            && mp_canon == target_canon
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_app_bundle(src_app: &Path, allowed_root: &Path, target_app: &Path) -> Result<()> {
+    ensure_bundle_inside_root(src_app, allowed_root, target_app)?;
     let stage_backup = target_app.with_extension("app.old");
     let _ = fs::remove_dir_all(&stage_backup);
     if target_app.exists() {
@@ -2429,7 +2549,10 @@ fn install_macos_app_bundle(src_app: &Path, target_app: &Path) -> Result<()> {
         );
     }
     let _ = fs::remove_dir_all(&stage_backup);
-    let _ = Command::new("xattr").args(["-cr"]).arg(target_app).output();
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(target_app)
+        .output();
     let _ = Command::new("touch").arg(target_app).output();
     Ok(())
 }
@@ -2731,6 +2854,45 @@ if (-not $waitExited) {
     }
 }
 
+# 清理运行态 ARBITER_* 环境变量；仅保留非对端默认目录的合法自定义 ARBITER_HOME
+foreach ($varName in @(
+    "ARBITER_IPC_ENDPOINT",
+    "ARBITER_IPC_TOKEN",
+    "ARBITER_CTL",
+    "ARBITER_WORKSPACE_ID",
+    "ARBITER_AGENT_NAME",
+    "ARBITER_AGENT",
+    "ARBITER_ROLE",
+    "ARBITER_ROOT_PROJECT_DIR",
+    "ARBITER_WORKTREE_REPOS",
+    "ARBITER_SPEC_ROOT",
+    "ARBITER_SPEC_CHANGE"
+)) {
+    [Environment]::SetEnvironmentVariable($varName, $null, "Process")
+}
+if (-not [string]::IsNullOrWhiteSpace($env:ARBITER_HOME)) {
+    $oppAppDataDir = if ($TargetExeName -ieq "ArbiterTest.exe") { "arbiter" } else { "arbiter-test" }
+    $oppDotDir = if ($TargetExeName -ieq "ArbiterTest.exe") { ".arbiter" } else { ".arbiter-test" }
+    $oppDefault = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        Join-Path $env:APPDATA $oppAppDataDir
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path $env:USERPROFILE $oppDotDir
+    } else {
+        $null
+    }
+    if ($oppDefault) {
+        try {
+            $rawHome = $env:ARBITER_HOME
+            $curNorm = [System.IO.Path]::GetFullPath($rawHome).TrimEnd('\', '/')
+            $oppNorm = [System.IO.Path]::GetFullPath($oppDefault).TrimEnd('\', '/')
+            if ($curNorm -ieq $oppNorm) {
+                [Environment]::SetEnvironmentVariable("ARBITER_HOME", $null, "Process")
+                Write-Log "检测到对端默认目录 ARBITER_HOME ($rawHome)，已在重启前清理"
+            }
+        } catch {}
+    }
+}
+
 # 4. 仅在整套更新成功或已验证整套还原完整时拉起对应 $TargetExeName；禁止混杂状态拉起
 $targetExe = Join-Path $launchWorkDir $TargetExeName
 if ($installed) {
@@ -2764,13 +2926,57 @@ if ($installed) {
 }
 "#;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const RUNTIME_ARBITER_ENV_VARS: &[&str] = &[
+    "ARBITER_IPC_ENDPOINT",
+    "ARBITER_IPC_TOKEN",
+    "ARBITER_CTL",
+    "ARBITER_WORKSPACE_ID",
+    "ARBITER_AGENT_NAME",
+    "ARBITER_AGENT",
+    "ARBITER_ROLE",
+    "ARBITER_ROOT_PROJECT_DIR",
+    "ARBITER_WORKTREE_REPOS",
+    "ARBITER_SPEC_ROOT",
+    "ARBITER_SPEC_CHANGE",
+];
+
+/// 跨风味旁路拉起时剥离全部 `ARBITER_*` 环境变量（含 `ARBITER_HOME`）
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn strip_all_arbiter_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        let is_arbiter = if cfg!(windows) {
+            name.as_bytes()
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ARBITER_"))
+        } else {
+            name.starts_with("ARBITER_")
+        };
+        if is_arbiter {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// 同风味自更新重启时仅剥离运行态 `ARBITER_*` 环境变量，保留合法非对端自定义 `ARBITER_HOME`
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn strip_runtime_arbiter_env(cmd: &mut Command) {
+    for key in RUNTIME_ARBITER_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    if arbiter_workspace::sanitize_custom_arbiter_home_env().is_none() {
+        cmd.env_remove("ARBITER_HOME");
+    }
+}
+
 pub fn launch_installed_app(app_path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-n"])
-            .arg(app_path)
-            .spawn()
+        let mut cmd = Command::new("open");
+        cmd.args(["-n"]).arg(app_path);
+        strip_all_arbiter_env(&mut cmd);
+        cmd.spawn()
             .with_context(|| format!("启动应用失败: {}", app_path.display()))?;
         return Ok(());
     }
@@ -2781,6 +2987,7 @@ pub fn launch_installed_app(app_path: &Path) -> Result<()> {
         if let Some(parent) = normalized.parent() {
             cmd.current_dir(parent);
         }
+        strip_all_arbiter_env(&mut cmd);
         cmd.spawn()
             .with_context(|| format!("启动应用失败: {}", normalized.display()))?;
         return Ok(());
@@ -2795,10 +3002,11 @@ pub fn launch_installed_app(app_path: &Path) -> Result<()> {
 pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("sh")
-            .args(["-c", "sleep 0.6 && open -n \"$1\"", "arbiter-relaunch"])
-            .arg(app_or_pkg)
-            .spawn()
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.6 && open -n \"$1\"", "arbiter-relaunch"])
+            .arg(app_or_pkg);
+        strip_runtime_arbiter_env(&mut cmd);
+        cmd.spawn()
             .with_context(|| format!("拉起新版 {} 失败", arbiter_workspace::app_display_name()))?;
         return Ok(());
     }
@@ -2850,8 +3058,8 @@ pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
             .with_context(|| format!("写入更新重启脚本失败: {}", script_path.display()))?;
 
         let old_pid = std::process::id().to_string();
-        Command::new("powershell.exe")
-            .args([
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -2867,8 +3075,9 @@ pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+            .creation_flags(CREATE_NO_WINDOW);
+        strip_runtime_arbiter_env(&mut cmd);
+        cmd.spawn()
             .context("启动 Windows 静默更新重启脚本失败")?;
         return Ok(());
     }

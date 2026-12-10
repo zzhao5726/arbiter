@@ -248,7 +248,16 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
         }
     }
     let (home, _temp_guard) = match std::env::var_os("ARBITER_HOME").filter(|v| !v.is_empty()) {
-        Some(custom) => (PathBuf::from(custom), TempCleanup(None)),
+        Some(_) => {
+            let resolved = arbiter_workspace::sanitize_custom_arbiter_home_env().unwrap_or_else(
+                || {
+                    arbiter_workspace::arbiter_home_for_flavor(
+                        arbiter_workspace::current_app_flavor(),
+                    )
+                },
+            );
+            (resolved, TempCleanup(None))
+        }
         None => {
             let tmp =
                 std::env::temp_dir().join(format!("arbiter-self-check-{}", std::process::id()));
@@ -662,6 +671,7 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
         role_label: "编码".to_string(),
         role_duty: "完成当前编码任务".to_string(),
         custom_prompt: "工作区 \"自检\" 规则\n第二行".to_string(),
+        commit_template: None,
         ..Default::default()
     };
     let tmp_session_dir = home.join("self-check-session-configs");

@@ -79,7 +79,9 @@ fn run() -> Result<()> {
     let is_spec_status = matches!(request, IpcRequest::SpecStatus);
     let is_bug_list = matches!(request, IpcRequest::SpecBugList);
 
-    let resp = send_ipc_request_with_discovery(
+    let client_flavor =
+        arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor()).to_string();
+    let resp = match send_ipc_request_with_discovery(
         &arbiter_home,
         fallback_ep.as_deref(),
         fallback_tok.as_deref(),
@@ -87,21 +89,35 @@ fn run() -> Result<()> {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            client_flavor: Some(client_flavor.clone()),
             request: request.clone(),
         },
         Duration::from_secs(5),
-    )
-    .with_context(|| {
-        if fallback_ep.is_none() {
-            format!(
-                "无法连接 Arbiter IPC（未检测到有效 {} 且未设置 ARBITER_IPC_ENDPOINT），请确认 Arbiter 已启动",
-                arbiter_home.join("run").join("ipc-active.json").display()
-            )
-        } else {
-            "连接 Arbiter IPC 失败，请确认 Arbiter 正在运行".to_string()
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            // 跨风味冲突属于确定性拒绝，直接原样透出，禁止附加“桌面端可能尚未启动”兜底提示
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<arbiter_swarm::ipc_server::IpcFlavorMismatchError>()
+                    .is_some()
+            }) || format!("{err:#}").contains("[flavor_mismatch]")
+            {
+                return Err(err);
+            }
+            let ctx = if fallback_ep.is_none() {
+                format!(
+                    "无法连接 Arbiter IPC（未检测到有效 {} 且未设置 ARBITER_IPC_ENDPOINT），请确认 Arbiter 已启动",
+                    arbiter_home.join("run").join("ipc-active.json").display()
+                )
+            } else {
+                "连接 Arbiter IPC 失败，请确认 Arbiter 正在运行".to_string()
+            };
+            return Err(err.context(ctx));
         }
-    })?;
+    };
 
+    // 含 IPC_ERR_FLAVOR_MISMATCH 在内的服务端业务拒绝均直接原样输出 resp.message
     if !resp.ok {
         bail!("{}", resp.message);
     }
@@ -307,13 +323,54 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
             })
         }
         "critic" => {
+            let usage = "用法: arbiter-ctl spec critic pass|block \"<结论>\" [--dispatch-id <id>] [--change <key>] [--proposal-version <u32>] [--design-revision <u32>]";
             let verdict = args.get(1).map(String::as_str).unwrap_or("");
             if !matches!(verdict, "pass" | "block") {
-                bail!("用法: arbiter-ctl spec critic pass|block \"<结论>\"");
+                bail!("{usage}");
+            }
+            let mut summary_parts = Vec::new();
+            let mut expected_change_key: Option<String> = None;
+            let mut expected_proposal_version: Option<u32> = None;
+            let mut expected_design_revision: Option<u32> = None;
+            let mut dispatch_id: Option<u64> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if let Some(raw) = take_flag_value(args, &mut i, "--change")? {
+                    let val = raw.trim();
+                    if val.is_empty() {
+                        bail!("--change 不能为空");
+                    }
+                    expected_change_key = Some(val.to_string());
+                } else if let Some(raw) = take_flag_value(args, &mut i, "--proposal-version")? {
+                    expected_proposal_version = Some(
+                        raw.trim()
+                            .parse::<u32>()
+                            .with_context(|| format!("--proposal-version 无效: {raw}"))?,
+                    );
+                } else if let Some(raw) = take_flag_value(args, &mut i, "--design-revision")? {
+                    expected_design_revision = Some(
+                        raw.trim()
+                            .parse::<u32>()
+                            .with_context(|| format!("--design-revision 无效: {raw}"))?,
+                    );
+                } else if let Some(raw) = take_flag_value(args, &mut i, "--dispatch-id")? {
+                    dispatch_id = Some(
+                        raw.trim()
+                            .parse::<u64>()
+                            .with_context(|| format!("--dispatch-id 无效: {raw}"))?,
+                    );
+                } else {
+                    summary_parts.push(args[i].clone());
+                    i += 1;
+                }
             }
             Ok(IpcRequest::SpecCritic {
                 verdict: verdict.to_string(),
-                summary: args[2..].join(" ").trim().to_string(),
+                summary: summary_parts.join(" ").trim().to_string(),
+                expected_change_key,
+                expected_proposal_version,
+                expected_design_revision,
+                dispatch_id,
             })
         }
         "bug" => parse_spec_bug(&args[1..]),
@@ -326,14 +383,36 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
             Ok(IpcRequest::SpecClaim { key })
         }
         "submit" => {
+            let usage = "用法: arbiter-ctl spec submit <task-key> [\"改动与自测说明\"] [--files <p1,p2,...>] [--commits <sha1,sha2,...>]";
             let key = args
                 .get(1)
                 .map(|s| s.trim().trim_start_matches('#').to_string())
                 .filter(|s| !s.is_empty())
-                .context("用法: arbiter-ctl spec submit <task-key> [\"改动与自测说明\"]")?;
-            let note_raw = args[2..].join(" ").trim().to_string();
+                .context(usage)?;
+            let mut note_parts = Vec::new();
+            let mut files = Vec::new();
+            let mut commits = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if let Some(raw) = take_flag_value(args, &mut i, "--files")? {
+                    push_csv_items(&mut files, raw);
+                } else if let Some(raw) = take_flag_value(args, &mut i, "--commits")? {
+                    push_csv_items(&mut commits, raw);
+                } else if let Some(raw) = take_flag_value(args, &mut i, "--commit-range")? {
+                    push_csv_items(&mut commits, raw);
+                } else {
+                    note_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let note_raw = note_parts.join(" ").trim().to_string();
             let note = (!note_raw.is_empty()).then_some(note_raw);
-            Ok(IpcRequest::SpecSubmit { key, note })
+            Ok(IpcRequest::SpecSubmit {
+                key,
+                note,
+                files,
+                commits,
+            })
         }
         "approve" => {
             let key = args
@@ -425,6 +504,32 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
         "check" => parse_spec_check(&args[1..]),
         other => bail!("未知 spec 子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
     }
+}
+
+fn take_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<Option<&'a str>> {
+    let arg = args[*i].as_str();
+    if arg == flag {
+        let raw = args
+            .get(*i + 1)
+            .with_context(|| format!("缺少 {flag} 参数值"))?;
+        *i += 2;
+        Ok(Some(raw.as_str()))
+    } else if let Some(rest) = arg.strip_prefix(flag)
+        && let Some(raw) = rest.strip_prefix('=')
+    {
+        *i += 1;
+        Ok(Some(raw))
+    } else {
+        Ok(None)
+    }
+}
+
+fn push_csv_items(dst: &mut Vec<String>, raw: &str) {
+    dst.extend(
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    );
 }
 
 fn parse_spec_bug(args: &[String]) -> Result<IpcRequest> {
@@ -991,7 +1096,7 @@ fn parse_cli_suggestion_kind(raw: &str) -> Result<RepoScopeSuggestionKind> {
         "reference" => Ok(RepoScopeSuggestionKind::Reference),
         "redundant" => Ok(RepoScopeSuggestionKind::Redundant),
         _ => bail!(
-            "无效的 --kind 参数: {raw}（仅允许 missing | auto-mounted | reference | redundant）"
+            "无效的 --kind 参数: {raw}（仅允许 missing | auto-mounted | redundant）"
         ),
     }
 }
@@ -1062,23 +1167,23 @@ fn parse_repo(args: &[String]) -> Result<IpcRequest> {
                     i += 1;
                 } else if arg.starts_with('-') {
                     bail!(
-                        "未知参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                        "未知参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|redundant> --reason \"<原因>\" [--pause]）"
                     );
                 } else if repo.is_none() {
                     repo = Some(arg.to_string());
                     i += 1;
                 } else {
                     bail!(
-                        "多余的位置参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]）"
+                        "多余的位置参数: {arg}（用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|redundant> --reason \"<原因>\" [--pause]）"
                     );
                 }
             }
             let repo = repo
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .context("用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason \"<原因>\" [--pause]")?;
+                .context("用法: arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|redundant> --reason \"<原因>\" [--pause]")?;
             let kind_str =
-                kind_raw.context("缺少 --kind <missing|auto-mounted|reference|redundant> 参数")?;
+                kind_raw.context("缺少 --kind <missing|auto-mounted|redundant> 参数")?;
             let kind = parse_cli_suggestion_kind(&kind_str)?;
             let reason = reason
                 .map(|s| s.trim().to_string())
@@ -1171,6 +1276,10 @@ fn send_hook_state(ws_id_raw: &str, state: AgentState) {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            client_flavor: Some(
+                arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
+                    .to_string(),
+            ),
             request: IpcRequest::NotifyState { state },
         },
         Duration::from_secs(3),
@@ -1228,10 +1337,10 @@ fn print_help() {
   arbiter-ctl spec status                                查看当前变更、阶段与任务归属
   arbiter-ctl spec add "任务" [--group "组"] [--to @终端] [--reviewer @审查] [--depends 1.1] [--bug <id>]
   arbiter-ctl spec claim <task-key>                      认领任务（防多实现终端撞单）
-  arbiter-ctl spec submit <task-key> ["改动说明"]        提交审查（自动唤醒审查终端）
+  arbiter-ctl spec submit <task-key> ["改动说明"] [--files <p1,p2>] [--commits <sha1,sha2>]  提交审查（自动唤醒审查终端）
   arbiter-ctl spec approve <task-key> ["通过结论"]       审查通过（自动勾选 tasks.md）
   arbiter-ctl spec reject <task-key> "意见" [--finding file:line:msg]  审查打回并记录结构化意见
-  arbiter-ctl spec critic pass|block "<结论>"           上报方案挑刺结论
+  arbiter-ctl spec critic pass|block "<结论>" [--dispatch-id <id>] [--change <key>] [--proposal-version <v>] [--design-revision <rev>]  上报方案挑刺结论
   arbiter-ctl spec bug add <标题...> [--severity P0..P3] [--task <key>] [--body <md>|--stdin] [--attach <path>...]
                                                         登记测试缺陷
   arbiter-ctl spec bug triage <id> --kind impl|design|requirement|invalid --reason "<理由>"
@@ -1259,7 +1368,7 @@ fn print_help() {
   arbiter-ctl repo list                                  列出当前 Worktree 已挂载及可挂载子仓库
   arbiter-ctl repo add <repo...> [--base <branch>]       动态挂载子仓库
   arbiter-ctl repo remove <repo> [--force]               移除指定子仓库
-  arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|reference|redundant> --reason "<原因>" [--pause]  上报仓库范围调整建议
+  arbiter-ctl repo suggest <repo> --kind <missing|auto-mounted|redundant> --reason "<原因>" [--pause]  上报仓库范围调整建议
   arbiter-ctl repo suggest list                          查看当前仓库范围调整建议清单
 
 兼容命令:

@@ -74,82 +74,25 @@ impl ProjectStore {
         Self::load_from_home(&home)
     }
 
+    /// 纯只读加载指定根目录的注册表（绝不创建目录或写回源文件）
+    pub fn load_registry_readonly(home: &Path) -> Result<Option<WorkspaceRegistry>> {
+        let registry_path = home.join("projects.json");
+        if !registry_path.exists() {
+            return Ok(None);
+        }
+        let (registry, _, _) = read_and_hydrate_registry(home, &registry_path)?;
+        Ok(Some(registry))
+    }
+
     pub fn load_from_home(home: &Path) -> Result<Self> {
         fs::create_dir_all(home)
             .with_context(|| format!("创建 Arbiter 数据目录失败: {}", home.display()))?;
         let registry_path = home.join("projects.json");
-        let mut registry = if registry_path.exists() {
-            let raw = fs::read_to_string(&registry_path)
-                .with_context(|| format!("读取注册表失败: {}", registry_path.display()))?;
-            serde_json::from_str::<WorkspaceRegistry>(&raw)
-                .with_context(|| format!("解析注册表 JSON 失败: {}", registry_path.display()))?
+        let (registry, mut cleaned, has_any_base) = if registry_path.exists() {
+            read_and_hydrate_registry(home, &registry_path)?
         } else {
-            WorkspaceRegistry::default()
+            (WorkspaceRegistry::default(), false, false)
         };
-
-        let mut cleaned = false;
-        let strip_if_changed = |slot: &mut PathBuf, dirty: &mut bool| {
-            let next = crate::strip_windows_verbatim_prefix(slot.clone());
-            if next != *slot {
-                *slot = next;
-                *dirty = true;
-            }
-        };
-        for p in &mut registry.projects {
-            strip_if_changed(&mut p.root_path, &mut cleaned);
-            for repo in &mut p.discovered_repos {
-                strip_if_changed(&mut repo.abs_path, &mut cleaned);
-            }
-            if let Some(hub) = &mut p.spec_hub {
-                strip_if_changed(&mut hub.path, &mut cleaned);
-            }
-            if crate::is_home_root(&p.root_path) && !p.discovered_repos.is_empty() {
-                p.discovered_repos.clear();
-                cleaned = true;
-            }
-        }
-        let bases_path = home.join("worktree-bases.json");
-        let bases_map: HashMap<String, HashMap<String, WorktreeBaseEntryCompat>> =
-            if bases_path.exists() {
-                fs::read_to_string(&bases_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-
-        let mut has_any_base = false;
-        for ws in &mut registry.workspaces {
-            let ws_key = ws.id.to_string();
-            if let WorkspaceKind::Physical {
-                path,
-                worktree_spec,
-            } = &mut ws.kind
-            {
-                strip_if_changed(path, &mut cleaned);
-                if let Some(spec) = worktree_spec {
-                    let repo_bases = bases_map.get(&ws_key);
-                    for repo in &mut spec.mounted_repos {
-                        strip_if_changed(&mut repo.origin_repo_path, &mut cleaned);
-                        strip_if_changed(&mut repo.worktree_path, &mut cleaned);
-                        if repo.base_branch.is_none()
-                            && let Some(entry) = repo_bases.and_then(|m| m.get(&repo.repo_name))
-                        {
-                            let (branch_opt, origin_opt) = entry.clone().into_branch_and_origin();
-                            if let Some(branch) = branch_opt {
-                                repo.base_branch = Some(branch);
-                                repo.base_origin = origin_opt;
-                                cleaned = true;
-                            }
-                        }
-                        if repo.base_branch.is_some() {
-                            has_any_base = true;
-                        }
-                    }
-                }
-            }
-        }
 
         let mut store = Self {
             registry_path,
@@ -158,6 +101,7 @@ impl ProjectStore {
         if store.ensure_default_workspaces() {
             cleaned = true;
         }
+        let bases_path = home.join("worktree-bases.json");
         if cleaned {
             let _ = store.save();
         } else if !bases_path.exists() && has_any_base {
@@ -742,6 +686,82 @@ impl ProjectStore {
             .collect();
         self.save()
     }
+}
+
+fn read_and_hydrate_registry(
+    home: &Path,
+    registry_path: &Path,
+) -> Result<(WorkspaceRegistry, bool, bool)> {
+    let raw = fs::read_to_string(registry_path)
+        .with_context(|| format!("读取注册表失败: {}", registry_path.display()))?;
+    let mut registry = serde_json::from_str::<WorkspaceRegistry>(&raw)
+        .with_context(|| format!("解析注册表 JSON 失败: {}", registry_path.display()))?;
+
+    let mut cleaned = false;
+    let strip_if_changed = |slot: &mut PathBuf, dirty: &mut bool| {
+        let next = crate::strip_windows_verbatim_prefix(slot.clone());
+        if next != *slot {
+            *slot = next;
+            *dirty = true;
+        }
+    };
+    for p in &mut registry.projects {
+        strip_if_changed(&mut p.root_path, &mut cleaned);
+        for repo in &mut p.discovered_repos {
+            strip_if_changed(&mut repo.abs_path, &mut cleaned);
+        }
+        if let Some(hub) = &mut p.spec_hub {
+            strip_if_changed(&mut hub.path, &mut cleaned);
+        }
+        if crate::is_home_root(&p.root_path) && !p.discovered_repos.is_empty() {
+            p.discovered_repos.clear();
+            cleaned = true;
+        }
+    }
+
+    let bases_path = home.join("worktree-bases.json");
+    let bases_map: HashMap<String, HashMap<String, WorktreeBaseEntryCompat>> = if bases_path.exists()
+    {
+        fs::read_to_string(&bases_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut has_any_base = false;
+    for ws in &mut registry.workspaces {
+        let ws_key = ws.id.to_string();
+        if let WorkspaceKind::Physical {
+            path,
+            worktree_spec,
+        } = &mut ws.kind
+        {
+            strip_if_changed(path, &mut cleaned);
+            if let Some(spec) = worktree_spec {
+                let repo_bases = bases_map.get(&ws_key);
+                for repo in &mut spec.mounted_repos {
+                    strip_if_changed(&mut repo.origin_repo_path, &mut cleaned);
+                    strip_if_changed(&mut repo.worktree_path, &mut cleaned);
+                    if repo.base_branch.is_none()
+                        && let Some(entry) = repo_bases.and_then(|m| m.get(&repo.repo_name))
+                    {
+                        let (branch_opt, origin_opt) = entry.clone().into_branch_and_origin();
+                        if let Some(branch) = branch_opt {
+                            repo.base_branch = Some(branch);
+                            repo.base_origin = origin_opt;
+                            cleaned = true;
+                        }
+                    }
+                    if repo.base_branch.is_some() {
+                        has_any_base = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok((registry, cleaned, has_any_base))
 }
 
 fn normalize_ref_repos(

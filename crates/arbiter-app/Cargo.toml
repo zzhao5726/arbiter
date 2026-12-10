@@ -24,3 +24,4 @@ tracing-subscriber.workspace = true
 trash.workspace = true
 uuid.workspace = true
 mermaid-rs-renderer.workspace = true
+image.workspace = true

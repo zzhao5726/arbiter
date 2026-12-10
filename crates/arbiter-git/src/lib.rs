@@ -5,6 +5,8 @@ pub use merge::*;
 pub mod three_way;
 pub use three_way::*;
 
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -410,20 +412,71 @@ pub fn collect_workspace_diffs(
     Ok(diffs_from_statuses(&statuses))
 }
 
-pub(crate) fn run_git_raw_with_index(
+pub(crate) fn run_git_raw_with_env(
     repo_dir: &Path,
-    index_path: Option<&Path>,
     args: &[&str],
+    extra_env: &[(&str, &OsStr)],
 ) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("core.quotepath=false")
         .arg("-C")
         .arg(repo_dir);
-    if let Some(idx) = index_path {
-        cmd.env("GIT_INDEX_FILE", idx);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     cmd.args(args).output()
+}
+
+pub(crate) fn run_git_raw_with_index(
+    repo_dir: &Path,
+    index_path: Option<&Path>,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    match index_path {
+        Some(idx) => run_git_raw_with_env(repo_dir, args, &[("GIT_INDEX_FILE", idx.as_os_str())]),
+        None => run_git_raw_with_env(repo_dir, args, &[]),
+    }
+}
+
+pub(crate) fn run_git_readonly_isolated(
+    repo_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &OsStr)],
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.untrackedCache=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("diff.external=")
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args);
+    cmd.output()
+}
+
+fn run_git_with_isolation(
+    repo_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &OsStr)],
+    force_readonly: bool,
+) -> std::io::Result<std::process::Output> {
+    if force_readonly {
+        run_git_readonly_isolated(repo_dir, args, extra_env)
+    } else {
+        run_git_raw_with_env(repo_dir, args, extra_env)
+    }
 }
 
 pub(crate) fn run_git_raw(repo_dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -672,6 +725,226 @@ fn scan_repo_status(repo_dir: &Path) -> Result<Vec<ChangedFile>> {
     Ok(files)
 }
 
+fn git_config_get_single(repo_dir: &Path, key: &str) -> Option<String> {
+    let out = run_git_raw(repo_dir, &["config", "--get", key]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_config_get_all(repo_dir: &Path, key: &str) -> Option<Vec<String>> {
+    let out = run_git_raw(repo_dir, &["config", "--get-all", key]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+fn is_git_false(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "false" | "no" | "0" | "off"
+    )
+}
+
+fn parse_git_bool_strict(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" | "" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn fallback_native_pull(repo_dir: &Path) -> Result<(bool, String)> {
+    let out = run_git_raw(repo_dir, &["pull", "--no-edit"])
+        .with_context(|| format!("执行 git pull 失败: {}", repo_dir.display()))?;
+    Ok((out.status.success(), combine_output(&out)))
+}
+
+fn parse_unique_fetch_head_oid(fetch_head_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(fetch_head_path).ok()?;
+    let mut oids: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '\t');
+        let oid = parts.next().map(str::trim).unwrap_or("");
+        let flag = parts.next().map(str::trim).unwrap_or("");
+        if flag == "not-for-merge" {
+            continue;
+        }
+        if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        oids.push(oid.to_string());
+    }
+    if oids.len() == 1 {
+        oids.pop()
+    } else {
+        None
+    }
+}
+
+fn is_git_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
+    let out = run_git_raw(repo_dir, &["merge-base", "--is-ancestor", ancestor, descendant]).ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+fn pull_upstream_with_zh_merge_msg(repo_dir: &Path, cur: &str) -> Result<(bool, String)> {
+    let cur = cur.trim();
+    if cur.is_empty()
+        || cur == "HEAD"
+        || !run_git_raw(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+            .is_ok_and(|o| o.status.success())
+    {
+        return fallback_native_pull(repo_dir);
+    }
+
+    // 1. 解析 rebase 有效值（branch.<cur>.rebase 覆盖 pull.rebase）
+    let branch_rebase = git_config_get_single(repo_dir, &format!("branch.{cur}.rebase"));
+    let pull_rebase = git_config_get_single(repo_dir, "pull.rebase");
+    let effective_rebase = branch_rebase.as_deref().or(pull_rebase.as_deref());
+    if let Some(val) = effective_rebase
+        && !is_git_false(val)
+    {
+        return fallback_native_pull(repo_dir);
+    }
+    let rebase_explicit_false = effective_rebase.is_some_and(is_git_false);
+
+    // 2. 解析 pull.squash
+    if let Some(val) = git_config_get_single(repo_dir, "pull.squash")
+        && !is_git_false(&val)
+    {
+        return fallback_native_pull(repo_dir);
+    }
+
+    // 3. 解析 ff 有效值（pull.ff 严格覆盖 merge.ff）
+    let pull_ff = git_config_get_single(repo_dir, "pull.ff");
+    let merge_ff = git_config_get_single(repo_dir, "merge.ff");
+    let effective_ff = pull_ff.as_deref().or(merge_ff.as_deref());
+    if effective_ff
+        .map(|v| v.trim().eq_ignore_ascii_case("only"))
+        .unwrap_or(false)
+    {
+        return fallback_native_pull(repo_dir);
+    }
+
+    // 4. 保护现代 Git 默认分叉报错决策：未显式允许合并提交则保留原生 git pull --no-edit
+    let pull_ff_explicit_non_only = pull_ff
+        .as_deref()
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("only") && parse_git_bool_strict(v).is_some());
+    if !rebase_explicit_false && !pull_ff_explicit_non_only {
+        return fallback_native_pull(repo_dir);
+    }
+
+    // 5. 校验单一 branch.<cur>.merge 与 branch.<cur>.remote
+    let Some(merge_refs) = git_config_get_all(repo_dir, &format!("branch.{cur}.merge")) else {
+        return fallback_native_pull(repo_dir);
+    };
+    let Some(remotes) = git_config_get_all(repo_dir, &format!("branch.{cur}.remote")) else {
+        return fallback_native_pull(repo_dir);
+    };
+    if merge_refs.len() != 1 || remotes.len() != 1 {
+        return fallback_native_pull(repo_dir);
+    }
+    let merge_ref = &merge_refs[0];
+    let remote = &remotes[0];
+    let short_merge = merge_ref.strip_prefix("refs/heads/").unwrap_or(merge_ref);
+    let upstream_display = run_git_raw(repo_dir, &["rev-parse", "--abbrev-ref", "@{u}"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if remote == "." {
+                short_merge.to_string()
+            } else {
+                format!("{remote}/{short_merge}")
+            }
+        });
+
+    let git_dir = resolve_git_dir(repo_dir)?;
+    let fetch_out = run_git_raw(repo_dir, &["fetch"])
+        .with_context(|| format!("执行 git fetch 失败: {}", repo_dir.display()))?;
+    let fetch_raw = combine_output(&fetch_out);
+    if !fetch_out.status.success() {
+        return Ok((false, fetch_raw));
+    }
+
+    let Some(fetched_oid) = parse_unique_fetch_head_oid(&git_dir.join("FETCH_HEAD")) else {
+        return fallback_native_pull(repo_dir);
+    };
+
+    let pull_autostash = git_config_get_single(repo_dir, "pull.autoStash");
+    let merge_autostash = git_config_get_single(repo_dir, "merge.autoStash");
+    let auto_stash = pull_autostash
+        .as_deref()
+        .or(merge_autostash.as_deref())
+        .and_then(parse_git_bool_strict);
+    let autostash_flag = match auto_stash {
+        Some(true) => Some("--autostash"),
+        Some(false) => Some("--no-autostash"),
+        None => None,
+    };
+
+    let ff_is_false = effective_ff.is_some_and(is_git_false);
+
+    if is_git_ancestor(repo_dir, &fetched_oid, "HEAD") == Some(true) {
+        let mut msg = fetch_raw;
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str("Already up to date.");
+        return Ok((true, msg));
+    }
+
+    let merge_out = if !ff_is_false && is_git_ancestor(repo_dir, "HEAD", &fetched_oid) == Some(true) {
+        let mut args = vec!["merge", "--ff-only"];
+        if let Some(flag) = autostash_flag {
+            args.push(flag);
+        }
+        args.push(&fetched_oid);
+        run_git_raw(repo_dir, &args)
+            .with_context(|| format!("执行 git merge --ff-only 失败: {}", repo_dir.display()))?
+    } else {
+        let merge_msg = format!("chore(合并): 拉取并合并 {upstream_display} 至 {cur}");
+        let mut args = vec!["merge", "--no-edit"];
+        if ff_is_false {
+            args.push("--no-ff");
+        }
+        if let Some(flag) = autostash_flag {
+            args.push(flag);
+        }
+        args.push("-m");
+        args.push(&merge_msg);
+        args.push(&fetched_oid);
+        run_git_raw(repo_dir, &args)
+            .with_context(|| format!("执行 git merge 失败: {}", repo_dir.display()))?
+    };
+
+    let merge_raw = combine_output(&merge_out);
+    let full_raw = match (fetch_raw.is_empty(), merge_raw.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => fetch_raw,
+        (true, false) => merge_raw,
+        (false, false) => format!("{fetch_raw}\n{merge_raw}"),
+    };
+    Ok((merge_out.status.success(), full_raw))
+}
+
 /// 一键拉取当前仓库代码（优先使用 upstream；无 upstream 时自动 fetch 并尝试合并 origin/<当前分支>）
 pub fn pull_repo(repo_dir: &Path, repo_name: &str) -> GitRepoOpOutcome {
     if !has_origin_remote(repo_dir) && !has_upstream(repo_dir) {
@@ -685,11 +958,10 @@ pub fn pull_repo(repo_dir: &Path, repo_name: &str) -> GitRepoOpOutcome {
     }
 
     if has_upstream(repo_dir) {
-        match run_git_raw(repo_dir, &["pull", "--no-edit"]) {
-            Ok(out) => {
-                let raw = combine_output(&out);
+        let cur = current_branch(repo_dir);
+        match pull_upstream_with_zh_merge_msg(repo_dir, &cur) {
+            Ok((ok, raw)) => {
                 let conflict = is_merging(repo_dir);
-                let ok = out.status.success();
                 GitRepoOpOutcome {
                     repo_name: repo_name.to_string(),
                     success: ok,
@@ -734,7 +1006,11 @@ pub fn pull_repo(repo_dir: &Path, repo_name: &str) -> GitRepoOpOutcome {
         let remote_branch = format!("origin/{cur}");
         let remote_ref = format!("refs/remotes/{remote_branch}");
         if ref_exists(repo_dir, &remote_ref) {
-            match run_git_raw(repo_dir, &["merge", "--no-edit", &remote_branch]) {
+            let merge_msg = format!("chore(合并): 拉取并合并 {remote_branch} 至 {cur}");
+            match run_git_raw(
+                repo_dir,
+                &["merge", "--no-edit", "-m", &merge_msg, &remote_branch],
+            ) {
                 Ok(m_out) => {
                     let m_raw = combine_output(&m_out);
                     if !m_raw.is_empty() {
@@ -855,13 +1131,12 @@ pub fn merge_into_current_branch(
     }
 
     if has_upstream(repo_dir) {
-        match run_git_raw(repo_dir, &["pull", "--no-edit"]) {
-            Ok(p_out) => {
-                let p_raw = combine_output(&p_out);
+        match pull_upstream_with_zh_merge_msg(repo_dir, &cur) {
+            Ok((ok, p_raw)) => {
                 if !p_raw.is_empty() {
                     raw_parts.push(p_raw);
                 }
-                if !p_out.status.success() {
+                if !ok {
                     let full_raw = raw_parts.join("\n");
                     let conflict = is_merging(repo_dir);
                     return GitRepoOpOutcome {
@@ -889,7 +1164,11 @@ pub fn merge_into_current_branch(
     } else if has_remote && !cur.is_empty() && cur != "HEAD" {
         let cur_remote = format!("origin/{cur}");
         if ref_exists(repo_dir, &format!("refs/remotes/{cur_remote}")) {
-            match run_git_raw(repo_dir, &["merge", "--no-edit", &cur_remote]) {
+            let merge_msg = format!("chore(合并): 拉取并合并 {cur_remote} 至 {cur}");
+            match run_git_raw(
+                repo_dir,
+                &["merge", "--no-edit", "-m", &merge_msg, &cur_remote],
+            ) {
                 Ok(m_out) => {
                     let m_raw = combine_output(&m_out);
                     if !m_raw.is_empty() {
@@ -946,7 +1225,11 @@ pub fn merge_into_current_branch(
     };
 
     // 3. 将最新源分支合并进当前分支
-    match run_git_raw(repo_dir, &["merge", "--no-edit", &merge_target]) {
+    let merge_msg = format!("chore(合并): 合并 {merge_target} 至 {cur}");
+    match run_git_raw(
+        repo_dir,
+        &["merge", "--no-edit", "-m", &merge_msg, &merge_target],
+    ) {
         Ok(out) => {
             let m_raw = combine_output(&out);
             if !m_raw.is_empty() {
@@ -1226,9 +1509,106 @@ fn resolve_git_dir(repo_dir: &Path) -> Result<PathBuf> {
     })
 }
 
-fn expand_partial_commit_paths(repo_dir: &Path, paths: &[String]) -> Result<Vec<String>> {
-    let status_files = scan_repo_status(repo_dir)?;
-    let mut seen = std::collections::HashSet::new();
+fn resolve_git_common_dir_readonly(repo_dir: &Path) -> Result<PathBuf> {
+    let out = run_git_readonly_isolated(repo_dir, &["rev-parse", "--git-common-dir"], &[])
+        .with_context(|| format!("解析 Git 公共目录失败: {}", repo_dir.display()))?;
+    if !out.status.success() {
+        bail!("当前目录不是有效的 Git 仓库: {}", combine_output(&out));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        bail!("无法解析 Git 公共目录路径");
+    }
+    let p = PathBuf::from(&raw);
+    Ok(if p.is_absolute() {
+        p
+    } else {
+        repo_dir.join(p)
+    })
+}
+
+fn resolve_base_tree_with_isolation(
+    repo_dir: &Path,
+    force_readonly: bool,
+) -> Result<(bool, String)> {
+    let has_head = run_git_with_isolation(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        &[],
+        force_readonly,
+    )
+    .is_ok_and(|o| o.status.success());
+    if has_head {
+        return Ok((true, "HEAD".to_string()));
+    }
+    let empty_tree_out = run_git_with_isolation(
+        repo_dir,
+        &["hash-object", "-t", "tree", "--stdin"],
+        &[],
+        force_readonly,
+    )
+    .with_context(|| format!("计算空树 OID 失败: {}", repo_dir.display()))?;
+    if !empty_tree_out.status.success() {
+        bail!("计算空树 OID 失败: {}", combine_output(&empty_tree_out));
+    }
+    let empty_oid = String::from_utf8_lossy(&empty_tree_out.stdout)
+        .trim()
+        .to_string();
+    if empty_oid.is_empty() {
+        bail!("计算空树 OID 返回为空");
+    }
+    Ok((false, empty_oid))
+}
+
+/// 纯索引/树展开部分提交路径（取消 `git status`，绝不触发选集外工作区过滤器）
+fn expand_partial_commit_paths_readonly(
+    repo_dir: &Path,
+    paths: &[String],
+    base_tree: &str,
+) -> Result<Vec<String>> {
+    let mut renames: Vec<(String, String)> = Vec::new();
+    let out = run_git_readonly_isolated(
+        repo_dir,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--raw",
+            "-M",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            base_tree,
+        ],
+        &[],
+    )
+    .with_context(|| format!("读取索引重命名映射失败: {}", repo_dir.display()))?;
+    if out.status.success() {
+        let mut parts = out.stdout.split(|&b| b == 0);
+        while let Some(header_bytes) = parts.next() {
+            if header_bytes.is_empty() {
+                continue;
+            }
+            let header = String::from_utf8_lossy(header_bytes);
+            if !header.starts_with(':') {
+                continue;
+            }
+            let status = header.split_whitespace().last().unwrap_or("");
+            let Some(p1_bytes) = parts.next() else {
+                break;
+            };
+            let p1 = String::from_utf8_lossy(p1_bytes).to_string();
+            if status.starts_with('R') || status.starts_with('C') {
+                let Some(p2_bytes) = parts.next() else {
+                    break;
+                };
+                let p2 = String::from_utf8_lossy(p2_bytes).to_string();
+                renames.push((p1, p2));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
     let mut expanded = Vec::new();
     let mut push_unique = |p: String| {
         if !p.is_empty() && seen.insert(p.clone()) {
@@ -1240,24 +1620,105 @@ fn expand_partial_commit_paths(repo_dir: &Path, paths: &[String]) -> Result<Vec<
         if raw.trim().is_empty() {
             continue;
         }
-        if let Some(f) = status_files.iter().find(|f| f.rel_path == *raw) {
-            if let Some(orig) = &f.orig_path {
-                push_unique(orig.clone());
-            }
-            push_unique(f.rel_path.clone());
-        } else if let Some(f) = status_files
+        if let Some((orig, new_p)) = renames
             .iter()
-            .find(|f| f.orig_path.as_deref() == Some(raw.as_str()))
+            .find(|(orig, new_p)| new_p == raw || orig == raw)
         {
-            if let Some(orig) = &f.orig_path {
-                push_unique(orig.clone());
-            }
-            push_unique(f.rel_path.clone());
+            push_unique(orig.clone());
+            push_unique(new_p.clone());
         } else {
             push_unique(raw.clone());
         }
     }
     Ok(expanded)
+}
+
+struct PopulatedTempIndex {
+    effective_add_paths: Vec<String>,
+    #[allow(dead_code)]
+    noop_vanished_paths: Vec<String>,
+}
+
+/// 共享临时索引装配：过滤无 HEAD 仓已暂存后磁盘删除路径（AD），有效选集为空时早退跳过 `add -A --`
+fn populate_selected_temp_index(
+    repo_dir: &Path,
+    expanded_paths: &[String],
+    idx_path: &Path,
+    env_overrides: &[(&str, &OsStr)],
+    force_readonly: bool,
+) -> Result<PopulatedTempIndex> {
+    let (has_head, _base_tree) = resolve_base_tree_with_isolation(repo_dir, force_readonly)?;
+    let mut full_env: Vec<(&str, &OsStr)> = Vec::with_capacity(env_overrides.len() + 1);
+    full_env.push(("GIT_INDEX_FILE", idx_path.as_os_str()));
+    full_env.extend_from_slice(env_overrides);
+
+    let mut base_tree_paths: HashSet<String> = HashSet::new();
+    if has_head {
+        let rt_out = run_git_with_isolation(
+            repo_dir,
+            &["read-tree", "HEAD"],
+            &full_env,
+            force_readonly,
+        )
+        .with_context(|| format!("构建临时索引失败: {}", repo_dir.display()))?;
+        if !rt_out.status.success() {
+            bail!("构建临时索引失败: {}", combine_output(&rt_out));
+        }
+
+        let ls_out = run_git_with_isolation(
+            repo_dir,
+            &["ls-files", "-z"],
+            &full_env,
+            force_readonly,
+        )
+        .with_context(|| format!("读取临时基线索引路径失败: {}", repo_dir.display()))?;
+        if !ls_out.status.success() {
+            bail!("读取临时基线索引路径失败: {}", combine_output(&ls_out));
+        }
+        for entry in ls_out.stdout.split(|&b| b == 0) {
+            if !entry.is_empty() {
+                base_tree_paths.insert(String::from_utf8_lossy(entry).to_string());
+            }
+        }
+    }
+
+    let mut effective_add_paths = Vec::new();
+    let mut noop_vanished_paths = Vec::new();
+    for p in expanded_paths {
+        let in_base_tree = base_tree_paths.contains(p);
+        let on_disk = fs::symlink_metadata(repo_dir.join(p)).is_ok();
+        if in_base_tree || on_disk {
+            effective_add_paths.push(p.clone());
+        } else {
+            noop_vanished_paths.push(p.clone());
+        }
+    }
+
+    if effective_add_paths.is_empty() {
+        return Ok(PopulatedTempIndex {
+            effective_add_paths,
+            noop_vanished_paths,
+        });
+    }
+
+    let mut add_args: Vec<&str> = Vec::with_capacity(effective_add_paths.len() + 4);
+    add_args.push("--literal-pathspecs");
+    add_args.push("add");
+    add_args.push("-A");
+    add_args.push("--");
+    for p in &effective_add_paths {
+        add_args.push(p.as_str());
+    }
+    let add_out = run_git_with_isolation(repo_dir, &add_args, &full_env, force_readonly)
+        .with_context(|| format!("执行部分 git add 失败: {}", repo_dir.display()))?;
+    if !add_out.status.success() {
+        bail!("git add 指定文件失败: {}", combine_output(&add_out));
+    }
+
+    Ok(PopulatedTempIndex {
+        effective_add_paths,
+        noop_vanished_paths,
+    })
 }
 
 fn commit_selected_paths_isolated(
@@ -1276,35 +1737,18 @@ fn commit_selected_paths_isolated(
         }
     }
 
-    let expanded_paths = expand_partial_commit_paths(repo_dir, paths)?;
+    let (_, base_tree) = resolve_base_tree_with_isolation(repo_dir, true)?;
+    let expanded_paths = expand_partial_commit_paths_readonly(repo_dir, paths, &base_tree)?;
     if expanded_paths.is_empty() {
         bail!("请至少勾选 1 个要提交的文件");
     }
 
     let temp_index = TempIndexGuard::new(&git_dir);
     let idx_path = temp_index.path.as_path();
-
-    let has_head = run_git_raw(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
-        .is_ok_and(|o| o.status.success());
-    if has_head {
-        let rt_out = run_git_raw_with_index(repo_dir, Some(idx_path), &["read-tree", "HEAD"])
-            .with_context(|| format!("构建临时索引失败: {}", repo_dir.display()))?;
-        if !rt_out.status.success() {
-            bail!("构建临时索引失败: {}", combine_output(&rt_out));
-        }
-    }
-
-    let mut add_args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 3);
-    add_args.push("add");
-    add_args.push("-A");
-    add_args.push("--");
-    for p in &expanded_paths {
-        add_args.push(p.as_str());
-    }
-    let add_out = run_git_raw_with_index(repo_dir, Some(idx_path), &add_args)
-        .with_context(|| format!("执行部分 git add 失败: {}", repo_dir.display()))?;
-    if !add_out.status.success() {
-        bail!("git add 指定文件失败: {}", combine_output(&add_out));
+    let populated =
+        populate_selected_temp_index(repo_dir, &expanded_paths, idx_path, &[], false)?;
+    if populated.effective_add_paths.is_empty() {
+        bail!("所选文件没有可提交的变更");
     }
 
     let diff_out =
@@ -1324,7 +1768,8 @@ fn commit_selected_paths_isolated(
     }
 
     // 提交成功后同步真实索引中已提交路径的 HEAD 状态，保留未勾选的既有暂存文件
-    let mut reset_args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 3);
+    let mut reset_args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 4);
+    reset_args.push("--literal-pathspecs");
     reset_args.push("reset");
     reset_args.push("HEAD");
     reset_args.push("--");
@@ -1335,11 +1780,604 @@ fn commit_selected_paths_isolated(
         .with_context(|| format!("同步真实索引失败: {}", repo_dir.display()))?;
     if !reset_out.status.success() {
         for p in &expanded_paths {
-            let _ = run_git_raw(repo_dir, &["reset", "HEAD", "--", p.as_str()]);
+            let _ = run_git_raw(
+                repo_dir,
+                &["--literal-pathspecs", "reset", "HEAD", "--", p.as_str()],
+            );
         }
     }
 
     Ok(first_line_or(&raw, "提交成功"))
+}
+
+/// 阶段交付与 Diff 页按需 AI 生成提交说明用的只读部分提交 Diff 快照
+#[derive(Debug, Clone)]
+pub struct SelectedDiffForAi {
+    pub files: Vec<String>,
+    pub stat_summary: String,
+    pub diff_excerpt: String,
+    pub fingerprint: String,
+    pub truncated: bool,
+}
+
+struct AiDiffTempDirGuard {
+    root: PathBuf,
+    index_path: PathBuf,
+    objects_dir: PathBuf,
+}
+
+impl AiDiffTempDirGuard {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("arbiter-ai-diff-{}", uuid::Uuid::new_v4()));
+        let index_path = root.join("index");
+        let objects_dir = root.join("objects");
+        fs::create_dir_all(&objects_dir)
+            .with_context(|| format!("创建 AI Diff 隔离临时目录失败: {}", objects_dir.display()))?;
+        Ok(Self {
+            root,
+            index_path,
+            objects_dir,
+        })
+    }
+}
+
+impl Drop for AiDiffTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn build_ai_alternate_object_dirs(git_common_dir: &Path) -> Result<OsString> {
+    let common_objects = git_common_dir.join("objects");
+    let mut dirs: Vec<PathBuf> = vec![common_objects.clone()];
+    let alternates_file = common_objects.join("info").join("alternates");
+    if let Ok(text) = fs::read_to_string(&alternates_file) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                common_objects.join(p)
+            };
+            if !dirs.contains(&resolved) {
+                dirs.push(resolved);
+            }
+        }
+    }
+    if let Some(existing) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    std::env::join_paths(dirs).context("拼接 GIT_ALTERNATE_OBJECT_DIRECTORIES 失败")
+}
+
+fn check_active_filters_readonly(repo_dir: &Path, expanded_paths: &[String]) -> Result<()> {
+    if expanded_paths.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(expanded_paths.len() + 5);
+    args.push("--literal-pathspecs");
+    args.push("check-attr");
+    args.push("-z");
+    args.push("filter");
+    args.push("--");
+    for p in expanded_paths {
+        args.push(p.as_str());
+    }
+    let out = run_git_readonly_isolated(repo_dir, &args, &[])
+        .with_context(|| format!("检查 Git filter 属性失败: {}", repo_dir.display()))?;
+    if !out.status.success() {
+        bail!("检查 Git filter 属性失败: {}", combine_output(&out));
+    }
+
+    let mut filter_names = BTreeSet::new();
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let (Some(_path), Some(attr), Some(val)) = (parts.next(), parts.next(), parts.next()) {
+        if String::from_utf8_lossy(attr) != "filter" {
+            continue;
+        }
+        let name = String::from_utf8_lossy(val);
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !matches!(trimmed, "unspecified" | "unset" | "set") {
+            filter_names.insert(trimmed.to_string());
+        }
+    }
+
+    for name in filter_names {
+        for suffix in ["clean", "process"] {
+            let key = format!("filter.{name}.{suffix}");
+            if let Ok(cfg_out) =
+                run_git_readonly_isolated(repo_dir, &["config", "--get", &key], &[])
+                && cfg_out.status.success()
+                && !String::from_utf8_lossy(&cfg_out.stdout).trim().is_empty()
+            {
+                bail!("UnsafeGitFilter: 选中路径命中外部过滤器 {key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buffer: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        let mut offset = 0;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            offset += take;
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buffer);
+                self.buf_len = 0;
+            }
+        }
+        while offset + 64 <= data.len() {
+            let block: &[u8; 64] = data[offset..offset + 64].try_into().expect("64 bytes");
+            Self::compress(&mut self.state, block);
+            offset += 64;
+        }
+        if offset < data.len() {
+            let rem = data.len() - offset;
+            self.buffer[..rem].copy_from_slice(&data[offset..]);
+            self.buf_len = rem;
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let total_bits = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            let pad_len = if self.buf_len < 56 {
+                56 - self.buf_len
+            } else {
+                64 - self.buf_len
+            };
+            self.update(&vec![0u8; pad_len]);
+        }
+        self.update(&total_bits.to_be_bytes());
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+fn compute_ai_diff_fingerprint(
+    has_head: bool,
+    expanded_paths: &[String],
+    raw_diff_z_bytes: &[u8],
+) -> String {
+    let mut sorted_paths = expanded_paths.to_vec();
+    sorted_paths.sort();
+
+    let mut hasher = Sha256::new();
+    hasher.update(&[u8::from(has_head)]);
+    hasher.update(&(sorted_paths.len() as u64).to_le_bytes());
+    for p in &sorted_paths {
+        hasher.update(&(p.len() as u64).to_le_bytes());
+        hasher.update(p.as_bytes());
+    }
+    hasher.update(&(raw_diff_z_bytes.len() as u64).to_le_bytes());
+    hasher.update(raw_diff_z_bytes);
+    hasher.finish_hex()
+}
+
+struct RawCachedDiffEntry {
+    rel_path: String,
+    old_mode: String,
+    new_mode: String,
+    new_oid: String,
+    status: String,
+}
+
+fn parse_raw_diff_z_entries(stdout: &[u8]) -> Vec<RawCachedDiffEntry> {
+    let mut entries = Vec::new();
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(header_bytes) = parts.next() {
+        if header_bytes.is_empty() {
+            continue;
+        }
+        let header = String::from_utf8_lossy(header_bytes);
+        if !header.starts_with(':') {
+            continue;
+        }
+        let cols: Vec<&str> = header[1..].split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let old_mode = cols[0].to_string();
+        let new_mode = cols[1].to_string();
+        let new_oid = cols[3].to_string();
+        let status = cols[4].to_string();
+        let Some(p1_bytes) = parts.next() else {
+            break;
+        };
+        let p1 = String::from_utf8_lossy(p1_bytes).to_string();
+        let rel_path = if status.starts_with('R') || status.starts_with('C') {
+            let Some(p2_bytes) = parts.next() else {
+                break;
+            };
+            String::from_utf8_lossy(p2_bytes).to_string()
+        } else {
+            p1
+        };
+        if !rel_path.is_empty() {
+            entries.push(RawCachedDiffEntry {
+                rel_path,
+                old_mode,
+                new_mode,
+                new_oid,
+                status,
+            });
+        }
+    }
+    entries
+}
+
+fn parse_numstat_z_binary_paths(stdout: &[u8]) -> HashSet<String> {
+    let mut binary_paths = HashSet::new();
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(rec_bytes) = parts.next() {
+        if rec_bytes.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(rec_bytes);
+        let mut cols = rec.splitn(3, '\t');
+        let added = cols.next().unwrap_or("");
+        let deleted = cols.next().unwrap_or("");
+        let path_part = cols.next().unwrap_or("");
+        let rel_path = if path_part.is_empty() {
+            let _old = parts.next();
+            parts
+                .next()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_default()
+        } else {
+            path_part.to_string()
+        };
+        if (added == "-" || deleted == "-") && !rel_path.is_empty() {
+            binary_paths.insert(rel_path);
+        }
+    }
+    binary_paths
+}
+
+fn is_ai_diff_lockfile(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "go.sum"
+    )
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+/// 在全只读隔离环境采集选定文件等价部分提交的 Diff 快照与完整指纹（`.git/` 零写入）
+pub fn collect_selected_files_diff_for_ai(
+    repo_dir: &Path,
+    selected_files: &[String],
+    max_bytes: usize,
+) -> anyhow::Result<SelectedDiffForAi> {
+    if selected_files.is_empty() {
+        return Ok(SelectedDiffForAi {
+            files: Vec::new(),
+            stat_summary: String::new(),
+            diff_excerpt: String::new(),
+            fingerprint: compute_ai_diff_fingerprint(false, &[], &[]),
+            truncated: false,
+        });
+    }
+
+    let (has_head, base_tree) = resolve_base_tree_with_isolation(repo_dir, true)?;
+    let expanded_paths =
+        expand_partial_commit_paths_readonly(repo_dir, selected_files, &base_tree)?;
+    if expanded_paths.is_empty() {
+        return Ok(SelectedDiffForAi {
+            files: Vec::new(),
+            stat_summary: String::new(),
+            diff_excerpt: String::new(),
+            fingerprint: compute_ai_diff_fingerprint(has_head, &[], &[]),
+            truncated: false,
+        });
+    }
+
+    // 触碰工作区内容前先检查选中路径是否命中活跃 clean/process 外部过滤器
+    check_active_filters_readonly(repo_dir, &expanded_paths)?;
+
+    let git_common_dir = resolve_git_common_dir_readonly(repo_dir)?;
+    let guard = AiDiffTempDirGuard::new()?;
+    let alt_objects = build_ai_alternate_object_dirs(&git_common_dir)?;
+    let obj_envs: [(&str, &OsStr); 2] = [
+        ("GIT_OBJECT_DIRECTORY", guard.objects_dir.as_os_str()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_objects.as_os_str()),
+    ];
+
+    let populated = populate_selected_temp_index(
+        repo_dir,
+        &expanded_paths,
+        &guard.index_path,
+        &obj_envs,
+        true,
+    )?;
+    if populated.effective_add_paths.is_empty() {
+        return Ok(SelectedDiffForAi {
+            files: Vec::new(),
+            stat_summary: String::new(),
+            diff_excerpt: String::new(),
+            fingerprint: compute_ai_diff_fingerprint(has_head, &expanded_paths, &[]),
+            truncated: false,
+        });
+    }
+
+    let full_env: [(&str, &OsStr); 3] = [
+        ("GIT_INDEX_FILE", guard.index_path.as_os_str()),
+        ("GIT_OBJECT_DIRECTORY", guard.objects_dir.as_os_str()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt_objects.as_os_str()),
+    ];
+
+    let raw_out = run_git_readonly_isolated(
+        repo_dir,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base_tree,
+        ],
+        &full_env,
+    )
+    .with_context(|| format!("采集部分提交 raw diff 失败: {}", repo_dir.display()))?;
+    if !raw_out.status.success() {
+        bail!("采集部分提交 raw diff 失败: {}", combine_output(&raw_out));
+    }
+
+    let fingerprint = compute_ai_diff_fingerprint(has_head, &expanded_paths, &raw_out.stdout);
+    let raw_entries = parse_raw_diff_z_entries(&raw_out.stdout);
+    if raw_entries.is_empty() {
+        return Ok(SelectedDiffForAi {
+            files: Vec::new(),
+            stat_summary: String::new(),
+            diff_excerpt: String::new(),
+            fingerprint,
+            truncated: false,
+        });
+    }
+
+    let files: Vec<String> = raw_entries.iter().map(|e| e.rel_path.clone()).collect();
+
+    let stat_out = run_git_readonly_isolated(
+        repo_dir,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            &base_tree,
+        ],
+        &full_env,
+    )
+    .with_context(|| format!("采集部分提交 stat 失败: {}", repo_dir.display()))?;
+    let stat_summary = if stat_out.status.success() {
+        String::from_utf8_lossy(&stat_out.stdout).trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let numstat_out = run_git_readonly_isolated(
+        repo_dir,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base_tree,
+        ],
+        &full_env,
+    )
+    .with_context(|| format!("采集部分提交 numstat 失败: {}", repo_dir.display()))?;
+    let binary_paths = if numstat_out.status.success() {
+        parse_numstat_z_binary_paths(&numstat_out.stdout)
+    } else {
+        HashSet::new()
+    };
+
+    let mut symlink_notes = Vec::new();
+    let mut filtered_text_paths = Vec::new();
+    for entry in &raw_entries {
+        if entry.new_mode == "120000" {
+            let target = run_git_readonly_isolated(
+                repo_dir,
+                &["cat-file", "blob", &entry.new_oid],
+                &full_env,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .or_else(|| {
+                fs::read_link(repo_dir.join(&entry.rel_path))
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            })
+            .unwrap_or_default();
+            symlink_notes.push(format!(
+                "symlink (mode 120000): {} -> {}",
+                entry.rel_path, target
+            ));
+            continue;
+        }
+        if entry.old_mode == "120000" && entry.new_mode == "000000" {
+            symlink_notes.push(format!("symlink deleted (mode 120000): {}", entry.rel_path));
+            continue;
+        }
+        if is_ai_diff_lockfile(&entry.rel_path) || binary_paths.contains(&entry.rel_path) {
+            continue;
+        }
+        if !entry.status.starts_with('D') && !entry.new_oid.bytes().all(|b| b == b'0') {
+            let is_nul_bin = run_git_readonly_isolated(
+                repo_dir,
+                &["cat-file", "blob", &entry.new_oid],
+                &full_env,
+            )
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| o.stdout.iter().take(8192).any(|&b| b == 0));
+            if is_nul_bin {
+                continue;
+            }
+        }
+        filtered_text_paths.push(entry.rel_path.clone());
+    }
+
+    let mut raw_excerpt = symlink_notes.join("\n");
+    if !filtered_text_paths.is_empty() {
+        let mut diff_args: Vec<&str> = Vec::with_capacity(filtered_text_paths.len() + 10);
+        diff_args.push("--literal-pathspecs");
+        diff_args.push("diff");
+        diff_args.push("--cached");
+        diff_args.push("-M");
+        diff_args.push("--no-ext-diff");
+        diff_args.push("--no-textconv");
+        diff_args.push("--unified=2");
+        diff_args.push(&base_tree);
+        diff_args.push("--");
+        for p in &filtered_text_paths {
+            diff_args.push(p.as_str());
+        }
+        let diff_out = run_git_readonly_isolated(repo_dir, &diff_args, &full_env)
+            .with_context(|| format!("采集部分提交 unified diff 失败: {}", repo_dir.display()))?;
+        if !diff_out.status.success() {
+            bail!(
+                "采集部分提交 unified diff 失败: {}",
+                combine_output(&diff_out)
+            );
+        }
+        let text_diff = String::from_utf8_lossy(&diff_out.stdout);
+        let trimmed_diff = text_diff.trim();
+        if !trimmed_diff.is_empty() {
+            if !raw_excerpt.is_empty() {
+                raw_excerpt.push_str("\n\n");
+            }
+            raw_excerpt.push_str(trimmed_diff);
+        }
+    }
+
+    let (diff_excerpt, truncated) = truncate_utf8_bytes(&raw_excerpt, max_bytes);
+    Ok(SelectedDiffForAi {
+        files,
+        stat_summary,
+        diff_excerpt,
+        fingerprint,
+        truncated,
+    })
 }
 
 /// 支持部分勾选文件暂存并提交（selected_paths 为 None 时提交全部变更）

@@ -133,13 +133,16 @@ fn collect_scannable_files(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let in_home_root = arbiter_workspace::is_home_root(dir);
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if p.is_dir() {
-            if !is_ignored_dir_name(&name) {
+            if !is_ignored_dir_name(&name)
+                && (!in_home_root || !arbiter_workspace::is_protected_home_subdir(&p))
+            {
                 dirs.push(p);
             }
         } else if p.is_file() && name != ".DS_Store" && !is_image_preview_file(&p) {
@@ -183,7 +186,18 @@ pub fn scan_workspace_text(
     let mut seen_files = HashSet::new();
     let mut candidate_files = Vec::new();
 
+    if !roots.is_empty()
+        && roots
+            .iter()
+            .all(|(_, root_path)| arbiter_workspace::is_home_root(root_path))
+    {
+        bail!("当前目录为用户主目录，已禁止全盘文本扫描，请打开具体项目目录");
+    }
+
     for (repo_name, root_path) in roots {
+        if arbiter_workspace::is_home_root(root_path) {
+            continue;
+        }
         if root_path.is_dir() {
             collect_scannable_files(
                 root_path,

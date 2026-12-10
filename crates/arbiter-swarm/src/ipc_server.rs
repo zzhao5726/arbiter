@@ -25,7 +25,29 @@ pub struct ActiveIpcRecord {
     pub endpoint: String,
     pub auth_token: String,
     pub updated_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
 }
+
+/// IPC 客户端与目标服务端应用风味不一致错误（非瞬态错误，禁止退避重试）
+#[derive(Debug, Clone)]
+pub struct IpcFlavorMismatchError {
+    pub client_flavor: String,
+    pub server_flavor: String,
+    pub endpoint: String,
+}
+
+impl std::fmt::Display for IpcFlavorMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "IPC 风味冲突: 客户端风味为 \"{}\"，目标服务端 ({}) 风味为 \"{}\"",
+            self.client_flavor, self.endpoint, self.server_flavor
+        )
+    }
+}
+
+impl std::error::Error for IpcFlavorMismatchError {}
 
 /// 跨平台本地 IPC 服务（Unix 走 Domain Socket，Windows 走 127.0.0.1 回环 TCP + Token）
 pub struct IpcServer {
@@ -142,6 +164,10 @@ impl IpcServer {
             endpoint: endpoint.clone(),
             auth_token,
             updated_at_unix,
+            flavor: Some(
+                arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
+                    .to_string(),
+            ),
         };
         let bytes = serde_json::to_vec_pretty(&record).context("序列化 IPC 发现记录失败")?;
         arbiter_workspace::atomic_write_bytes(&active_record_path, &bytes, true)
@@ -270,6 +296,7 @@ pub fn send_ipc_request_with_discovery(
     max_wait: Duration,
 ) -> Result<IpcResponse> {
     const BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1000];
+    let current_flavor = arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor());
     let fallback_ep = fallback_endpoint.map(str::trim).filter(|s| !s.is_empty());
     let fallback_tok = fallback_token.unwrap_or_default();
     let start = Instant::now();
@@ -279,6 +306,16 @@ pub fn send_ipc_request_with_discovery(
     loop {
         let outcome: Result<(String, String, IpcResponse)> = (|| {
             if let Some(rec) = read_active_ipc_record(arbiter_home) {
+                if let Some(ref server_flavor) = rec.flavor
+                    && server_flavor != current_flavor
+                {
+                    return Err(IpcFlavorMismatchError {
+                        client_flavor: current_flavor.to_string(),
+                        server_flavor: server_flavor.clone(),
+                        endpoint: rec.endpoint.clone(),
+                    }
+                    .into());
+                }
                 let env = build_envelope(rec.auth_token.clone());
                 match send_ipc_request(&rec.endpoint, &env) {
                     Ok(resp) => return Ok((rec.endpoint, rec.auth_token, resp)),
@@ -322,6 +359,16 @@ pub fn send_ipc_request_with_discovery(
                     && let Some(fresh) = read_active_ipc_record(arbiter_home)
                     && (fresh.endpoint != used_ep || fresh.auth_token != used_tok)
                 {
+                    if let Some(ref server_flavor) = fresh.flavor
+                        && server_flavor != current_flavor
+                    {
+                        return Err(IpcFlavorMismatchError {
+                            client_flavor: current_flavor.to_string(),
+                            server_flavor: server_flavor.clone(),
+                            endpoint: fresh.endpoint,
+                        }
+                        .into());
+                    }
                     auth_refreshed = true;
                     let fresh_env = build_envelope(fresh.auth_token);
                     match send_ipc_request(&fresh.endpoint, &fresh_env) {
