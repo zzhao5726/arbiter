@@ -388,20 +388,6 @@ impl SwarmHub {
         }
     }
 
-    /// 批量失效指定工作区的磁盘派生缓存（仅清理 session_records / flow_config / flow_overlays，不触发 spec_dirty，不触碰 terminals / inboxes）
-    pub fn invalidate_workspace_disk_caches(&self, workspace_ids: &[Uuid]) {
-        if let Ok(mut map) = self.workspaces.lock() {
-            for ws_id in workspace_ids {
-                if let Some(ws) = map.get_mut(ws_id) {
-                    ws.session_records = None;
-                    ws.flow_config = None;
-                    ws.flow_overlays.clear();
-                }
-            }
-        }
-        self.notify_ui();
-    }
-
     pub fn is_workspace_restored(&self, ws_id: Uuid) -> bool {
         self.restored_workspaces
             .lock()
@@ -4144,6 +4130,17 @@ impl SwarmHub {
 
     /// 处理来自 arbiter-ctl 的本地 IPC 请求
     pub fn handle_ipc(&self, env: IpcRequestEnvelope) -> IpcResponse {
+        if let Some(ref client_flavor) = env.client_flavor {
+            let current_flavor =
+                arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor());
+            if client_flavor != current_flavor {
+                return IpcResponse::err_code(
+                    crate::protocol::IPC_ERR_FLAVOR_MISMATCH,
+                    format!("IPC 风味冲突: 客户端为 {client_flavor}，当前服务端为 {current_flavor}"),
+                );
+            }
+        }
+
         if env.auth_token != self.ipc_token && !env.auth_token.is_empty() {
             return IpcResponse::err_code(
                 crate::protocol::IPC_ERR_AUTH_INVALID,
@@ -4467,6 +4464,7 @@ impl SwarmHub {
                         workspace_id: env.workspace_id,
                         from_agent: env.from_agent.clone(),
                         auth_token: env.auth_token.clone(),
+                        client_flavor: None,
                         request: IpcRequest::Send {
                             target: p.agent_name,
                             message: message.clone(),
@@ -12661,6 +12659,7 @@ impl SwarmHub {
             match ManagedTerminal::attach_hosted(HostedAttachConfig {
                 info,
                 client: client.clone(),
+                arbiter_home: self.arbiter_home.clone(),
                 fallback_cwd,
                 approval_patterns,
                 has_stop_hook: attach_stop_hook,
@@ -15411,6 +15410,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "planner-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecSyncDesign,
         });
         assert!(resp.ok, "SpecSyncDesign 失败: {}", resp.message);
@@ -16080,6 +16080,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecPromote {
                 slug: "clean-prop".to_string(),
                 title: Some("无私有头提案".to_string()),
@@ -16374,6 +16375,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "sub-b".to_string(),
                 kind: RepoScopeSuggestionKind::Missing,
@@ -16387,6 +16389,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "no-such-repo".to_string(),
                 kind: RepoScopeSuggestionKind::Missing,
@@ -16400,6 +16403,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "spec-hub".to_string(),
                 kind: RepoScopeSuggestionKind::Redundant,
@@ -16414,6 +16418,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "repo-a".to_string(),
                 kind: RepoScopeSuggestionKind::Missing,
@@ -16427,6 +16432,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "repo-a".to_string(),
                 kind: RepoScopeSuggestionKind::Reference,
@@ -16441,6 +16447,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "sub-b".to_string(),
                 kind: RepoScopeSuggestionKind::Redundant,
@@ -16455,6 +16462,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "./services/sub-b/".to_string(),
                 kind: RepoScopeSuggestionKind::Reference,
@@ -16469,6 +16477,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "services/sub-b".to_string(),
                 kind: RepoScopeSuggestionKind::Missing,
@@ -16495,6 +16504,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggestList,
         });
         assert!(list_resp.ok);
@@ -16506,6 +16516,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoAdd {
                 repos: vec!["services/sub-b".to_string()],
                 base: None,
@@ -16571,6 +16582,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "sub-b".to_string(),
                 kind: RepoScopeSuggestionKind::AutoMounted,
@@ -16585,6 +16597,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoRemove {
                 repo: "spec-hub".to_string(),
                 force: true,
@@ -16608,6 +16621,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoRemove {
                 repo: "sub-b".to_string(),
                 force: true,
@@ -16651,6 +16665,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoRemove {
                 repo: "repo-a".to_string(),
                 force: true,
@@ -16691,6 +16706,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoAdd {
                 repos: vec!["repo-c".to_string()],
                 base: None,
@@ -16705,6 +16721,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "repo-c".to_string(),
                 kind: RepoScopeSuggestionKind::Redundant,
@@ -16716,6 +16733,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoSuggest {
                 repo: "sub-b".to_string(),
                 kind: RepoScopeSuggestionKind::Reference,
@@ -16727,6 +16745,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-2".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::RepoRemove {
                 repo: "repo-c".to_string(),
                 force: true,
@@ -16870,6 +16889,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecStatus,
         });
         assert!(status_resp.ok);
@@ -17045,6 +17065,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-6".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::Send {
                 target: "@agy-7".to_string(),
                 message: "请核验方案".to_string(),
@@ -17546,6 +17567,7 @@ mod tests {
                 workspace_id: ws_id,
                 from_agent: "agy-1".to_string(),
                 auth_token: String::new(),
+                client_flavor: None,
                 request: IpcRequest::SpecBugLinkProposal {
                     id,
                     external_note: external_note.map(str::to_string),
@@ -17637,6 +17659,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecStatus,
         });
         assert!(st_resp.ok);
@@ -18073,6 +18096,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "agy-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::NotifyState {
                 state: AgentState::Busy,
             },
@@ -18186,6 +18210,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "coder-1".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecSubmit {
                 key: "1.1".to_string(),
                 note: Some("done".to_string()),
@@ -19655,6 +19680,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "user".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecSubmit {
                 key: "1.3".to_string(),
                 note: None,
@@ -19681,6 +19707,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "user".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::TaskUpdate {
                 id: 1,
                 status: SwarmTaskStatus::Review,
@@ -19699,6 +19726,7 @@ mod tests {
             workspace_id: ws_id,
             from_agent: "user".to_string(),
             auth_token: String::new(),
+            client_flavor: None,
             request: IpcRequest::SpecSubmit {
                 key: "1.1".to_string(),
                 note: None,

@@ -22,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
+use crate::board::req_view::render_shared_physical_repo_compact_banner;
 use crate::board::subbar;
 use crate::state::{
     ArbiterApp, DesignSubTab, visible_repo_scope_suggestions,
@@ -576,6 +577,9 @@ pub(crate) fn render_design_view(
         DesignSubTab::Repos => render_repos_subtab(app, ws_id, &cfg, &overlay, &theme, cx),
     };
 
+    let shared_repo_banner =
+        render_shared_physical_repo_compact_banner("design-shared-physical-repo-banner", &tokens);
+
     v_flex()
         .size_full()
         .min_h(px(0.))
@@ -585,6 +589,7 @@ pub(crate) fn render_design_view(
         .when_some(stale_overall_banner, |el, banner| el.child(banner))
         .when_some(feedback_bar, |el, bar| el.child(bar))
         .when_some(dispatch_bar, |el, bar| el.child(bar))
+        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .child(
             div()
                 .flex_1()

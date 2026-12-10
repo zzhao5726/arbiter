@@ -424,11 +424,22 @@ pub fn native_session_exists(provider_id: &str, session_id: &str) -> bool {
     }
 }
 
+/// 判断指定 `provider_id` 是否支持通过原生 CLI 或本地会话存储删除底层会话
+pub fn supports_native_session_delete(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "gemini" | "opencode"
+    )
+}
+
 /// 通过 CLI 原生能力或本地会话存储删除指定会话；暂不支持原生删除的 Agent 返回 Ok(false)
 pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool> {
     let sid = session_id.trim();
     if sid.is_empty() {
         bail!("会话 ID 不能为空");
+    }
+    if !supports_native_session_delete(provider_id) {
+        return Ok(false);
     }
     match provider_id {
         "agy" => {

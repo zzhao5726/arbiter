@@ -22,6 +22,48 @@ use crate::state::{
 };
 use crate::ui_tokens::{self, UiTokens};
 
+pub(crate) const SHARED_PHYSICAL_REPO_NOTICE_COMPACT: &str =
+    "共享物理仓提示：与正式版共用磁盘仓，建议新建 Worktree 或切换测试分支。";
+
+pub(crate) fn render_shared_physical_repo_compact_banner(
+    id: impl Into<SharedString>,
+    tokens: &UiTokens,
+) -> Option<AnyElement> {
+    if !arbiter_workspace::is_test_flavor() {
+        return None;
+    }
+    let id_str: SharedString = id.into();
+    Some(
+        h_flex()
+            .id(id_str)
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(6.0))
+            .gap(px(8.0))
+            .items_center()
+            .bg(tokens.warning.bg)
+            .border_b_1()
+            .border_color(tokens.warning.border)
+            .child(
+                Icon::new(LucideIcon::TriangleAlert)
+                    .size(px(13.0))
+                    .text_color(tokens.warning.fg),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.warning.fg)
+                    .child(SHARED_PHYSICAL_REPO_NOTICE_COMPACT),
+            )
+            .into_any_element(),
+    )
+}
+
 #[derive(Clone)]
 struct HistoryListEntry {
     key: String,
@@ -373,12 +415,16 @@ pub(crate) fn render_req_view(
         ),
     };
 
+    let shared_repo_banner =
+        render_shared_physical_repo_compact_banner("req-shared-physical-repo-banner", &tokens);
+
     v_flex()
         .size_full()
         .overflow_hidden()
         .child(subbar)
         .when_some(dispatch_bar, |el, bar| el.child(bar))
         .when_some(drift_banner, |el, bar| el.child(bar))
+        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
         .into_any_element()
 }

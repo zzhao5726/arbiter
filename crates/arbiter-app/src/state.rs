@@ -66,8 +66,9 @@ use arbiter_plugin::{
     models_from_provider_entries, native_session_exists,
     parse_proposal_version_header,
     precheck_plan_repos, prepare_openspec_amend_explore_dispatch_with_prompt_dir,
-    prepare_openspec_bug_design_revision_dispatch, prepare_openspec_bug_triage_dispatch,
-    prepare_openspec_incremental_recompute_dispatch_with_scope,
+    prepare_openspec_bug_design_revision_dispatch_with_prompt_dir,
+    prepare_openspec_bug_triage_dispatch_with_prompt_dir,
+    prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir,
     prepare_openspec_parallel_apply_dispatch_ex,
     prepare_openspec_plan_bundle_dispatch_with_scope,
     prepare_openspec_proposal_finalize_dispatch,
@@ -3488,7 +3489,7 @@ impl ArbiterApp {
         box_sizes.insert("git-ops", (760.0, 540.0));
         box_sizes.insert("merge-resolver", (1080.0, 740.0));
         box_sizes.insert("new-req", (940.0, 590.0));
-        box_sizes.insert("updater", (560.0, 420.0));
+        box_sizes.insert("updater", (720.0, 580.0));
         box_sizes.insert("about", (420.0, 210.0));
         box_sizes.insert("collab-setup", (480.0, 340.0));
         box_sizes.insert("rename", (440.0, 200.0));
@@ -4515,8 +4516,13 @@ impl ArbiterApp {
             }),
         ));
 
-        if let Some(err_msg) = initial_project_err {
-            app.set_persistent_notice_with_copy(true, err_msg, None, cx);
+        let startup_notices: Vec<String> =
+            arbiter_workspace::take_arbiter_home_fallback_notice()
+                .into_iter()
+                .chain(initial_project_err)
+                .collect();
+        if !startup_notices.is_empty() {
+            app.set_persistent_notice_with_copy(true, startup_notices.join("\n"), None, cx);
         }
 
         app
@@ -21079,19 +21085,21 @@ impl ArbiterApp {
         let bug_title = bug.title;
         let bug_title_for_ui = bug_title.clone();
         let (business_repos, change_id) = self.collect_active_business_repos_and_change_id(ws_id);
+        let prompt_dir = Self::discovery_prompts_root(ws_id);
         let captured_override = self.stage_dispatch_override(ws_id, StageSlot::Planning).cloned();
         let wh = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_bug_triage_dispatch(
+                    prepare_openspec_bug_triage_dispatch_with_prompt_dir(
                         Some(&root),
                         &change,
                         bug_id,
                         &bug_title,
                         &business_repos,
                         change_id.as_deref(),
+                        Some(&prompt_dir),
                     )
                 })
                 .await;
@@ -21327,6 +21335,7 @@ impl ArbiterApp {
             .map(|(id, _)| id.to_string())
             .collect::<Vec<_>>()
             .join("/");
+        let prompt_dir = Self::discovery_prompts_root(ws_id);
         let root_for_title = root.clone();
         let change_for_title = change.clone();
         let wh = window.window_handle();
@@ -21334,12 +21343,13 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_bug_design_revision_dispatch(
+                    prepare_openspec_bug_design_revision_dispatch_with_prompt_dir(
                         Some(&root),
                         &change,
                         &bugs,
                         &business_repos,
                         change_id.as_deref(),
+                        Some(&prompt_dir),
                     )
                 })
                 .await;
@@ -26954,6 +26964,7 @@ impl ArbiterApp {
             .and_then(|w| w.worktree_spec().cloned())
             .and_then(|s| s.resolved_primary_repo());
         let scope_ctx = self.build_repo_scope_dispatch_context(ws_id);
+        let prompt_dir = Self::discovery_prompts_root(ws_id);
         let captured_override = self.stage_dispatch_override(ws_id, StageSlot::Planning).cloned();
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -26963,7 +26974,7 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_incremental_recompute_dispatch_with_scope(
+                    prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir(
                         Some(&root),
                         &change,
                         old_version,
@@ -26975,6 +26986,7 @@ impl ArbiterApp {
                         primary_repo.as_deref(),
                         change_id.as_deref(),
                         scope_ctx.as_ref(),
+                        Some(&prompt_dir),
                     )
                 })
                 .await;
@@ -31697,9 +31709,6 @@ impl ArbiterApp {
             });
         match import_res {
             Ok(report) => {
-                self.hub
-                    .invalidate_workspace_disk_caches(&report.affected_workspace_ids);
-                self.rail_sessions_cache_hash = 0;
                 if self.active_workspace_id.is_none() {
                     let next_ws = report
                         .first_imported_default_workspace_id
@@ -31719,20 +31728,14 @@ impl ArbiterApp {
                 self.import_standard_preview = None;
                 self.import_standard_selected.clear();
                 self.import_standard_error = None;
-                let warn_suffix = if report.warnings.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{} 条告警）", report.warnings.len())
-                };
                 self.set_notice(
                     false,
                     format!(
-                        "已从正式版导入：新增项目 {} / 合并 {}、新增工作区 {} / 合并 {}、历史会话 {}{warn_suffix}",
+                        "已从正式版导入：新增项目 {} / 合并 {}、新增工作区 {} / 合并 {}",
                         report.imported_projects,
                         report.merged_projects,
                         report.imported_workspaces,
-                        report.merged_workspaces,
-                        report.imported_sessions
+                        report.merged_workspaces
                     ),
                     cx,
                 );
@@ -33559,6 +33562,10 @@ fn sync_bug_proposal_link_via_hub(
         workspace_id: ws_id,
         from_agent: "user".to_string(),
         auth_token: String::new(),
+        client_flavor: Some(
+            arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
+                .to_string(),
+        ),
         request: IpcRequest::SpecBugLinkProposal {
             id: bug_id,
             external_note: None,
@@ -34646,6 +34653,9 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         }
     }
 

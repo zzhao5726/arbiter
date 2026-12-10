@@ -18,7 +18,7 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::text::{FrontmatterPlugin, TextView};
+use gpui_kit::component::text::{FrontmatterPlugin, TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -92,6 +92,48 @@ pub(crate) fn render_box_resize_grip(
                 this.begin_box_resize(key, ev.position, default_size, min_size);
             }),
         )
+}
+
+const SHARED_PHYSICAL_REPO_NOTICE_FULL: &str = "测试版共享物理代码仓提示：本地业务代码仓与 Worktree 与正式版共享物理目录，Git 提交、切分支或修改需求文档均直接作用于磁盘仓，建议新建独立 Worktree 或切换测试分支。";
+
+/// 测试版共享物理代码仓完整版提示条（仅 `is_test_flavor()` 时渲染，不阻断操作）
+fn render_shared_physical_repo_full_banner(
+    id: impl Into<SharedString>,
+    tokens: &ui_tokens::UiTokens,
+) -> Option<AnyElement> {
+    if !is_test_flavor() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .id(id.into())
+            .w_full()
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1p5()
+            .gap_2()
+            .items_start()
+            .rounded_md()
+            .bg(tokens.warning.bg)
+            .border_1()
+            .border_color(tokens.warning.border)
+            .child(
+                Icon::new(LucideIcon::TriangleAlert)
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(tokens.warning.fg),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(tokens.warning.fg)
+                    .child(SHARED_PHYSICAL_REPO_NOTICE_FULL),
+            )
+            .into_any_element(),
+    )
 }
 
 /// 渲染居中全局模态浮层（新建工作区 / CLI 配置管理 / CLI 编辑小窗 / 协同开发配置 / Git 分支与日志 / 更新升级）
@@ -522,6 +564,7 @@ fn render_attachment_image_lightbox(
 
 fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
     let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
     let (w, h) = app.box_size("new-workspace", 680.0, 640.0);
     let projects = app.projects();
     let active_proj = app.active_project();
@@ -1126,29 +1169,38 @@ fn render_new_workspace_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>
                 ),
         )
         .child(
-            h_flex()
+            v_flex()
                 .mt_auto()
+                .flex_shrink_0()
                 .gap_2()
-                .justify_end()
-                .child(
-                    Button::new("modal-new-ws-cancel")
-                        .ghost()
-                        .with_size(Size::Small)
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_new_workspace = false;
-                            this.new_ws_spec_hub_branch_preset = None;
-                            cx.notify();
-                        })),
+                .when_some(
+                    render_shared_physical_repo_full_banner("new-ws-shared-repo-notice", &tokens),
+                    |el, banner| el.child(banner),
                 )
                 .child(
-                    Button::new("modal-new-ws-confirm")
-                        .primary()
-                        .with_size(Size::Small)
-                        .label("创建工作区")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.create_workspace_from_modal(window, cx);
-                        })),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("modal-new-ws-cancel")
+                                .ghost()
+                                .with_size(Size::Small)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_new_workspace = false;
+                                    this.new_ws_spec_hub_branch_preset = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("modal-new-ws-confirm")
+                                .primary()
+                                .with_size(Size::Small)
+                                .label("创建工作区")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_workspace_from_modal(window, cx);
+                                })),
+                        ),
                 ),
         )
         .child(render_box_resize_grip(
@@ -7388,10 +7440,7 @@ fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterAp
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "工作区 {} · 会话 {}",
-                                    p.workspace_count, p.session_count
-                                )),
+                                .child(format!("工作区 {}", p.workspace_count)),
                         ),
                 );
             }
@@ -7406,6 +7455,13 @@ fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterAp
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(format!("来源目录：{}", preview.source_home.display())),
+                )
+                .when_some(
+                    render_shared_physical_repo_full_banner(
+                        "import-standard-shared-repo-notice",
+                        &tokens,
+                    ),
+                    |el, banner| el.child(banner),
                 )
                 .child(list)
                 .into_any_element()
@@ -7449,7 +7505,7 @@ fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterAp
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("从正式版导入工作区与会话"),
+                        .child("从正式版导入项目与工作空间"),
                 )
                 .child(
                     Button::new("modal-import-standard-close")
@@ -7461,6 +7517,12 @@ fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterAp
                             cx.notify();
                         })),
                 ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("仅导入项目与工作空间，不导入会话及历史运行数据"),
         )
         .child(body)
         .child(
@@ -7544,6 +7606,8 @@ fn render_probe_truncated_banner(
     };
 
     h_flex()
+        .w_full()
+        .min_w(px(0.))
         .p_2()
         .gap_2()
         .items_center()
@@ -7559,6 +7623,7 @@ fn render_probe_truncated_banner(
                 .child(
                     Icon::new(LucideIcon::TriangleAlert)
                         .size(px(13.))
+                        .flex_shrink_0()
                         .text_color(warn_color),
                 )
                 .child(
@@ -7574,6 +7639,7 @@ fn render_probe_truncated_banner(
             Button::new(btn_id)
                 .secondary()
                 .with_size(Size::XSmall)
+                .flex_shrink_0()
                 .disabled(busy)
                 .icon(LucideIcon::RefreshCw)
                 .label("继续探测更早版本")
@@ -7605,6 +7671,8 @@ fn render_manual_package_card(
     let cmd_for_copy = install_cmd.clone();
 
     v_flex()
+        .w_full()
+        .min_w(px(0.))
         .p_2p5()
         .gap_1p5()
         .rounded_md()
@@ -7613,29 +7681,39 @@ fn render_manual_package_card(
         .border_color(theme.primary.opacity(0.28))
         .child(
             h_flex()
+                .w_full()
+                .min_w(px(0.))
                 .justify_between()
                 .items_center()
                 .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
                         .gap_1p5()
                         .items_center()
                         .child(
                             Icon::new(LucideIcon::Download)
                                 .size(px(13.))
+                                .flex_shrink_0()
                                 .text_color(success_color),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
+                                .truncate()
                                 .child(title.to_string()),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
+                        .items_center()
                         .when(has_cmd, |el| {
                             el.child(
                                 Button::new(SharedString::from(format!("{id_prefix}-copy-cmd")))
@@ -7667,6 +7745,8 @@ fn render_manual_package_card(
         .when(!hint.trim().is_empty(), |el| {
             el.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(hint),
@@ -7674,6 +7754,8 @@ fn render_manual_package_card(
         })
         .child(
             div()
+                .w_full()
+                .min_w(px(0.))
                 .font_family("Menlo")
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -7683,6 +7765,10 @@ fn render_manual_package_card(
         .when(has_cmd, |el| {
             el.child(
                 div()
+                    .id(SharedString::from(format!("{id_prefix}-cmd-scroll")))
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_x_scroll()
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -7692,20 +7778,200 @@ fn render_manual_package_card(
                     .font_family("Menlo")
                     .text_xs()
                     .text_color(theme.foreground)
+                    .whitespace_nowrap()
                     .child(install_cmd),
             )
+        })
+}
+
+/// 将 ISO-8601 发布时间（`YYYY-MM-DDTHH:MM:SS[(.subsec)](Z|+HH:MM|-HH:MM)`）转换为紧凑北京时间（UTC+8）`YYYY-MM-DD HH:MM`，解析失败时原样回退
+fn format_updater_published_at(raw: &str) -> String {
+    fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+        let s = std::str::from_utf8(bytes).ok()?;
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    }
+
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if !s.is_ascii() || b.len() < 20 {
+        return s.to_string();
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return s.to_string();
+    }
+
+    let (Some(year_u), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_ascii_u32(&b[0..4]),
+        parse_ascii_u32(&b[5..7]),
+        parse_ascii_u32(&b[8..10]),
+        parse_ascii_u32(&b[11..13]),
+        parse_ascii_u32(&b[14..16]),
+        parse_ascii_u32(&b[17..19]),
+    ) else {
+        return s.to_string();
+    };
+
+    let year = year_u as i64;
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 60 {
+        return s.to_string();
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return s.to_string(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return s.to_string();
+    }
+
+    let mut idx = 19usize;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let sub_start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == sub_start {
+            return s.to_string();
+        }
+    }
+
+    let tz = &b[idx..];
+    let offset_secs: i64 = if tz == b"Z" {
+        0
+    } else if tz.len() == 6 && (tz[0] == b'+' || tz[0] == b'-') && tz[3] == b':' {
+        let (Some(tz_hh), Some(tz_mm)) =
+            (parse_ascii_u32(&tz[1..3]), parse_ascii_u32(&tz[4..6]))
+        else {
+            return s.to_string();
+        };
+        if tz_hh > 23 || tz_mm > 59 {
+            return s.to_string();
+        }
+        let sign = if tz[0] == b'+' { 1 } else { -1 };
+        sign * ((tz_hh as i64) * 3600 + (tz_mm as i64) * 60)
+    } else {
+        return s.to_string();
+    };
+
+    let y_adj = if month <= 2 { year - 1 } else { year };
+    let era_in = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe_in = (y_adj - era_in * 400) as u64;
+    let m_u = month as u64;
+    let d_u = day as u64;
+    let doy_in = (153 * (if m_u > 2 { m_u - 3 } else { m_u + 9 }) + 2) / 5 + d_u - 1;
+    let doe_in = yoe_in * 365 + yoe_in / 4 - yoe_in / 100 + doy_in;
+    let days = era_in * 146_097 + (doe_in as i64) - 719_468;
+
+    let utc_secs =
+        days * 86_400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64) - offset_secs;
+    let local = utc_secs + 8 * 3600;
+    let local_days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let hh = secs / 3600;
+    let mm = (secs % 3600) / 60;
+
+    let z = local_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mm_cal = if mp < 10 { mp + 3 } else { mp - 9 };
+    let out_year = if mm_cal <= 2 { y + 1 } else { y };
+    format!("{out_year:04}-{mm_cal:02}-{dd:02} {hh:02}:{mm:02}")
+}
+
+/// 剥离工作流自动生成的首行重复大标题（1–3 级 ATX 标题且同时含 "Arbiter" 与 "发布说明"）及紧随空行
+fn strip_redundant_release_notes_heading(body: &str) -> String {
+    let mut offset = 0usize;
+    let mut found_first_non_empty = false;
+    let mut after_heading_offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !found_first_non_empty {
+            if trimmed.is_empty() {
+                offset += line.len();
+                continue;
+            }
+            found_first_non_empty = true;
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            let rest = &trimmed[hashes..];
+            let is_heading =
+                (1..=3).contains(&hashes) && rest.starts_with(|c: char| c.is_whitespace());
+            if is_heading && rest.contains("Arbiter") && rest.contains("发布说明") {
+                after_heading_offset = offset + line.len();
+                continue;
+            }
+            return body.to_string();
+        }
+        if trimmed.is_empty() {
+            after_heading_offset += line.len();
+        } else {
+            break;
+        }
+    }
+    if !found_first_non_empty || after_heading_offset == 0 {
+        return body.to_string();
+    }
+    let remainder = &body[after_heading_offset..];
+    if remainder.trim().is_empty() {
+        return body.to_string();
+    }
+    remainder.to_string()
+}
+
+/// 更新弹窗发布说明专用紧凑 Markdown 样式（仅作局部字段叠加，保持主题颜色与代码高亮跟随系统主题）
+fn updater_release_notes_text_style() -> TextViewStyle {
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.45))
+        .heading_font_size(|level, _base| match level {
+            1 => px(15.),
+            2 => px(14.),
+            3 => px(13.),
+            _ => px(12.5),
+        })
+        .table({
+            let mut s = StyleRefinement::default();
+            s.overflow.x = Some(Overflow::Scroll);
+            s
+        })
+        .table_head({
+            let mut s = StyleRefinement::default();
+            s.text.font_size = Some(px(11.5).into());
+            s.text.white_space = Some(WhiteSpace::Nowrap);
+            s
+        })
+        .table_cell({
+            let mut s = StyleRefinement::default();
+            s.text.font_size = Some(px(11.5).into());
+            s.text.white_space = Some(WhiteSpace::Nowrap);
+            s
         })
 }
 
 /// GitHub Release 更新检查与覆盖升级弹窗
 fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
     let theme = cx.theme().clone();
-    let (w, h) = app.box_size("updater", 640.0, 540.0);
+    let (w, h) = app.box_size("updater", 720.0, 580.0);
 
     let busy = app.updater_busy.is_some();
     let test_flavor = is_test_flavor();
     let active_channel = app.updater_config.channel;
-    let mut summary_box = v_flex().flex_shrink_0().gap_1p5();
+    let mut summary_box = v_flex().w_full().min_w(px(0.)).flex_shrink_0().gap_1p5();
 
     if test_flavor {
         let tracked_slug = app
@@ -7728,6 +7994,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
 
         summary_box = summary_box.child(
             v_flex()
+                .w_full()
+                .min_w(px(0.))
                 .gap_1p5()
                 .px_2p5()
                 .py_1p5()
@@ -7737,15 +8005,21 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .border_color(theme.border)
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .gap_1p5()
-                        .items_center()
+                        .items_start()
                         .child(
                             Icon::new(LucideIcon::Info)
                                 .size(px(13.))
+                                .mt_0p5()
+                                .flex_shrink_0()
                                 .text_color(ui_tokens::semantic_info(&theme)),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child("当前为独立测试版，使用隔离数据目录 ~/.arbiter-test/，不覆盖正式版"),
@@ -7753,43 +8027,38 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .justify_between()
                         .items_center()
                         .gap_2()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child("当前跟踪需求线"),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(theme.primary.opacity(0.12))
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.primary)
-                                        .child(tracked_label.clone()),
-                                ),
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child("当前跟踪需求线"),
                         )
                         .child(
                             h_flex()
-                                .gap_1()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .justify_end()
                                 .items_center()
+                                .gap_1()
                                 .child(
                                     Button::new("modal-updater-test-slug-picker")
                                         .secondary()
                                         .with_size(Size::XSmall)
                                         .disabled(busy)
-                                        .label(format!("{tracked_label} ▾"))
+                                        .max_w(px(320.))
+                                        .min_w(px(0.))
+                                        .flex_shrink(1.0)
+                                        .label(tracked_label.clone())
+                                        .dropdown_caret(true)
+                                        .tooltip(tracked_label.clone())
                                         .dropdown_menu(move |mut menu, _, _| {
                                             if test_loading && test_items.is_empty() {
                                                 return menu.item(
@@ -7850,6 +8119,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     Button::new("modal-updater-test-refresh")
                                         .ghost()
                                         .with_size(Size::XSmall)
+                                        .flex_shrink_0()
                                         .disabled(test_loading || busy)
                                         .icon(LucideIcon::RefreshCw)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -7863,6 +8133,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         if let Some(err) = &app.updater_test_releases_error {
             summary_box = summary_box.child(
                 h_flex()
+                    .w_full()
+                    .min_w(px(0.))
                     .p_2()
                     .gap_1p5()
                     .items_center()
@@ -7871,11 +8143,13 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                     .child(
                         Icon::new(LucideIcon::TriangleAlert)
                             .size(px(13.))
+                            .flex_shrink_0()
                             .text_color(ui_tokens::semantic_danger(&theme)),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .text_xs()
                             .text_color(ui_tokens::semantic_danger(&theme))
                             .child(err.clone()),
@@ -7898,10 +8172,10 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         }
     } else {
         summary_box = summary_box.child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
+            v_flex()
+                .w_full()
+                .min_w(px(0.))
+                .gap_1p5()
                 .px_2p5()
                 .py_1p5()
                 .rounded_md()
@@ -7910,10 +8184,14 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .border_color(theme.border)
                 .child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
                         .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
@@ -7921,6 +8199,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         )
                         .child(
                             ui_tokens::segmented_bar(&theme)
+                                .flex_shrink_0()
                                 .child({
                                     let selected = active_channel == ReleaseChannel::Stable;
                                     div()
@@ -7977,6 +8256,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("正式版与预览版共享 ~/.arbiter/ 数据目录，仅允许向前升级切换，禁止降级"),
@@ -7987,6 +8268,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     if let Some(switch_err) = &app.updater_channel_switch_error {
         summary_box = summary_box.child(
             h_flex()
+                .w_full()
+                .min_w(px(0.))
                 .p_2()
                 .gap_1p5()
                 .items_center()
@@ -7995,11 +8278,13 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .child(
                     Icon::new(LucideIcon::TriangleAlert)
                         .size(px(13.))
+                        .flex_shrink_0()
                         .text_color(ui_tokens::semantic_danger(&theme)),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_xs()
                         .text_color(ui_tokens::semantic_danger(&theme))
                         .child(switch_err.clone()),
@@ -8037,6 +8322,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
 
         summary_box = summary_box.child(
             v_flex()
+                .w_full()
+                .min_w(px(0.))
                 .p_2p5()
                 .gap_1p5()
                 .rounded_md()
@@ -8045,6 +8332,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .border_color(theme.primary.opacity(0.28))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .justify_between()
                         .items_center()
                         .gap_2()
@@ -8057,10 +8346,13 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                 .child(
                                     Icon::new(LucideIcon::Download)
                                         .size(px(13.))
+                                        .flex_shrink_0()
                                         .text_color(theme.primary),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
@@ -8094,6 +8386,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .justify_between()
                         .items_center()
                         .text_xs()
@@ -8105,18 +8399,24 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     } else if let Some(busy) = &app.updater_busy {
         summary_box = summary_box.child(
             h_flex()
+                .w_full()
+                .min_w(px(0.))
                 .p_2()
                 .gap_1p5()
-                .items_center()
+                .items_start()
                 .rounded_sm()
                 .bg(theme.primary.opacity(0.12))
                 .child(
                     Icon::new(LucideIcon::Clock)
                         .size(px(13.))
+                        .mt_0p5()
+                        .flex_shrink_0()
                         .text_color(theme.primary),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_xs()
                         .text_color(theme.primary)
                         .child(busy.clone()),
@@ -8207,33 +8507,49 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                     };
                 summary_box = summary_box.child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .justify_between()
-                        .items_center()
+                        .items_start()
                         .gap_2()
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_start()
                                 .gap_1p5()
-                                .items_center()
                                 .child(
                                     Icon::new(status_icon)
                                         .size(px(14.))
+                                        .mt_0p5()
+                                        .flex_shrink_0()
                                         .text_color(status_color),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(status_color)
                                         .child(status_line),
                                 ),
                         )
-                        .when(!rel.published_at.is_empty(), |el| {
+                        .when(!rel.published_at.trim().is_empty(), |el| {
+                            let raw_published_at = rel.published_at.clone();
+                            let formatted_published_at =
+                                format_updater_published_at(&raw_published_at);
                             el.child(
                                 div()
+                                    .id("modal-updater-published-at")
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("发布时间: {}", rel.published_at)),
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(raw_published_at.clone()).build(window, cx)
+                                    })
+                                    .child(format!("发布于 {formatted_published_at}")),
                             )
                         }),
                 );
@@ -8250,6 +8566,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 } else if rel.skipped_incomplete_count > 0 {
                     summary_box = summary_box.child(
                         div()
+                            .w_full()
+                            .min_w(px(0.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!(
@@ -8261,6 +8579,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 if let Some(reason) = &rel.blocked_reason {
                     summary_box = summary_box.child(
                         h_flex()
+                            .w_full()
+                            .min_w(px(0.))
                             .p_2()
                             .gap_1p5()
                             .items_center()
@@ -8269,11 +8589,13 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             .child(
                                 Icon::new(LucideIcon::TriangleAlert)
                                     .size(px(13.))
+                                    .flex_shrink_0()
                                     .text_color(ui_tokens::semantic_danger(&theme)),
                             )
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .text_xs()
                                     .text_color(ui_tokens::semantic_danger(&theme))
                                     .child(reason.clone()),
@@ -8282,24 +8604,38 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 }
                 if let Some(asset) = &rel.matched_asset {
                     let mb = (asset.size as f64) / (1024.0 * 1024.0);
+                    let asset_line = format!("安装包: {} ({:.2} MB)", asset.name, mb);
+                    let asset_tooltip = asset_line.clone();
                     summary_box = summary_box.child(
                         div()
+                            .id("modal-updater-matched-asset")
+                            .w_full()
+                            .min_w(px(0.))
                             .text_xs()
                             .text_color(theme.primary)
-                            .child(format!("安装包: {} ({:.2} MB)", asset.name, mb)),
+                            .truncate()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(asset_tooltip.clone()).build(window, cx)
+                            })
+                            .child(asset_line),
                     );
                 } else {
                     summary_box = summary_box.child(
                         h_flex()
+                            .w_full()
+                            .min_w(px(0.))
                             .gap_1p5()
                             .items_center()
                             .child(
                                 Icon::new(LucideIcon::TriangleAlert)
                                     .size(px(13.))
+                                    .flex_shrink_0()
                                     .text_color(ui_tokens::semantic_warning(&theme)),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .text_xs()
                                     .text_color(ui_tokens::semantic_warning(&theme))
                                     .child("未匹配到当前系统架构的安装包"),
@@ -8339,9 +8675,11 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     }
 
     let content_area: AnyElement = if let Some(md_notes) = notes_body {
+        let cleaned_notes = strip_redundant_release_notes_heading(&md_notes);
         v_flex()
             .flex_1()
-            .min_h(px(90.))
+            .min_w(px(0.))
+            .min_h(px(0.))
             .overflow_hidden()
             .rounded_md()
             .bg(theme.background)
@@ -8350,8 +8688,10 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             .px_3()
             .py_2()
             .child(
-                TextView::markdown("updater-release-notes", md_notes)
+                TextView::markdown("updater-release-notes", cleaned_notes)
                     .plugin(FrontmatterPlugin)
+                    .text_size(px(12.5))
+                    .style(updater_release_notes_text_style())
                     .scrollable(true)
                     .selectable(true)
                     .on_link_click(|url, _, _, cx| {
@@ -8364,8 +8704,11 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     } else {
         let (is_err, msg) = fallback_msg.unwrap_or((false, String::new()));
         div()
+            .id("modal-updater-fallback-scroll")
             .flex_1()
-            .min_h(px(90.))
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .p_3()
             .rounded_md()
             .bg(theme.background)
@@ -8373,6 +8716,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             .border_color(theme.border)
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.))
                     .p_2()
                     .rounded_sm()
                     .when(is_err, |el| el.bg(ui_tokens::banner_danger_bg(&theme)))
@@ -8390,7 +8735,10 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     let side_by_side_card: Option<AnyElement> = if !test_flavor {
         let expanded = app.updater_test_panel_expanded;
         let test_loading = app.updater_test_releases_loading;
+        let test_list_max_h = if h < 520.0 { 72.0 } else { 110.0 };
         let mut card = v_flex()
+            .w_full()
+            .min_w(px(0.))
             .flex_shrink_0()
             .rounded_md()
             .bg(theme.background)
@@ -8398,6 +8746,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             .border_color(theme.border)
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w(px(0.))
                     .px_2p5()
                     .py_1p5()
                     .justify_between()
@@ -8421,10 +8771,13 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     LucideIcon::ChevronRight
                                 })
                                 .size(px(13.))
+                                .flex_shrink_0()
                                 .text_color(theme.muted_foreground),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
@@ -8432,6 +8785,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
@@ -8443,6 +8798,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             Button::new("modal-updater-test-list-refresh")
                                 .ghost()
                                 .with_size(Size::XSmall)
+                                .flex_shrink_0()
                                 .disabled(test_loading || busy)
                                 .icon(LucideIcon::RefreshCw)
                                 .label("刷新")
@@ -8455,6 +8811,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
 
         if expanded {
             let mut body = v_flex()
+                .w_full()
+                .min_w(px(0.))
                 .px_2p5()
                 .pb_2p5()
                 .gap_1p5()
@@ -8465,6 +8823,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             if test_loading {
                 body = body.child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("正在加载需求测试版列表..."),
@@ -8473,6 +8833,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             if let Some(err) = &app.updater_test_releases_error {
                 body = body.child(
                     div()
+                        .w_full()
+                        .min_w(px(0.))
                         .p_2()
                         .rounded_sm()
                         .bg(ui_tokens::banner_danger_bg(&theme))
@@ -8496,6 +8858,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 if test_list.items.is_empty() {
                     body = body.child(
                         div()
+                            .w_full()
+                            .min_w(px(0.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child("暂无可用的需求测试版"),
@@ -8503,8 +8867,10 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 } else {
                     let mut list_box = v_flex()
                         .id("modal-updater-test-list-scroll")
+                        .w_full()
+                        .min_w(px(0.))
                         .gap_1()
-                        .max_h(px(130.))
+                        .max_h(px(test_list_max_h))
                         .overflow_y_scroll();
                     for (idx, item) in test_list.items.iter().enumerate() {
                         let slug_for_install = item.slug.clone();
@@ -8517,8 +8883,20 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         } else {
                             "无匹配包"
                         };
+                        let meta_tooltip = if item.published_at.trim().is_empty() {
+                            format!("{} ({})", item.slug, item.latest_tag)
+                        } else {
+                            format!(
+                                "{} ({}) · {}",
+                                item.slug,
+                                item.latest_tag,
+                                format_updater_published_at(&item.published_at)
+                            )
+                        };
                         list_box = list_box.child(
                             h_flex()
+                                .w_full()
+                                .min_w(px(0.))
                                 .px_2()
                                 .py_1()
                                 .gap_2()
@@ -8535,39 +8913,72 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                         .gap_2()
                                         .items_center()
                                         .child(
-                                            div()
-                                                .font_family("Menlo")
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(item.slug.clone()),
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "modal-updater-test-item-meta-{idx}"
+                                                )))
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(meta_tooltip.clone())
+                                                        .build(window, cx)
+                                                })
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .flex_shrink(1.0)
+                                                        .font_family("Menlo")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(item.slug.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .max_w(px(210.))
+                                                        .min_w(px(0.))
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(theme.primary.opacity(0.1))
+                                                        .font_family("Menlo")
+                                                        .text_xs()
+                                                        .text_color(theme.primary)
+                                                        .truncate()
+                                                        .child(item.latest_tag.clone()),
+                                                ),
                                         )
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(theme.primary.opacity(0.1))
-                                                .font_family("Menlo")
-                                                .text_xs()
-                                                .text_color(theme.primary)
-                                                .child(item.latest_tag.clone()),
-                                        )
-                                        .when(!item.published_at.is_empty(), |el| {
+                                        .when(!item.published_at.trim().is_empty(), |el| {
+                                            let raw_ts = item.published_at.clone();
+                                            let formatted_ts = format_updater_published_at(&raw_ts);
                                             el.child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "modal-updater-test-item-ts-{idx}"
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .truncate()
-                                                    .child(item.published_at.clone()),
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(raw_ts.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(formatted_ts),
                                             )
                                         })
                                         .when(
-                                            !item.detail_hydrated && item.published_at.is_empty(),
+                                            !item.detail_hydrated
+                                                && item.published_at.trim().is_empty(),
                                             |el| {
                                                 el.child(
                                                     div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
                                                         .child("待探测"),
@@ -8581,6 +8992,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     )))
                                     .secondary()
                                     .with_size(Size::XSmall)
+                                    .flex_shrink_0()
                                     .disabled(!can_sbs_install)
                                     .icon(LucideIcon::Download)
                                     .label(install_label)
@@ -8603,6 +9015,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                     .unwrap_or("Arbiter Test");
                 body = body.child(
                     h_flex()
+                        .w_full()
+                        .min_w(px(0.))
                         .p_2()
                         .gap_2()
                         .justify_between()
@@ -8613,18 +9027,24 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .border_color(theme.primary.opacity(0.28))
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .gap_1p5()
                                 .items_center()
                                 .child(
                                     Icon::new(LucideIcon::CircleCheck)
                                         .size(px(13.))
+                                        .flex_shrink_0()
                                         .text_color(ui_tokens::semantic_success(&theme)),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
+                                        .truncate()
                                         .child(format!("已旁路安装 {sbs_tag}")),
                                 ),
                         )
@@ -8632,6 +9052,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             Button::new("modal-updater-launch-sbs")
                                 .primary()
                                 .with_size(Size::XSmall)
+                                .flex_shrink_0()
                                 .icon(LucideIcon::Play)
                                 .label("立即启动 Arbiter Test")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -8697,6 +9118,11 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     let footer_installed_app = app.updater_installed_app.clone();
     let footer_installed_replaced = app.updater_installed_replaced;
 
+    let version_tooltip = format!(
+        "当前版本: v{CURRENT_VERSION} · {}",
+        current_actual_channel().label()
+    );
+
     v_flex()
         .id("modal-updater-card")
         .relative()
@@ -8704,8 +9130,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         .overflow_hidden()
         .w(px(w))
         .h(px(h))
-        .p_5()
-        .gap_3()
+        .p_4()
+        .gap_2p5()
         .rounded_xl()
         .bg(theme.popover)
         .border_1()
@@ -8714,26 +9140,57 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
+                .w_full()
+                .min_w(px(0.))
                 .justify_between()
                 .items_center()
+                .gap_2()
+                .flex_shrink_0()
                 .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(format!(
-                            "检查更新 · {} (v{CURRENT_VERSION} · {})",
-                            app_display_name(),
-                            current_actual_channel().label()
-                        )),
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(format!("检查更新 · {}", app_display_name())),
+                        )
+                        .child(
+                            div()
+                                .id("modal-updater-version-badge")
+                                .min_w(px(0.))
+                                .max_w_full()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(version_tooltip.clone()).build(window, cx)
+                                })
+                                .child(format!("v{CURRENT_VERSION}")),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .items_center()
                         .child(
                             h_flex()
                                 .id("modal-updater-auto-check")
+                                .flex_shrink_0()
                                 .gap_1p5()
                                 .items_center()
                                 .px_1p5()
@@ -8749,6 +9206,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     div()
                                         .text_xs()
                                         .text_color(theme.foreground)
+                                        .whitespace_nowrap()
                                         .child("自动检查更新"),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -8758,6 +9216,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .child(
                             h_flex()
                                 .id("modal-updater-auto-download")
+                                .flex_shrink_0()
                                 .gap_1p5()
                                 .items_center()
                                 .px_1p5()
@@ -8779,6 +9238,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     div()
                                         .text_xs()
                                         .text_color(theme.foreground)
+                                        .whitespace_nowrap()
                                         .child("允许后台更新"),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -8789,6 +9249,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             Button::new("modal-updater-close")
                                 .ghost()
                                 .with_size(Size::XSmall)
+                                .flex_shrink_0()
                                 .icon(LucideIcon::X)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_updater_modal = false;
@@ -8802,11 +9263,16 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         .when_some(side_by_side_card, |el, card| el.child(card))
         .child(
             h_flex()
+                .w_full()
+                .min_w(px(0.))
+                .flex_shrink_0()
+                .flex_wrap()
                 .gap_2()
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .items_center()
                         .child(
@@ -8849,7 +9315,9 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
+                        .items_center()
                         .when(app.updater_busy.is_none(), |el| {
                             el.child(
                                 Button::new("modal-updater-check")
@@ -8934,8 +9402,8 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
         )
         .child(render_box_resize_grip(
             "updater",
-            (640.0, 540.0),
-            (480.0, 380.0),
+            (720.0, 580.0),
+            (580.0, 460.0),
             &theme,
             cx,
         ))
@@ -9354,6 +9822,34 @@ fn render_sessions_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> 
     if let Some((pid, sid, del_title)) = &app.pending_delete_session {
         let danger = ui_tokens::semantic_danger(&theme);
         let short_del: String = sid.chars().take(8).collect();
+        let warn_cross_flavor = is_test_flavor()
+            && !sid.trim().is_empty()
+            && arbiter_plugin::supports_native_session_delete(pid);
+        let mut text_col = v_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .gap_0p5()
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(format!(
+                        "确认永久删除 [{pid}] 会话「{del_title}」({short_del})？此操作不可撤销。"
+                    )),
+            );
+        if warn_cross_flavor {
+            text_col = text_col.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(danger)
+                    .child("注意：将同步从底层原生 CLI 全局历史永久删除，正式版中的同一会话也会消失"),
+            );
+        }
         card = card.child(
             h_flex()
                 .px_3()
@@ -9370,24 +9866,14 @@ fn render_sessions_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> 
                         .flex_1()
                         .min_w(px(0.))
                         .gap_1p5()
-                        .items_center()
+                        .items_start()
                         .child(
                             Icon::new(LucideIcon::TriangleAlert)
                                 .size(px(14.))
+                                .flex_shrink_0()
                                 .text_color(danger),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(format!(
-                                    "确认永久删除 [{pid}] 会话「{del_title}」({short_del})？此操作不可撤销。"
-                                )),
-                        ),
+                        .child(text_col),
                 )
                 .child(
                     h_flex()
@@ -10327,6 +10813,12 @@ fn render_rail_delete_session_modal(
     }
     let danger = ui_tokens::semantic_danger(&theme);
     let is_batch = targets.len() > 1;
+    let has_native_delete_target = targets.iter().any(|item| {
+        item.session_id
+            .as_deref()
+            .is_some_and(|sid| !sid.trim().is_empty())
+            && arbiter_plugin::supports_native_session_delete(&item.provider_id)
+    });
     let title_text = if is_batch {
         format!("确认批量删除 {} 个会话？", targets.len())
     } else {
@@ -10448,11 +10940,29 @@ fn render_rail_delete_session_modal(
                 ),
         )
         .child(preview_box)
-        .child(
-            div().text_xs().text_color(theme.muted_foreground).child(
-                "此操作将关闭关联的运行终端，并从本工作空间及底层 CLI 历史中删除对应会话记录。",
-            ),
-        )
+        .child({
+            let (note_text, note_color) = if is_test_flavor() {
+                if has_native_delete_target {
+                    (
+                        "此操作将关闭关联的运行终端并移除本工作空间记录；测试版删除会同步从底层 CLI 全局历史中永久移除，正式版同一会话也会一并消失。",
+                        danger,
+                    )
+                } else {
+                    ("关闭终端并移除本工作空间记录", theme.muted_foreground)
+                }
+            } else {
+                (
+                    "此操作将关闭关联的运行终端，并从本工作空间及底层 CLI 历史中删除对应会话记录。",
+                    theme.muted_foreground,
+                )
+            };
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .text_xs()
+                .text_color(note_color)
+                .child(note_text)
+        })
         .child(
             h_flex()
                 .justify_end()
@@ -12091,6 +12601,10 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
             &theme,
             cx,
         ))
+        .when_some(
+            render_shared_physical_repo_full_banner("new-req-shared-repo-notice", &tokens),
+            |el, banner| el.child(banner),
+        )
         .child(
             h_flex()
                 .mt_auto()
@@ -12710,6 +13224,10 @@ fn render_amend_requirement_modal(
             &theme,
             cx,
         ))
+        .when_some(
+            render_shared_physical_repo_full_banner("amend-req-shared-repo-notice", &tokens),
+            |el, banner| el.child(banner),
+        )
         .child(
             h_flex()
                 .flex_shrink_0()
@@ -13014,6 +13532,7 @@ fn render_create_task_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
 /// 「提 Bug」弹窗：复用富文本编辑器（粘贴截图 / 拖入文件），附件落在独立 `bug-<ts>/` 草稿目录
 fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
     let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
     let (w, h) = app.box_size("bug-modal", 820.0, 600.0);
     let severity = app.bug_modal_severity;
 
@@ -13151,6 +13670,10 @@ fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyEl
             &theme,
             cx,
         ))
+        .when_some(
+            render_shared_physical_repo_full_banner("bug-modal-shared-repo-notice", &tokens),
+            |el, banner| el.child(banner),
+        )
         .child(
             h_flex()
                 .flex_shrink_0()

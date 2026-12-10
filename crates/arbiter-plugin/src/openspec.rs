@@ -3156,7 +3156,39 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
     change_id: Option<&str>,
     scope_ctx: Option<&RepoScopeDispatchContext>,
 ) -> Result<(PathBuf, String)> {
-    prepare_openspec_incremental_recompute_dispatch_with_bugs(
+    prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir(
+        spec_root,
+        change,
+        old_version,
+        new_version,
+        diff_unified,
+        git_diff_stat,
+        tasks_status_summary,
+        business_repos,
+        primary_repo,
+        change_id,
+        scope_ctx,
+        None,
+    )
+}
+
+/// 需求变更后阶段二：基于版本 Diff、现网 Git 改动与 tasks 状态生成增量重算方案与任务指令（支持候选仓、双模式范围策略与显式派发目录透传）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir(
+    spec_root: Option<&Path>,
+    change: &str,
+    old_version: u32,
+    new_version: u32,
+    diff_unified: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+    prompt_dir: Option<&Path>,
+) -> Result<(PathBuf, String)> {
+    prepare_openspec_incremental_recompute_dispatch_with_bugs_and_prompt_dir(
         spec_root,
         change,
         old_version,
@@ -3169,6 +3201,7 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_scope(
         change_id,
         scope_ctx,
         &[],
+        prompt_dir,
     )
 }
 
@@ -3188,7 +3221,42 @@ pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs(
     scope_ctx: Option<&RepoScopeDispatchContext>,
     requirement_bugs: &[(u32, String)],
 ) -> Result<(PathBuf, String)> {
-    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    prepare_openspec_incremental_recompute_dispatch_with_bugs_and_prompt_dir(
+        spec_root,
+        change,
+        old_version,
+        new_version,
+        diff_unified,
+        git_diff_stat,
+        tasks_status_summary,
+        business_repos,
+        primary_repo,
+        change_id,
+        scope_ctx,
+        requirement_bugs,
+        None,
+    )
+}
+
+/// 增量重算指令（附未关闭的 requirement 类 Bug 清单 `(bug_id, 标题)`，支持显式指定派发目录；清单为空时与 `_with_scope_and_prompt_dir` 输出一致）
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_openspec_incremental_recompute_dispatch_with_bugs_and_prompt_dir(
+    spec_root: Option<&Path>,
+    change: &str,
+    old_version: u32,
+    new_version: u32,
+    diff_unified: &str,
+    git_diff_stat: &str,
+    tasks_status_summary: &str,
+    business_repos: &[(String, PathBuf)],
+    primary_repo: Option<&str>,
+    change_id: Option<&str>,
+    scope_ctx: Option<&RepoScopeDispatchContext>,
+    requirement_bugs: &[(u32, String)],
+    prompt_dir: Option<&Path>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir =
+        prompt_dir.map_or_else(|| resolve_dispatch_prompt_dir(spec_root), Path::to_path_buf);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path =
         prompt_dir.join(format!("incremental-recompute-{change}-v{new_version}.md"));
@@ -3380,7 +3448,29 @@ pub fn prepare_openspec_bug_triage_dispatch(
     business_repos: &[(String, PathBuf)],
     change_id: Option<&str>,
 ) -> Result<(PathBuf, String)> {
-    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    prepare_openspec_bug_triage_dispatch_with_prompt_dir(
+        spec_root,
+        change,
+        bug_id,
+        bug_title,
+        business_repos,
+        change_id,
+        None,
+    )
+}
+
+/// 测试缺陷归因分流指令（交规划槽位，支持显式指定派发目录）：对照 Bug、现有方案与代码给出归因类型与证据，并执行 `spec bug triage`
+pub fn prepare_openspec_bug_triage_dispatch_with_prompt_dir(
+    spec_root: Option<&Path>,
+    change: &str,
+    bug_id: u32,
+    bug_title: &str,
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+    prompt_dir: Option<&Path>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir =
+        prompt_dir.map_or_else(|| resolve_dispatch_prompt_dir(spec_root), Path::to_path_buf);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("bug-triage-{change}-bug{bug_id}.md"));
     let mut md = vec![
@@ -3416,7 +3506,27 @@ pub fn prepare_openspec_bug_design_revision_dispatch(
     business_repos: &[(String, PathBuf)],
     change_id: Option<&str>,
 ) -> Result<(PathBuf, String)> {
-    let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
+    prepare_openspec_bug_design_revision_dispatch_with_prompt_dir(
+        spec_root,
+        change,
+        bugs,
+        business_repos,
+        change_id,
+        None,
+    )
+}
+
+/// 方案缺陷批量增量修订指令（同一轮多个 `(bug_id, 标题)` 合并为一次修订，交规划槽位，支持显式指定派发目录）
+pub fn prepare_openspec_bug_design_revision_dispatch_with_prompt_dir(
+    spec_root: Option<&Path>,
+    change: &str,
+    bugs: &[(u32, String)],
+    business_repos: &[(String, PathBuf)],
+    change_id: Option<&str>,
+    prompt_dir: Option<&Path>,
+) -> Result<(PathBuf, String)> {
+    let prompt_dir =
+        prompt_dir.map_or_else(|| resolve_dispatch_prompt_dir(spec_root), Path::to_path_buf);
     fs::create_dir_all(&prompt_dir)?;
     let prompt_path = prompt_dir.join(format!("bug-design-revision-{change}.md"));
     let mut md = vec![

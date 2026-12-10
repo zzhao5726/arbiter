@@ -79,7 +79,9 @@ fn run() -> Result<()> {
     let is_spec_status = matches!(request, IpcRequest::SpecStatus);
     let is_bug_list = matches!(request, IpcRequest::SpecBugList);
 
-    let resp = send_ipc_request_with_discovery(
+    let client_flavor =
+        arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor()).to_string();
+    let resp = match send_ipc_request_with_discovery(
         &arbiter_home,
         fallback_ep.as_deref(),
         fallback_tok.as_deref(),
@@ -87,21 +89,35 @@ fn run() -> Result<()> {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            client_flavor: Some(client_flavor.clone()),
             request: request.clone(),
         },
         Duration::from_secs(5),
-    )
-    .with_context(|| {
-        if fallback_ep.is_none() {
-            format!(
-                "无法连接 Arbiter IPC（未检测到有效 {} 且未设置 ARBITER_IPC_ENDPOINT），请确认 Arbiter 已启动",
-                arbiter_home.join("run").join("ipc-active.json").display()
-            )
-        } else {
-            "连接 Arbiter IPC 失败，请确认 Arbiter 正在运行".to_string()
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            // 跨风味冲突属于确定性拒绝，直接原样透出，禁止附加“桌面端可能尚未启动”兜底提示
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<arbiter_swarm::ipc_server::IpcFlavorMismatchError>()
+                    .is_some()
+            }) || format!("{err:#}").contains("[flavor_mismatch]")
+            {
+                return Err(err);
+            }
+            let ctx = if fallback_ep.is_none() {
+                format!(
+                    "无法连接 Arbiter IPC（未检测到有效 {} 且未设置 ARBITER_IPC_ENDPOINT），请确认 Arbiter 已启动",
+                    arbiter_home.join("run").join("ipc-active.json").display()
+                )
+            } else {
+                "连接 Arbiter IPC 失败，请确认 Arbiter 正在运行".to_string()
+            };
+            return Err(err.context(ctx));
         }
-    })?;
+    };
 
+    // 含 IPC_ERR_FLAVOR_MISMATCH 在内的服务端业务拒绝均直接原样输出 resp.message
     if !resp.ok {
         bail!("{}", resp.message);
     }
@@ -1260,6 +1276,10 @@ fn send_hook_state(ws_id_raw: &str, state: AgentState) {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            client_flavor: Some(
+                arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
+                    .to_string(),
+            ),
             request: IpcRequest::NotifyState { state },
         },
         Duration::from_secs(3),

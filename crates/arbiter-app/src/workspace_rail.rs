@@ -192,7 +192,7 @@ pub fn render_workspace_rail(
                                     .ghost()
                                     .with_size(Size::XSmall)
                                     .icon(LucideIcon::Download)
-                                    .tooltip("从正式版导入工作区与会话")
+                                    .tooltip("从正式版导入项目与工作空间")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_import_standard_modal(cx);
                                     })),

@@ -29,8 +29,11 @@
 | 修订 5A | 需求窗口与技术方案窗口硬隔离及标题去撞名 | 引入 `REQUIREMENT_PHASE_TAG = "requirement"` 与 `"planning"` 硬隔离（沿用 3 槽位模型路由零迁移）；窗口名明确区分 `需求孵化`/`需求提案`/`需求探索`/`需求修订` 与 `技术方案`（停用 `方案规划`），侧栏 Tooltip 区分 `需求`/`技术方案` | 增量更新 `agent-collab-transparency-and-naming` 与 `workspace-session-ui-simplification` |
 | 修订 6（1A+2A+3A） | Mermaid 图表缩放防畸变与拖拽平移修复 | 统一深浅主题字号 `14.0` + 校正双倍栅格上限（含 `<25%` 分档） + 全屏 `Fit` 上限 `100%` 并解耦手动 `25%` 下限 + 内联 `Fit` `60%..=100%` 且按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离实例态/ElementId（共享内容缓存） + 修全屏/内联拖拽与指针锚点缩放 | 新增规范 `mermaid-preview-interaction` |
 | 修订 7A | macOS `.dmg` 自更新符号链接越界修复 | `find_app_bundle_in_dir` 先检直接子项 + `symlink_metadata` 禁跟符号链接 + 独立源包/挂载根与目标包祖先后代边界校验 + `is_macos_mountpoint` 精确挂载清理 | 增量更新 `macos-signing-and-tcc-hygiene`，同时覆盖 `Arbiter.app` 与 `Arbiter Test.app` |
-| 修订 7B（2A+2C） | 测试版勾选只读增量导入正式版工作区与会话 | `is_test_flavor()` 专属空态/顶栏/文件菜单入口 + 默认全选轻量化弹窗 + 纯只读加载 `~/.arbiter/` + 幂等去重合并（含 `worktree-bases.json`、按 `flow.rs` 真实字段对 `spec_flow.json`/`flows/*.json` 结构化脱敏保留 `design_critic_verdict`/`tasks[].history` 并为导入 `Block` 写 `CriticVerdict.suppress_auto_replan = true` 保留原 `auto_replan_last_key` 不影响本地同版新 `Block` 自动回流且禁写 `sessions_v2_migrated`）+ 原地热刷新 | 新增规范 `test-flavor-data-import`、增量更新 `workspace-session-ui-simplification`，正式版零展示零侵入 |
+| 修订 7B（2A+2C，rev7 收口） | 测试版勾选只读纯结构增量导入正式版项目与工作空间 | `is_test_flavor()` 专属空态/顶栏/文件菜单入口 + 默认全选轻量化弹窗（仅展示工作空间数并明确提示不导入会话及历史运行数据）+ 纯只读加载 `~/.arbiter/` + 幂等去重合并项目与工作空间（含 `worktree-bases.json`，新增工作区直接分配全新 `Uuid::new_v4()`，唯一默认虚拟空间 1:1 映射，**确认导入后绑定变更前严禁读取或写入 `sessions.json`/`terminals.json` 与 `spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json` 等工作区私有文件，禁写全局 `sessions_v2_migrated`**）+ 原地调用 `refresh_rail_spec_overview` 刷新左侧栏磁盘 `openspec/` 变更概览（看板在手动绑定变更后加载） | 新增规范 `test-flavor-data-import`、增量更新 `workspace-session-ui-simplification`，正式版零展示零侵入 |
 | 修订 7C（3A+3C） | 复用同阶段会话按阶段开关前置原生压缩 | 为 `StageRouteSlot` 新增持久化 `pre_compact_on_reuse: bool` 开关（覆盖 `planning`/`critic`/`implement`，自动复用 `code_review` 归属 `critic`；默认关闭 `false`）及桌面端全局/工作区双层入口；`CliProvider` 新增 `compact_cmd: Option<String>`（仅内置 `claude`/`codex`/`agy` 设为 `"/compact"`，`gemini`/`opencode` 保持 `None` 未验证不默认开启）；仅在命中 `ReusePhaseSession`/自动复用 `code_review:<skey>`、开关开启、声明了 `compact_cmd` 且终端为 `Idle` 时，先单行独立提交 `<cmd>\r` 再直接按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 自行排队；非 `Idle` 不压缩、写入失败/未声明直接发提示词不阻断不弹错，手动 `/compact` 不变 | 增量更新 `board-stage-workflow-and-delivery` 与 `agent-collab-transparency-and-naming`，零客户端状态机与零 PTY Host 协议改动 |
+| 修订 8（1A+2A+3A） | 检查更新弹窗防溢出与发布说明排版 | 统一更新弹窗默认尺寸 `720×580`（最小 `580×460`）；外框 `.p_4().gap_2p5()`（保持 `.overflow_hidden()` 不整体滚动）；顶栏拆精简标题+可截断版本徽章锁右侧控件；测试版去冗余静态需求线徽章并限宽截断选择器、正式版发布通道改双行可折行、状态行折行并精简为 `"发布于 "` + 紧凑北京时间（UTC+8）；发布说明剥离首行重复大标题、配置紧凑 `TextViewStyle` 与表格横向滚动（`Overflow::Scroll` + `table_cell` `WhiteSpace::Nowrap`）、采用 `.flex_1().min_h(px(0.))` 弹性占满并结合测试版列表响应式限高（`110px`/`72px`）保障收起 `≥ 180px`、展开底栏 100% 可见 | 增量更新 `workspace-session-ui-simplification`，纯前端 UI 尺寸与排版治理，零持久化 schema 变更 |
+| 修订 9（1A+2A+3A+4A） | 正式版与测试版全链路数据目录与运行态硬隔离 | `HostedAttachConfig.arbiter_home` 去硬编码 + `arbiter_home()` 对端默认目录污染回退（含桌面首帧通知与 `self_check` 收口） + 区分旁路跨端清理 `ARBITER_*` 与同端自更新保留合法自定义 `ARBITER_HOME`；`LastRunRecord.flavor`（缺失即回填，冲突阻断窗含恢复指引）/ `ActiveIpcRecord.flavor`（`IpcFlavorMismatchError`）/ `IpcRequestEnvelope.client_flavor`（全仓显式构造，`IPC_ERR_FLAVOR_MISMATCH`）三道硬校验；`{{arbiter_ctl}}` 单条字面量 Hook 迁移（含 `merge_claude_user_prompt_submit_hook`）+ 平台渲染（Unix 优先 `ARBITER_CTL`、Windows Claude/Gemini 暂保）+ 全局 Agy 插件 5 态防覆盖（`plugin.json`/`hooks.json` 同写同跳）；导入新工作区全新 `Uuid::new_v4()`；7 处共享物理仓边界提示（1A）+ 条件化两行原生 CLI 会话删除警示（2A+4A）；OpenSpec `*_with_prompt_dir` 重载收口工作区 `prompts/` + 基于 `arbiter_home()` 的 LSP 路径文案 | 新增规范 `flavor-runtime-and-data-isolation`、增量更新 `test-flavor-data-import` |
+| 修订 10（rev7：1A+2A） | 正式版与测试版导入完全隔离与会话禁导 | 确立正式版与测试版数据完全隔离：删除 `standard_import.rs` 全量会话扫描/合并与 `spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json` 复制脱敏链路及 `lib.rs` 对应重导出，收口为纯项目+工作空间+基准分支增量去重导入（新建工作区直接生成全新 `Uuid::new_v4()`，左侧栏刷新磁盘 `openspec/` 变更概览，看板绑定变更后读取）；保留「会话管理」按需发现原生 CLI 历史及两行条件化删除警示（2A），忽略旧版存量导入会话兼容处理 | 原地收敛 `test-flavor-data-import`、`flavor-runtime-and-data-isolation`、`design.md §4.11 & §4.14.4` 与 `tasks.md` |
 
 ---
 
@@ -70,11 +73,21 @@
     - Markdown 内联卡片保留内容级 SVG/栅格共享缓存，而实例级容器宽度/缩放态/`thread_local!` `ScrollHandle`/拖拽态与 GPUI `ElementId` 严格按 `(window_id, host_id, doc_byte_offset, source_hash)` 隔离，将极宽图压缩下限由 `25%` 提至 `60%`（上限 `100%`）并补齐左键拖拽平移与窗口级松手兜底（2A）。
 11. **macOS `.dmg` 自更新镜像包禁跟符号链接安全替换与挂载清理（修订 7A）**：
     - 升级 `updater.rs::find_app_bundle_in_dir` 先检直接子项并使用 `fs::symlink_metadata` 严禁跟随 `mnt/Applications -> /Applications` 符号链接；在 `install_macos_app_bundle` 备份旧包之前强制校验源包非符号链接、`canonicalize` 严格位于挂载/解压根目录内且与 `target_app` 不相等也不互为祖先/后代（拦截图谋落入 `target_app` 子目录）；挂载前先以 `is_macos_mountpoint` 判定真实挂载点，仍挂载时卸载失败即报错中止、仅未挂载或卸载成功后安全清理重建 `mnt_dir`，统一覆盖 `Arbiter.app` 与 `Arbiter Test.app`。
-12. **测试版（`Arbiter Test`）勾选只读增量导入正式版工作区与会话（修订 7B：2A + 2C）**：
-    - 严格以 `is_test_flavor()` 门控无项目空态次按钮、侧栏顶栏按钮与文件菜单入口（正式版零展示零修改，维持 v6 方案 C 空态单按钮「导入项目」）；提供默认全选轻量化弹窗展示正式版项目、工作空间数与去重历史会话数；纯只读读取 `~/.arbiter/`（禁调用写盘 `ProjectStore::load_from_home`，亦禁止写入全局 `~/.arbiter-test/sessions_v2_migrated`）增量幂等去重合并项目、Worktree 与 `worktree-bases.json`、唯一「默认」虚拟空间；按 `flow.rs` 真实 JSON 结构对 `spec_flow.json`/`flows/*.json` 脱敏补缺（保留 `design_critic_verdict`/`tasks[].history`、版本指纹与原 `auto_replan_last_key`，清 `role_bindings`/`critic_dispatch_counts_by_agent`/`design_critic_dispatched_*`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}`，仅对导入的 `Block` 裁决写入 `CriticVerdict.suppress_auto_replan = true` 抑制本条导入裁决自动回流，不影响测试版对同版本重新挑刺产出本地新 `Block` 的自动回流并保留源端真实已回流幂等语义）；将 `sessions.json`/`terminals.json` 非 shell 有效会话归并至测试版 `sessions.json`（严禁复制 `terminals.json`），失效 `SwarmHub` 内存缓存后原地热刷新。
+12. **测试版（`Arbiter Test`）勾选只读纯结构增量导入正式版项目与工作空间（修订 7B + 修订 10：1A）**：
+    - 严格以 `is_test_flavor()` 门控无项目空态次按钮、侧栏顶栏按钮与文件菜单入口（正式版零展示零修改，维持 v6 方案 C 空态单按钮「导入项目」）；提供默认全选轻量化弹窗（标题 `"从正式版导入项目与工作空间"`），仅展示正式版项目名、根路径与工作空间数（移除会话统计并展示不导入会话及历史运行数据提示）；纯只读读取 `~/.arbiter/`（禁调用写盘 `ProjectStore::load_from_home`，亦禁止写入全局 `~/.arbiter-test/sessions_v2_migrated`）在应用唯一活跃 `&mut ProjectStore` 上增量幂等去重合并项目与工作空间定义（含 `WorktreeSpec` 与 `worktree-bases.json`，唯一「默认」虚拟空间 1:1 映射，新建物理与命名虚拟工作区直接分配全新 `Uuid::new_v4()`）。
+    - **彻底删除会话与工作区私有文件导入**：从 `standard_import.rs` 删除全部会话扫描/合并、`spec_flow.json`/`flows/*.json`/基线快照拷贝脱敏函数、`alloc_non_conflicting_ws_id`、以及死字段 `StandardImportReport.warnings`（同步精简 `lib.rs` 重导出并移除已无作用的 `SwarmHub::invalidate_workspace_disk_caches`；`CriticVerdict.suppress_auto_replan` 仅保留 `#[serde(default)]` 字段兼容历史反序列化而不新写）；导入流程**严禁读取或写入** `sessions.json`/`terminals.json`/`spec_flow.json`/`flows/*.json`/`flows/*-proposal-baseline.md`/`discoveries.json`/`bugs[].attachments`/`prompts/` 及运行态文件；导入后调用 `refresh_rail_spec_overview(cx)` 刷新左侧栏物理仓磁盘 `openspec/` 变更概览（看板在手动绑定变更后加载方案与任务进度），完成通知仅汇总项目与工作区计数。
 13. **复用同阶段会话及自动复用代码审查端按阶段开关前置原生压缩（修订 7C：3A + 3C）**：
     - 为 `StageRouteSlot` 新增可持久化按阶段开关 `pre_compact_on_reuse: bool`（覆盖 `planning`/`critic`/`implement`，其中自动复用的 `code_review:<skey>` 归属 `critic` 槽位；沿用全局 `~/.arbiter/stage_agent_routes.json` 与工作区 `spec_flow.json` 双层配置并在桌面端提供全局弹窗与工作区 Popover 开关入口；**默认关闭（`false`）**）。
     - 基于 `claude` 2.1.340 实测（`/compact` 进行中提交文本显示 `Queued · ctrl+x ctrl+s to send now`，不打断压缩并在压缩结束后作为新一轮执行）、`codex` PR #15259（v0.117.0 起支持压缩期间输入排队至回合结束，本机 `0.175.0` 列入实机核验）与 `agy` 1.5.27（默认 `Queued Messages = Queue` 排队至当前轮结束，`/compact` 自身算一轮；`queuedMessages=send-immediately` 时除外），`CliProvider` 仅新增 `compact_cmd: Option<String>`（仅内置 `claude`/`codex`/`agy` 设为 `"/compact"`；`gemini`/`opencode` 排队无依据，默认保持 `None` 标明未验证不开启）。当 `ReusePhaseSession` 或自动复用在线 `code_review:<skey>` 派发命中时，仅当阶段开关开启、Provider 声明 `compact_cmd` 且终端严格处于 `AgentState::Idle` 时，通过 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（绝不合入 bracketed paste），随即按既有 `inject_bracketed_paste`（`hub.rs:3207`/`3361` 或 `:3335`）正常发送提示词由 CLI 自行排队；非 `Idle`（`Busy`/`Starting`/`WaitingApproval`）不压缩按现有逻辑处理，写失败或未声明直接发提示词不阻断不弹错，压缩结束绝不当作任务完成，用户手动 `/compact`、手动 `ExistingSession`、显式 `task.reviewer` 与 `SpawnNew` 均不受影响。
+14. **检查更新弹窗防溢出布局与发布说明排版治理（修订 8：1A + 2A + 3A）**：
+    - 统一 `crates/arbiter-app/src/state.rs:3491`（`box_sizes.insert("updater", ...)`）与 `crates/arbiter-app/src/modals.rs:7703, 8935` 的更新弹窗默认尺寸为 `720×580`、最小拖拽尺寸为 `580×460`；外框 `modal-updater-card` 保持 `.overflow_hidden()` 不整体滚动，仅将间距由 `.p_5().gap_3()` 收紧为 `.p_4().gap_2p5()`；顶栏拆分为精简标题（`检查更新 · Arbiter` / `检查更新 · Arbiter Test`）与可截断圆角版本徽章 `modal-updater-version-badge`（悬停 `Tooltip` 查看完整版本与发布通道），锁定右侧「自动检查更新」「允许后台更新」与关闭按钮 `×` 绝不被挤压出窗。
+    - 发布说明区新增 `strip_redundant_release_notes_heading` 自动剥离与状态条高度重复的首行 `## Arbiter ... 发布说明（...）`，通过紧凑 `TextViewStyle`（15/14/13/12.5px 标题阶梯 + `Overflow::Scroll` 表格 + `table_head`/`table_cell` `11.5px` 与 `WhiteSpace::Nowrap` 横向滚动，接口均以 `cargo check` 编译为准）与 `.text_size(px(12.5))` 避免宽表格窄列断字；`content_area` 双分支改为 `.flex_1().min_w(px(0.)).min_h(px(0.))`（空态/错误分支加独立纵向滚动），并配合「安装需求测试版」`list_box` 响应式 `max_h`（`h < 520.0` 时 `72px`，否则 `110px`），确保列表收起时自然 `≥ 180px` 无腰斩、列表展开时底栏 100% 完整可见。
+    - 测试版去掉「当前跟踪需求线」静态蓝色徽章并改为限宽截断 `Button`（`.dropdown_caret(true)` 或同等箭头图标 + `.tooltip(...)`）与固定刷新按钮；正式版「发布通道」改双行布局（次行说明可折行）；版本状态行支持左侧折行，将原有 `modals.rs:8236` `"发布时间: {}"` 精简改为 `"发布于 {}"` 并用零依赖纯 Rust 函数 `format_updater_published_at` 将 ISO-8601 格式化为紧凑北京时间（UTC+8）`YYYY-MM-DD HH:MM`（同步复用至需求测试版列表项，悬停保留原始 ISO）；同步补齐隔离提示、安装包行、忙碌条、探测截断条、手工包卡片、折叠条「安装需求测试版」、测试版列表项、旁路安装条与底栏按钮组的全弹窗防溢出约束。
+15. **正式版与测试版全链路数据目录与运行态硬隔离（修订 9：1A + 2A + 3A + 4A）**：
+    - `HostedAttachConfig` 新增 `arbiter_home: PathBuf` 并由 `attach_all_live_host_terminals` 传入，`attach_hosted`/`resolve_prompts_dir` 消除 3 处 `.arbiter` 硬编码；`arbiter_home()` 与 `self_check` 对指向对端默认目录的 `ARBITER_HOME` 执行词法归一化命中、记录一次性告警与桌面首帧通知并回退；`updater.rs` 旁路跨端拉起剥离全部 `ARBITER_*`，同端自更新重启清理运行态变量并保留合法非对端 `ARBITER_HOME`。
+    - `LastRunRecord.flavor`（缺省即自动回填，冲突阻断窗展示风味/路径及恢复指引）、`ActiveIpcRecord.flavor`（非瞬态 `IpcFlavorMismatchError`）与 `IpcRequestEnvelope.client_flavor`（全仓所有构造点显式填写，服务端返回 `IPC_ERR_FLAVOR_MISMATCH`）构成三道跨风味硬校验。
+    - `claude.toml`/`gemini.toml` 通过 `{{arbiter_ctl}}` 共享常量 + 按单条 `command` 字面量迁移（含 `merge_claude_user_prompt_submit_hook`）+ `provider.rs:1199` 平台渲染（Unix 替换为 `"${ARBITER_CTL:-arbiter-ctl}"`，Windows 确认 Shell 前暂保 `arbiter-ctl`）；Windows Agy/Cursor 分支同步优先 `ARBITER_CTL`；全局 Agy 插件按 5 态矩阵严格同写同跳 `plugin.json` 与 `hooks.json`。
+    - 测试版导入新建工作区直接生成全新 `Uuid::new_v4()`（完成通知仅汇总项目与工作区计数），**取消原 `bugs[].attachments` 与 `discoveries.json` 迁移及 `board_discovery_history` 重载逻辑（严禁复制任何正式版会话或工作区私有运行文件）**；在 7 处确定 UI 入口展示共享物理仓风险并引导切换独立 Worktree/测试分支；保留「会话管理」按需发现本机原生 CLI 历史调试能力，按 `supports_native_session_delete` 与非空 `session_id` 在两行布局内条件化展示删除底层原生 CLI 会话跨风味警示（2A）；OpenSpec 新增 `*_with_prompt_dir` 重载全面收口至工作区 `prompts/`，且 LSP 安装提示基于 `arbiter_home()` 动态生成展示路径。
 
 ### 2.2 非目标（Non-Goals）
 1. 不调整「归档后合并主干触发构建」或任何 CI/CD 构建触发条件。
@@ -86,7 +99,9 @@
 7. 不将阶段模型路由配置拆分为 4 个独立路由槽位（保持 `planning`/`critic`/`implement` 3 槽位零配置迁移，仅在会话阶段标签与标题层隔离需求与技术方案）。
 8. 不为本次或新增功能拆出或新增单元测试类，不以执行单元测试作为默认编译门禁（编译统一 `cargo check --workspace`）。
 9. 不更换现有离线 `mermaid-rs-renderer` 渲染引擎或引入浏览器/远程渲染依赖，仅修复桌面端预览的缩放、清晰度与拖拽交互体验。
-10. 不在正式版展示测试版数据导入入口，不复制正式版 `terminals.json` 自动拉起运行中终端（防双端同一会话并发冲突），也不复制磁盘业务代码仓；不为排队行为未验证的 CLI（`gemini`/`opencode`）默认声明压缩命令，不引入客户端压缩状态机、正则完成检测或 PTY Host 协议变更，也不在非 `Idle` 终端、`ExistingSession` 手动指定、新建会话或终端内手打输入时触发自动压缩。
+10. 不在正式版展示测试版数据导入入口，严禁在跨风味导入时读取或导入正式版任何历史会话（`sessions.json`/`terminals.json`）及工作区私有运行/看板/基线/附件/孵化数据（`spec_flow.json`/`flows/*.json`/基线快照/`bugs[].attachments`/`discoveries.json`/`prompts/`），也不复制磁盘业务代码仓库；不为排队行为未验证的 CLI（`gemini`/`opencode`）默认声明压缩命令，不引入客户端压缩状态机、正则完成检测或 PTY Host 协议变更，也不在非 `Idle` 终端、`ExistingSession` 手动指定、新建会话或终端内手打输入时触发自动压缩。
+11. 不改动检查更新的网络请求超时策略、重试机制或 GitHub API 探测逻辑，仅治理更新弹窗尺寸、布局防溢出与发布说明排版（忽略截图中的网络超时报错）。
+12. 不强制将测试版导入项目的业务 Git 仓或 Worktree 复制为独立磁盘物理副本，也不拆分或重构底层 AI CLI 的全局原生会话历史存储；测试版保留在「会话管理」按需发现本机原生 CLI 历史（配两行条件化删除警示），不为早期旧版导入存量会话提供兼容迁移或自动清理，通过隔离 Arbiter 自身全链路数据与运行态并向用户显式告知共享物理边界来防止误操作。
 
 ---
 
@@ -135,11 +150,15 @@ flowchart TD
     K2 -->|"平台报错 / 通道中断"| K5["持久通知保留原始错误 + 基于 current_exe() 生成带引号可复制恢复命令 (先退出当前实例再执行)"]
     B -->|"macOS .dmg 自更新 (7A)"| L1["is_macos_mountpoint 判挂载清残留; find_app_bundle_in_dir 先检直属且 symlink_metadata 禁跟软链"]
     L1 -->|"校验 src_canon 在 mnt 内且不与 target_canon 互含"| L2["ditto 替换 Arbiter / Arbiter Test + 仅 detach 成功删空 mnt"]
-    B -->|"测试版导入正式版 (7B)"| M1["仅 is_test_flavor() 开放入口 -> 纯只读扫描 ~/.arbiter/ (禁写全局 sessions_v2_migrated)"]
-    M1 -->|"幂等合并与 flow.rs 结构化脱敏"| M2["保留 design_critic_verdict/tasks[].history 与原 auto_replan_last_key; Block 写 suppress_auto_replan=true -> 原地热刷新"]
+    B -->|"测试版纯结构导入正式版 (7B+修订10)"| M1["仅 is_test_flavor() 开放入口 -> 纯只读扫描 ~/.arbiter/ 项目与工作空间 (禁读 sessions/spec_flow/discoveries)"]
+    M1 -->|"Uuid::new_v4() + 基准分支幂等合并"| M2["禁写会话与私有文件 -> refresh_rail_spec_overview 刷新左侧栏磁盘 openspec/ 概览 (看板绑定后加载)"]
     B -->|"复用同阶段会话/自动复用 code_review:<skey> 前置压缩 (7C)"| N1{"ReusePhaseSession/自动复用code_review + 阶段开关开 + compact_cmd + 终端Idle?"}
     N1 -->|"命中 (claude/codex/agy)"| N2["单行独立写入 <cmd>+回车 (写错仅告警忽略) -> 走现有 inject_bracketed_paste 路径发送提示词交 CLI 排队"]
     N1 -->|"开关关闭 / 非Idle / gemini·opencode未验证 / ExistingSession / 手打"| N3["跳过压缩，完全按现有派发与入队逻辑执行 (不阻断、不弹错)"]
+    B -->|"检查更新弹窗渲染与排版 (修订 8)"| O1["统一默认 720x580 / 最小 580x460 (.p_4().gap_2p5().overflow_hidden()); 顶栏精简标题+截断版本徽章锁右侧控件"]
+    O1 --> O2["测试版去静态徽章限宽下拉 + 正式版双行通道 + 状态行折行与发布于北京时间(UTC+8); 发布说明首行去重+紧凑排版+表格横滚+弹性占满与测试列表限高(110/72px)保底栏完整可见"]
+    B -->|"双风味并存与运行态硬隔离 (修订 9+10)"| P1["HostedAttachConfig 透传 arbiter_home + ARBITER_HOME 对端回退 + updater 剥离 ARBITER_* + 启动/IPC/请求三道 flavor 硬校验"]
+    P1 --> P2["Hook 优先 ARBITER_CTL 与全局插件防降级 + 导入新 UUID(禁会话与私有文件) + 7 处共享仓与 2A 删原生会话提示 + 工作区 prompts 收口与 LSP 路径风味化"]
 ```
 
 ### 3.2 后台自动流转、派发防丢与 AI 提交说明时序图
@@ -718,48 +737,37 @@ stateDiagram-v2
 
 ---
 
-### 4.11 测试版勾选只读增量导入正式版工作区与会话（修订 7B：2A + 2C）
+### 4.11 测试版勾选只读增量导入正式版项目与工作空间（修订 7B + 修订 10：纯结构隔离导入）
 
 #### 4.11.1 关键结构与风味路径契约
 | 归属模块 | 结构 / 函数 | 类型 / 签名 | 持久化 / 约束 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `arbiter-workspace/lib.rs` | `arbiter_home_for_flavor` | `pub fn arbiter_home_for_flavor(flavor: AppFlavor) -> PathBuf` | 纯路径计算 | 返回对应风味默认目录（Unix `~/.arbiter` / `~/.arbiter-test`；Windows `%APPDATA%/arbiter` / `%APPDATA%/arbiter-test`），不受当前运行风味影响 |
 | `arbiter-workspace/store.rs` | `ProjectStore::load_registry_readonly` | `pub fn load_registry_readonly(home: &Path) -> Result<Option<WorkspaceRegistry>>` | **严格零写入** | 纯只读读取 `projects.json` 与 `worktree-bases.json`，内存补齐 verbatim 前缀与 `base_branch`/`base_origin` 回填；源目录不存在 `projects.json` 返回 `Ok(None)`，**绝不创建目录或写回源文件** |
-| `arbiter-swarm/flow.rs` | `CriticVerdict.suppress_auto_replan` | `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suppress_auto_replan: bool` | 持久化于 `flows/*.json` | 仅标识本条 imported `Block` 裁决免于自动回流（`flow_critic_verdict` 新建裁决一律置 `false`）；不篡改 `auto_replan_last_key` |
-| `arbiter-workspace/standard_import.rs` | `sanitize_imported_spec_flow_json` / `sanitize_imported_flow_overlay_json` | `pub fn sanitize_imported_*_json(raw: &[u8]) -> Result<Vec<u8>>` | **结构化 JSON 脱敏** | 严格对齐 `flow.rs` 真实字段：`spec_flow.json` 清 `role_bindings`/`critic_dispatch_counts_by_agent` 并强制置 `external_code_review = false`、`auto_critic_replan = false`；`flows/*.json` 保留 `design_critic_verdict`/`tasks[].history`/版本指纹/原 `auto_replan_last_key` 与未知兼容字段，清 `design_critic_dispatched_*`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}`（源基线快照缺失或不可复制且目标不存在时置 `proposal_baseline = null`），仅对导入 `Block` 写 `design_critic_verdict.suppress_auto_replan = true` |
-| `arbiter-workspace/standard_import.rs` | `StandardImportProjectPreview` / `StandardImportScanResult` | `{ project_id: Uuid, name: String, root_path: PathBuf, workspace_count: usize, session_count: usize, already_imported: bool }` / `{ source_home: PathBuf, projects: Vec<StandardImportProjectPreview> }` | 纯内存预览 | `session_count` 统计勾选项目下全部有效历史 AI 会话去重计数；`already_imported` 仅提示已有同根项目（仍支持增量合并新增工作区与会话） |
-| `arbiter-workspace/standard_import.rs` | `StandardImportReport` | `{ imported_projects, merged_projects, imported_workspaces, merged_workspaces, imported_sessions, skipped_duplicate_sessions, copied_spec_files, first_imported_default_workspace_id: Option<Uuid>, affected_workspace_ids: Vec<Uuid>, warnings: Vec<String> }` | 纯内存结果 | 返回精确统计、首个导入默认工作区 ID（供无活跃工作区时自动激活）与受影响目标 `WorkspaceId` 列表供 `SwarmHub` 失效磁盘缓存 |
-| `arbiter-swarm/hub.rs` | `SwarmHub::invalidate_workspace_disk_caches` | `pub fn invalidate_workspace_disk_caches(&self, workspace_ids: &[Uuid])` | 纯内存刷新 | 清空指定工作区 `session_records`、`flow_config`、`flow_overlays` 内存缓存并调用 `notify_ui()`（**不主动将导入工作区写入 `dirty_spec_workspaces`**，避免测试版对与正式版共享的 worktree 自动派发），绝不干扰已有在线终端 |
+| `arbiter-swarm/flow.rs` | `CriticVerdict.suppress_auto_replan` | `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suppress_auto_replan: bool` | 历史兼容只读字段 | 仅保留 `#[serde(default)]` 字段兼容既有测试版磁盘反序列化；修订 10 起 `standard_import.rs` **不再读取/拷贝/写入** `flows/*.json`，`flow_critic_verdict` 等生产写路径恒置 `false` |
+| `arbiter-workspace/standard_import.rs` | `StandardImportProjectPreview` / `StandardImportScanResult` | `{ project_id: Uuid, name: String, root_path: PathBuf, workspace_count: usize, already_imported: bool }` / `{ source_home: PathBuf, projects: Vec<StandardImportProjectPreview> }` | 纯内存预览 | 按 rev7 1A **彻底移除 `session_count` 字段**；仅展示工作空间数量与 `already_imported` 提示 |
+| `arbiter-workspace/standard_import.rs` | `StandardImportReport` | `{ imported_projects, merged_projects, imported_workspaces, merged_workspaces, first_imported_default_workspace_id: Option<Uuid>, affected_workspace_ids: Vec<Uuid> }` | 纯内存结果 | 按 rev7 1A **彻底移除 `imported_sessions` / `skipped_duplicate_sessions` / `copied_spec_files` / `warnings` 死字段**；返回项目/工作区计数、首个导入默认工作区 ID 与受影响目标 `WorkspaceId` 列表 |
 | `arbiter-app/state.rs` | 测试版导入弹窗状态 | `show_import_standard_modal: bool`, `import_standard_preview: Option<StandardImportScanResult>`, `import_standard_selected: HashSet<Uuid>`, `import_standard_error: Option<String>`, `import_standard_busy: bool` | 纯内存 | 受 `is_test_flavor()` 独占启用；全量接入 `close_all_modals()`、`render_modals()` 与 `main.rs` 模态键盘/Esc 拦截 |
 
-#### 4.11.2 纯只读扫描、增量幂等去重规则与热刷新闭环
+#### 4.11.2 纯只读扫描、纯结构幂等合并与彻底隔离红线
 1. **严格风味隔离与同目录自导入防护（2C）**：
    - `ArbiterApp` 仅在 `arbiter_workspace::is_test_flavor() == true` 时启用导入逻辑与 UI；`Standard` 正式版下：空态卡片严格保持 v6 方案 C 单按钮「导入项目」、侧栏顶栏不增图标、`文件` 菜单不注册 `ImportFromStandardFlavor`。
-   - 入口执行前用 `canonicalize_clean(&standard_home) == canonicalize_clean(&current_home)` 校对（防测试时通过 `ARBITER_HOME` 指到同一目录）：命中直接报错拒绝自导入；随后通过 `ProjectStore::load_registry_readonly(&standard_home)` 只读扫描，绝不调用会写盘的 `ProjectStore::load_from_home`。
-2. **项目、工作空间与 `worktree-bases.json` 幂等映射（严禁另建 `ProjectStore` 实例落盘）**：
-   - **唯一运行中实例合并（`state.rs:2453, 3007-3044` 与 `store.rs:176-224`）**：`ArbiterApp` 内存中的 `self.project_store` 是全应用唯一真源，`ProjectStore::save()` 会整体覆写 `projects.json` 与 `worktree-bases.json`。导入服务函数 MUST 直接接收应用当前的 **`dst_store: &mut ProjectStore`** 原地合并并在最后调用 `dst_store.save()` 落盘——**严禁在 `standard_import.rs` 内另行 `load_from_home` 构造独立 `ProjectStore` 实例落盘**（否则侧栏内存不可见且会在下次任意保存时被抹除）；
-   - **项目去重**：对所选 `src_project` 先计算规范化根路径 `canon_path = canonicalize_clean(&src_project.root_path)`（原路径不存在时回退归一化路径）。若测试版已存在相同路径项目则复用 `dst_pid`（保留测试版别名/自定义属性，补全缺失的 `spec_hub`/`discovered_repos`）；否则优先沿用 `src_project.id`（仅当目标 `registry` 中该 ID 已被其他项目占用时重新分配 `Uuid::new_v4()`）。
-   - **工作空间映射与唯一「默认」虚拟空间**：
+   - 入口执行前复用提升至 `arbiter-workspace/src/lib.rs` 的 `normalize_compare_path`（`canonicalize_clean` 失败时词法归一化、Windows 忽略大小写）执行 `ensure_distinct_homes`：作为库级纵深防线在 `scan_standard_flavor_for_import` 与 `import_selected_from_standard` 入口直接报错拒绝同规范化路径自导入（可通过静态核查两处入口守卫确认；桌面端把 `ARBITER_HOME` 指到正式版目录含软链/别名由 `arbiter_home()` 的 `sanitize_custom_arbiter_home_env()` 提前自动回退）；随后通过 `ProjectStore::load_registry_readonly(&standard_home)` 只读扫描，绝不调用会写盘的 `ProjectStore::load_from_home`。
+2. **项目、工作空间与 `worktree-bases.json` 纯结构幂等合并（严禁另建 `ProjectStore` 实例落盘）**：
+   - **唯一运行中实例合并（`state.rs:2461 ArbiterApp.store` 与 `store.rs:158 ProjectStore::save`）**：`ArbiterApp` 内存中的 `self.store` 是全应用唯一真源，`ProjectStore::save()` 会整体覆写 `projects.json` 与 `worktree-bases.json`。导入服务函数 MUST 直接接收应用当前的 **`dst_store: &mut ProjectStore`** 原地合并并在最后调用 `dst_store.save()` 落盘——**严禁在 `standard_import.rs` 内另行 `load_from_home` 构造独立 `ProjectStore` 实例落盘**（否则侧栏内存不可见且会在下次任意保存时被抹除）；
+   - **项目去重**：对所选 `src_project` 先计算规范化根路径 `canon_path = canonicalize_clean(&src_project.root_path)`（原路径不存在时回退归一化路径）。若测试版已存在相同路径项目则复用 `dst_pid`（保留测试版别名/自定义属性，补全缺失的 `spec_hub`/`discovered_repos`/`repo_base_branches`/`commit_template`）；否则优先沿用 `src_project.id`（仅当目标 `registry` 中该 ID 已被其他项目占用时重新分配 `Uuid::new_v4()`）。
+   - **工作空间映射、唯一「默认」虚拟空间与全新 `Uuid::new_v4()`（1A + 修订 9 3A）**：
      - 若 `src_ws.is_default_virtual()`：强制映射至目标项目唯一默认虚拟空间（先调用 `dst_store.ensure_default_workspaces()` 确保存在并取得其 `dst_default_ws_id`），**严禁写入第二条默认虚拟空间**（同时记录首个导入项目的 `dst_default_ws_id` 至 `StandardImportReport.first_imported_default_workspace_id`）；
-     - 物理工作空间按规范化 `path` 去重匹配，命名虚拟空间按 `(dst_pid, ws.name)` 精确匹配；未命中时优先保留未冲突 `src_ws.id`（含已从源 `worktree-bases.json` 回填的 `WorktreeSpec.mounted_repos[*].{base_branch, base_origin}`）克隆入目标，最后统一调用应用实例的 `dst_store.save()` 同步落盘 `projects.json` 与 `worktree-bases.json`。
-3. **OpenSpec 结构化脱敏补缺与历史 AI 会话安全归并（禁拷 `terminals.json` 且禁写全局迁移标记）**：
-   - **OpenSpec 结构化脱敏补缺（`spec_flow.json`、`flows/*.json` 与 `flows/<skey>-proposal-baseline.md`）**：**严禁逐字节原样复制 `*.json`**。仅在源为常规非符号链接文件（跳过 `flows/_scratch.json` 与含 `..`/软链条目）且目标对应文件尚不存在时（补缺不覆写测试版已有文件），先用 `serde_json::Value` 解析，并严格对齐 `crates/arbiter-swarm/src/flow.rs:517-566, 605-648, 717-790` 真实序列化 schema 执行脱敏（保留所有未知兼容字段）：
-     - **`sanitize_imported_spec_flow_json`（对应 `WorkspaceFlowConfig` 序列化于 `spec_flow.json`）**：
-       1. **保留**：`mode`、`spec_root`、`store_id`、`active_change`、`advance_mode`、`revision`、`amendments`、`change_id`、`team_preset`、`design_critic_enabled`、`max_auto_review_rounds`、`decisions`、`auto_mount_missing_repos`、`stage_agent_routes`、`flow_bind_gen`、`next_critic_dispatch_id`、`auto_critic_replan_max_rounds`；
-       2. **清除与安全降级**：重置 `role_bindings` 为 `{ "planner": null, "implementers": [], "reviewer": null }`；清空 `critic_dispatch_counts_by_agent` 为 `{}`；**强制置 `external_code_review = false` 与 `auto_critic_replan = false`**（防止导入测试版后自动向与正式版共享的 worktree 发起代码互审或自动回流派发，需用户手动再开启）。
-     - **`sanitize_imported_flow_overlay_json`（对应 `FlowRuntimeOverlay` 序列化于 `flows/<slug>.json`）**：
-       1. **保留**：`next_scratch_id`、`checks`、`next_check_id`、`proposal_version`、`design_synced_version`、`design_revision`、`design_docs_sha256`、`tasks_synced_design_rev`、`proposal_baseline`（见下文快照正文处理）、`proposal_content_drifted`、`last_drift_alert_sha256`、`stage_history`、`design_critic_reviewed_version`、`design_critic_reviewed_design_rev`、`repo_scope_suggestions`、**`design_critic_verdict`**（真实裁决对象：`version`/`design_revision`/`outcome`/`summary`/`reporter`/`at`）、`validate_snapshot`、`bugs`、`next_bug_id`、`deliveries`、**`auto_replan_last_key`**（原样保留源已回流的 `[version, design_revision]` 幂等键，未回流源则保持 `null`/原值）、`auto_critic_replan_rounds`、`precheck_ignored_repos`、`precheck_ignored_migrated`；`tasks[]` 每项保留 `key`/`group`/`title`/`status`/`depends_on`/`note`/`review_rounds`/`updated_at`、**`history`**、`stop_hook_hint`/`revision`/`stale`/`findings`/`escalated`/`submitted_files`/`submitted_commits`/`base_head_commits`；
-       2. **清除**：清空 `design_critic_dispatched_version = null`、`design_critic_dispatched_design_rev = null`（彻底消除 `state.rs:34201` 误判当前版本已派发，允许测试版发起新一轮挑刺）、清空 `design_critic_dispatched_agent = null`（消除 `hub.rs:12875` 源终端名校验拦截）、清空 `active_critic_dispatch = null`、`pending_auto_critic_key = null`、`auto_critic_last_key = null`；若旧样本残存 `design_sync_in_progress` 键则移除或置 `false`；对 `tasks[]` 每项仅清除 `assignee = null`、`reviewer = null`、`review_delivered = false`（完整保留 `tasks[].history`、`status`、`findings`）；
-       3. **配套基线快照正文（`flows/<skey>-proposal-baseline.md`）处理**：`hub.rs:9443-9448` 与 `:9502-9521` 将正文快照读写在受限相对路径 `flows/<skey>-proposal-baseline.md`。补缺复制 `flows/<skey>.json` 时，若其 `proposal_baseline` 存在且 `snapshot_rel_path` 通过安全路径校验（相对 `flows/<skey>-proposal-baseline.md`，无 `..` 且非软链）且源快照为常规非符号链接文件、目标尚缺失，**一并复制该 `.md` 快照文件**；若源快照文件缺失或不可安全复制（且目标不存在），则在脱敏 JSON 中显式置 **`proposal_baseline = null`** 并记入 `warnings`（杜绝测试版打开基线对比误将整篇 `proposal.md` 显示为新增，或点「恢复基线」报「未找到快照文件」）；
-       4. **按导入裁决实例抑制自动回流且不污染 `auto_replan_last_key`**：在 `crates/arbiter-swarm/src/flow.rs:824–834` 的 `CriticVerdict` 新增向后兼容字段 `#[serde(default, skip_serializing_if = "std::ops::Not::not")] pub suppress_auto_replan: bool`（同步在全仓 3 处字面量构造 `hub.rs:10460, 12893`、`state.rs:36511` 显式置 `false`）；`sanitize_imported_flow_overlay_json` **严禁伪造 `auto_replan_last_key = [verdict.version, overlay.design_revision]`**（保留源端已有或 `null` 的真实 `auto_replan_last_key` 幂等语义），而是当导入 `design_critic_verdict` 存在且 `outcome == "block"` 时，仅在该裁决对象内写入 **`suppress_auto_replan = true`**；同时在 `crates/arbiter-app/src/state.rs:34247–34251` `should_auto_replan_on_critic_block` 匹配条件中增加 **`&& !v.suppress_auto_replan`**。效果：当正式版源 `Block` 尚未触发自动回流时，导入测试版仅抑制该条历史导入裁决绝不自动派发回流（不消耗 `auto_critic_replan_rounds`）；当用户在测试版打开自动回流并对**同一 `(proposal_version, design_revision)`** 发起新一轮挑刺后，`flow_critic_verdict`（`hub.rs:12918`）以 `suppress_auto_replan = false` 的本地新 `CriticVerdict` 替换旧裁决，因未被伪造的 `auto_replan_last_key` 误伤，该本地新 `Block` 可按配置与轮次上限正常触发一次自动回流，而源端若原本已真实回流过该 `(ver, rev)` 则继续受保留的 `auto_replan_last_key` 幂等保护。
-   - **历史 AI 会话双源抽取与强去重（严禁复制 `terminals.json`）**：
-     - 严格对齐 `hub.rs:190-236` 真实 struct 字段：读取源 `workspaces/<src_ws_id>/sessions.json`（`WorkspaceSessionRecord`）全量历史记录，同时只读扫描源 `workspaces/<src_ws_id>/terminals.json`（`SavedTerminalEntry`）中 `provider_id != "shell"` 且 `session_id` 非空条目，按真实字段确定性映射为 `WorkspaceSessionRecord { provider_id: entry.provider_id, session_id, title: entry.session_title.clone().unwrap_or_default(), custom_title: entry.custom_title.clone(), auto_titled: entry.auto_titled, cwd: None, updated_at: entry.created_at_unix }`（`SavedTerminalEntry` 无 `updated_at`/`title`，`WorkspaceSessionRecord` 无 `model`/`effort`/`phase_tag`）；
-     - 归并至目标 `workspaces/<dst_ws_id>/sessions.json`：按 `(provider_id, session_id)` 去重（缺失 `session_id` 时跳过，避免引入不可恢复幽灵条目）；命中目标已有记录时**保留目标 `custom_title`**、取较新 `updated_at` 并在目标标题为空时补全非空标题；
-     - **统一显式禁止复制的运行态文件与全局标记**：绝不复制 `terminals.json`（防止在测试版自动拉起或抢占正式版同 `session_id` 终端）、`inboxes.json`、`run/`、`session-configs/`、`git_cache.json`、`updater*.json`、`last_run.json`、`cache/`、`prompts/`、`handoffs/`、`swarm-timeline.jsonl`、`flows/_scratch.json`；同时**严禁向测试版主目录写入全局 `~/.arbiter-test/sessions_v2_migrated`（区别于 `state.rs:14234` 的全局首迁标记）**，保证分批或部分项目增量导入不破坏测试版全局迁移状态。
-   - **原地热刷新**：对全部 `affected_workspace_ids` 调用 `hub.invalidate_workspace_disk_caches(&report.affected_workspace_ids)`（不主动写入 `dirty_spec_workspaces`），重置 `app.rail_sessions_cache_hash = 0` 并调用 **`app.refresh_rail_spec_overview(cx)`**，若 `app.active_workspace_id.is_none()` 则自动激活 `report.first_imported_default_workspace_id`（优先默认工作区，回退首个受影响工作区）并触发 `cx.notify()`，实现无需重启的即时可用。
-4. **测试版 UI 入口与弹窗交互（2C）**：
-   - `workspace_rail.rs:578-606`（空态仅在 `is_test_flavor()` 追加次按钮 `empty-import-standard`「从正式版导入...」）、`workspace_rail.rs:159-213`（顶栏新增仅测试版可见导入按钮）与 `main.rs:2291-2302`（文件菜单 `ImportFromStandardFlavor`）；
-   - 弹窗打开立即完成扫描并**默认全选**所有正式版项目，每行显示勾选框、项目名、截断路径、工作空间数与去重会话数（已有同根项目显示轻量「已存在 · 将合并」徽标），底部提供「全选 / 取消全选」「取消」「导入所选（N 个项目）」，支持用户取消零副作用关闭。
+     - 物理工作空间按规范化 `path` 去重匹配（并补全缺失的 `base_branch`/`base_origin`），命名虚拟空间按 `(dst_pid, ws.name)` 精确匹配；
+     - 未命中任何既有工作空间的新建物理或命名虚拟工作区，**两处分支直接内联生成全新 `Uuid::new_v4()`**（绝不复用 `src_ws.id`，亦不再保留多余的 ID 分配 helper），克隆并重置 `is_default = false` 入目标 `dst_pid`，最后统一调用应用实例的 `dst_store.save()` 同步落盘 `projects.json` 与 `worktree-bases.json`。
+3. **彻底移除会话与工作区私有文件导入（rev7 1A 硬红线）**：
+   - **清理已落地旧会话、工作区文件复制与无用缓存清理代码**：从 `crates/arbiter-workspace/src/standard_import.rs` 彻底删除 `SourceSavedTerminalEntry`、`SessionRecordCompat`、`normalize_session_record`、`merge_session_record`、`collect_source_workspace_sessions`、`import_workspace_sessions`、`sanitize_imported_spec_flow_json`、`sanitize_imported_flow_overlay_json`、`sanitize_flow_overlay_value`、`is_valid_baseline_rel_path`、`import_workspace_spec_files`、`is_regular_non_symlink`、`is_dir_non_symlink`、`alloc_non_conflicting_ws_id`、`StandardImportReport.warnings` 及由此产生的无用导入（如 `std::fs`、`HashMap`、`serde`/`serde_json` 等）；同步从 `crates/arbiter-workspace/src/lib.rs:198–202` 移除 `sanitize_imported_flow_overlay_json` 与 `sanitize_imported_spec_flow_json` 重导出，并删除 `crates/arbiter-swarm/src/hub.rs:392` 已无作用的 `SwarmHub::invalidate_workspace_disk_caches` 方法及 `state.rs` 调用。
+   - **统一显式禁止读取与禁止复制清单**：`scan_standard_flavor_for_import` 与 `import_selected_from_standard` **严禁读取或复制**正式版或向测试版写入以下任何目录或文件：`sessions.json`、`terminals.json`、`spec_flow.json`、`flows/*.json`、`flows/*-proposal-baseline.md`、`discoveries.json`、`bugs[].attachments`、`prompts/`、`inboxes.json`、`run/`、`session-configs/`、`git_cache.json`、`updater*.json`、`last_run.json`、`cache/`、`handoffs/`、`swarm-timeline.jsonl`、`flows/_scratch.json`；同时**严禁向测试版主目录写入全局 `~/.arbiter-test/sessions_v2_migrated`**。
+   - **左侧栏磁盘 `openspec/` 概览刷新（确认导入后、绑定变更前零私有文件写入）**：物理代码仓内维护的 `openspec/` 变更概览由测试版原地调用 `app.refresh_rail_spec_overview(cx)` 从磁盘扫描展示至左侧栏（Worktree 看板的方案与任务进度在用户手动绑定变更后从磁盘加载）；导入完成后不再调用 `invalidate_workspace_disk_caches` 亦无需重置 `rail_sessions_cache_hash`，若 `app.active_workspace_id.is_none()` 则自动激活 `report.first_imported_default_workspace_id`（优先默认工作区，回退首个受影响工作区），完成通知仅汇总项目/工作区新增与合并计数并触发 `cx.notify()`。
+4. **测试版 UI 入口、弹窗文案与 Tooltip 收口**：
+   - `workspace_rail.rs:578-625`（空态仅在 `is_test_flavor()` 追加次按钮 `empty-import-standard`「从正式版导入...」）、`workspace_rail.rs:195`（顶栏新增仅测试版可见导入按钮，tooltip 改为 **`"从正式版导入项目与工作空间"`**）与 `main.rs:2301`（文件菜单 `ImportFromStandardFlavor` `"从正式版导入..."`）；
+   - `modals.rs::render_import_standard_modal` 标题改为 **`"从正式版导入项目与工作空间"`**，弹窗列表上方同步渲染 [§4.14.5](#4145-共享物理仓-7-处确定入口与条件化两行删除警示1a--4a) 共享物理仓完整版提示，弹窗打开立即完成扫描并**默认全选**所有正式版项目，每行显示勾选框、项目名、截断路径与 **`"工作区 {}"`**（移除 `· 会话 {}`，已有同根项目显示轻量「已存在 · 将合并」徽标），并附简短说明「仅导入项目与工作空间，不导入会话及历史运行数据」；`state.rs::confirm_import_standard_modal` 同步删除 `warn_suffix` 死分支，完成提示收敛为 **`"已从正式版导入：新增项目 {} / 合并 {}、新增工作区 {} / 合并 {}"`**（移除 `、历史会话 {}` 与 `{warn_suffix}`）。
+   - **导入新工作区全量 `Uuid::new_v4()` 隔离边界与共享仓提示**，详见 [§4.14.4](#4144-测试版导入新建工作区全新-uuid-隔离收口3a--修订-10-1a) 与 [§4.14.5](#4145-共享物理仓-7-处确定入口与条件化两行删除警示1a--4a)。
 
 ---
 
@@ -799,6 +807,171 @@ stateDiagram-v2
 7. **用户手动 `/compact` 与非复用路径完全不变**：
    - 用户直接在终端内输入 `/compact` 提交、下拉框手动指定 `ExistingSession`、显式指定 `task.reviewer`/`preferred_reviewer` 或新建 `SpawnNew` 会话，完全走原有终端路径，零拦截、零改写。
 
+### 4.13 检查更新弹窗防溢出布局与发布说明排版治理（修订 8：1A + 2A + 3A）
+
+> 本节为前端纯展示尺寸、响应式弹性布局与 Markdown 排版治理；**不新增任何数据库 DDL、持久化配置字段、外部网络接口或业务状态机**，也不改动检查更新的网络请求超时与 GitHub API 探测逻辑。
+
+#### 4.13.1 弹窗尺寸统一与顶栏层级重构（1A）
+1. **统一默认尺寸、防整窗滚动与外框紧凑间距**：
+   - `crates/arbiter-app/src/state.rs:3491` 预置初始表改为 `box_sizes.insert("updater", (720.0, 580.0));`（消除此前 `560×420` 覆写 `modals.rs` `(640, 540)` 导致的初始窄矮截断）；
+   - `crates/arbiter-app/src/modals.rs:7703` `app.box_size("updater", 720.0, 580.0)` 与 `modals.rs:8935–8941` `render_box_resize_grip("updater", (720.0, 580.0), (580.0, 460.0), &theme, cx)` 同步统一默认 `(720.0, 580.0)`、最小 `(580.0, 460.0)`（`box_sizes` 仅驻留内存，零持久化迁移影响）；
+   - 外层容器 `modal-updater-card`（`modals.rs:8700–8714`）**维持 `.overflow_hidden()`（严禁将整个弹窗卡片改为可滚动）**，同时将内边距与主轴间距从 `.p_5().gap_3()` 收紧为 **`.p_4().gap_2p5()`**（上下 `p_4` 共 `32px` + `border_1` `2px` + 4 段 `gap_2p5` 共 `40px` = `74px`，较原 `42 + 48 = 90px` 净省 `16px` 纵向空间并与 `modals.rs` 其余弹窗一致）。
+2. **顶栏主标题/版本徽章拆分与右侧控件锁定**：
+   - 顶栏（`modals.rs:8715–8799`）容器统一设为 `h_flex().w_full().min_w(px(0.)).justify_between().items_center().gap_2().flex_shrink_0()`，分为严格非等权压缩的两侧容器：
+     - **左侧标题组** `h_flex().flex_1().min_w(px(0.)).items_center().gap_2().overflow_hidden()`：
+       - 精简主标题 `检查更新 · {}`（仅填 `app_display_name()`，即 `检查更新 · Arbiter` 或 `检查更新 · Arbiter Test`），加 `.flex_shrink_0()` 保持清晰标题文本；
+       - 圆角可截断版本徽章（`.id("modal-updater-version-badge")`，背景 `theme.secondary` / 边框 `theme.border`、`px_1p5().py_0p5().rounded_sm().font_family("Menlo").text_xs()`），展示 `format!("v{CURRENT_VERSION}")`，显式配置 **`.min_w(px(0.)).max_w_full().truncate()`**，并绑定 `.tooltip(...)` 展示完整版本号与通道 `format!("当前版本: v{CURRENT_VERSION} · {}", current_actual_channel().label())`；
+     - **右侧操作组** `h_flex().flex_shrink_0().gap_2().items_center()`：
+       - 「自动检查更新」（`modal-updater-auto-check`）与「允许后台更新」（`modal-updater-auto-download`）复选框行均附加 **`.flex_shrink_0()`** 与文本 `.whitespace_nowrap()`；
+       - 关闭按钮 `modal-updater-close` 附加 `.flex_shrink_0()`，确保即便测试版版本号极长且弹窗被拖至最小宽度 `580px` 时，复选框与关闭按钮仍完整保留在窗口内。
+
+#### 4.13.2 发布说明紧凑排版、首行去重、表格横向滚动与弹性防溢高度预算（2A）
+1. **引入 `TextViewStyle` 与首行重复大标题剥离**：
+   - `crates/arbiter-app/src/modals.rs:21` 导入 `TextViewStyle`（同 `code_view.rs:12` 一致的 `gpui_kit::component::text::{FrontmatterPlugin, TextView, TextViewStyle}`）。
+   - 新增辅助函数 `strip_redundant_release_notes_heading(body: &str) -> String`：针对 `.github/workflows/release-publish.yml:1016` 自动拼入正文顶部的 `## {app_title} 发布说明（{badge}）` 重复标题行，跳过前导空行定位首个非空行；仅当该行满足 1–3 级 ATX 标题（去 `#` 并修剪空白）且同时包含 `"Arbiter"` 与 `"发布说明"` 时移除该行及紧随的空行；若未命中或剥离后正文为空，则原样返回（保证自定义或不含该标题的 Release 说明零误删）。
+2. **紧凑 Markdown 样式与宽表格自适应横向滚动**：
+   - 新增辅助函数 `updater_release_notes_text_style() -> TextViewStyle`：
+     - `.paragraph_gap(rems(0.45))`（收紧段落间距以匹配小弹窗密度）；
+     - `.heading_font_size(|level, _base| match level { 1 => px(15.), 2 => px(14.), 3 => px(13.), _ => px(12.5) })`（消除默认 24px+ H2 对弹窗垂直空间的过度挤占）；
+     - `.table({ let mut s = StyleRefinement::default(); s.overflow.x = Some(Overflow::Scroll); s })`（与 `code_view.rs:3530` 一致）；
+     - `.table_head(...)` 与 `.table_cell(...)` 同步设定 `s.text.font_size = Some(px(11.5).into())` 与 `s.text.white_space = Some(WhiteSpace::Nowrap)`（复用 `gpui-base` `table_cell` 不换行触发横向滚动条机制，彻底避免安装包矩阵窄列把 `arbiter-...tar.gz` 折成 5–7 行）；仅作局部字段叠加，`highlight_theme` 与主题颜色保持跟随 `cx.theme()`（深浅色模式完全保真）。
+   - > **未核对 `gpui-kit 0.11.0` 接口兼容声明**：本机未缓存 `gpui-kit 0.11.0` 依赖源码，除 `TextViewStyle::table` 已在 `code_view.rs:3530` 验证存在外，上述 `paragraph_gap`、`heading_font_size`、`table_head`、`table_cell`（以及 `§4.13.3` 的 `Button::dropdown_caret`）**以实施阶段 `cargo check --workspace` 编译结果为准，若某个接口不存在或签名不同时按同等排版/交互效果改写**（例如 `StyleRefinement` 直接赋字段、`TextView` 包裹容器样式或独立下拉箭头图标）。
+3. **消除展开测试版列表底栏裁切的最小布局调整（保持弹窗本体不滚动）**：
+   - **禁止将 `modal-updater-card` 整体设为可滚动**：继续维持 `modal-updater-card` `.overflow_hidden()` 与 `content_area` 中间弹性分配模型，避免底栏与顶栏随内容滚走；
+   - **`content_area` 移除无条件 `min_h(px(180.))`，改为弹性收缩并保留各自内部滚动（`modals.rs:8341–8388`）**：
+     - Markdown 发布说明分支外层保持 `v_flex().flex_1().min_w(px(0.)).min_h(px(0.)).overflow_hidden()`（由内部 `TextView::markdown(...).text_size(px(12.5)).style(updater_release_notes_text_style()).scrollable(true)` 承接独立滚动）；
+     - `else` 空态/报错分支同步改为 `div().id("modal-updater-fallback-scroll").flex_1().min_w(px(0.)).min_h(px(0.)).overflow_y_scroll()`，防止超长网络错误堆栈撑高或被外框裁切；
+   - **「安装需求测试版」`list_box` 依据弹窗当前高度 `h` 响应式限高（`modals.rs:8504–8508`）**：
+     - 由固定 `.max_h(px(130.))` 改为 `let test_list_max_h = if h < 520.0 { 72.0 } else { 110.0 };`（`720×580` 下 `110px` 完整显示 3 条列表项 `3×34 + 2×4 = 110px`，`580×460` 下 `72px` 完整显示 2 条 `2×34 + 4 = 72px`，超出条目继续通过列表 `.overflow_y_scroll()` 独立滚动）。
+4. **纵向高度预算精确校验（正式版最严苛场景，含 `side_by_side_card`）**：
+   - **组件实测内边距与行高基数（按 GPUI 默认 `1rem = 16px`，`p_4 = 16px`、`p_2p5 = 10px`、`py_1p5 = 6px`、`py_1 = 4px`、`gap_2p5 = 10px`、`gap_1p5 = 6px`、`gap_1 = 4px`；按钮 `Size::XSmall = 24px`、`Size::Small = 32px` 保守上限）**：
+     - `modal-updater-card` 外框与子项主间距：`border_1` (`2px`) + 上下 `p_4` (`32px`) + 4 处 `gap_2p5`（顶栏 / `summary_box` / `content_area` / `side_by_side_card` / 底栏之间共 `4×10 = 40px`）= **`74px`**；
+     - 顶栏（`modals.rs:8715–8799`，右侧 `Size::XSmall` 关闭按钮及 `py_0p5` 复选框）= **`24px`**；底栏（`modals.rs:8804–8934`，单行 `Size::Small` 按钮组）= **`32px`** -> **公共固定基线 `74 + 24 + 32 = 130px`**；
+     - `summary_box`（正式版，`gap_1p5 = 6px`）：
+       - 「发布通道」双行卡片：`border_1(2) + 上下 py_1p5(12) + 首行 segmented_bar(26) + gap_1p5(6) + 次行 text_xs(16) = 62px`；
+       - 若有版本查询结果 `Some(Ok(rel))` 且非空仓/非中断，叠加 `gap_1p5(6) + 版本状态行 text_sm(20) + gap_1p5(6) + 安装包信息行 text_xs(16) = +48px`，总计 **`110px`**（若状态行在 `580px` 折成 2 行则为 **`130px`**）；若处于 `None` / `Err` / 空仓态则仅为 **`62px`**；
+     - `side_by_side_card`「安装需求测试版」（`modals.rs:8393–8655`）：
+       - **列表收起态**：`border_1(2) + 上下 py_1p5(12) + text_xs 标题行(16)` = **`30px`**；
+       - **列表展开态**：`border_1(2) + 标题栏(上下 py_1p5 12 + Size::XSmall 刷新按钮 24 = 36) + body 顶边框与内距(border_t_1 1 + pt_2 8 + pb_2p5 10 = 19) + list_box(.max_h(test_list_max_h))` = `57 + test_list_max_h` -> **`720×580`（`110px`）为 `167px`**；**`580×460`（`72px`）为 `129px`**。
+
+| 弹窗尺寸 | 状态组合 | 公共基线 | `summary_box` | 折叠卡片 `side_by_side_card` | 固定内容合计 | 剩余给 `content_area` | 结论（底栏 & 最低高度） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `720×580` | 有发布说明 + 列表收起 | `130px` | `110px` | `30px` | `270px` | **`310px`**（状态 2 行 `290px`） | **底栏 100% 可见**；自然 **`310px ≥ 180px`** |
+| `720×580` | 有发布说明 + 列表展开 | `130px` | `110px` | `167px`（含 `110px` 列表） | `407px` | **`173px`**（状态 2 行 `153px`） | **底栏 100% 可见**；列表与发布说明各自独立滚动 |
+| `720×580` | 无发布说明（未检查/报错） | `130px` | `62px` | `30px`（收起）/ `167px`（展开） | `222px` / `359px` | **`358px` / `221px`**（`Ok` 空正文为 `310px` / `173px`） | **底栏 100% 可见**；报错态支持 `overflow_y_scroll` |
+| `580×460` | 有发布说明 + 列表收起 | `130px` | `110px` | `30px` | `270px` | **`190px`**（状态 2 行 `170px`） | **底栏 100% 可见**；标准单行状态下自然 **`190px ≥ 180px`** |
+| `580×460` | 有发布说明 + 列表展开 | `130px` | `110px` | `129px`（含 `72px` 列表） | `369px` | **`91px`**（状态 2 行 `71px`；再叠旁路就绪条 `+44px` 仍剩 `47px`） | **底栏 100% 可见**；零裁切（若底栏偶发换行 `+40px` 仍剩 `≥31px` 可见余量） |
+| `580×460` | 无发布说明（未检查/报错） | `130px` | `62px` | `30px`（收起）/ `129px`（展开） | `222px` / `321px` | **`238px` / `139px`**（`Ok` 空正文为 `190px` / `91px`） | **底栏 100% 可见**；错误堆栈支持独立滚动 |
+
+> 补充说明：`Arbiter Test` 测试版不渲染 `side_by_side_card`（总 gap 仅 3 处 `30px`，无底部卡片高度），即使包含隔离提示 + 需求线选择行 + 版本状态 + 安装包行，固定合计约 `244px`，`720×580` 与 `580×460` 下 `content_area` 分别分得约 **`336px`** 与 **`216px`**（均自然 `≥ 180px` 且底栏 100% 可见）。
+
+#### 4.13.3 测试版需求线、正式版发布通道、状态行时间格式化与全弹窗防溢出（3A）
+1. **测试版「当前跟踪需求线」去重与下拉限宽**：
+   - 隔离提示行（`modals.rs:7739–7753`）改为 `.w_full().min_w(px(0.)).items_start()`、图标 `.mt_0p5().flex_shrink_0()`、文本 `div().flex_1().min_w(px(0.))` 自动折行。
+   - 「当前跟踪需求线」行（`modals.rs:7755–7860`）彻底移除左侧冗余静态蓝色徽章（原 `modals.rs:7770–7781` 与右侧下拉内容完全重复），保留单行双区结构：左侧 `div().flex_shrink_0().whitespace_nowrap().child("当前跟踪需求线")`，右侧 `h_flex().flex_1().min_w(px(0.)).justify_end().items_center().gap_1()` 包裹 `Button::new("modal-updater-test-slug-picker")`（设置 **`.max_w(px(320.)).min_w(px(0.)).flex_shrink()`**、`.label(tracked_label.clone())`、**`.dropdown_caret(true)`** 替代手动拼接 `" ▾"` 以防截断丢箭头——若编译确认 `gpui-kit 0.11.0` `Button` 无 `.dropdown_caret` 方法，则按同等效果改用独立 `.flex_shrink_0()` 下拉图标元素，并设 `.tooltip(tracked_label.clone())` 悬停展示完整名称）及 `.flex_shrink_0()` 刷新按钮。
+2. **正式版「发布通道」双行防破框重构**：
+   - 原单行卡片（`modals.rs:7900–7985`）改为 **`v_flex().w_full().min_w(px(0.)).gap_1p5().px_2p5().py_1p5()`** 两行结构：首行 `h_flex().w_full().items_center().justify_between().gap_2()` 容纳「发布通道」标签与正式版/预览版分段开关（`.flex_shrink_0()`），次行 `div().w_full().min_w(px(0.)).text_xs().text_color(theme.muted_foreground)` 展示可自动换行的 `~/.arbiter/` 与升级规则说明，彻底消除右边框文字溢出。
+3. **版本状态行折行、文案精简与零依赖北京时间（UTC+8）格式化**：
+   - 状态行（`modals.rs:8208–8239`）改为 `h_flex().w_full().min_w(px(0.)).justify_between().items_start().gap_2()`，左侧 `h_flex().flex_1().min_w(px(0.)).items_start().gap_1p5()`（图标 `.mt_0p5().flex_shrink_0()`，文本 `div().flex_1().min_w(px(0.))` 支持折行），右侧发布时间 `div().flex_shrink_0().whitespace_nowrap()` 始终锚定在右边界内。
+   - **明确时间口径与文案决议**：不新增 `chrono` 依赖，沿用仓内 **`crates/arbiter-app/src/board/tasks_view.rs:261`**（`format_task_ts` 定义于 `:257`）与 **`crates/arbiter-app/src/board/bugs_view.rs:149`**（`format_bug_ts` 定义于 `:145`）同款 Howard Hinnant 历法算法与 `+ 8 * 3600` **北京时间（UTC+8）**口径，在 `modals.rs` 新增零依赖函数 `format_updater_published_at(raw: &str) -> String`：解析 `YYYY-MM-DDTHH:MM:SS[(.subsec)](Z|+HH:MM|-HH:MM)` 统一转换为 **北京时间（UTC+8）紧凑格式 `YYYY-MM-DD HH:MM`**（例如 `2026-12-08T14:19:05Z` -> `2026-12-08 22:19`；若解析失败则优雅回退返回 `raw.trim().to_string()`）。同时决定将 `modals.rs:8236` 原有 `"发布时间: {}"` **精简改写为 `format!("发布于 {}", format_updater_published_at(&rel.published_at))`**（窄窗下省出约 `18px` 横向空间，`.tooltip` 保留原始 ISO 时间字符串），需求测试版列表项时间同步复用该函数。
+4. **全弹窗剩余子控件防溢出矩阵**：
+
+| 区域 | 源码位置 | 防溢出/防挤压处理 |
+| :--- | :--- | :--- |
+| 报错条 / 探测截断条 | `modals.rs:7864, 7988, 8262, 7546–7587` | 外层加 `.w_full().min_w(px(0.))`，图标与「继续探测更早版本」按钮加 `.flex_shrink_0()`，报错正文 `.flex_1().min_w(px(0.))` 允许折行 |
+| 忙碌/下载进度条 | `modals.rs:8038–8124` | 外层 `.w_full().min_w(px(0.))`，忙碌提示图标 `.mt_0p5().flex_shrink_0()`、文案 `.flex_1().min_w(px(0.))` 支持长提示折行 |
+| 安装包信息行 / 未匹配提示 | `modals.rs:8285–8307` | 安装包信息 `.w_full().min_w(px(0.)).truncate()` 并加 `.tooltip(...)` 展示完整资产名与体积；警告图标 `.flex_shrink_0()`、文案 `.flex_1().min_w(px(0.))` |
+| 手工安装包卡片 | `modals.rs:7607–7698` | 外层 `.w_full().min_w(px(0.))`；标题行左侧 `.flex_1().min_w(px(0.))` + 右侧按钮组 `.flex_shrink_0()`；路径行 `.w_full().min_w(px(0.)).truncate()`；命令块 `.w_full().min_w(px(0.)).overflow_x_scroll()` |
+| 折叠条「安装需求测试版」 | `modals.rs:8399–8508` | 头部与展开区均加 `.w_full().min_w(px(0.))`；折叠标题 `.flex_shrink_0()`、说明副文案 `.flex_1().min_w(px(0.)).truncate()`、「刷新」按钮 `.flex_shrink_0()`；`list_box` 采用响应式 `.max_h(px(if h < 520.0 { 72.0 } else { 110.0 }))` + `.overflow_y_scroll()` |
+| 需求测试版列表项 | `modals.rs:8520–8595` | 列表行 `.w_full().min_w(px(0.))`；左侧容器 `.flex_1().min_w(px(0.)).overflow_hidden().gap_1p5()` 中 `slug` `.min_w(px(0.)).flex_shrink().truncate()`、`latest_tag` `.max_w(px(210.)).min_w(px(0.)).truncate()`（容器挂 `Tooltip` 展示完整 `slug + tag`），时间走 `format_updater_published_at`（北京时间 UTC+8）且 `.flex_shrink_0()`；右侧安装按钮 `.flex_shrink_0()` |
+| 旁路安装就绪条 | `modals.rs:8604–8641` | 外层 `.w_full().min_w(px(0.))`；左侧 `.flex_1().min_w(px(0.))` + 文案 `.truncate()`；右侧「立即启动 Arbiter Test」按钮 `.flex_shrink_0()` |
+| 底栏按钮组 | `modals.rs:8804–8934` | 外层改 `h_flex().w_full().min_w(px(0.)).flex_shrink_0().flex_wrap().gap_2().items_center().justify_between()`，左右按钮组加 `.flex_shrink_0().items_center()`（窄至 `580px` 按钮多时可安全换行不挤出弹窗） |
+
+---
+
+### 4.14 正式版与测试版全链路数据目录与运行态硬隔离（修订 9：1A + 2A + 3A + 4A）
+
+#### 4.14.1 托管终端重连按风味解析与 `ARBITER_HOME` 污染回退及拉起清理
+| 归属模块 | 结构 / 函数 | 变更要点 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `arbiter-swarm/terminal.rs` | `HostedAttachConfig`（`:1255`） | 新增 `pub arbiter_home: PathBuf` | 重连宿主终端时显式传入 `SwarmHub.arbiter_home`，不再缺失风味根目录 |
+| `arbiter-swarm/hub.rs` | `attach_all_live_host_terminals`（`:12661`） | 构造 `HostedAttachConfig` 填充 `arbiter_home: self.arbiter_home.clone()` | 确保测试版重启恢复宿主终端时携带 `~/.arbiter-test/` |
+| `arbiter-swarm/terminal.rs` | `ManagedTerminal::attach_hosted`（定义 `:1732`，调用 `:1899`） / `resolve_prompts_dir`（`:3865–3885`） | `resolve_prompts_dir` 新增 `explicit_arbiter_home: Option<&Path>` 参数，按 `explicit_arbiter_home` -> 经守卫净化的 `env["ARBITER_HOME"]` -> `arbiter_workspace::arbiter_home()` 解析 `<home>/workspaces/<ws_id>/prompts/` | 彻底移除 `:3876–3881` 中基于 `HOME`、`USERPROFILE` 与 `std::env::temp_dir().join(".arbiter")` 全部 3 处硬编码 `.arbiter` 回退；`attach_hosted` 在 `:1899` 传入 `Some(&cfg.arbiter_home)` |
+| `arbiter-workspace/{lib.rs, standard_import.rs}` & `arbiter-app/{self_check.rs, state.rs}` | `app_flavor_id` / `opposite_app_flavor` / `normalize_compare_path` / `sanitize_custom_arbiter_home_env` / `take_arbiter_home_fallback_notice` / `arbiter_home`（`:335`） | 将 `standard_import.rs:79` 已有私有 `normalize_compare_path` 提升至 `lib.rs` 作为 `pub fn normalize_compare_path` 公开复用（`standard_import.rs` 改调 `crate::normalize_compare_path`，`canonicalize_clean` 失败时退回词法去 `CurDir`/折叠 `ParentDir`、Windows 去 `\\?\` 且忽略大小写），确保对端目录尚未创建也能准确判等；`arbiter_home()` 与 `self_check.rs:250` 共用 `sanitize_custom_arbiter_home_env()` 拦截指向 `arbiter_home_for_flavor(opposite)` 的 `ARBITER_HOME` | 命中对端默认目录时按 `OnceLock` 写一次 `eprintln!` 并存入回退提示由 `ArbiterApp` 首帧调 `take_arbiter_home_fallback_notice()` 弹出桌面可见通知，避免用户误判数据丢失；自定义临时目录继续放行 |
+| `arbiter-app/updater.rs` | `launch_installed_app`（`:2890`） / `relaunch_app`（`:2918`） / `WINDOWS_RELAUNCH_SCRIPT`（`:2561`） | 区分两条拉起路径：(1) **`launch_installed_app`（跨风味旁路拉起，如正式版拉起 `Arbiter Test`）**：清理全部继承 `ARBITER_*`（含 `ARBITER_HOME`）；(2) **`relaunch_app` 与 `WINDOWS_RELAUNCH_SCRIPT`（同风味自更新重启）**：仅清理运行态变量（`ARBITER_IPC_ENDPOINT`/`ARBITER_IPC_TOKEN`/`ARBITER_CTL`/`ARBITER_WORKSPACE_ID`/`ARBITER_AGENT_NAME`/`ARBITER_AGENT`/`ARBITER_ROLE`/`ARBITER_ROOT_PROJECT_DIR`/`ARBITER_WORKTREE_REPOS`/`ARBITER_SPEC_ROOT`/`ARBITER_SPEC_CHANGE`），**保留非对端默认目录的合法自定义 `ARBITER_HOME`**（命中对端默认目录时仍剥离） | 消除“自更新清除合法 `ARBITER_HOME`”矛盾；macOS 端对 `Command` 配合 `env_remove`（及必要时 `env -u`）实机核验 `open` 环境变量传递边界 |
+
+#### 4.14.2 启动元数据与 IPC 跨风味硬校验（2A）
+1. **启动目录风味锁（`arbiter-workspace/src/lib.rs:106–188`、`arbiter-app/src/main.rs:1840–1940, 2006`、`arbiter-ctl/src/main.rs:29`）**：
+   - `LastRunRecord` 新增 `#[serde(default, skip_serializing_if = "Option::is_none")] pub flavor: Option<String>`（写入 `app_flavor_id(current_app_flavor())`）。
+   - `check_startup_schema_guard`（`:166–169`）将 `needs_write` 条件更新为 `rec.schema_version != DATA_SCHEMA_VERSION || rec.version != CURRENT_VERSION || rec.flavor.as_deref() != Some(current_flavor)`，确保同版本且缺 `flavor` 的存量 `last_run.json` 在首次正常启动时自动回填。
+   - **冲突阻断与恢复指引**：扩展 `StartupGuardError` 增加 `pub reason: StartupGuardReason`（区分 `SchemaTooNew` 与 `FlavorMismatch { stored_flavor: String, current_flavor: String }`）；当 `rec.flavor == Some(stored)` 且不等于当前风味时直接返回 `FlavorMismatch`。`main.rs::run_startup_block_window` 针对 `FlavorMismatch` 渲染独立标题「数据目录风味冲突」、当前程序风味、目录记录风味、数据目录路径与明确恢复步骤（建议取消自定义 `ARBITER_HOME`，或在确认数据归属无误后手动删除 `<home>/last_run.json` 再重启）；`arbiter-ctl` 错误文本同步输出具体目录、两方风味与上述恢复指引。
+2. **IPC 发现与服务端握手双端校验（`arbiter-swarm/src/{ipc_server.rs, protocol.rs, hub.rs}`、`arbiter-ctl/src/main.rs`、`arbiter-app/src/state.rs`）**：
+   - `protocol.rs` 新增固定错误码常量 `pub const IPC_ERR_FLAVOR_MISMATCH: &str = "flavor_mismatch";`；`ActiveIpcRecord`（`ipc_server.rs:22`）新增 `#[serde(default, skip_serializing_if = "Option::is_none")] pub flavor: Option<String>` 并由 `IpcServer::start` 写入当前风味。
+   - `ipc_server.rs` 新增专用非瞬态错误类型 `#[derive(Debug, Clone)] pub struct IpcFlavorMismatchError { pub client_flavor: String, pub server_flavor: String, pub endpoint: String }`（不继承 `io::Error`，因此 `is_transient_transport_error` 恒返回 `false` 立即零重试中止）。`send_ipc_request_with_discovery` 发现 `ActiveIpcRecord.flavor == Some(f)` 且与当前风味不一致时立即返回 `Err(IpcFlavorMismatchError { ... }.into())`；`arbiter-ctl/src/main.rs` 识别该错误类型或 `[flavor_mismatch]` 原样输出明确冲突原因，严禁被通用“Arbiter 桌面端可能尚未启动”提示吞并。
+   - **`IpcRequestEnvelope` 全仓显式构造**：`IpcRequestEnvelope`（`protocol.rs:197–203`，未实现 `Default`）新增 `#[serde(default, skip_serializing_if = "Option::is_none")] pub client_flavor: Option<String>`，并在全仓所有构造点显式填写（包含生产代码 `crates/arbiter-app/src/state.rs:33558`、`crates/arbiter-ctl/src/main.rs:86, 1259`、`crates/arbiter-swarm/src/hub.rs:4466` 及 `hub.rs` 全部测试构造点：`arbiter-ctl` 填 `Some(current_flavor.to_string())`，进程内直调与测试构造点显式填 `None` 或当前风味）；`SwarmHub::handle_ipc`（`hub.rs:4146`）若收 `Some(f)` 与当前 `Hub` 风味不一致即返回 `error_code: Some(IPC_ERR_FLAVOR_MISMATCH.to_string())` 的拒绝响应。
+
+#### 4.14.3 AI CLI Hook 路由加固与全局 Agy 插件跨风味防覆盖
+1. **单条命令字面量迁移、共享常量与平台渲染（`crates/arbiter-plugin/src/provider.rs`）**：
+   - **明确真实命令与占位符共享常量**：核查 `claude.toml`（`:1405–1407`）三条裸命令为 `arbiter-ctl notify-state busy` / `idle` / `waiting-approval`，`gemini.toml`（`:1468`）为 `arbiter-ctl hook gemini-session-start`。定义统一占位符常量（`CTL_PLACEHOLDER = "{{arbiter_ctl}}"`, `CLAUDE_HOOK_BUSY_CMD = "{{arbiter_ctl}} notify-state busy"` 等），使内置 `claude.toml`/`gemini.toml` 与 `merge_claude_user_prompt_submit_hook`（`:469–485`，`:477` 改用共享常量）保持严格同源。
+   - **按单条 `command` 字面量精确迁移**：在 `ensure_and_load_providers` 中解析 `claude`/`gemini` 的 `session_config.template` JSON，遍历内部各 Hook 项的 `"command"` 字段，仅当字符串精确等于上述 4 条旧内置裸命令之一时原位替换为对应 `{{arbiter_ctl}} ...` 常量并写回（既兼容经 `merge_claude_user_prompt_submit_hook` 重排后的老用户文件，又绝对保留用户自定义脚本命令）。
+   - **平台渲染落点（`provider.rs:1199–1202`）**：磁盘 `*.toml` 模板统一保持平台无关 `{{arbiter_ctl}}`；在启动注入渲染 `sc.template` 时再按 `#[cfg(...)]` 替换为当前平台命令前缀：
+     - Unix（`#[cfg(not(target_os = "windows"))]`）：替换为 `\"${ARBITER_CTL:-arbiter-ctl}\"`（合法 JSON 转义双引号包裹以兼容含空格安装路径；`ARBITER_CTL` 已由 `hub.rs:1558–1567` 注入）；
+     - Windows（`#[cfg(target_os = "windows")]`）：鉴于 Windows 上 Claude Code / Gemini CLI 启动 Hook 所使用的 Shell（`cmd.exe` vs PowerShell vs Git Bash）尚未实机确认，确认前显式替换回 `arbiter-ctl`（保持现有机制依托 `PATH` 前置 `<arbiter_home>/bin` 生效，避免字面量报错导致状态上报全失）。
+   - **仅补齐 Windows Agy/Cursor Hook 分支**：Unix 侧 `ensure_agy_bridge_plugin` 与 `CursorPlugin` 已采用 `"${ARBITER_CTL:-arbiter-ctl}"`，本次仅升级 Windows 分支（`provider.rs:747–749` 与 `:1163–1164`）为 `if defined ARBITER_CTL ("%ARBITER_CTL%" ...) else (arbiter-ctl ...)`。
+2. **全局 `~/.gemini/config/plugins/arbiter/` 5 态防覆盖/防降级矩阵（`provider.rs:726–782`）**：
+   - 规定 **`plugin.json` 与 `hooks.json` 同写同跳**（只有放行写入时才一起按需写入两者，跳过时不触碰任意一个）：
+   - `plugin.json` 目标契约为 `schema_version: 2`（缺省或历史无该字段视为 `schema_version = 1`）与 `managed_by_flavor: "standard" | "test"`。读取现有 `plugin.json` 按下表裁决：
+
+| 现有 `plugin.json` 状态 | 比较规则 | 裁决动作（`plugin.json` + `hooks.json`） |
+| :--- | :--- | :--- |
+| 文件缺失或 JSON 解析损坏 | — | 写入当前 `schema_version` 与当前 `managed_by_flavor` |
+| 现有 `schema_version > TARGET_SCHEMA_VERSION` | 版本禁止降级 | **全部跳过不写**（含高版本正式版遇低版本/测试版） |
+| 现有 `schema_version < TARGET_SCHEMA_VERSION`（含缺 `schema_version` 视作 `1`） | 契约升级（如旧无版本升级至 `2`） | 允许写入升级并记录当前 `managed_by_flavor` |
+| 现有 `schema_version == TARGET` 且 `managed_by_flavor` 为 `Some("standard")` 或 `None`，当前运行 `Test` | 同版正式版优先（或无标记兼容正式版优先） | **测试版跳过不覆写** |
+| 现有 `schema_version == TARGET` 且 `managed_by_flavor == Some("test")`，当前运行 `Standard` | 同版正式版优先权高于测试版 | **正式版允许接管覆盖** |
+| 现有 `schema_version == TARGET` 且 `managed_by_flavor == current_flavor` | 同风味对齐 | `write_file_if_changed` 按需修复（无变化零写入） |
+
+#### 4.14.4 测试版导入新建工作区全新 UUID 隔离收口（3A + 修订 10 1A）
+针对 `crates/arbiter-workspace/src/standard_import.rs`、`crates/arbiter-swarm/src/hub.rs` 与 `crates/arbiter-app/src/state.rs:31672–31746` 执行以下确定性契约：
+1. **新建工作区直接生成全新 `workspace_id`（含历史残留与忽略存量会话口径）**：
+   - 删除 `alloc_non_conflicting_ws_id`，在 `import_selected_from_standard`（`:751, 774`）创建全新物理或命名虚拟工作区两处分支直接使用 `Uuid::new_v4()` 生成与 `src_ws.id` 隔离的新工作区 ID；已存在目标仍按规范化路径与 `(dst_pid, ws.name)` 幂等命中。
+   - **历史残留与存量会话口径**：按 `v13`（rev7 拍板，忽略问题 3）规则向前生效——本版本升级前已导入、与正式版共享同 `workspace_id` 的存量测试工作区或存量 `sessions.json` 不再新增迁移、清洗或额外清理提示代码。
+2. **取消工作区私有文件与孵化目录迁移（rev7 1A 彻底收口）**：
+   - **不再实现或保留** `import_workspace_spec_files`、`bugs[].attachments` 跨目录复制重写、`discoveries.json` 按目录递归复制及 `board_discovery_history` 重载逻辑；确认导入后、手动绑定变更或开启会话前工作区目录保持零私有文件写入，物理仓内 `openspec/` 变更概览由 `refresh_rail_spec_overview(cx)` 刷新至左侧栏（看板在手动绑定变更后从磁盘加载方案与任务进度），实现正式版与测试版私有数据目录 100% 彻底隔离。
+3. **完成通知与冗余清理收口（`state.rs:31699–31746`）**：
+   - 同步移除已无实际作用的 `SwarmHub::invalidate_workspace_disk_caches` 方法与调用，以及恒为空的 `StandardImportReport.warnings` 字段与 `state.rs` 中 `warn_suffix` 死分支；导入完成后调用 `self.refresh_rail_spec_overview(cx)` 刷新左侧栏变更概览，`set_notice` 仅汇总新增/合并项目与工作区计数。
+
+#### 4.14.5 共享物理仓 7 处确定入口与条件化两行删除警示（1A + 2A + 4A）
+1. **共享物理仓统一文案常量与 7 处确定 UI 挂载表（仅 `is_test_flavor()` 渲染，不阻断操作）**：
+   - 定义共享常量：
+     - **完整版（弹窗用）** `"测试版共享物理代码仓提示：本地业务代码仓与 Worktree 与正式版共享物理目录，Git 提交、切分支或修改需求文档均直接作用于磁盘仓，建议新建独立 Worktree 或切换测试分支。"`
+     - **紧凑版（看板操作栏用）** `"共享物理仓提示：与正式版共用磁盘仓，建议新建 Worktree 或切换测试分支。"`
+
+| 序号 | 对应写/导入场景 | 确定 UI 函数（均仅 `is_test_flavor()` 渲染） | 精确挂载位置与形式 |
+| :--- | :--- | :--- | :--- |
+| 1 | 测试版导入 | `modals.rs::render_import_standard_modal` | 项目列表上方渲染轻量完整版告警条（替换或补强当前通用导言） |
+| 2 | 新建 Worktree | `modals.rs::render_new_workspace_modal` | 底部操作按钮上方渲染完整版告警条 |
+| 3 | 需求定稿 | `board/req_view.rs::render_req_view`（需求定稿引导区）与需求孵化定稿弹窗 | 定稿动作触发区域旁/弹窗底部操作区上方挂载紧凑版/完整版提示 |
+| 4 | 拍板修订 | `modals.rs::render_amend_requirement_modal` | 底部操作按钮上方渲染完整版提示条 |
+| 5 | 增量重算方案 | `board/design_view.rs::render_design_view` | 增量重算提醒与触发条下方挂载紧凑版提示条 |
+| 6 | 创建缺陷文档 | `modals.rs::render_bug_modal` | 提交按钮区上方渲染完整版提示条 |
+| 7 | 缺陷归因与批量方案修订 | `board/bugs_view.rs::render_bugs_view` | 顶部归因/批量修订操作条下方挂载紧凑版提示条 |
+
+2. **保留按需发现宿主机原生 CLI 历史及删除底层原生 CLI 会话条件化两行警示（2A + 4A）**：
+   - **保留按需发现调试能力（2A）**：测试版严禁在跨风味导入时读取或导入任何正式版会话，但「会话管理」弹窗（`modals.rs::render_sessions_modal` 与 `discover_native_sessions`）继续保留用户主动按需发现宿主机原生 CLI 历史以便调试的能力。
+   - 在 `crates/arbiter-plugin/src/sessions.rs` 抽出并导出 `pub fn supports_native_session_delete(provider_id: &str) -> bool`（与 `delete_native_session` `:433–620` 严格对齐：`agy`/`claude`/`codex`/`grok`/`cursor-agent`/`gemini`/`opencode` 返回 `true`，其余返回 `false`）。
+   - 使用确定函数名定位两处删除 UI，严格按条件渲染跨风味警示（**`is_test_flavor() == true` 且目标会话 `session_id` 非空且 `supports_native_session_delete(provider_id)`**，批量删除至少包含 1 条满足条件记录）：
+     - **`modals.rs::render_sessions_modal`**（内联删除确认条）：将原有单行 `.truncate()` 文本改为**两行布局**（首行保留操作确认标题，次行独立 `div` 自动折行展示“注意：将同步从底层原生 CLI 全局历史永久删除，正式版中的同一会话也会消失”，不触发单行截断）；
+     - **`modals.rs::render_rail_delete_session_modal`**（侧栏单条/批量删除二次确认弹窗）：满足条件时将底部说明强化为显式包含“测试版删除会同步从底层 CLI 全局历史中永久移除，正式版同一会话也会一并消失”（不满足条件如未绑定真实 `session_id` 或不支持原生删除的 Agent 则仅提示“关闭终端并移除本工作空间记录”，绝不误导）。
+     - 正式版 `is_test_flavor() == false` 保持原有简洁确认提示。
+
+#### 4.14.6 OpenSpec 工作区级派发收口与基于 `arbiter_home()` 的 LSP 动态路径
+1. **OpenSpec 工作区级派发兼容重载（`crates/arbiter-plugin/src/openspec.rs` & `crates/arbiter-app/src/state.rs`）**：
+   - 核查结论：`prepare_openspec_bug_triage_dispatch`（`:3375`）、`prepare_openspec_bug_design_revision_dispatch`（`:3412`）与 `prepare_openspec_incremental_recompute_dispatch_with_bugs`（`:3177, 3191`，`_with_scope` `:3146` 的真实落盘终点）此前调 `resolve_dispatch_prompt_dir(spec_root)` 时因传入业务/规范根而非 `"prompts"` 目录，均落入当前运行风味全局 `<arbiter_home>/prompts/`——该路径本身已按风味隔离，但违反主规范要求按工作区隔离至 `<arbiter_home>/workspaces/<ws_id>/prompts/` 并在多工作区并发时存在串写风险。
+   - **签名兼容策略**：在 `openspec.rs` 新增兼容重载 `prepare_openspec_bug_triage_dispatch_with_prompt_dir`、`prepare_openspec_bug_design_revision_dispatch_with_prompt_dir` 与 `prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir`（同时为真正落盘的 `prepare_openspec_incremental_recompute_dispatch_with_bugs_and_prompt_dir` 透传 `prompt_dir: Option<&Path>`）；原签名保留为传入 `None` 的薄包装，零改动 `openspec.rs:9490, 9496, 9503, 9508` 等既有单元测试；`state.rs:21088, 21337, 26966` 统一切换调用 `*_with_prompt_dir` 并传入 `Some(&Self::discovery_prompts_root(target_ws_id))`。
+2. **基于 `arbiter_home()` 的 LSP 安装路径展示（`crates/arbiter-workspace/src/lib.rs` & `crates/arbiter-index/src/lsp_installer.rs:325–375`）**：
+   - 在 `arbiter-workspace` 提供 `pub fn arbiter_home_display_path() -> String`，直接基于 `arbiter_home()` 计算可读路径（当存在用户主目录前缀时在 Unix 折为 `~/...`，如 `~/.arbiter`、`~/.arbiter-test`，设置合法自定义 `ARBITER_HOME` 时则直接展示真实自定义目录，Windows 显示 `%APPDATA%\...` 或真实路径）；`lsp_installer::default_install_hint` 全部 8 种语言提示统一基于该方法拼接 `<display_path>/tools/...`，彻底消除默认路径与自定义 `ARBITER_HOME` 双重失真。
+
 ---
 
 ## 5. 边界条件与风险降级
@@ -819,6 +992,8 @@ stateDiagram-v2
 | Mermaid 预览字号/栅格上限与全屏/内联拖拽防粘手（修订 6） | 深浅主题统一 `font_size = 14.0`；`render_mermaid_raster` 计入 `gpui-pre` 内置 `2.0` 倍率与 `< 25%` 栅格分档防撞 `8192px` 上限，且剥离根 `<svg>` `style="max-width: ..."`；全屏 `Fit` 基于实测 `canvas_bounds` 与 `LIGHTBOX_FIT_MIN_SCALE = 0.01` 完整展示超大图，进入手动模式锁定 `manual_min_scale` 不随帧上移并与按钮限位统一；移除 `card.occlude()` 保留 `backdrop.occlude()` + `on_mouse_up_out` 与 `!event.dragging()` 绝不粘手，渲染期及 `canvas_bounds` 尺寸变化均即时执行 `clamp_pan`（缩窗零操作仍保留可拾取区域）；内联卡片共享 SVG/栅格缓存并按 `(window_id, host_id, doc_byte_offset, source_hash)` 严格隔离 `ScrollHandle`/宽度/缩放态/`ElementId`，经 `main.rs` 窗口级松手兜底 |
 | 移除「导入项目」中转弹窗后的取消、选择器报错与跨平台恢复（v6 方案 C） | 正常流程由空态单按钮「导入项目」、顶栏图标与系统菜单直接调用 `browse_root_project` 拉起系统原生目录选择器（macOS 支持 `⌘⇧G` 输路径，Windows/Linux 原生框支持地址栏输入）；用户取消（`Ok(Ok(None))` 或空路径）静默结束零导入副作用；平台选择器报错（`Ok(Err(err))`）或回调通道异常关闭（`Err(recv_err)`）严禁静默吞错，基于 `std::env::current_exe()` 生成含空格安全转义的可复制真实可执行命令（Unix POSIX 单引号；Windows 剥离 `\\?\` 后 PowerShell `& "..." "..."` 并附注 CMD 差异）通过常驻通知条（不 5 秒自动消失）保留原始错误原因、提供「复制命令」按钮并明确指引先正常退出当前 Arbiter 实例再执行（防止双进程并发覆写 `projects.json`），且启动参数 `initial_project` 导入成功优先激活目标项目、失败显式提示 |
 | macOS `.dmg` 自更新镜像包禁跟符号链接与挂载异常残留（修订 7A） | `find_app_bundle_in_dir` 先检查根目录直属目标 `.app` 且严格使用 `fs::symlink_metadata` 跳过符号链接，完全免疫 `/Applications` 软链越界；`install_macos_app_bundle` 在 `.dmg`/`.tar.gz`/`.zip` 全部解压与挂载分支备份旧包之前强制通过独立 `ensure_bundle_inside_root` 校验 `src_app` 非符号链接、`canonicalize` 在挂载/解压根内且 `src_canon != target_canon && !src_canon.starts_with(&target_canon) && !target_canon.starts_with(&src_canon)`（同步拦截目标包内部/祖先自包含），校验失败提前中止；基于 `is_macos_mountpoint`（源与 `hdiutil info` 挂载点双方 `canonicalize` 并按末尾 `\t/dev/...` + `\t<mount_point>` 制表符切分防空格路径截断）区分普通残留目录与真实挂载点，`hdiutil detach` 后二次查验卸载状态，安装前挂点卸载失败报错中止（零 `remove_dir_all`），**安装成功后清理卸载失败仅记录告警并跳过清理而不回滚已安装新包** |
-| 测试版仅从正式版导入时的风味越界、同目录误触发与双端会话/绑定冲突（修订 7B：2A+2C） | `is_test_flavor() == false` 下空态仅单按钮「导入项目」且 3 处导入入口与菜单完全不渲染、不注册；同目录直接拒绝自导入；使用纯只读 `load_registry_readonly` 加载 `~/.arbiter/` 零写入，并直接在应用当前唯一活跃 **`&mut ProjectStore` 实例上合并与保存**（严禁另建临时 `ProjectStore`）；`spec_flow.json`/`flows/*.json` 严格对齐 `flow.rs` 真实字段经 `sanitize_imported_*_json` 剥离 `role_bindings`/`critic_dispatch_counts_by_agent`/`design_critic_dispatched_version`/`design_critic_dispatched_design_rev`/`design_critic_dispatched_agent`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee,reviewer,review_delivered}` 并按配置强制 `external_code_review = false`、`auto_critic_replan = false`，保留 `design_critic_verdict`/`tasks[].history`/原 `auto_replan_last_key` 仅对导入 `Block` 写 `suppress_auto_replan = true`，并同步只读复制 `flows/<skey>-proposal-baseline.md`（缺失则将 `proposal_baseline` 置空）后调 `refresh_rail_spec_overview(cx)` 热刷新；严格映射 `SavedTerminalEntry` -> `WorkspaceSessionRecord`、禁写全局 `sessions_v2_migrated` 且统一禁止复制 `terminals.json`/`inboxes.json`/`run/`/`session-configs/`/`git_cache.json`/`updater*.json` 等运行态，并保留既有 `custom_title` |
+| 测试版仅从正式版纯结构导入时的风味越界、同目录误触发与零会话/零私有文件隔离（修订 7B + 修订 10：1A） | `is_test_flavor() == false` 下空态仅单按钮「导入项目」且 3 处导入入口与菜单完全不渲染、不注册；`ensure_distinct_homes`（复用 `lib.rs::normalize_compare_path`）作为库级防线直接拒绝同路径自导入（桌面端污染 `ARBITER_HOME` 由风味守卫提前回退）；使用纯只读 `load_registry_readonly` 加载 `~/.arbiter/` 零写入，并直接在应用当前唯一活跃 **`&mut ProjectStore` 实例上合并与保存**（严禁另建临时 `ProjectStore`）；为新工作区直接生成全新 `Uuid::new_v4()`，唯一「默认」虚拟空间 1:1 映射；**彻底移除 `standard_import.rs` 中全部会话与工作区私有文件复制/脱敏函数、`alloc_non_conflicting_ws_id`、`warnings` 字段及 `lib.rs` 对应重导出，亦移除无用 `SwarmHub::invalidate_workspace_disk_caches`；确认导入后、绑定变更或开启会话前严禁读取或写入 `sessions.json`/`terminals.json`/`spec_flow.json`/`flows/*.json`/`flows/*-proposal-baseline.md`/`discoveries.json`/`bugs[].attachments`/`prompts/` 及运行态文件，禁写全局 `sessions_v2_migrated`**；`CriticVerdict.suppress_auto_replan` 仅作 `#[serde(default)]` 历史只读兼容字段保留；`refresh_rail_spec_overview(cx)` 刷新左侧栏磁盘 `openspec/` 概览（看板在手动绑定变更后加载） |
 | 复用同阶段会话/`tasks.md` 勾 `[x]` 自动复用按阶段开关前置压缩与原生排队边界（修订 7C：3A+3C） | 仅针对 `ReusePhaseSession` 与自动复用 `code_review:<skey>`（归属 `critic`）；按 `StageRouteSlot.pre_compact_on_reuse`（默认 `false` 关闭）控制，内置仅 `claude`/`codex`/`agy` 声明 `compact_cmd = "/compact"`（`gemini`/`opencode` 保持 `None` 未验证默认不压缩）；仅 `Idle` 时由 `try_submit_pre_compact_if_idle` 单行独立写入 `<cmd>\r`（失败仅告警直接发提示词不阻断不置脏锁），随后按既有 `inject_bracketed_paste` 路径注入业务提示词交由 CLI 原生队列排队；非 `Idle` 不发压缩命令走既有排队；压缩结束 `NotifyState(Idle)` 仅置 `1s` 缓冲与视觉提示不误判任务完成；`claude`/`agy` Stop Hook、`codex 0.175.0` 短暂空闲与 `agy queuedMessages=send-immediately` 并入行为均列入实机验证与降级说明；手动 `/compact`、选端及新建不变 |
-| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑 |
+| 检查更新弹窗超长版本号、窄窗缩放与异常发布说明/时间格式降级（修订 8：1A+2A+3A） | 最小拖拽尺寸锁定 `580×460` 配合外框 `.p_4().gap_2p5().overflow_hidden()`、`content_area` `.flex_1().min_h(px(0.))` 与测试版列表响应式 `max_h(110/72px)` 保证列表展开时底栏 100% 可见、列表收起时自然 `≥ 180px`；全链路 `min_w(px(0.))` 与右侧控件 `flex_shrink_0()` 保证超长测试版号/分支名仅截断（悬停可见完整原文）而不挤出复选框、关闭按钮或操作按钮；`strip_redundant_release_notes_heading` 仅移除匹配 `Arbiter` 与 `发布说明` 的首个 1–3 级 ATX 标题，非标准格式或剥离为空时原样保留；`format_updater_published_at` 零依赖统一转换为北京时间（UTC+8）并在解析异常时原样回退；`TextViewStyle` 与 `.dropdown_caret` 以编译结果为准按同等效果兜底且保留深浅主题色与语法高亮；不改动网络探测或超时逻辑 |
+| 双风味跨目录污染、共享物理仓与原生 CLI 会话边界降级（修订 9 + 修订 10） | `arbiter_home()`（含 `self_check`）按提升至 `lib.rs` 的 `normalize_compare_path` 判等对端默认目录（即使目录尚未创建），命中记录一次性 stderr 告警及桌面首帧可见通知并自动回退；`relaunch_app` 保留合法非对端自定义 `ARBITER_HOME` 而 `launch_installed_app` 清空全部 `ARBITER_*`（macOS `open` 环境隔离需实机核验）；`LastRunRecord.flavor` 缺失即自动回填，冲突弹窗给出路径/风味与恢复指引；`ActiveIpcRecord.flavor`（`IpcFlavorMismatchError` 非瞬态零重试）与 `IpcRequestEnvelope.client_flavor`（`IPC_ERR_FLAVOR_MISMATCH`）对 `None` 旧格式兼容；`claude`/`gemini` 按 `{{arbiter_ctl}}` 共享常量（含 `merge_claude_user_prompt_submit_hook`）单条字面量迁移并保留自定义命令，Windows Claude/Gemini Shell 在未实机确认前保持 `arbiter-ctl` 不变；全局 Agy 插件按 5 态决策表同写同跳 `plugin.json`/`hooks.json`；导入新工作区直接生成全新 `Uuid::new_v4()` 且确认导入后绑定变更前零会话/零私有文件写入，忽略早期存量会话兼容处理；7 处共享物理仓入口与「会话管理」按需发现 + 条件化两行删除原生 CLI 会话警示（2A）均不阻断正常操作 |
+| 分模块回滚策略 | 各子模块耦合度低：`deliver_ai_commit_auto` 与 `external_code_review` 默认 `false` 可一键关闭；`UserOnly` 模式可随时切回探测；`auto_critic_replan_max_rounds` 置 `None` 即回退全局默认 2 次；`REQUIREMENT_PHASE_TAG` 可单独回滚而不改 `stage_agent_routes.json`；Mermaid 预览交互改动集中于 `mermaid_plugin.rs` 与少量调用点，可独立回滚零持久化变更；macOS `.dmg` 校验独立于打包逻辑外可单独回滚；测试版数据导入严格隔离在 `is_test_flavor()` 与独立模块 `standard_import.rs` 对正式版零影响；前置压缩可通过桌面端关闭对应阶段 `pre_compact_on_reuse` 开关或对应 `<provider>.toml` 置 `compact_cmd = ""` 即时退回原逻辑；检查更新弹窗排版与尺寸改动仅集中于 `state.rs:3491` 与 `modals.rs` 的 `render_updater_modal`，零配置变更可独立回滚；修订 9 全链路隔离与风味校验均为 `#[serde(default)]` 加法扩充且仅增校验不改核心持久化格式，各子点可按模块独立回滚而不影响既有数据兼容 |

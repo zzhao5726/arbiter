@@ -1255,6 +1255,7 @@ fn spawn_hosted_event_loop(
 pub struct HostedAttachConfig {
     pub info: HostTerminalInfo,
     pub client: Arc<PtyHostClient>,
+    pub arbiter_home: PathBuf,
     pub fallback_cwd: PathBuf,
     pub approval_patterns: Vec<String>,
     pub has_stop_hook: bool,
@@ -1475,7 +1476,7 @@ impl ManagedTerminal {
             spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
         let spawned_unix = unix_now_secs();
         let spawned_at = Instant::now();
-        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id);
+        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id, None);
 
         let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
 
@@ -1592,7 +1593,7 @@ impl ManagedTerminal {
         let clean_custom_title = clean_optional_text(cfg.custom_title);
         let clean_session_id = clean_optional_text(cfg.session_id);
         let expects_bracketed_paste = cfg.provider_id != "shell";
-        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id);
+        let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id, None);
         let spawned_at = Instant::now();
 
         let now_unix = unix_now_secs();
@@ -1896,7 +1897,7 @@ impl ManagedTerminal {
         };
 
         let expects_bracketed_paste = meta.provider_id != "shell";
-        let prompts_dir = resolve_prompts_dir(&HashMap::new(), meta.workspace_id);
+        let prompts_dir = resolve_prompts_dir(&HashMap::new(), meta.workspace_id, Some(&cfg.arbiter_home));
         let spawned_at = Instant::now();
 
         Ok(Arc::new(Self {
@@ -3862,23 +3863,29 @@ fn finish_paste_critical_state(
     }
 }
 
-fn resolve_prompts_dir(env: &HashMap<String, String>, workspace_id: Uuid) -> PathBuf {
-    let home = env
-        .get("ARBITER_HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+fn resolve_prompts_dir(
+    env: &HashMap<String, String>,
+    workspace_id: Uuid,
+    explicit_arbiter_home: Option<&Path>,
+) -> PathBuf {
+    let home = explicit_arbiter_home
+        .map(Path::to_path_buf)
         .or_else(|| {
-            std::env::var_os("ARBITER_HOME")
+            let custom = env
+                .get("ARBITER_HOME")
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
+                .map(PathBuf::from)?;
+            let opposite_home = arbiter_workspace::arbiter_home_for_flavor(
+                arbiter_workspace::opposite_app_flavor(arbiter_workspace::current_app_flavor()),
+            );
+            if arbiter_workspace::paths_equal_normalized(&custom, &opposite_home) {
+                None
+            } else {
+                Some(custom)
+            }
         })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join(".arbiter"))
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join(".arbiter"));
+        .unwrap_or_else(arbiter_workspace::arbiter_home);
     home.join("workspaces")
         .join(workspace_id.to_string())
         .join("prompts")

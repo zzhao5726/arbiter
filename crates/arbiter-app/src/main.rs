@@ -1763,9 +1763,17 @@ impl gpui_kit::AssetSource for ArbiterAssets {
     }
 }
 
-/// 数据目录架构版本不兼容时的轻量阻断提示视图
+/// 数据目录架构版本不兼容或风味冲突时的轻量阻断提示视图
 struct StartupBlockView {
     error: arbiter_workspace::StartupGuardError,
+}
+
+fn format_startup_flavor_label(flavor_id: &str) -> String {
+    match flavor_id {
+        "standard" => "正式版 (standard)".to_string(),
+        "test" => "测试版 (test)".to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl Render for StartupBlockView {
@@ -1774,6 +1782,39 @@ impl Render for StartupBlockView {
         let tokens = ui_tokens::UiTokens::from_theme(&theme);
         let app_name = arbiter_workspace::app_display_name();
         let err = &self.error;
+        let (heading, subtitle, row1_label, row1_value, row2_label, row2_value, hint_text) =
+            match &err.reason {
+                arbiter_workspace::StartupGuardReason::SchemaTooNew => (
+                    "数据目录版本不兼容",
+                    "检测到数据目录架构版本高于当前程序支持范围，已阻止降级运行。",
+                    "当前程序版本",
+                    format!("v{} (schema v{})", err.current_version, err.current_schema_version),
+                    "数据目录版本",
+                    format!("v{} (schema v{})", err.stored_version, err.stored_schema_version),
+                    format!(
+                        "请升级 {app_name} 到兼容或更高版本（v{} 及以上）后重新启动。",
+                        err.stored_version
+                    ),
+                ),
+                arbiter_workspace::StartupGuardReason::FlavorMismatch {
+                    stored_flavor,
+                    current_flavor,
+                } => {
+                    let guard_file = err.home_path.join("last_run.json");
+                    (
+                        "数据目录风味冲突",
+                        "检测到数据目录所属应用风味与当前运行程序不一致，已阻止混用启动。",
+                        "当前程序风味",
+                        format_startup_flavor_label(current_flavor),
+                        "目录记录风味",
+                        format_startup_flavor_label(stored_flavor),
+                        format!(
+                            "建议取消自定义 ARBITER_HOME 环境变量，或在确认数据归属无误后手动删除 {} 再重启。",
+                            guard_file.display()
+                        ),
+                    )
+                }
+            };
 
         v_flex()
             .size_full()
@@ -1837,13 +1878,13 @@ impl Render for StartupBlockView {
                                                     .text_base()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("数据目录版本不兼容"),
+                                                    .child(heading),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("检测到数据目录架构版本高于当前程序支持范围，已阻止降级运行。"),
+                                                    .child(subtitle),
                                             ),
                                     ),
                             )
@@ -1863,16 +1904,12 @@ impl Render for StartupBlockView {
                                             .child(
                                                 div()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("当前程序版本"),
+                                                    .child(row1_label),
                                             )
                                             .child(
-                                                div().font_weight(FontWeight::MEDIUM).child(
-                                                    format!(
-                                                        "v{} (schema v{})",
-                                                        err.current_version,
-                                                        err.current_schema_version
-                                                    ),
-                                                ),
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(row1_value),
                                             ),
                                     )
                                     .child(
@@ -1882,17 +1919,13 @@ impl Render for StartupBlockView {
                                             .child(
                                                 div()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("数据目录版本"),
+                                                    .child(row2_label),
                                             )
                                             .child(
                                                 div()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(tokens.danger.fg)
-                                                    .child(format!(
-                                                        "v{} (schema v{})",
-                                                        err.stored_version,
-                                                        err.stored_schema_version
-                                                    )),
+                                                    .child(row2_value),
                                             ),
                                     )
                                     .child(
@@ -1917,10 +1950,7 @@ impl Render for StartupBlockView {
                                 div()
                                     .text_xs()
                                     .text_color(tokens.text_secondary)
-                                    .child(format!(
-                                        "请升级 {app_name} 到兼容或更高版本（v{} 及以上）后重新启动。",
-                                        err.stored_version
-                                    )),
+                                    .child(hint_text),
                             ),
                     )
                     .child(
@@ -1955,18 +1985,25 @@ fn run_startup_block_window(guard_err: arbiter_workspace::StartupGuardError) {
                 QuitApp,
             )])]);
 
+            let (block_title, window_height) = match &guard_err.reason {
+                arbiter_workspace::StartupGuardReason::SchemaTooNew => {
+                    ("数据目录版本不兼容", px(380.))
+                }
+                arbiter_workspace::StartupGuardReason::FlavorMismatch { .. } => {
+                    ("数据目录风味冲突", px(430.))
+                }
+            };
+
             let mut options = TitleBar::window_options();
             options.app_id = Some(arbiter_workspace::app_id().to_string());
             options.is_resizable = false;
             options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(560.), px(380.)),
+                size(px(560.), window_height),
                 cx,
             )));
             if let Some(tb) = options.titlebar.as_mut() {
-                tb.title = Some(SharedString::from(format!(
-                    "{app_name} - 数据目录版本不兼容"
-                )));
+                tb.title = Some(SharedString::from(format!("{app_name} - {block_title}")));
                 tb.traffic_light_position = Some(point(px(12.0), px(12.0)));
             }
             let err_for_view = guard_err.clone();
@@ -1979,7 +2016,7 @@ fn run_startup_block_window(guard_err: arbiter_workspace::StartupGuardError) {
                     error: err_for_view,
                 })
             })
-            .expect("打开数据目录版本不兼容提示窗口失败");
+            .expect("打开数据目录阻断提示窗口失败");
         });
 }
 

@@ -1,8 +1,8 @@
-# 测试版勾选只读增量导入正式版工作区与会话规范
+# 测试版勾选只读纯结构增量导入正式版项目与工作空间规范
 
 ## Purpose
 
-为测试版（`Arbiter Test`）提供安全隔离的增量数据迁移能力，支持从正式版（`Standard`，`~/.arbiter/`）按项目勾选只读导入根项目、工作空间（含 Worktree 与 `worktree-bases.json` 基准）、OpenSpec 工作区状态以及可手动恢复的历史 AI 会话，同时严格保障对正式版目录零写入、正式版完全不渲染入口，且绝不复制运行中终端快照引发双端并发冲突。
+为测试版（`Arbiter Test`）提供完全数据隔离的纯结构迁移能力，支持从正式版（`Standard`，`~/.arbiter/`）按项目勾选只读导入根项目与工作空间定义（含 Worktree 与 `worktree-bases.json` 基准分支），物理仓内维护的 `openspec/` 由测试版直接从磁盘自动读取；同时严格保障对正式版目录零写入、正式版完全不渲染入口，且**严禁读取或导入正式版任何历史会话、终端快照或工作区私有运行/看板/基线/附件/孵化数据**。
 
 ## ADDED Requirements
 
@@ -14,19 +14,22 @@
 - **THEN** 测试版在空态卡片次按钮、侧栏顶栏及系统「文件」菜单均展示「从正式版导入」入口并打开勾选弹窗；正式版在三处均完全不渲染导入按钮、不注册对应菜单项，空态维持唯一主按钮 `导入项目`
 
 ### Requirement: 正式版数据纯只读扫描、默认全选勾选与取消零副作用
-扫描与预览正式版数据时 MUST 调用只读注册表加载接口 `ProjectStore::load_registry_readonly` 与 `arbiter_home_for_flavor(AppFlavor::Standard)`，严禁对正式版数据目录执行目录创建、旧字段清理回写或锁定操作；若 `ARBITER_HOME` 等配置导致源目录与当前测试版目录规范化路径相同，系统 MUST 拒绝自导入；导入弹窗打开后 MUST 默认全选全部正式版项目，逐行展示项目名称、路径、工作空间数量及去重后的历史 AI 会话数量，且支持全选切换与单项目勾选，取消或关闭弹窗 MUST 零磁盘写入。
+扫描与预览正式版数据时 MUST 调用只读注册表加载接口 `ProjectStore::load_registry_readonly` 与 `arbiter_home_for_flavor(AppFlavor::Standard)`，严禁对正式版目录创建目录、回写旧字段或读取会话/流转文件；`scan_standard_flavor_for_import` 与 `import_selected_from_standard` 入口 MUST 首行调用 `ensure_distinct_homes`（按 `normalize_compare_path` 拒绝同路径自导入）。导入弹窗默认全选项目，逐行仅展示项目名、路径与工作空间数并提示不导入会话，取消零写入。
 
-#### Scenario: 默认全选只读预览并支持取消选择零写入与同目录自导入拦截
-- **WHEN** 测试版打开导入弹窗浏览拥有多个项目及会话的正式版数据（随后触发取消，或在测试环境变量将正式版与测试版目录指向同一路径时尝试触发）
-- **THEN** 正式版目录内所有文件修改时间与字节内容保持零改动（即使含未回填旧字段也绝不写回正式版），弹窗默认勾选所有正式版项目并准确显示工作空间数与去重历史会话数；用户取消勾选某项目或取消关闭弹窗时，取消关闭产生零写入、仅确认时只导入已勾选项目；源目录与目标目录规范化路径相同时直接提示拒绝自导入
+#### Scenario: 默认全选只读预览、取消零写入与入口同目录自导入守卫核查
+- **WHEN** 测试版打开导入弹窗浏览拥有多个项目、工作空间及历史会话的正式版数据并触发取消，同时核查 `standard_import.rs` 中 `scan_standard_flavor_for_import` 与 `import_selected_from_standard` 入口守卫调用
+- **THEN** 正式版目录内所有文件修改时间与字节内容保持零改动（即使含未回填旧字段也绝不写回正式版），弹窗标题显示「从正式版导入项目与工作空间」并附不导入会话提示，默认勾选所有正式版项目且每行仅展示工作空间数（无会话计数）；用户取消勾选某项目或取消关闭弹窗时，取消关闭产生零写入、仅确认时只导入已勾选项目；两处入口均首行调用 `ensure_distinct_homes` 对规范化同路径直接报错拒绝自导入（桌面端 `ARBITER_HOME` 指向正式版目录含软链/别名由风味守卫自动回退）
 
-### Requirement: 增量幂等合并工作区状态与历史会话且禁拷运行态及源端绑定
-确认导入 MUST 在应用内存唯一 `ProjectStore` 上按规范化根与物理路径合并并 `save()`（禁另建实例）；MUST 仅在目标缺失时按 `flow.rs` 脱敏复制 `spec_flow.json`（强制禁 `external_code_review`、`auto_critic_replan`）、`flows/*.json`（保留 `design_critic_verdict`/`tasks[].history`/原 `auto_replan_last_key`，清源派发，导入 `Block` 写 `suppress_auto_replan = true`）与基线 `.md`（缺失则置 `proposal_baseline = null`）；MUST 合并会话禁拷 `terminals.json` 与全局标记，热刷新且不标脏。
+### Requirement: 纯结构增量幂等合并项目与工作空间且严禁导入会话及私有文件
+确认导入 MUST 在唯一 `&mut ProjectStore` 增量幂等合并并 `save()`，新增物理或命名工作区直接通过 `Uuid::new_v4()` 分配新 ID。系统 MUST NOT 读写会话、终端、`spec_flow.json`、`flows/*.json`、基线、`discoveries.json`、`bugs[].attachments`、`prompts/`、缓存及 `sessions_v2_migrated`。完成后调用 `refresh_rail_spec_overview` 刷新左侧栏磁盘 `openspec/` 变更概览，完成通知仅汇总项目与工作区计数。
 
-#### Scenario: 在应用当前 ProjectStore 幂等合并避免双默认空间与共享仓误派发并原地热刷新
-- **WHEN** 正式版存在已导入部分项目的测试版同名工作区、含运行中/已退出会话的 `terminals.json` 与 `sessions.json`，用户在测试版确认全选/部分勾选导入并随后重复再导入一次且执行后续任意保存动作
-- **THEN** 导入直接操作应用当前唯一 `&mut ProjectStore` 实例合并并调用 `store.save()`（严禁另建 `ProjectStore` 实例落盘导致侧栏不可见或被下次保存覆写）；目标项目仅存唯一「默认」虚拟空间而不重复建项；源 `SavedTerminalEntry` 中非 `shell` 有效会话按 `provider_id`/`session_id`/`title = session_title`/`custom_title`/`auto_titled`/`updated_at = created_at_unix` 归并入 `sessions.json`（保留已有 `custom_title`），严格禁拷 `terminals.json`、`inboxes.json`、`run/`、`session-configs/`、`git_cache.json`、`updater*.json`、`last_run.json`、`cache/`、`prompts/`、`handoffs/`、`swarm-timeline.jsonl`、`flows/_scratch.json`，禁写 `~/.arbiter-test/sessions_v2_migrated`；调用 `invalidate_workspace_disk_caches`（不标脏防测试版对共享 worktree 自动派发）及 `refresh_rail_spec_overview` 热刷新并在 `active_workspace_id.is_none()` 时自动激活 `first_imported_default_workspace_id`
+#### Scenario: 在应用当前 ProjectStore 幂等合并新工作区 UUID 并严禁写入任何会话与工作区私有文件
+- **WHEN** 正式版存在未导入工作区及已导入工作区（且正式版工作区目录下存在 `sessions.json`、`terminals.json`、`spec_flow.json`、`flows/*.json`、基线快照、`bugs[].attachments` 与 `discoveries.json`，对应物理代码仓内包含 `openspec/` 变更），用户在测试版确认导入并立即触发新建/重命名其他项目，再重复执行一次导入
+- **THEN** 导入直接合并入应用唯一 `&mut ProjectStore`；新增工作区全部分配全新 `Uuid::new_v4()`（不与正式版重合），重复导入按路径与名称幂等命中不再新增；**在确认导入后、手动绑定变更或开启会话之前，测试版对应工作区目录零新增或零改写 `sessions.json`、`terminals.json`、`spec_flow.json`、`flows/*.json`、基线快照、缺陷附件与 `discoveries.json`，亦不写入全局 `sessions_v2_migrated` 且正式版零写入**；左侧栏通过 `refresh_rail_spec_overview` 立即可见物理代码仓磁盘 `openspec/` 变更概览（看板在手动绑定变更后加载方案与任务进度），完成通知仅汇总项目与工作区计数（不含历史会话统计与冗余告警明细），后续常规 `ProjectStore` 保存绝不覆写丢失刚导入项目与工作空间
 
-#### Scenario: 按 flow.rs 真实序列化对象脱敏、同步基线快照并保护本地同版重刺回流
-- **WHEN** 从程序实际落盘的正式版 `spec_flow.json` 与 `flows/<slug>.json` 中分别导入「已派发未回结论」「已回 `Block`（源端未回流 vs 已回流）」「含与不含 `flows/<skey>-proposal-baseline.md`（存在 vs 缺失）」样本，测试版对应文件尚缺失，随后在测试版对同 `(proposal_version, design_revision)` 人工重刺得新 `Block`
-- **THEN** `sanitize_imported_spec_flow_json` 清空 `role_bindings` 与 `critic_dispatch_counts_by_agent` 并强制置 `external_code_review = false`、`auto_critic_replan = false`；`sanitize_imported_flow_overlay_json` 清空 `design_critic_dispatched_*`/`active_critic_dispatch`/`pending_auto_critic_key`/`auto_critic_last_key`/`tasks[].{assignee, reviewer, review_delivered}`，保留 `design_critic_verdict`/`tasks[].history`/版本指纹/原 `auto_replan_last_key`（严禁伪造）；若源 `flows/<skey>-proposal-baseline.md` 为常规非软链文件且目标缺失则同步复制，若源快照缺失或不可复制且目标缺失则在脱敏 JSON 置 `proposal_baseline = null`；导入 `Block` 写入 `suppress_auto_replan = true` 使首次不自动回流，本地同版重刺新 `Block`（`suppress_auto_replan = false`）需用户手动开启回流开关后正常触发，源已回流仍受原 `auto_replan_last_key` 幂等保护；目标已存在同名文件补缺不覆写
+### Requirement: 共享物理代码仓边界透明告知
+测试版在导入弹窗、新建 Worktree 弹窗、需求定稿、拍板修订、增量重算、创建缺陷、缺陷归因与批量方案修订共 7 处确定 UI 入口 MUST 展示统一的共享物理代码仓提示并引导切换独立 Worktree 或测试分支，同时不阻断正常编辑或提交；正式版零展示。
+
+#### Scenario: 测试版 7 处确定入口均明确告知共享物理仓与切换引导而正式版零侵入
+- **WHEN** 在测试版（对比正式版）依次打开导入弹窗、新建 Worktree 弹窗、需求定稿区/弹窗、拍板修订弹窗、方案页增量重算栏、创建缺陷弹窗与缺陷看板归因/批量修订栏
+- **THEN** 测试版在 7 处对应挂载位置均清晰展示“与正式版共享物理代码仓及 Worktree、建议新建独立 Worktree 或切换测试分支”的统一提示文案且不阻塞确认或保存操作；正式版界面完全不渲染该提示文案

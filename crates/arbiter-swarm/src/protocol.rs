@@ -199,6 +199,8 @@ pub struct IpcRequestEnvelope {
     pub from_agent: String,
     #[serde(default)]
     pub auth_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_flavor: Option<String>,
     pub request: IpcRequest,
 }
 
@@ -403,6 +405,8 @@ pub enum IpcRequest {
 
 /// IPC 鉴权令牌无效错误码
 pub const IPC_ERR_AUTH_INVALID: &str = "auth_invalid";
+/// IPC 客户端与服务端应用风味不一致错误码
+pub const IPC_ERR_FLAVOR_MISMATCH: &str = "flavor_mismatch";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcResponse {

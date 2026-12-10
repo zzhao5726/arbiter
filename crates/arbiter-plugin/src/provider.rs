@@ -9,6 +9,13 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const CTL_PLACEHOLDER: &str = "{{arbiter_ctl}}";
+const CLAUDE_HOOK_BUSY_CMD: &str = "{{arbiter_ctl}} notify-state busy";
+const CLAUDE_HOOK_IDLE_CMD: &str = "{{arbiter_ctl}} notify-state idle";
+const CLAUDE_HOOK_WAITING_CMD: &str = "{{arbiter_ctl}} notify-state waiting-approval";
+const GEMINI_HOOK_SESSION_START_CMD: &str = "{{arbiter_ctl}} hook gemini-session-start";
+const AGY_PLUGIN_TARGET_SCHEMA_VERSION: u64 = 2;
+
 /// 协同说明注入模式
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -426,6 +433,12 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             {
                 dirty = true;
             }
+            if matches!(provider.id.as_str(), "claude" | "gemini")
+                && let Some(sc) = provider.session_config.as_mut()
+                && migrate_legacy_hook_commands(&mut sc.template)
+            {
+                dirty = true;
+            }
             if provider.model_flag.is_none() && def.model_flag.is_some() {
                 provider.model_flag = def.model_flag.clone();
                 dirty = true;
@@ -474,10 +487,63 @@ fn merge_claude_user_prompt_submit_hook(template: &mut String) -> bool {
         serde_json::json!([{
             "hooks": [{
                 "type": "command",
-                "command": "arbiter-ctl notify-state busy"
+                "command": CLAUDE_HOOK_BUSY_CMD
             }]
         }]),
     );
+    let Ok(pretty) = serde_json::to_string_pretty(&root) else {
+        return false;
+    };
+    *template = format!("{pretty}\n");
+    true
+}
+
+fn migrate_legacy_hook_commands(template: &mut String) -> bool {
+    fn visit(val: &mut Value) -> bool {
+        let mut changed = false;
+        match val {
+            Value::Object(map) => {
+                if let Some(Value::String(cmd)) = map.get_mut("command") {
+                    let replacement = match cmd.as_str() {
+                        "arbiter-ctl notify-state busy" => Some(CLAUDE_HOOK_BUSY_CMD),
+                        "arbiter-ctl notify-state idle" => Some(CLAUDE_HOOK_IDLE_CMD),
+                        "arbiter-ctl notify-state waiting-approval" => {
+                            Some(CLAUDE_HOOK_WAITING_CMD)
+                        }
+                        "arbiter-ctl hook gemini-session-start" => {
+                            Some(GEMINI_HOOK_SESSION_START_CMD)
+                        }
+                        _ => None,
+                    };
+                    if let Some(next) = replacement {
+                        *cmd = next.to_string();
+                        changed = true;
+                    }
+                }
+                for (k, v) in map.iter_mut() {
+                    if k != "command" && visit(v) {
+                        changed = true;
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    if visit(item) {
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    let Ok(mut root) = serde_json::from_str::<Value>(template) else {
+        return false;
+    };
+    if !visit(&mut root) {
+        return false;
+    }
     let Ok(pretty) = serde_json::to_string_pretty(&root) else {
         return false;
     };
@@ -722,6 +788,36 @@ fn write_file_if_changed(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("写入配置文件失败: {}", path.display()))
 }
 
+fn should_write_agy_bridge_plugin(
+    plugin_json_path: &Path,
+    current_flavor: arbiter_workspace::AppFlavor,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(plugin_json_path) else {
+        return true;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) else {
+        return true;
+    };
+    let schema_version = match obj.get("schema_version") {
+        None | Some(Value::Null) => 1,
+        Some(v) => match v.as_u64() {
+            Some(ver) => ver,
+            None => return true,
+        },
+    };
+    if schema_version > AGY_PLUGIN_TARGET_SCHEMA_VERSION {
+        return false;
+    }
+    if schema_version < AGY_PLUGIN_TARGET_SCHEMA_VERSION {
+        return true;
+    }
+    let managed_by = obj.get("managed_by_flavor").and_then(|v| v.as_str());
+    match current_flavor {
+        arbiter_workspace::AppFlavor::Standard => true,
+        arbiter_workspace::AppFlavor::Test => managed_by == Some("test"),
+    }
+}
+
 /// 按需安装 Antigravity CLI 桥接插件（仅当宿主机存在 ~/.gemini 且未禁用同步时写入）
 fn ensure_agy_bridge_plugin() -> Result<()> {
     if std::env::var_os("ARBITER_SKIP_HOST_PLUGIN_SYNC").is_some_and(|v| !v.is_empty()) {
@@ -736,18 +832,35 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
     }
 
     let plugin_dir = gemini_dir.join("config").join("plugins").join("arbiter");
-    let manifest = r#"{
-  "name": "arbiter",
-  "version": "1.0.0",
-  "description": "Arbiter Multi-Agent workspace context and lifecycle bridge"
-}
-"#;
-    #[cfg(target_os = "windows")]
-    let (start_cmd, pre_cmd, stop_cmd) = (
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-session-start || echo {}) else (echo {})",
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-pre-invocation || echo {}) else (echo {})",
-        "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook agy-stop || echo {}) else (echo {})",
+    let plugin_json_path = plugin_dir.join("plugin.json");
+    let current_flavor = arbiter_workspace::current_app_flavor();
+    if !should_write_agy_bridge_plugin(&plugin_json_path, current_flavor) {
+        return Ok(());
+    }
+
+    let manifest = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "arbiter",
+            "version": "1.0.0",
+            "description": "Arbiter Multi-Agent workspace context and lifecycle bridge",
+            "schema_version": AGY_PLUGIN_TARGET_SCHEMA_VERSION,
+            "managed_by_flavor": arbiter_workspace::app_flavor_id(current_flavor),
+        }))?
     );
+    #[cfg(target_os = "windows")]
+    let (start_cmd, pre_cmd, stop_cmd) = {
+        let win_cmd = |sub: &str| {
+            format!(
+                "if defined ARBITER_WORKSPACE_ID (if defined ARBITER_CTL (\"%ARBITER_CTL%\" hook {sub} || echo {{}}) else (arbiter-ctl hook {sub} || echo {{}})) else (echo {{}})"
+            )
+        };
+        (
+            win_cmd("agy-session-start"),
+            win_cmd("agy-pre-invocation"),
+            win_cmd("agy-stop"),
+        )
+    };
     #[cfg(not(target_os = "windows"))]
     let (start_cmd, pre_cmd, stop_cmd) = (
         "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook agy-session-start 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
@@ -776,7 +889,7 @@ fn ensure_agy_bridge_plugin() -> Result<()> {
         }
     }))?;
 
-    write_file_if_changed(&plugin_dir.join("plugin.json"), manifest)?;
+    write_file_if_changed(&plugin_json_path, &manifest)?;
     write_file_if_changed(&plugin_dir.join("hooks.json"), &hooks_json)?;
     Ok(())
 }
@@ -1159,10 +1272,14 @@ pub fn build_launch_command_with_model_and_effort(
                     "---\ndescription: Arbiter workspace context and multi-agent collaboration instructions\nglobs: *\nalwaysApply: true\n---\n\n{collab_prompt}\n"
                 );
                 #[cfg(target_os = "windows")]
-                let (before_submit_cmd, stop_cmd) = (
-                    "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook cursor-before-submit) else (echo {})",
-                    "if defined ARBITER_WORKSPACE_ID (arbiter-ctl hook cursor-stop) else (echo {})",
-                );
+                let (before_submit_cmd, stop_cmd) = {
+                    let win_cmd = |sub: &str| {
+                        format!(
+                            "if defined ARBITER_WORKSPACE_ID (if defined ARBITER_CTL (\"%ARBITER_CTL%\" hook {sub}) else (arbiter-ctl hook {sub})) else (echo {{}})"
+                        )
+                    };
+                    (win_cmd("cursor-before-submit"), win_cmd("cursor-stop"))
+                };
                 #[cfg(not(target_os = "windows"))]
                 let (before_submit_cmd, stop_cmd) = (
                     "if [ -n \"$ARBITER_WORKSPACE_ID\" ]; then out=$(\"${ARBITER_CTL:-arbiter-ctl}\" hook cursor-before-submit 2>/dev/null) && [ -n \"$out\" ] && printf '%s' \"$out\" || printf '{}'; else printf '{}'; fi",
@@ -1196,8 +1313,13 @@ pub fn build_launch_command_with_model_and_effort(
         fs::create_dir_all(session_tmp_dir)?;
         let ext = if sc.format == "json" { "json" } else { "toml" };
         let cfg_path = session_tmp_dir.join(format!("{}-{agent_name}.{ext}", provider.id));
+        #[cfg(not(target_os = "windows"))]
+        let ctl_cmd = r#"\"${ARBITER_CTL:-arbiter-ctl}\""#;
+        #[cfg(target_os = "windows")]
+        let ctl_cmd = "arbiter-ctl";
         let rendered = sc
             .template
+            .replace(CTL_PLACEHOLDER, ctl_cmd)
             .replace("{{agent_name}}", agent_name)
             .replace("{{collab_prompt}}", prompt_json_inner);
         fs::write(&cfg_path, rendered)
@@ -1348,33 +1470,10 @@ fn run_pre_launch(cmd_str: &str) -> Result<PreLaunchOutput> {
 }
 
 fn builtin_provider_files() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "agy.toml",
-            r#"id = "agy"
-name = "Antigravity CLI"
-bin = "agy"
-description = "Google DeepMind 终端编码 Agent"
-extra_dir_args = ["--add-dir", "{{dir}}"]
-install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravity.google/install.sh | bash)"
-upgrade_cmd = "agy update"
-uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
-model_flag = "--model"
-effort_flag = "--effort"
-compact_cmd = "/compact"
-
-[prompt_injection]
-mode = "agy_plugin"
-
-[resume]
-continue_args = ["-c"]
-resume_id_args = ["-r", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
-"#,
-        ),
-        (
-            "claude.toml",
+    static CLAUDE_TOML: OnceLock<String> = OnceLock::new();
+    static GEMINI_TOML: OnceLock<String> = OnceLock::new();
+    let claude_toml = CLAUDE_TOML
+        .get_or_init(|| {
             r#"id = "claude"
 name = "Claude Code"
 bin = "claude"
@@ -1402,16 +1501,93 @@ format = "json"
 template = '''
 {
   "hooks": {
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state busy"}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state idle"}]}],
-    "Notification": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state waiting-approval"}]}]
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "__CLAUDE_HOOK_BUSY_CMD__"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "__CLAUDE_HOOK_IDLE_CMD__"}]}],
+    "Notification": [{"hooks": [{"type": "command", "command": "__CLAUDE_HOOK_WAITING_CMD__"}]}]
   }
 }
 '''
 
 approval_patterns = ["Allow .*\\?", "Yes, allow"]
+"#
+            .replace("__CLAUDE_HOOK_BUSY_CMD__", CLAUDE_HOOK_BUSY_CMD)
+            .replace("__CLAUDE_HOOK_IDLE_CMD__", CLAUDE_HOOK_IDLE_CMD)
+            .replace("__CLAUDE_HOOK_WAITING_CMD__", CLAUDE_HOOK_WAITING_CMD)
+        })
+        .as_str();
+    let gemini_toml = GEMINI_TOML
+        .get_or_init(|| {
+            r#"id = "gemini"
+name = "Gemini CLI"
+bin = "gemini"
+description = "Google 开源终端 AI Agent"
+install_cmd = "brew install gemini-cli"
+upgrade_cmd = "brew list --formula gemini-cli >/dev/null 2>&1 && brew upgrade gemini-cli || npm install -g @google/gemini-cli@latest"
+uninstall_cmd = "brew uninstall gemini-cli 2>/dev/null || npm uninstall -g @google/gemini-cli"
+model_flag = "--model"
+
+[prompt_injection]
+mode = "session_config"
+
+[session_config]
+env_key = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+format = "json"
+template = '''
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "arbiter-context",
+            "type": "command",
+            "command": "__GEMINI_HOOK_SESSION_START_CMD__",
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}
+'''
+
+[resume]
+continue_args = ["--resume", "latest"]
+resume_id_args = ["--resume", "{{session_id}}"]
+
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+"#
+            .replace("__GEMINI_HOOK_SESSION_START_CMD__", GEMINI_HOOK_SESSION_START_CMD)
+        })
+        .as_str();
+
+    vec![
+        (
+            "agy.toml",
+            r#"id = "agy"
+name = "Antigravity CLI"
+bin = "agy"
+description = "Google DeepMind 终端编码 Agent"
+extra_dir_args = ["--add-dir", "{{dir}}"]
+install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravity.google/install.sh | bash)"
+upgrade_cmd = "agy update"
+uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
+model_flag = "--model"
+effort_flag = "--effort"
+compact_cmd = "/compact"
+
+[prompt_injection]
+mode = "agy_plugin"
+
+[resume]
+continue_args = ["-c"]
+resume_id_args = ["-r", "{{session_id}}"]
+
+approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
 "#,
         ),
+        ("claude.toml", claude_toml),
         (
             "codex.toml",
             r#"id = "codex"
@@ -1438,50 +1614,7 @@ resume_id_args = ["resume", "{{session_id}}"]
 approval_patterns = ["Approve\\?", "\\[y/N\\]"]
 "#,
         ),
-        (
-            "gemini.toml",
-            r#"id = "gemini"
-name = "Gemini CLI"
-bin = "gemini"
-description = "Google 开源终端 AI Agent"
-install_cmd = "brew install gemini-cli"
-upgrade_cmd = "brew list --formula gemini-cli >/dev/null 2>&1 && brew upgrade gemini-cli || npm install -g @google/gemini-cli@latest"
-uninstall_cmd = "brew uninstall gemini-cli 2>/dev/null || npm uninstall -g @google/gemini-cli"
-model_flag = "--model"
-
-[prompt_injection]
-mode = "session_config"
-
-[session_config]
-env_key = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
-format = "json"
-template = '''
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "name": "arbiter-context",
-            "type": "command",
-            "command": "arbiter-ctl hook gemini-session-start",
-            "timeout": 5000
-          }
-        ]
-      }
-    ]
-  }
-}
-'''
-
-[resume]
-continue_args = ["--resume", "latest"]
-resume_id_args = ["--resume", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
-"#,
-        ),
+        ("gemini.toml", gemini_toml),
         (
             "grok.toml",
             r#"id = "grok"

@@ -2854,6 +2854,45 @@ if (-not $waitExited) {
     }
 }
 
+# 清理运行态 ARBITER_* 环境变量；仅保留非对端默认目录的合法自定义 ARBITER_HOME
+foreach ($varName in @(
+    "ARBITER_IPC_ENDPOINT",
+    "ARBITER_IPC_TOKEN",
+    "ARBITER_CTL",
+    "ARBITER_WORKSPACE_ID",
+    "ARBITER_AGENT_NAME",
+    "ARBITER_AGENT",
+    "ARBITER_ROLE",
+    "ARBITER_ROOT_PROJECT_DIR",
+    "ARBITER_WORKTREE_REPOS",
+    "ARBITER_SPEC_ROOT",
+    "ARBITER_SPEC_CHANGE"
+)) {
+    [Environment]::SetEnvironmentVariable($varName, $null, "Process")
+}
+if (-not [string]::IsNullOrWhiteSpace($env:ARBITER_HOME)) {
+    $oppAppDataDir = if ($TargetExeName -ieq "ArbiterTest.exe") { "arbiter" } else { "arbiter-test" }
+    $oppDotDir = if ($TargetExeName -ieq "ArbiterTest.exe") { ".arbiter" } else { ".arbiter-test" }
+    $oppDefault = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        Join-Path $env:APPDATA $oppAppDataDir
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path $env:USERPROFILE $oppDotDir
+    } else {
+        $null
+    }
+    if ($oppDefault) {
+        try {
+            $rawHome = $env:ARBITER_HOME
+            $curNorm = [System.IO.Path]::GetFullPath($rawHome).TrimEnd('\', '/')
+            $oppNorm = [System.IO.Path]::GetFullPath($oppDefault).TrimEnd('\', '/')
+            if ($curNorm -ieq $oppNorm) {
+                [Environment]::SetEnvironmentVariable("ARBITER_HOME", $null, "Process")
+                Write-Log "检测到对端默认目录 ARBITER_HOME ($rawHome)，已在重启前清理"
+            }
+        } catch {}
+    }
+}
+
 # 4. 仅在整套更新成功或已验证整套还原完整时拉起对应 $TargetExeName；禁止混杂状态拉起
 $targetExe = Join-Path $launchWorkDir $TargetExeName
 if ($installed) {
@@ -2887,13 +2926,57 @@ if ($installed) {
 }
 "#;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const RUNTIME_ARBITER_ENV_VARS: &[&str] = &[
+    "ARBITER_IPC_ENDPOINT",
+    "ARBITER_IPC_TOKEN",
+    "ARBITER_CTL",
+    "ARBITER_WORKSPACE_ID",
+    "ARBITER_AGENT_NAME",
+    "ARBITER_AGENT",
+    "ARBITER_ROLE",
+    "ARBITER_ROOT_PROJECT_DIR",
+    "ARBITER_WORKTREE_REPOS",
+    "ARBITER_SPEC_ROOT",
+    "ARBITER_SPEC_CHANGE",
+];
+
+/// 跨风味旁路拉起时剥离全部 `ARBITER_*` 环境变量（含 `ARBITER_HOME`）
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn strip_all_arbiter_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        let is_arbiter = if cfg!(windows) {
+            name.as_bytes()
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ARBITER_"))
+        } else {
+            name.starts_with("ARBITER_")
+        };
+        if is_arbiter {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// 同风味自更新重启时仅剥离运行态 `ARBITER_*` 环境变量，保留合法非对端自定义 `ARBITER_HOME`
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn strip_runtime_arbiter_env(cmd: &mut Command) {
+    for key in RUNTIME_ARBITER_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    if arbiter_workspace::sanitize_custom_arbiter_home_env().is_none() {
+        cmd.env_remove("ARBITER_HOME");
+    }
+}
+
 pub fn launch_installed_app(app_path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-n"])
-            .arg(app_path)
-            .spawn()
+        let mut cmd = Command::new("open");
+        cmd.args(["-n"]).arg(app_path);
+        strip_all_arbiter_env(&mut cmd);
+        cmd.spawn()
             .with_context(|| format!("启动应用失败: {}", app_path.display()))?;
         return Ok(());
     }
@@ -2904,6 +2987,7 @@ pub fn launch_installed_app(app_path: &Path) -> Result<()> {
         if let Some(parent) = normalized.parent() {
             cmd.current_dir(parent);
         }
+        strip_all_arbiter_env(&mut cmd);
         cmd.spawn()
             .with_context(|| format!("启动应用失败: {}", normalized.display()))?;
         return Ok(());
@@ -2918,10 +3002,11 @@ pub fn launch_installed_app(app_path: &Path) -> Result<()> {
 pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("sh")
-            .args(["-c", "sleep 0.6 && open -n \"$1\"", "arbiter-relaunch"])
-            .arg(app_or_pkg)
-            .spawn()
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.6 && open -n \"$1\"", "arbiter-relaunch"])
+            .arg(app_or_pkg);
+        strip_runtime_arbiter_env(&mut cmd);
+        cmd.spawn()
             .with_context(|| format!("拉起新版 {} 失败", arbiter_workspace::app_display_name()))?;
         return Ok(());
     }
@@ -2973,8 +3058,8 @@ pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
             .with_context(|| format!("写入更新重启脚本失败: {}", script_path.display()))?;
 
         let old_pid = std::process::id().to_string();
-        Command::new("powershell.exe")
-            .args([
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -2990,8 +3075,9 @@ pub fn relaunch_app(app_or_pkg: &Path) -> Result<()> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
+            .creation_flags(CREATE_NO_WINDOW);
+        strip_runtime_arbiter_env(&mut cmd);
+        cmd.spawn()
             .context("启动 Windows 静默更新重启脚本失败")?;
         return Ok(());
     }

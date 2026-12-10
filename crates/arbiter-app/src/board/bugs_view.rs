@@ -20,6 +20,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::board::req_view::render_shared_physical_repo_compact_banner;
 use crate::board::subbar::{
     render_board_subbar, render_compact_list_row, render_drift_banner, render_dual_pane_workspace,
     SubbarItem,
@@ -883,10 +884,14 @@ pub(crate) fn render_bugs_view(
         &theme,
     );
 
+    let shared_repo_banner =
+        render_shared_physical_repo_compact_banner("bugs-shared-physical-repo-banner", &tokens);
+
     v_flex()
         .size_full()
         .overflow_hidden()
         .child(subbar)
+        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .child(workspace)
         .into_any_element()
 }
