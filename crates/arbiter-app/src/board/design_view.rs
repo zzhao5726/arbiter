@@ -22,7 +22,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use uuid::Uuid;
 
-use crate::board::req_view::render_shared_physical_repo_compact_banner;
 use crate::board::subbar;
 use crate::state::{
     ArbiterApp, DesignSubTab, visible_repo_scope_suggestions,
@@ -288,6 +287,9 @@ pub(crate) fn render_design_view(
         .copied()
         .unwrap_or_default();
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+    let has_existing_plan = snap_opt
+        .as_ref()
+        .is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists));
 
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
@@ -345,7 +347,25 @@ pub(crate) fn render_design_view(
         Some(_) => ("未审查", tokens.text_muted),
     };
 
-    let right_slot = (cur_subtab != DesignSubTab::Critic).then(|| {
+    let dispatch_bar = subbar::render_active_dispatch_bar(
+        app,
+        ws_id,
+        &[
+            "critic",
+            "plan_bundle",
+            "incremental_recompute",
+            "design",
+            "specs",
+            "tasks",
+            "test-plan",
+            "overall-design",
+        ],
+        &theme,
+        cx,
+    );
+
+    let right_slot =
+        (cur_subtab != DesignSubTab::Critic && dispatch_bar.is_none()).then(|| {
         h_flex()
             .id("design-subbar-critic-status")
             .gap(px(6.0))
@@ -405,23 +425,6 @@ pub(crate) fn render_design_view(
     ];
 
     let subbar_el = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
-
-    let dispatch_bar = subbar::render_active_dispatch_bar(
-        app,
-        ws_id,
-        &[
-            "critic",
-            "plan_bundle",
-            "incremental_recompute",
-            "design",
-            "specs",
-            "tasks",
-            "test-plan",
-            "overall-design",
-        ],
-        &theme,
-        cx,
-    );
 
     let is_drifted = has_active_change
         && (is_proposal_design_drifted(&overlay) || has_external_proposal_drift(app));
@@ -565,20 +568,16 @@ pub(crate) fn render_design_view(
             app,
             ws_id,
             has_active_change,
+            has_existing_plan,
             &cfg,
             &overlay,
             &critic_in,
-            plan_generating,
-            replan_in_flight,
             current_design_ver,
             &theme,
             cx,
         ),
         DesignSubTab::Repos => render_repos_subtab(app, ws_id, &cfg, &overlay, &theme, cx),
     };
-
-    let shared_repo_banner =
-        render_shared_physical_repo_compact_banner("design-shared-physical-repo-banner", &tokens);
 
     v_flex()
         .size_full()
@@ -589,7 +588,6 @@ pub(crate) fn render_design_view(
         .when_some(stale_overall_banner, |el, banner| el.child(banner))
         .when_some(feedback_bar, |el, bar| el.child(bar))
         .when_some(dispatch_bar, |el, bar| el.child(bar))
-        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .child(
             div()
                 .flex_1()
@@ -1045,11 +1043,10 @@ fn render_critic_subtab(
     app: &ArbiterApp,
     ws_id: Uuid,
     has_active_change: bool,
+    has_existing_plan: bool,
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
-    plan_generating: bool,
-    replan_in_flight: bool,
     current_design_ver: u32,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
@@ -1138,15 +1135,13 @@ fn render_critic_subtab(
         CriticListItem::Critic => render_critic_detail_pane(
             ws_id,
             has_active_change,
+            has_existing_plan,
             cfg,
             overlay,
             critic_in,
-            plan_generating,
-            replan_in_flight,
             current_design_ver,
             effective_replan_max_rounds,
             auto_suppressed,
-            is_validating,
             theme,
             cx,
         ),
@@ -1168,15 +1163,13 @@ fn render_critic_subtab(
 fn render_critic_detail_pane(
     ws_id: Uuid,
     has_active_change: bool,
+    has_existing_plan: bool,
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
-    plan_generating: bool,
-    replan_in_flight: bool,
     current_design_ver: u32,
     effective_replan_max_rounds: u32,
     auto_suppressed: bool,
-    is_validating: bool,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
@@ -1189,6 +1182,12 @@ fn render_critic_detail_pane(
         Some("已挑刺·待确认" | "已修订 · 待重审" | "已过期 · 需重审") => &tokens.warning,
         Some(_) => &tokens.info,
     };
+
+    let is_cur_block = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+        v.outcome == CriticOutcome::Block
+            && v.version == critic_in.cur_ver
+            && (critic_in.cur_design_rev == 0 || v.design_revision == critic_in.cur_design_rev)
+    });
 
     let top_bar = h_flex()
         .w_full()
@@ -1230,29 +1229,25 @@ fn render_critic_detail_pane(
                             this.set_design_critic_reviewed(Some(current_design_ver), cx);
                         })),
                 )
-                .child(
-                    Button::new("design-critic-rerun")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Sparkles)
-                        .label("重新挑刺")
-                        .disabled(!has_active_change || critic_in.running || critic_in.plan_revising)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.board_dispatch_design_critic(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("design-critic-validate")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::RefreshCw)
-                        .label(if is_validating { "校验中" } else { "重新校验" })
-                        .disabled(!has_active_change || is_validating)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !is_validating {
-                                this.validate_openspec_action(cx);
-                            }
-                        })),
+                .when(
+                    has_existing_plan && (critic_in.verdict_ok() || is_cur_block),
+                    |el| {
+                        el.child(
+                            Button::new("design-critic-rerun")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Sparkles)
+                                .label("重新挑刺")
+                                .disabled(
+                                    !has_active_change
+                                        || critic_in.running
+                                        || critic_in.plan_revising,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.board_dispatch_design_critic(window, cx);
+                                })),
+                        )
+                    },
                 ),
         );
 
@@ -1411,14 +1406,6 @@ fn render_critic_detail_pane(
     content = content.child(replan_row);
 
     if let Some(verdict) = overlay.design_critic_verdict.as_ref() {
-        let outcome_label = match verdict.outcome {
-            CriticOutcome::Pass => "通过",
-            CriticOutcome::Block => "阻塞",
-        };
-        let outcome_tone = match verdict.outcome {
-            CriticOutcome::Pass => &tokens.success,
-            CriticOutcome::Block => &tokens.danger,
-        };
         let version_aligned = verdict.version == critic_in.cur_ver
             && (critic_in.cur_design_rev == 0
                 || verdict.design_revision == critic_in.cur_design_rev);
@@ -1462,7 +1449,6 @@ fn render_critic_detail_pane(
                                         .text_color(tokens.text_primary)
                                         .child("最近挑刺结论"),
                                 )
-                                .child(ui_tokens::status_pill(outcome_label, outcome_tone))
                                 .when(!version_aligned, |el| {
                                     el.child(ui_tokens::status_pill(
                                         stale_verdict_pill_label(verdict.outcome),
@@ -1506,60 +1492,25 @@ fn render_critic_detail_pane(
                         .child(summary_text),
                 )
                 .when(
-                    verdict.outcome == CriticOutcome::Block && version_aligned,
+                    verdict.outcome == CriticOutcome::Block
+                        && version_aligned
+                        && (overlay.auto_critic_replan_rounds >= max_rounds || auto_suppressed),
                     |el| {
-                        let hint = if critic_in.running || plan_generating || replan_in_flight {
-                            "方案派发中，完成后可继续修订".to_string()
-                        } else if overlay.auto_critic_replan_rounds >= max_rounds {
+                        let hint = if overlay.auto_critic_replan_rounds >= max_rounds {
                             format!(
                                 "已达回流上限 {}/{max_rounds}",
                                 overlay.auto_critic_replan_rounds
                             )
-                        } else if auto_suppressed {
-                            "已手动暂停当前版本自动回流".to_string()
-                        } else if !cfg.auto_critic_replan {
-                            "自动回流已关闭，可手动修订".to_string()
                         } else {
-                            format!(
-                                "自动回流已开启（{}/{max_rounds}）",
-                                overlay.auto_critic_replan_rounds
-                            )
+                            "已手动暂停当前版本自动回流".to_string()
                         };
                         el.child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
                             .child(
-                                h_flex()
+                                div()
                                     .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_xs()
-                                            .text_color(tokens.warning.fg)
-                                            .child(hint),
-                                    )
-                                    .child(
-                                        Button::new("design-critic-revise-plan")
-                                            .primary()
-                                            .with_size(Size::XSmall)
-                                            .label("修订方案")
-                                            .disabled(
-                                                !has_active_change
-                                                    || critic_in.running
-                                                    || plan_generating
-                                                    || replan_in_flight,
-                                            )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.dispatch_critic_block_revision(
-                                                    ws_id,
-                                                    false,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                    .text_xs()
+                                    .text_color(tokens.warning.fg)
+                                    .child(hint),
                             )
                     },
                 ),
@@ -1687,13 +1638,7 @@ fn render_validate_detail_pane(
                 })),
         );
 
-    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0)).child(
-        div()
-            .w_full()
-            .text_xs()
-            .text_color(tokens.text_muted)
-            .child("聚合根其余未挂载子仓天然只读可读，仅需改动代码时再挂载。"),
-    );
+    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0));
     if let Some(st) = val_state {
         if st.stale {
             content = content.child(
@@ -1827,7 +1772,6 @@ struct WorktreeRepoEntry {
     path: PathBuf,
     dirty_count: usize,
     is_primary: bool,
-    is_biz: bool,
     has_pending_sug: bool,
 }
 
@@ -1986,7 +1930,6 @@ fn render_repos_subtab(
             path: hub_mount.worktree_path.clone(),
             dirty_count,
             is_primary: false,
-            is_biz: false,
             has_pending_sug: has_pending,
         });
     } else if let Some(hub_cfg) = project_opt.as_ref().and_then(|p| p.spec_hub.as_ref()) {
@@ -2005,7 +1948,6 @@ fn render_repos_subtab(
             path: hub_cfg.path.clone(),
             dirty_count,
             is_primary: false,
-            is_biz: false,
             has_pending_sug: has_pending,
         });
     }
@@ -2028,7 +1970,6 @@ fn render_repos_subtab(
             path: r.worktree_path.clone(),
             dirty_count,
             is_primary,
-            is_biz: true,
             has_pending_sug: has_pending,
         });
     }
@@ -2054,7 +1995,6 @@ fn render_repos_subtab(
                 path,
                 dirty_count: 0,
                 is_primary: false,
-                is_biz: false,
                 has_pending_sug: true,
             });
         }
@@ -2088,15 +2028,6 @@ fn render_repos_subtab(
         let trailing = h_flex()
             .gap(px(4.0))
             .items_center()
-            .when(entry.has_pending_sug, |el| {
-                el.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(tokens.warning.fg),
-                )
-            })
             .child(
                 div()
                     .text_xs()
@@ -2314,27 +2245,13 @@ fn render_worktree_repo_detail_pane(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text_primary)
                             .child("仓库信息"),
-                    )
-                    .when(entry.is_biz && !entry.is_primary && biz_names.len() >= 2, |el| {
-                        let r_set = entry.name.clone();
-                        el.child(
-                            Button::new("design-repo-set-primary-btn")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::Star)
-                                .label("设为主仓")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_active_worktree_primary_repo(r_set.clone(), cx);
-                                })),
-                        )
-                    }),
+                    ),
             )
             .child(
                 h_flex()
                     .w_full()
                     .flex_wrap()
                     .gap(px(20.0))
-                    .child(meta_kv("仓库角色", entry.role.to_string(), &tokens))
                     .child(meta_kv("当前分支", entry.branch.clone(), &tokens))
                     .child(meta_kv(
                         "变动文件数",

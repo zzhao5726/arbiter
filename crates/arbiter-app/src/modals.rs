@@ -7,7 +7,9 @@ use arbiter_plugin::{
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
-use arbiter_swarm::{AgentState, FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus};
+use arbiter_swarm::{
+    AgentState, FlowMode, REQUIREMENT_PHASE_TAG, StageSessionPolicy, StageSlot, SwarmTaskStatus,
+};
 use arbiter_workspace::{
     BranchNamingConfig, SpecHubMode, app_display_name, is_test_flavor, normalize_user_path,
 };
@@ -2222,11 +2224,16 @@ fn render_searchable_model_picker_inner(
                                                 cx.stop_propagation();
                                                 state.dismiss(window, cx);
                                                 if let Some(ent) = weak_eff.upgrade() {
+                                                    let next_eff = if is_eff_active {
+                                                        None
+                                                    } else {
+                                                        Some(eff_val.clone())
+                                                    };
                                                     ent.update(cx, |this, cx| {
                                                         cb_eff(
                                                             this,
                                                             Some(pid_eff.clone()),
-                                                            Some(eff_val.clone()),
+                                                            next_eff,
                                                             cx,
                                                         );
                                                     });
@@ -3318,35 +3325,35 @@ fn render_cli_settings_modal(
                                     this.open_new_cli_modal(window, cx);
                                 })),
                         )
-                        .child({
-                            let btn = Button::new("modal-cli-upgrade-all")
-                                .with_size(Size::XSmall)
-                                .disabled(updatable_cnt == 0 || app.cli_task_busy.is_some())
-                                .icon(LucideIcon::CircleArrowUp);
-                            let btn = if updatable_cnt > 0 {
-                                btn.primary()
+                        .when(updatable_cnt > 0, |el| {
+                            el.child(
+                                Button::new("modal-cli-upgrade-all")
+                                    .with_size(Size::XSmall)
+                                    .disabled(app.cli_task_busy.is_some())
+                                    .icon(LucideIcon::CircleArrowUp)
+                                    .primary()
                                     .label(format!("一键升级 ({updatable_cnt})"))
                                     .tooltip("仅升级检测到新版本的已安装 CLI 工具，绝不重复全量重装")
-                            } else {
-                                btn.secondary()
-                                    .label("全部已是最新")
-                                    .tooltip("当前已启用 CLI 未检测到可用新版本")
-                            };
-                            btn.on_click(cx.listener(|this, _, _, cx| {
-                                this.run_cli_upgrade_all(cx);
-                            }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_cli_upgrade_all(cx);
+                                    })),
+                            )
                         })
-                        .child(
+                        .child({
+                            let remote_checking = (app.cli_checking_updates && app.cli_checking_remote)
+                                || app.cli_pending_remote_check
+                                || (app.openspec_cli_checking && app.openspec_cli_checking_remote)
+                                || app.openspec_pending_remote_check;
                             Button::new("modal-cli-recheck")
                                 .secondary()
                                 .with_size(Size::XSmall)
-                                .disabled(app.cli_checking_updates)
+                                .disabled(remote_checking)
                                 .icon(LucideIcon::RefreshCw)
-                                .label(if app.cli_checking_updates { "检测中..." } else { "检测更新" })
+                                .label(if remote_checking { "检测中..." } else { "检测更新" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_cli_detection(cx);
-                                })),
-                        ),
+                                }))
+                        }),
                 ),
         );
 
@@ -3614,16 +3621,6 @@ fn render_global_stage_routes_card(
             .as_ref()
             .map(|p| p.id.clone())
             .unwrap_or_default();
-        let cur_model_efforts: Vec<String> = slot_cfg
-            .model
-            .as_deref()
-            .and_then(|mid| {
-                app.cached_models_for_provider(&effective_pid)
-                    .into_iter()
-                    .find(|m| m.id == mid)
-                    .map(|m| m.efforts)
-            })
-            .unwrap_or_default();
         let policy_label = match slot_cfg.session_policy {
             StageSessionPolicy::NewSession => "新建干净会话",
             StageSessionPolicy::ReusePhase => "复用同阶段会话",
@@ -3641,14 +3638,11 @@ fn render_global_stage_routes_card(
         };
 
         let weak_prov = cx.entity().downgrade();
-        let weak_effort = cx.entity().downgrade();
         let providers_for_menu = ai_providers.clone();
         let preferred_for_menu = preferred_name.clone();
         let cur_pid = slot_cfg.provider_id.clone();
-        let cur_model_for_eff = slot_cfg.model.clone();
-        let cur_effort = slot_cfg.effort.clone();
 
-        let mut model_cell = h_flex()
+        let model_cell = h_flex()
             .flex_1()
             .min_w(px(150.))
             .gap_1()
@@ -3672,64 +3666,6 @@ fn render_global_stage_routes_card(
                     );
                 },
             ));
-        if supports_effort && (!cur_model_efforts.is_empty() || cur_effort.is_some()) {
-            let eff_label = cur_effort
-                .as_deref()
-                .map(|e| format!("强度: {e} ▾"))
-                .unwrap_or_else(|| "默认强度 ▾".to_string());
-            let efforts_menu = cur_model_efforts.clone();
-            model_cell = model_cell.child(
-                Button::new(SharedString::from(format!(
-                    "global-stage-effort-{}",
-                    slot.as_tag()
-                )))
-                .secondary()
-                .with_size(Size::XSmall)
-                .label(eff_label)
-                .dropdown_menu(move |mut menu, _, _| {
-                    let w_def = weak_effort.clone();
-                    let m_def = cur_model_for_eff.clone();
-                    let is_def = cur_effort.is_none();
-                    menu = menu.item(
-                        PopupMenuItem::new("跟随默认")
-                            .checked(is_def)
-                            .on_click(move |_, _, cx| {
-                                if let Some(ent) = w_def.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.update_global_stage_slot_model_and_effort(
-                                            slot,
-                                            m_def.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    );
-                    for eff in &efforts_menu {
-                        let w_item = weak_effort.clone();
-                        let m_item = cur_model_for_eff.clone();
-                        let eff_val = eff.clone();
-                        let checked = cur_effort.as_deref() == Some(eff.as_str());
-                        menu = menu.item(PopupMenuItem::new(eff.clone()).checked(checked).on_click(
-                            move |_, _, cx| {
-                                if let Some(ent) = w_item.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.update_global_stage_slot_model_and_effort(
-                                            slot,
-                                            m_item.clone(),
-                                            Some(eff_val.clone()),
-                                            cx,
-                                        );
-                                    });
-                                }
-                            },
-                        ));
-                    }
-                    menu
-                }),
-            );
-        }
         let model_cell = model_cell.into_any_element();
 
         rows_col = rows_col.child(
@@ -3826,22 +3762,8 @@ fn render_global_stage_routes_card(
     }
 
     let global_replan_max = app.global_auto_critic_replan_max_rounds();
-    let ws_replan_info = app.active_workspace_id.map(|ws_id| {
-        let ws_cfg = app.hub.workspace_flow_config(ws_id);
-        let ws_eff = app.effective_auto_critic_replan_max_rounds(ws_id);
-        let ws_name = app
-            .active_workspace()
-            .map(|w| w.name)
-            .unwrap_or_else(|| "当前工作区".to_string());
-        (
-            ws_id,
-            ws_name,
-            ws_eff,
-            ws_cfg.auto_critic_replan_max_rounds.is_some(),
-        )
-    });
 
-    let mut replan_bar = h_flex()
+    let replan_bar = h_flex()
         .w_full()
         .pt_2()
         .border_t_1()
@@ -3898,76 +3820,6 @@ fn render_global_stage_routes_card(
                         })),
                 ),
         );
-
-    if let Some((ws_id, ws_name, ws_eff, is_ws_override)) = ws_replan_info {
-        replan_bar = replan_bar.child(
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{ws_name}{}",
-                            if is_ws_override { "" } else { " (跟随全局)" }
-                        )),
-                )
-                .child(
-                    Button::new("ws-replan-max-dec")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .disabled(ws_eff <= 1)
-                        .icon(LucideIcon::Minus)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.flow_set_auto_critic_replan_max_rounds(
-                                ws_id,
-                                Some(ws_eff.saturating_sub(1).max(1)),
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    div()
-                        .min_w(px(36.))
-                        .text_center()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_ws_override {
-                            theme.primary
-                        } else {
-                            theme.foreground
-                        })
-                        .child(format!("{ws_eff} 次")),
-                )
-                .child(
-                    Button::new("ws-replan-max-inc")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .disabled(ws_eff >= 10)
-                        .icon(LucideIcon::Plus)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.flow_set_auto_critic_replan_max_rounds(
-                                ws_id,
-                                Some((ws_eff + 1).min(10)),
-                                cx,
-                            );
-                        })),
-                )
-                .when(is_ws_override, |el| {
-                    el.child(
-                        Button::new("ws-replan-max-reset")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .label("恢复全局")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.flow_set_auto_critic_replan_max_rounds(ws_id, None, cx);
-                            })),
-                    )
-                }),
-        );
-    }
 
     v_flex()
         .w_full()
@@ -4144,17 +3996,6 @@ fn render_openspec_engine_card(
                         .flex_shrink_0()
                         .gap_1()
                         .items_center()
-                        .child(
-                            Button::new("openspec-cli-check")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .disabled(app.openspec_cli_checking || busy)
-                                .icon(LucideIcon::RefreshCw)
-                                .label(if app.openspec_cli_checking { "检测中" } else { "检测版本" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_openspec_cli_status(true, cx);
-                                })),
-                        )
                         .when(!installed, |el| {
                             el.child(
                                 Button::new("openspec-cli-install")
@@ -4169,18 +4010,27 @@ fn render_openspec_engine_card(
                             )
                         })
                         .when(installed, |el| {
-                            el.child(
+                            el.child(if status.update_available {
                                 Button::new("openspec-cli-upgrade")
+                                    .primary()
                                     .with_size(Size::XSmall)
                                     .disabled(busy)
-                                    .when(status.update_available, |b| b.primary())
-                                    .when(!status.update_available, |b| b.secondary())
                                     .icon(LucideIcon::CircleArrowUp)
-                                    .label(if status.update_available { "立即升级" } else { "升级" })
+                                    .label("立即升级")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_openspec_cli_action("upgrade", cx);
-                                    })),
-                            )
+                                    }))
+                            } else {
+                                Button::new("openspec-cli-upgrade")
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .disabled(busy)
+                                    .icon(LucideIcon::RotateCw)
+                                    .tooltip("已是最新版本（点击可强制重新执行升级）")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_openspec_cli_action("upgrade", cx);
+                                    }))
+                            })
                             .child(
                                 Button::new("openspec-cli-uninstall")
                                     .ghost()
@@ -12624,6 +12474,8 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         Size::Small,
                         app,
                         ws_id,
+                        StageSlot::Planning,
+                        Some(REQUIREMENT_PHASE_TAG),
                         &choice,
                         |this, c, cx| {
                             this.board_discovery_session = c;
@@ -13257,6 +13109,8 @@ fn render_amend_requirement_modal(
                                 Size::Small,
                                 app,
                                 ws_id,
+                                StageSlot::Planning,
+                                Some(REQUIREMENT_PHASE_TAG),
                                 &choice,
                                 |this, c, cx| {
                                     this.set_amend_explore_session_choice(c, cx);
@@ -14260,6 +14114,8 @@ fn render_external_drift_diff_modal(
                         Size::Small,
                         app,
                         ws_id,
+                        StageSlot::Planning,
+                        Some(REQUIREMENT_PHASE_TAG),
                         &choice,
                         |this, c, cx| {
                             this.set_amend_explore_session_choice(c, cx);

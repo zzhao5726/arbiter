@@ -47,3 +47,10 @@ OpenSpec 派发（含 Bug 归因、缺陷批量修订与实际写盘的 `prepare
 #### Scenario: 工作区级派发提示词落盘与自定义目录 LSP 文案均保持准确
 - **WHEN** 在测试版（含默认 `~/.arbiter-test` 与自定义 `ARBITER_HOME=/tmp/custom-arbiter`）触发 Bug 归因、批量修订或增量重算派发并查看各语言 LSP 安装建议路径
 - **THEN** 全部派发提示词文件均生成在当前工作区 `<arbiter_home>/workspaces/<ws_id>/prompts/` 下；LSP 安装路径在默认测试版显示 `~/.arbiter-test/tools/...`，自定义 `ARBITER_HOME` 下直接对应 `/tmp/custom-arbiter/tools/...`
+
+### Requirement: 测试版看板共享物理仓紧凑提示顶栏单点收口
+仅测试版（`is_test_flavor() == true`）在看板顶栏下方 MUST 统一单点渲染 1 条共享物理代码仓紧凑提示条（覆盖需求/方案/开发/BUG/交付全部 5 主 Tab 及未绑定态），并移除需求/方案/BUG 3 个子视图内分散挂载的重复紧凑横幅，消除方案页多层横幅叠放；正式版导入、新建 Worktree、新建/定稿需求、拍板修订与创建/编辑缺陷 5 处弹窗内的完整版边界提示 MUST 维持既有隔离规范不变；正式版全界面零展示。
+
+#### Scenario: 测试版跨 Tab 与未绑定态仅见单点紧凑提示且 5 处弹窗保留完整提示
+- **WHEN** 在测试版 `Arbiter Test` 依次切换需求、方案（含存在漂移或反馈横幅态）、开发、BUG、交付 5 个主 Tab 及未绑定变更态并打开正式版导入、新建 Worktree、新建/定稿需求、拍板修订与创建/编辑缺陷 5 处弹窗，同时在正式版 `Arbiter` 执行相同操作
+- **THEN** 测试版看板仅在顶栏下方统一渲染 1 条紧凑共享物理仓提示（子视图不再重复挂载，方案页无多层同类横幅叠放），上述 5 处弹窗均保留完整版提示；正式版全界面零展示

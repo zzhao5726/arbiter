@@ -230,13 +230,25 @@ pub fn render_swarm_view(
         .filter(|t| t.is_waiting_cooldown())
         .map(|t| t.agent_name.clone())
         .collect();
-    let queued_peers: Vec<(String, usize)> = app
+    let all_queued_peers: Vec<(String, usize)> = app
         .hub
         .list_peers(ws_id)
         .into_iter()
         .filter(|p| p.queued_messages > 0 && !cooldown_agents.iter().any(|c| c == &p.agent_name))
         .map(|p| (p.agent_name, p.queued_messages))
         .collect();
+    let non_dirty_queued_peers: Vec<(String, usize)> = all_queued_peers
+        .iter()
+        .filter(|(ag, _)| !dirty_locked_agents.iter().any(|d| d == ag))
+        .cloned()
+        .collect();
+    let visible_terms = select_visible_terminals(
+        &terminals,
+        app.active_terminal.as_deref(),
+        app.terminal_layout,
+        app.collab_pair_names.as_ref(),
+    );
+    let show_pane_header = visible_terms.len() >= 2;
     let app_weak = cx.weak_entity();
 
     let tokens = ui_tokens::UiTokens::from_theme(&theme);
@@ -293,7 +305,10 @@ pub fn render_swarm_view(
             .as_deref()
             .and_then(|mid| resolve_model_entry(&cached_term_models, mid))
             .and_then(resolve_model_display_label);
-        let model_pill = if is_ai_cli && (term_model.is_some() || term_effort.is_some()) {
+        let model_pill = if !show_pane_header
+            && is_ai_cli
+            && (term_model.is_some() || term_effort.is_some())
+        {
             let tip_parts: Vec<String> = [
                 term_model_label
                     .as_ref()
@@ -413,21 +428,23 @@ pub fn render_swarm_view(
                         .child(badge_lbl),
                 )
             })
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .max_w(px(260.))
-                    .truncate()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(if is_exited {
-                        format!("{display_title} · 已退出")
-                    } else {
-                        display_title
-                    }),
-            )
+            .when(!show_pane_header, |el| {
+                el.child(
+                    div()
+                        .min_w(px(0.))
+                        .max_w(px(260.))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(if is_exited {
+                            format!("{display_title} · 已退出")
+                        } else {
+                            display_title
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -449,7 +466,7 @@ pub fn render_swarm_view(
                         })),
                 )
             })
-            .when(is_ai_cli, |el| {
+            .when(is_ai_cli && !show_pane_header, |el| {
                 el.child(
                     Button::new("swarm-active-copy-sid")
                         .ghost()
@@ -461,16 +478,18 @@ pub fn render_swarm_view(
                         })),
                 )
             })
-            .child(
-                Button::new("swarm-active-close")
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::X)
-                    .tooltip("关闭当前终端")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.close_terminal(ws_id, name_close.clone(), window, cx);
-                    })),
-            )
+            .when(!show_pane_header, |el| {
+                el.child(
+                    Button::new("swarm-active-close")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .tooltip("关闭当前终端")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_terminal(ws_id, name_close.clone(), window, cx);
+                        })),
+                )
+            })
             .into_any_element()
     } else {
         h_flex()
@@ -825,9 +844,6 @@ pub fn render_swarm_view(
                                 let selected_entry = cur_model
                                     .as_deref()
                                     .and_then(|mid| resolve_model_entry(&cached_models, mid));
-                                let model_efforts: Vec<String> = selected_entry
-                                    .map(|m| m.efforts.clone())
-                                    .unwrap_or_default();
 
                                 let pid_model = ap.id.clone();
                                 let model_picker = render_swarm_paseo_model_picker(
@@ -851,26 +867,6 @@ pub fn render_swarm_view(
                                         cb_cx.notify();
                                     },
                                 );
-
-                                let pid_edit = ap.id.clone();
-                                let pop_edit = popover_weak.clone();
-                                let edit_models_btn = Button::new("swarm-launch-edit-models")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .label("✎ 编辑模型")
-                                    .tooltip("编辑当前 CLI 的模型清单、展示名与推理强度")
-                                    .on_click(app_cx.listener(move |this, _, window, cx| {
-                                        if let Some(pop) = pop_edit.upgrade() {
-                                            let _ = pop.update(cx, |state, pop_cx| {
-                                                state.dismiss(window, pop_cx);
-                                            });
-                                        }
-                                        this.open_provider_models_editor(
-                                            pid_edit.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }));
 
                                 let pid_launch = ap.id.clone();
                                 let model_launch = cur_model.clone();
@@ -917,132 +913,7 @@ pub fn render_swarm_view(
                                             )
                                             .child(
                                                 div().flex_1().min_w(px(0.)).child(model_picker),
-                                            )
-                                            .when(ap.id != "shell", |el| el.child(edit_models_btn)),
-                                    )
-                                    .when(
-                                        supports_effort
-                                            && (!model_efforts.is_empty() || cur_effort.is_some()),
-                                        |el| {
-                                            let pid_eff_def = ap.id.clone();
-                                            let mod_eff_def = cur_model.clone();
-                                            let is_def_eff = cur_effort.is_none();
-                                            let mut eff_pills =
-                                                h_flex().flex_1().min_w(px(0.)).flex_wrap().gap_1();
-                                            eff_pills = eff_pills.child(
-                                                h_flex()
-                                                    .id("swarm-launch-effort-default")
-                                                    .h(px(20.))
-                                                    .px_1p5()
-                                                    .items_center()
-                                                    .rounded(px(ui_tokens::RADIUS_SM))
-                                                    .border_1()
-                                                    .border_color(if is_def_eff {
-                                                        theme.primary.opacity(0.6)
-                                                    } else {
-                                                        theme.border.opacity(0.6)
-                                                    })
-                                                    .bg(if is_def_eff {
-                                                        tokens.row_active
-                                                    } else {
-                                                        theme.transparent
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        if is_def_eff {
-                                                            s.bg(tokens.row_active)
-                                                        } else {
-                                                            s.bg(tokens.row_hover)
-                                                        }
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(if is_def_eff {
-                                                        theme.primary
-                                                    } else {
-                                                        theme.muted_foreground
-                                                    })
-                                                    .child("默认")
-                                                    .on_click(app_cx.listener(
-                                                        move |_this, _, _, cx| {
-                                                            set_swarm_launch_model_effort(
-                                                                ws_id,
-                                                                &pid_eff_def,
-                                                                mod_eff_def.clone(),
-                                                                None,
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            );
-                                            for eff in &model_efforts {
-                                                let eff_val = eff.clone();
-                                                let is_sel = cur_effort.as_deref() == Some(eff);
-                                                let pid_eff = ap.id.clone();
-                                                let mod_eff = cur_model.clone();
-                                                eff_pills = eff_pills.child(
-                                                    h_flex()
-                                                        .id(SharedString::from(format!(
-                                                            "swarm-launch-effort-{eff_val}"
-                                                        )))
-                                                        .h(px(20.))
-                                                        .px_1p5()
-                                                        .items_center()
-                                                        .rounded(px(ui_tokens::RADIUS_SM))
-                                                        .border_1()
-                                                        .border_color(if is_sel {
-                                                            theme.primary.opacity(0.6)
-                                                        } else {
-                                                            theme.border.opacity(0.6)
-                                                        })
-                                                        .bg(if is_sel {
-                                                            tokens.row_active
-                                                        } else {
-                                                            theme.transparent
-                                                        })
-                                                        .cursor_pointer()
-                                                        .hover(|s| {
-                                                            if is_sel {
-                                                                s.bg(tokens.row_active)
-                                                            } else {
-                                                                s.bg(tokens.row_hover)
-                                                            }
-                                                        })
-                                                        .font_family("Menlo")
-                                                        .text_xs()
-                                                        .text_color(if is_sel {
-                                                            theme.primary
-                                                        } else {
-                                                            theme.foreground
-                                                        })
-                                                        .child(eff_val.clone())
-                                                        .on_click(app_cx.listener(
-                                                            move |_this, _, _, cx| {
-                                                                set_swarm_launch_model_effort(
-                                                                    ws_id,
-                                                                    &pid_eff,
-                                                                    mod_eff.clone(),
-                                                                    Some(eff_val.clone()),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                );
-                                            }
-                                            el.child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child("推理"),
-                                                    )
-                                                    .child(eff_pills),
-                                            )
-                                        },
+                                            ),
                                     )
                                     .child(
                                         Button::new("swarm-launch-confirm-btn")
@@ -1265,7 +1136,7 @@ pub fn render_swarm_view(
             .and_then(|name| dirty_locked_agents.iter().find(|ag| ag.as_str() == name))
             .cloned()
             .unwrap_or_else(|| dirty_locked_agents[0].clone());
-        let target_queued = queued_peers
+        let target_queued = all_queued_peers
             .iter()
             .find(|(ag, _)| ag == &target_dirty)
             .map(|(_, cnt)| *cnt)
@@ -1380,22 +1251,17 @@ pub fn render_swarm_view(
     }
 
     // 排队消息「一键立即发送」人工逃生阀横条
-    if !queued_peers.is_empty() {
+    if !non_dirty_queued_peers.is_empty() {
         let active_name = app.active_terminal.as_deref();
         let (target_agent, target_count) = active_name
-            .and_then(|name| queued_peers.iter().find(|(ag, _)| ag == name))
+            .and_then(|name| non_dirty_queued_peers.iter().find(|(ag, _)| ag == name))
             .cloned()
-            .unwrap_or_else(|| queued_peers[0].clone());
+            .unwrap_or_else(|| non_dirty_queued_peers[0].clone());
         let target_term = terminals.iter().find(|t| t.agent_name == target_agent);
-        let target_dirty_locked = target_term
-            .as_ref()
-            .is_some_and(|t| t.is_draft_dirty_needs_manual_check());
         let target_cold_timed_out = target_term
             .as_ref()
             .is_some_and(|t| t.is_cold_start_timed_out());
-        let reason_tag = if target_dirty_locked {
-            "（草稿待人工确认锁定）"
-        } else if target_cold_timed_out && is_broken {
+        let reason_tag = if target_cold_timed_out && is_broken {
             "（冷启动超时 · 已熔断）"
         } else if target_cold_timed_out {
             "（冷启动超时）"
@@ -1404,10 +1270,10 @@ pub fn render_swarm_view(
         } else {
             ""
         };
-        let summary_text = if queued_peers.len() == 1 {
+        let summary_text = if non_dirty_queued_peers.len() == 1 {
             format!("@{target_agent} 有 {target_count} 条待投递消息{reason_tag}")
         } else {
-            let parts: Vec<String> = queued_peers
+            let parts: Vec<String> = non_dirty_queued_peers
                 .iter()
                 .map(|(ag, cnt)| format!("@{ag}({cnt})"))
                 .collect();
@@ -1415,13 +1281,7 @@ pub fn render_swarm_view(
         };
         let target_btn = target_agent.clone();
         let target_tip = target_agent.clone();
-        let deliver_tip = if target_dirty_locked {
-            format!(
-                "@{target_tip} 处于草稿待人工确认锁定，点击将提示先解除锁定（绝不丢失队列消息）"
-            )
-        } else {
-            format!("立即出队并向 @{target_tip} 投递下一条待发消息")
-        };
+        let deliver_tip = format!("立即出队并向 @{target_tip} 投递下一条待发消息");
         root = root.child(
             h_flex()
                 .px_3()
@@ -1471,13 +1331,6 @@ pub fn render_swarm_view(
     }
 
     // 中部：全宽终端工作区
-    let visible_terms = select_visible_terminals(
-        &terminals,
-        app.active_terminal.as_deref(),
-        app.terminal_layout,
-        app.collab_pair_names.as_ref(),
-    );
-
     let grid = if visible_terms.is_empty() {
         v_flex()
             .size_full()

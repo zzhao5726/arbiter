@@ -7,11 +7,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: 单入口去重与极简文案零术语泄露规范
-看板主界面、侧边栏、顶部导航与所有设置/管理弹窗 MUST 遵守 10 组单入口去重约束与极简文案硬约束：按钮 2–6 字、标题 ≤6 字无括号流程图、横幅 ≤20 字无导游词，零内部英文枚举、蛇形字段、内部配置路径与过期界面引用泄露，统一 `text_xs()` 字号并收敛全应用 `empty_state_view` 副标题，同时完整保留既有 Spec 红线及单测锁死的告警横幅原文。
+看板主界面、侧边栏、顶部导航与所有设置/管理弹窗 MUST 遵守 10 组单入口去重约束与极简文案硬约束（含「外部代码交叉互审」Switch 收口至开发副栏单点，移除顶栏 `[···]` 重复开关；`board/subbar.rs` 参数化目标阶段且顶栏 `[···]` 会话选择器仅在需求页渲染并按需求阶段过滤，方案/开发/BUG/交付页隐藏以避免误报与跨阶段污染；终端区脏锁定红条与排队蓝条解耦并保留红条积压计数）：按钮 2–6 字、标题 ≤6 字无括号流程图、横幅 ≤20 字无导游词，零内部英文枚举、蛇形字段、内部配置路径与过期界面引用泄露，统一 `text_xs()` 字号并收敛全应用 `empty_state_view` 副标题，同时完整保留既有 Spec 红线及单测锁死的告警横幅原文。
 
 #### Scenario: 10 组动作单入口收口与零内部术语暴露
-- **WHEN** 巡检全部阶段视图、弹窗与交付工作区文案及交互入口
-- **THEN** 10 组高频操作各仅保留 1 个归属入口，隐藏 `波次/Wave`/顶栏 `v2/r2`/`BranchPr`/`MainDirect`/`DeveloperAmend`/`SpecHub`/`proposal_version=`/`design_revision=`/`model_flag`/`change_id`/`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`~/.arbiter/lsp_servers.toml`、`java.configuration.runtimes` 等内部术语及过期文案（「右侧交付抽屉」「② 方案」），深浅色双主题对比度正常
+- **WHEN** 巡检全部阶段视图、弹窗、公共顶栏 `[···]` 菜单与交付工作区文案及交互入口
+- **THEN** 10 组高频操作（含仅在开发副栏保留的「外部代码交叉互审」开关）各仅保留 1 个归属入口；顶栏 `[···]` 会话选择器在需求页按需求阶段精准过滤，在方案/开发/BUG/交付页隐藏（由各阶段三槽位路由驱动，不污染 `board_dispatch_session` 并严守需求/技术方案阶段硬隔离）；隐藏 `波次/Wave`/顶栏 `v2/r2`/`BranchPr`/`MainDirect`/`DeveloperAmend`/`SpecHub`/`proposal_version=`/`design_revision=`/`model_flag`/`change_id`/`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`~/.arbiter/lsp_servers.toml`、`java.configuration.runtimes` 等内部术语及过期文案（「右侧交付抽屉」「② 方案」），深浅色双主题对比度正常
 
 #### Scenario: 全应用三层减噪落位且不破坏既有核心标识与单测锁死横幅
 - **WHEN** 巡检看板四阶段、全应用 32 处 `empty_state_view`、顶栏搜索与 Spotlight、左侧边栏及所有设置与 LSP 弹窗
@@ -22,7 +22,7 @@
 
 #### Scenario: 挑刺阻塞修订期间准确展示方案修订中、区分旧结论升版语义并消除子页重复状态
 - **WHEN** 方案针对阻塞结论正在生成或修订（`plan_generating || replan_in_flight`），或修订完成递增 `design_revision` 后旧结论分别属于 `Block` 与 `Pass`，以及用户在「方案文档 / 涉及仓库」与「挑刺与校验」子页间切换
-- **THEN** 修订中态 `CriticStepInput::badge()` 优先返回「方案修订中」（信息色调）并禁用「标为通过」「重新挑刺」，且 `refresh_openspec_snapshot_with_fetch` 先执行 `clear_plan_dispatch` 再执行 `reconcile_design_docs_sha256_on_refresh`（修订进行中受双重守卫不提前升版，正常闭合当帧先升版再进自动挑刺，写盘中止后通过 `aborted_plan_reconcile_guard` 跨帧抑制半成品对账与旧 v1/`v2:` 升级）；修订完成无运行中派发时旧 `Block` 升版显示「已修订 · 待重审」（卡片胶囊 `stale_verdict_pill_label` 显示「历史阻塞 · 方案已修订」）、旧 `Pass` 升版维持「已过期 · 需重审」（卡片胶囊显示「版本已过期」）；`design_view.rs` 副栏、左栏圆点与详情胶囊色完整适配新状态，不再渲染 9 分支长导游卡（状态统一由顶栏 `status_pill` 与左栏短标承载），进入「挑刺与校验」子页后隐藏副栏右侧 `design-subbar-critic-status`，`render_critic_detail_pane` 与 `render_validate_detail_pane` 仅顶栏保留唯一 `status_pill`
+- **THEN** 修订中态 `CriticStepInput::badge()` 优先返回「方案修订中」（信息色调）并禁用「标为通过」「重新挑刺」，且 `refresh_openspec_snapshot_with_fetch` 先执行 `clear_plan_dispatch` 再执行 `reconcile_design_docs_sha256_on_refresh`（修订进行中受双重守卫不提前升版，正常闭合当帧先升版再进自动挑刺，写盘中止后通过 `aborted_plan_reconcile_guard` 跨帧抑制半成品对账与旧 v1/`v2:` 升级）；修订完成无运行中派发时旧 `Block` 升版显示「已修订 · 待重审」（卡片胶囊 `stale_verdict_pill_label` 显示「历史阻塞 · 方案已修订」）、旧 `Pass` 升版维持「已过期 · 需重审」（卡片胶囊显示「版本已过期」）；版本对齐（`version_aligned == true`）时「最近挑刺结论」卡片不再重复渲染与顶栏同义的通过/阻塞 `status_pill`，挑刺阻塞态仅保留顶栏主 CTA「修订方案」（结论卡片底提示仅在达上限或被手动抑制等异常阻断态展示），且「重新挑刺」仅在已有方案且顶栏主 CTA 非「方案挑刺」时展示；`design_view.rs` 副栏、左栏圆点与详情胶囊色完整适配新状态，不再渲染 9 分支长导游卡（状态统一由顶栏 `status_pill` 与左栏短标承载），进入「挑刺与校验」子页或活跃派发条展示（`dispatch_bar.is_some()`）时隐藏副栏右侧 `design-subbar-critic-status`，`render_critic_detail_pane`（版本对齐时）与 `render_validate_detail_pane` 仅顶栏保留唯一 `status_pill`
 
 #### Scenario: 方案生成或同步闭合后默认后台自动挑刺并跨槽位防阻塞
 - **WHEN** `plan_bundle` 或 `incremental_recompute` 闭合且无未处理提案漂移，同 `(proposal_version, design_revision)` 尚未自动派发挑刺且未被手动 `×` 取消，即使需求侧存在并发派发、曾确认/撤销同步或工作区此前已触发 `circuit_broken`
