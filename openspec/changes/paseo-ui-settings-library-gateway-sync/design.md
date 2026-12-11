@@ -9,7 +9,7 @@
 3. **既有 OpenSpec 规范红线严守**：
    - `workspace-session-ui-simplification`：侧边栏精简后**必须保留**活跃会话行非悬停态常驻弱化等宽 `@agent_name`、Tooltip 首行 `标题 (@agent_name · Provider · 模型)`、以及 `created_at_unix` 持久化创建时间倒序排列；
    - `agent-collab-transparency-and-naming`：严格保留 3 能力槽位（`planning`/`critic`/`implement`）双层路由、`build_launch_command_with_model` 参数安全注入与去重、Stop-Hook 状态机及 1s `stop_idle_grace`；
-   - `board-stage-workflow-and-delivery`：保持看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构、单入口去重与极简文案原则；
+   - `board-stage-workflow-and-delivery`：保持看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构、单入口去重与极简文案原则（仅对交付抽屉归档卡片的成功态日志默认折叠与过时提示收起做轻量展示简化，不改变 5 主 Tab 双栏架构）；
    - `usage`：保持套餐余量**按需点击查询、绝不设后台轮询**红线。
 4. **显式规范演进（MODIFIED）与不可丢失条款声明**：
    - `lsp-service-management`：顶栏移除常驻 `LSP` 独立按钮，将其收敛至主画布「设置中心 → LSP 语言服务」；保留代码视图工具栏 LSP 徽章、侧栏底部「设置」入口告警角标、macOS 菜单栏直达、`LspTaskKey` 并发通道隔离，以及 `execute_lsp_plan_task(Java)` 清空 `selected_java_home` 前双守卫、`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`、`select_*_override` 入口守卫与 `java_lsp_check_seq` 代际刷新，零退化保留全 8 语言管理能力。
@@ -32,8 +32,8 @@
 ### 2.1 分波次技术目标
 | 波次 | 核心技术目标 | 关键落地模块 |
 | :--- | :--- | :--- |
-| **Wave 1** | Paseo 极简顶栏与侧栏底部固定全局入口；主画布统一「设置中心」（7 分组）；内置 Provider 新增 `mimo` 与 `hermes`；主画布「会话中心」与「用量」升级；Orca 三项交互（全局决策队列、Diff/Code 行级批注草稿池与一键回流、全局通知铃铛与一键瞬移）；策略 A 会话选区旁聊（13 个 Agent 原生 `/btw` 优先 + 独立多轮抽屉自动兜底） | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `modals.rs`, `lsp_ui.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
-| **Wave 2** | 对标 Ghostty/iTerm2 补齐 `alacritty_terminal` + `portable-pty` + `arbiter-pty-host` 协议与渲染：鼠标全透传、Kitty Keyboard Protocol、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、行级 `ShapedLine` 缓存、WCAG Minimum Contrast、可配置字体/配色主题与动态 OSC 10/11/12、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、`has_active_children` 关闭确认、非活跃窗格变暗、多窗格广播红框与统一 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
+| **Wave 1** | Paseo 极简顶栏与侧栏底部固定全局入口；主画布统一「设置中心」（7 分组）；内置 Provider 新增 `mimo` 与 `hermes`；主画布「会话中心」与「用量」升级；Orca 三项交互（全局决策队列、Diff/Code 行级批注草稿池与一键回流、全局通知铃铛与一键瞬移；携带项目名/工作区名/会话标题与终端末尾有效输出摘要、同会话去噪并下线不可跳转 `osascript` 系统通知）；交付归档面板成功态日志默认折叠与过时提示收起；策略 A 会话选区旁聊（13 个 Agent 原生 `/btw` 优先 + 独立多轮抽屉自动兜底） | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `orca_overlays.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `board/deliver_drawer.rs`, `modals.rs`, `lsp_ui.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
+| **Wave 2** | 对标 Ghostty/iTerm2 补齐 `alacritty_terminal` + `portable-pty` + `arbiter-pty-host` 协议与渲染：鼠标全透传、Kitty Keyboard Protocol、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、行级 `ShapedLine` 缓存与非 ASCII/宽字符/零宽后缀单元格逐格按 `col * cell_w` 锚定（消除 CJK 步进差引发的空白与选区列错位）、WCAG Minimum Contrast、可配置字体/配色主题与动态 OSC 10/11/12、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/跨行选区保守智能合并复制（含宽字符起点边界对齐、原样复制入口与设置开关）/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、`has_active_children` 关闭确认、非活跃窗格变暗、多窗格广播红框与统一 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
 | **Wave 3** | 内建 `arbiter-library` 资源库五件套（Instructions & Rules、Skills 含 Git/`skills.sh` 导入、MCP 直写与 Router/Code Mode/`alwaysLoad`、零 SQLite 纯文件 Memory 含 4 MCP 工具 + Digest + BM25/ONNX 混合检索 + Distill/Tidy、RTK Hook 与 `rtk gain`）；保格式围栏与 `toml_edit` 外科同步引擎（`library_applied.json` 追踪、幂等、备份与冲突保护，覆盖 `mimo`/`hermes`）；`arbiter-ctl memory-mcp` 与 `arbiter-ctl library ...` | `crates/arbiter-library`, `crates/arbiter-ctl`, `crates/arbiter-plugin`, `arbiter-app` (`library_view.rs`) |
 | **Wave 4** | 内建 `arbiter-gateway` 本地 HTTP/SSE 网关（`127.0.0.1:13425`）：OpenAI Chat/Responses、Anthropic Messages、Gemini GenerateContent 双向互转（SSE/Tool/Reasoning/Usage）；MCP Router（`/mcp/arbiter/hub/<agent>`）+ Luau Code Mode (`run_code`)；供应商池（API Key + 本地模型 + OAuth 适配预留）；5 策略路由组（Smart/Order/Rotate/Usage/Pace）、会话粘性与无感 Failover；可选意图路由；Live Inspector 实时透视；Luau 中间件；双模式生命周期（PTY 注入 vs 全局接管防断网）与 `0o600` 凭据安全 | `crates/arbiter-gateway`, `arbiter-app` (`gateway_inspector_view.rs`, `settings_view.rs`, `usage_view.rs`, `side_chat_drawer.rs`), `arbiter-plugin` |
 | **Wave 5** | 内建 `arbiter-sync` 跨设备 E2EE 同步（Argon2id + AES-256-GCM）：白名单资产同步与本机私有路径/ONNX 派生缓存自动隔离；Git 私有仓 / WebDAV / S3 / 本地加密包 4 后端；Memory UUID + `updated_at` + tombstone 双向增量合并；配置条目级冲突备份与 Diff 解决器；拉取后联动资源库 Apply | `crates/arbiter-sync`, `arbiter-app` (`settings_view.rs`) |
@@ -46,7 +46,8 @@
 5. PTY 强化**明确不做**：Sixel / Kitty Graphics / iTerm2 内嵌图片渲染、C++/Zig `libghostty` FFI 替换、Warp 式劫持 readline 的底部富文本输入框、背景毛玻璃/自定义 Shader、`tmux -CC` 控制模式。
 6. 不重写 RTK 底层命令压缩解析器（直接探测、挂载并消费本机 `rtk`）。
 7. Wave 4 首版不强求一次性逆向对接全部订阅号 OAuth（先全量保障 API Key 与本地模型，OAuth 预留插件化适配器分批接入）。
-8. 不改变看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构与既有 `arbiter-pty-host` 托管模型。
+8. 不改变看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构与既有 `arbiter-pty-host` 托管模型（仅对交付抽屉归档卡片的成功态日志与过时提示做轻量展示简化）。
+9. 不做无法点击跳转回 Arbiter 会话的 `osascript` 系统级桌面通知。
 
 ---
 
@@ -131,7 +132,7 @@ sequenceDiagram
     Term->>Swarm: 输出 BEL / OSC 9,99,777 / 审批特征 / OSC 9;4
     Swarm->>Swarm: 120ms/微批合帧节流 + 审批正则 & Trigger 匹配
     Swarm-->>App: 更新 snapshot.progress + 推送 TerminalNotifyEvent
-    App->>App: 归档 AppNotification / 聚合 DecisionQueueItem + 可选系统通知音效
+    App->>App: 补全项目/工作区/会话标题与末尾有效摘要 -> 同会话去噪/聚焦免打扰 -> 应用内轻弹窗与提示音(无osascript)
     App->>App: 用户点击通知 -> 切换工作区并聚焦目标终端面板
 
     Note over App,Lib: 链路 B：资源库外科同步与冲突保护
@@ -207,8 +208,8 @@ stateDiagram-v2
 
 | 文件路径（相对 `arbiter_home()`） | 所属 Wave | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `app-prefs.json` | Wave 1 | 默认 | 主题模式、通知音效、系统通知开关、决策队列快捷键等应用通用偏好 |
-| `terminal.json` | Wave 1/2 | 默认 | 扩展既有 `TerminalPrefsConfig`：字体族、Nerd/CJK 回退、行高倍率、连字、配色主题 ID、Minimum Contrast 开关与阈值、`Option as Meta`、选中即复制、滚动回底策略、自定义 Triggers、Shell Integration 开关 |
+| `app-prefs.json` | Wave 1 | 默认 | 主题模式、应用内通知弹窗与提示音开关、决策队列快捷键等应用通用偏好（移除 `AppPrefsConfig.system_notifications` 活跃字段与设置页「系统通知」开关及 `osascript` 触发，因 `AppPrefsConfig` 无 `deny_unknown_fields`[已核验]，旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略） |
+| `terminal.json` | Wave 1/2 | 默认 | 扩展既有 `TerminalPrefsConfig`：字体族、Nerd/CJK 回退、行高倍率、连字、配色主题 ID、Minimum Contrast 开关与阈值、`Option as Meta`、选中即复制、`smart_copy_unwrap`（智能合并跨行复制开关，默认 `true`）、滚动回底策略、自定义 Triggers、Shell Integration 开关 |
 | `model-pricing.json` | Wave 1 | 默认 | 内置可编辑模型输入/缓存/输出单价表（USD / 1M tokens） |
 | `providers/*.toml` | Wave 1 | 默认 | 新增 `mimo.toml`、`hermes.toml`；全量 `CliProvider` 扩展 `side_chat_command` |
 | `library/instructions/*.md` & `rules/*.md` | Wave 3 | 默认 | 全局与项目级指令与模块化规则（YAML Frontmatter + Markdown） |
@@ -253,8 +254,8 @@ stateDiagram-v2
 
 #### 4.2.2 统一设置中心迁移与 LSP 零退化复用
 - 新建 `crates/arbiter-app/src/settings_view.rs`，采用左导航（~`210px`，7 大分组）+ 右内容区结构：
-  1. `通用与外观`：主题模式（跟随系统 / 浅色 / 深色）、界面字号、编辑器自动保存（`editor.json`）、通知弹窗/音效开关；
-  2. `终端与快捷键`：直接读写扩展版 `TerminalPrefsConfig`（主字体族、Nerd/CJK 回退、字号/行高/连字、终端配色主题、Minimum Contrast 开关与阈值、光标样式与闪烁、Option as Meta、选中即复制、Scroll on keystroke、Shell Integration、Triggers 正则编辑器）；
+  1. `通用与外观`：主题模式（跟随系统 / 浅色 / 深色）、界面字号、编辑器自动保存（`editor.json`）、应用内通知弹窗与提示音开关（移除不可跳转的「系统通知」开关）；
+  2. `终端与快捷键`：直接读写扩展版 `TerminalPrefsConfig`（主字体族、Nerd/CJK 回退、字号/行高/连字、终端配色主题、Minimum Contrast 开关与阈值、光标样式与闪烁、Option as Meta、选中即复制、「智能合并跨行复制」开关[`smart_copy_unwrap`，默认开启]、Scroll on keystroke、Shell Integration、Triggers 正则编辑器）；
   3. `Agent 与协同`：复用抽离自 `modals.rs` 的 `render_cli_settings_content`、`render_openspec_engine_card`、`render_global_stage_routes_card`（保留 `render_cli_edit_submodal` 作为编辑/新建自定义 Provider 弹窗），并在卡片内展示绑定供应商与资源库已同步资产摘要；
   4. `供应商与网关`：Wave 1 先提供模型端点配置（供独立旁聊抽屉直连）与单价入口，Wave 4 接入完整供应商池、5 策略路由组、意图路由与网关双模式生命周期；
   5. `LSP 语言服务`：从 `lsp_ui.rs` 抽离 `render_lsp_settings_content` 完整嵌入设置中心右栏，原 `ArbiterApp` 内的 `LspTaskKey` 并发状态机、`lsp_env_probing`、`started_java_epoch`、`java_lsp_check_seq` 与 `merge_java_lsp_status` **完全原样保留**，菜单栏「LSP 语言服务管理...」与代码视图工具栏 LSP 徽章统一切换至 `GlobalCanvasView::Settings(SettingsSection::Lsp)`；
@@ -294,9 +295,9 @@ stateDiagram-v2
 
 | 模块 / 类型 | 关键字段（字段名 \| 类型 \| 必填 \| 默认值 \| 说明） |
 | :--- | :--- |
-| **`DecisionQueueItem`**（内存聚合，跨工作区） | `workspace_id: Uuid`（必填）、`workspace_name: String`（必填）、`agent_name: String`（必填）、`provider_id: String`（必填）、`state: AgentState`（必填，`WaitingApproval` 或 `waiting_user_cooldown` 除外）、`summary_line: String`（必填，取末尾审批上下文）、`waiting_since_unix: u64`（必填，排序基准）、`priority: u8`（默认 `0`：`WaitingApproval=1`，等待输入=`2`） |
+| **`DecisionQueueItem`**（内存聚合，跨工作区） | `workspace_id: Uuid`（必填）、`project_name: Option<String>`（`#[serde(default)]`，来自 `RootProject.name`）、`workspace_name: String`（必填）、`session_title: Option<String>`（`#[serde(default)]`，按 `custom_title > session_title > osc_title` 取值）、`agent_name: String`（必填）、`provider_id: String`（必填）、`state: AgentState`（必填，`WaitingApproval` 或 `waiting_user_cooldown` 除外）、`summary_line: String`（必填，取末尾审批上下文）、`waiting_since_unix: u64`（必填，排序基准）、`priority: u8`（默认 `0`：`WaitingApproval=1`，等待输入=`2`）；卡片展示 `项目名 / 工作区名 · @agent_name · provider_id` 与会话标题，避免多项目均含「默认」工作区时的来源歧义 |
 | **`InlineReviewDraft`**（`ArbiterApp` 工作区草稿池） | `id: Uuid`（必填）、`workspace_id: Uuid`（必填）、`repo: String`（必填）、`rel_path: String`（必填）、`start_line: usize`（必填）、`end_line: usize`（必填）、`snippet: String`（必填）、`comment: String`（必填）、`created_at_unix: u64`（必填）；支持在 `diff_view.rs` / `code_view.rs` 逐行点击添加多条草稿，点击「一键回流 Agent」拼装统一 Markdown 评审单写入目标 PTY，并可选同步触发既有 `flow_reject_task_with_findings` |
-| **`AppNotification`**（通知中心铃铛队列，最多保留 200 条） | `id: Uuid`（必填）、`kind: NotificationKind`（必填：`AgentCompleted \| ApprovalRequired \| TerminalBell \| TerminalOscNotify \| ProcessExited \| GatewayFailover`）、`title: String`（必填）、`body: String`（必填）、`workspace_id: Option<Uuid>`（选填）、`agent_name: Option<String>`（选填）、`created_at_unix: u64`（必填）、`read: bool`（默认 `false`）、`severity: NotificationSeverity`（默认 `Info`）；支持点击一键切换工作区+激活目标终端（瞬移） |
+| **`AppNotification`**（通知中心铃铛队列，最多保留 200 条） | `id: Uuid`（必填）、`kind: NotificationKind`（必填：`AgentCompleted \| ApprovalRequired \| TerminalBell \| TerminalOscNotify \| ProcessExited \| GatewayFailover`）、`title: String`（必填）、`body: String`（必填，须为终端末尾有效输出摘录[过滤纯空行/分隔线/提示符噪音，回退真实事件说明如「任务已完成响应」]，严禁将 `workspace_name` 重复塞作正文）、`workspace_id: Option<Uuid>`（选填）、`project_name: Option<String>`（`#[serde(default)]`）、`workspace_name: Option<String>`（`#[serde(default)]`）、`session_title: Option<String>`（`#[serde(default)]`，按 `custom_title > session_title > osc_title` 取值）、`agent_name: Option<String>`（选填）、`created_at_unix: u64`（必填）、`read: bool`（默认 `false`）、`severity: NotificationSeverity`（默认 `Info`）；支持点击一键切换工作区+激活目标终端（瞬移）。同终端连续未读 `AgentCompleted` 通知按 `(workspace_id, agent_name, terminal_instance)` 原地合并更新（更新标题/摘要/时间并置顶去噪）；用户当前正聚焦该终端窗口时抑制应用内弹窗与提示音打扰；彻底移除 `orca_overlays.rs` 中 `/usr/bin/osascript` 系统级桌面通知调用与设置页「系统通知」开关，保留应用内通知铃铛一键瞬移、应用内轻弹窗与 `afplay` 提示音 |
 | **`SideChatSession`**（策略 A 旁聊抽屉状态） | `id: Uuid`（必填）、`workspace_id: Option<Uuid>`（选填）、`source_agent: Option<String>`（选填）、`selected_text: String`（必填）、`context_excerpt: String`（必填，前后 20 行脱 ANSI 终端或代码上下文）、`messages: Vec<SideChatMessage>`（必填，`role/content/ts`）、`model_override: Option<String>`（选填，默认空走轻量/网关默认路由）、`streaming: bool`（默认 `false`） |
 
 - **策略 A 路由判定与单帧零残留门禁**（`crates/arbiter-app/src/side_chat_drawer.rs` & `crates/arbiter-swarm/src/terminal.rs`）：
@@ -331,6 +332,10 @@ stateDiagram-v2
     4. **写出后严谨确认与 `DeliveryUncertain` 未知结果兜底**：鉴于 `terminal.rs:1018` 在无 Stop Hook 时只要收到可见输出或命令报错（如 `Unknown command` / 按普通文本执行）即会触发 `AgentState::Busy` 且 PTY 本身无协议 ACK，因此**严禁将裸 `AgentState::Busy` 或普通输入回显直接视为 `/btw` 原生提交成功**！写出后启动 2s 观察窗口，由各 Provider 在 `builtin_side_chat_profiles` 中配置的数据驱动规则判定——仅当同时满足 ① 未匹配 `provider.side_chat_error_patterns`（未知命令/无效指令报错）、② 匹配到至少一条 `provider.side_chat_confirm_patterns`（该 Provider 专属的 `/btw` 边栏提示或结构化旁聊消费信号）时才标记确认成功；若 `write_bytes` 返回 I/O 错误、出现报错、仅有普通 `Busy`/回显而无专属消费信号，或 2s 超时仍无信号，一律立即标记 **`DeliveryUncertain`**，**严禁自动重发写 PTY**（防重复执行或把残余文本再次送入主输入框），弹出告警通知提示用户「投递状态未知，请人工核查主终端输入框」，并在独立旁聊抽屉保留本次提问副本供无缝继续。
   - **独立抽屉「一键回流主会话」强制复用同一 7 重门禁与 `DeliveryUncertain` 保护**：点击回流同样必须校验 `side_chat_submit_mode == SingleFrameBracketedCr`、版本达标、`<= 4096B`（超长截断预览或拒绝直写）、`is_bracketed_paste_enabled()`、非 `ALT_SCREEN`、`AgentState::Idle` 与无草稿冷却；不满足任一条件时**写前零字节拦截，且严禁提供「强制确认发送」绕过审批守卫**，仅提供「复制结论到剪贴板」与「暂存至待空闲队列（待人工审批通过、主会话恢复 `Idle` 且通过写前 180ms 静止复核后再写出）」二选一。
 
+#### 4.2.5 交付/归档面板展示简化（`crates/arbiter-app/src/board/deliver_drawer.rs`）
+- **归档结果日志按成败分流折叠**：在 `ArbiterApp` 新增按 `repo_name` 键控的展开集合 `archive_report_expanded_logs: HashSet<String>`（新一轮归档或切换工作区时清空）。对于 `item.ok == true` 的仓库条目，默认折叠原始英文 `openspec archive` CLI stdout/stderr（`item.message`），仅展示紧凑摘要行（`成功` 胶囊 + 仓库名/`(总仓)` + `knowledge_path` 胶囊 + 从 `item.message` 提取的精简规范同步计数如「同步 N 项规范」+ 非空日志时的「查看日志 ▸ / 收起日志 ▾」切换按钮）；对于 `item.ok == false` 的条目，默认展开错误详情以便排查。
+- **归档完成后收起过时提示与顶部说明修正**：统一判定 `is_archived = last_archive_report.as_ref().is_some_and(|r| r.all_ok) || app.has_executed_irreversible_archive_action() || crate::board::is_overlay_archived(&overlay)`。当 `is_archived == true` 时：① 自动抑制 `needs_base_confirm`（收起过时的「未记录建树基准」黄色确认条与黄色卡片边框）；② 顶部状态胶囊改显「已归档」（成功色调）替代「未绑定活跃变更」，顶部说明改为归档完成后操作引导，避免刚归档成功却提示“未绑定变更，已禁点归档”。当 `!is_archived && needs_base_confirm` 时，将原冗长确认提示压缩为单行短文案（如 `未记录建树基准，当前推导为「<source>」（可右侧改选）`），完整原因收进 `.tooltip(...)`。
+
 ---
 
 ### 4.3 Wave 2：PTY 终端内核、协议与渲染强化
@@ -355,7 +360,7 @@ stateDiagram-v2
    - `extract_snapshot_rows` 精确升级：
      - 读取 `cell.zerowidth()` 切片并将其附加至 `text` 与 `cells` 首格（`(' ', 0)` 占位格跳过），解决组合字符（变音符、VS16、Emoji ZWJ）截断问题；
      - 提取 `cell.hyperlink().map(|h| h.uri().to_string())`；
-     - 优化 `can_merge`：同样式且同 `hyperlink`/`underline_style`/`underline_color` 的连续可显示字符合并，避免 CJK/Box-Drawing 逐字拆分导致渲染开销暴涨；
+     - 优化 `can_merge`：同样式且同 `hyperlink`/`underline_style`/`underline_color` 的连续可显示字符合并（保留连续同样式 `TerminalSpan` 合并与 `cell.zerowidth()` / `cell_suffixes`），避免 CJK/Box-Drawing 逐字拆分导致渲染开销暴涨；网格列对齐在渲染整形阶段 `prepare_row` 精确处理；
      - `Color::Named(nc)` 优先读取 `term.colors()[nc as usize]`，未覆写时使用当前配置终端主题调色板（不再写死 ANSI 16 色）。
    - `PtyEventListener` 与流式解析拦截：
      - 处理 `TermEvent::Bell`，以及在 `EvictionTrackingHandler`（或轻量字节前置扫描器）解析 `OSC 7`（`file://host/path` 解码）、`OSC 9;4;st;pr`、`OSC 9` / `OSC 99` / `OSC 777` 桌面通知、`OSC 133;A|B|C|D;exit` 命令块标记；通过通知通道上报 `arbiter-app` 全局铃铛；
@@ -364,10 +369,13 @@ stateDiagram-v2
      - 读线程微批合并与 DEC 2026 协同：收到输入块后短暂合并（如 `<= 4ms` 或 64KB 批处理上限）再触发 `on_wakeup`，且当处于 DEC 2026 同步更新缓冲期（最长保护窗口 150ms 防异常 TUI 锁屏）时暂缓发射渲染唤醒，消除半帧闪烁；
      - 零配置 Shell Integration：仅当启动命令行识别为交互式 `zsh` / `bash` / `fish` 且未关闭偏好时注入（`zsh` 通过受管临时 `ZDOTDIR` 代理 `.zshrc` 加载用户原 `~/.zshrc` 后挂 `precmd`/`preexec` 发 OSC 7 与 OSC 133；`bash` 通过 `--rcfile` 包装；`fish` 通过 `-C` 钩子）；**严禁改写用户真实 rc 文件，严禁注入直启 AI CLI**；
      - `ManagedTerminal::reset_terminal()` 执行 `RIS`（`\x1bc`）复位终端模式与调色板并清屏；
-     - 统一 Triggers 引擎：`TerminalTriggerRule { id, pattern, case_sensitive, action: TriggerAction { ApprovalDetect, Highlight { fg, bg }, Notify { title } }, enabled }`，整合原有 6 条内置审批正则与自定义规则。
+     - 统一 Triggers 引擎：`TerminalTriggerRule { id, pattern, case_sensitive, action: TriggerAction { ApprovalDetect, Highlight { fg, bg }, Notify { title } }, enabled }`，整合原有 6 条内置审批正则与自定义规则；
+     - `extract_grid_text_with_mode` / `extract_grid_text_from_term` 选区提取升级：
+       - **宽字符起点边界对齐**：提取选区时，若起点 `col_start > 0` 落于 `Flags::WIDE_CHAR_SPACER`，先将 `col_start -= 1` 对齐至完整全角字符主格（`Raw` 与 `Smart` 模式均生效，防止丢首字）；
+       - **复制行合并模式 `CopyLineJoinMode { Raw, Smart }`**：保留 `extract_grid_text` 默认走 `Raw`（供列选区、旁聊上下文摘录及「原样复制」使用）；`Smart` 模式在 `WRAPLINE` 正常拼接之外，对未带 `WRAPLINE` 但明显属于 TUI（Ink/Ratatui/Bubbletea）自然语言词折行的相邻行执行保守智能合并：剥离续行公共左缩进（`trim_start`），CJK/全角字符相邻直接拼接、ASCII 词间补单空格；遇到空行、代码块围栏（```` ``` ```` / `~~~`）、列表/标题/引用/复选框项（`- `、`* `、`+ `、`• `、`1. `、`# `、`> `、`[ ]`/`[x]` 等）、表格/Box-Drawing 框线、命令提示符/日志时间戳/Diff 行、缩进层级突变或未接近折行右边界的短行/强句末标点结尾行时严格保留换行。
 
 #### 4.3.2 渲染性能、排版与交互设计（`terminal_view.rs` & `swarm_view.rs` & `ui_tokens.rs`）
-- **鼠标全透传**：`on_mouse_down` / `on_mouse_move` / `on_mouse_up` 检测 `snap.mouse_tracking != None && !modifiers.shift` 时，按 `snap.sgr_mouse`（`\x1b[<{btn};{col};{row}M/m`）或 X10（`\x1b[M...`）编码坐标（1-based）写入 PTY（1002 仅按下移动报告，1003 悬停移动均报告）；按住 `Shift` 时强制屏蔽鼠标上报执行 Arbiter 本地文本框选。
+- **鼠标透传**：`on_mouse_down` / `on_mouse_move` / `on_mouse_up` 在鼠标追踪开启时按 `snap.sgr_mouse`（`\x1b[<{btn};{col};{row}M/m`）或 X10（`\x1b[M...`）编码坐标（1-based）写入 PTY（1002 仅按下移动报告，1003 悬停移动均报告）。按住 `Shift` 可在本地框选。Agent 窗格普通右击保留选区并打开 Arbiter 菜单，`Option/Alt + 右击` 向 PTY 透传普通右键。Shell 窗格按原有规则透传右键。
 - **Kitty Keyboard Protocol（严格遵循 Kitty Progressive Enhancement 5 位独立协商与官方功能键表）**：
   1. **应用级快捷键最先放行**：macOS `⌘C/V/F/K/A/+/=/0/P/,/\` 与非 macOS `Ctrl+Shift+C/V/F`、`Ctrl+=/-/0` 等 Arbiter 本地快捷键先于 Kitty 编码拦截处理，绝不被编码吞掉；
   2. **按协商位分派编码与位间依赖规则**（`flags = snap.kitty_keyboard_flags`）：
@@ -377,13 +385,13 @@ stateDiagram-v2
      - `bit 2 (0x04, REPORT_ALTERNATE_KEYS)`：携带偏移键码与基准键码 `unicode[:shifted[:base]]`；
      - `bit 3 (0x08, REPORT_ALL_KEYS_AS_ESC)`：将全部文本字符、无修饰 `Enter`（`\x1b[13u`）/`Tab`（`\x1b[9u`）/`Backspace`（`\x1b[127u`）及单按修饰键改以 CSI u 编码，但**方向键与功能键仍严格遵循上述功能键表**；
      - `bit 4 (0x10, REPORT_ASSOCIATED_TEXT)`：**严格依赖 `bit 3`**——仅当 `bit 3` 同时开启且按键产生文本（且非 `:3` release 事件）时，才在 CSI u 尾段附加 `;codepoint...` 关联文本码位（如 `bit 3 + bit 4` 下按 `a` 发 `\x1b[97;;97u`；单独开启 `bit 4` 而未开 `bit 3` 不产生额外效果，保持原始字符输出）。
-- **行级 `ShapedLine` 缓存**：为 `TerminalView` 维护按 `(row_content_hash, font_family, font_size_bits, line_height_bits, theme_id, min_contrast_bits)` 索引的 LRU 行级整形缓存（上限 2,048 行），仅重算内容或字体/主题变化的行，避免 120Hz 刷屏时每帧重复调用 `window.text_system().shape_line`。
+- **行级 `ShapedLine` 缓存与网格列对齐整形**：为 `TerminalView` 维护按 `(row_content_hash, font_family, font_size_bits, line_height_bits, theme_id, min_contrast_bits)` 索引的 LRU 行级整形缓存（上限 2,048 行），仅重算内容或字体/主题变化的行，避免 120Hz 刷屏时每帧重复调用 `window.text_system().shape_line`。在 `prepare_row` 整形阶段：对纯 ASCII 且无图形字符、无零宽后缀的 Span 走 O(1) 整段 `shape_line` 快路径；其余含非 ASCII / 宽字符 / 零宽后缀 / 图形字符的 Span 遍历 `col in span.start_col..(span.start_col + span.col_len).min(row.cells.len())`，跳过 `width == 0` 占位格，将 Box-Drawing/Block Elements 收入 `graphics`，连续单宽无后缀 ASCII 合并整形，非 ASCII / 双宽字符 / 带零宽后缀单元格逐格取 `row.cell_text(col)` 独立整形并以 `(col, shaped)` 锚定在 `origin.x + col * cell_w`，根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span/光标/IME 预编辑空白与鼠标点击/框选列错位，同时保留 `TerminalLineCache` LRU 缓存命中收益。
 - **WCAG Minimum Contrast 校正**：当开启 `min_contrast > 1.0`（默认 `3.0`）且 `fg != bg` 时，计算相对亮度对比度 `(L1 + 0.05) / (L2 + 0.05)`；若低于阈值则沿感知亮度方向自动提亮或压暗前景色直到达标（保留色相）。
 - **下划线全样式与真反色光标**：绘制单线/双线/波浪线（正弦折线 path）/点线/虚线及 SGR 58 独立下划线色；`Block` 光标按 `cursor_bg` 填充实体块并用反色（`theme.bg`）重绘光标下的字符，支持 `Block/Beam/Underline` 样式切换与光标闪烁开关。
 - **字体族、主题与原生手感**：
-  - `TerminalPrefsConfig`（`~/.arbiter/terminal.json`，全 `#[serde(default)]`）扩展：`font_family`（默认自动选 `"Menlo"` / `"JetBrains Mono"` 等本机可用等宽字体）、`fallback_fonts`（Nerd Font / CJK 回退链表）、`line_height_scale`（默认 `1.45`）、`ligatures: bool`（默认 `false`）、`theme_id: String`（内置 `arbiter-dark`、`catppuccin-mocha`、`tokyo-night`、`one-dark`、`github-light`、`catppuccin-latte` 及 `"system-auto"`）、`min_contrast: f32`、`cursor_style`、`cursor_blink`、`option_as_meta: OptionAsMeta { None, Left, Both }`、`copy_on_select: bool`、`scroll_on_keystroke: bool`、`shell_integration: bool`、`confirm_close_active: bool`、`dim_inactive_panes: bool`、`word_separators: String`、`triggers: Vec<TerminalTriggerRule>`。
+  - `TerminalPrefsConfig`（`~/.arbiter/terminal.json`，全 `#[serde(default)]`）扩展：`font_family`（默认自动选 `"Menlo"` / `"JetBrains Mono"` 等本机可用等宽字体）、`fallback_fonts`（Nerd Font / CJK 回退链表）、`line_height_scale`（默认 `1.45`）、`ligatures: bool`（默认 `false`）、`theme_id: String`（内置 `arbiter-dark`、`catppuccin-mocha`、`tokyo-night`、`one-dark`、`github-light`、`catppuccin-latte` 及 `"system-auto"`）、`min_contrast: f32`、`cursor_style`、`cursor_blink`、`option_as_meta: OptionAsMeta { None, Left, Both }`、`copy_on_select: bool`、`smart_copy_unwrap: bool`（默认 `true`）、`scroll_on_keystroke: bool`、`shell_integration: bool`、`confirm_close_active: bool`、`dim_inactive_panes: bool`、`word_separators: String`、`triggers: Vec<TerminalTriggerRule>`。
   - Box-Drawing（`U+2500..=U+257F`）与 Block Elements（`U+2580..=U+259F`）使用像素级对齐几何矩形/线段直绘，消除行间 1px 缝隙。
-  - 交互安全：`Option+拖拽` 启用矩形列选区；非 `bracketed_paste` 下粘贴含 `\n` 的多行文本时弹出防误执行确认框（显示待粘贴行预览）；当 `display_offset > 0` 回看历史时，任何流式输出严禁改变 `display_offset`（严格锁死视口）；关闭终端前若 `has_active_children()` 为真且开启 `confirm_close_active` 则弹窗确认；多窗格下非聚焦窗格叠加轻量半透明遮罩（`opacity 0.12`），开启广播输入时外框强制渲染 `2px` 醒目红框并在顶栏/pane 顶部显示「广播输入中」警示条。
+  - 交互安全：`Option+拖拽` 启用矩形列选区；默认 `⌘C`（非 macOS `Ctrl+Shift+C`）、`copy_on_select` 与右键「复制」遵循 `smart_copy_unwrap`，终端右键菜单新增「原样复制（保留换行）」并配独立快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）始终走 `CopyLineJoinMode::Raw`；非 `bracketed_paste` 下粘贴含 `\n` 的多行文本时弹出防误执行确认框（显示待粘贴行预览）；当 `display_offset > 0` 回看历史时，任何流式输出严禁改变 `display_offset`（严格锁死视口）；关闭终端前若 `has_active_children()` 为真且开启 `confirm_close_active` 则弹窗确认；多窗格下非聚焦窗格叠加轻量半透明遮罩（`opacity 0.12`），开启广播输入时外框强制渲染 `2px` 醒目红框并在顶栏/pane 顶部显示「广播输入中」警示条。
 
 ---
 
@@ -616,6 +624,7 @@ fn select_candidate(group, candidates, session_key, now):
 5. **全局接管防断网恢复、默认退出闭环、跨风味严格互斥与网关三态探活**：未开启常驻后台时 `KillAll` 与 `state.rs:4740` 无忙碌默认退出均须按租约三态逐键还原并停机；跨风味共享外部文件经 `.lock` 严格互斥拒绝；单风味严格区分 `Applying` 未完成事务（`tx_pid`）与 `Active` 服务网关宿主，经 `probe_lease_gateway` 判定三态——`GatewayAlive` 直接 Attach 复用，`GatewayUnverifiedTransient`（如单次 500ms 健康探活超时）严禁误回滚，保留接管与租约并退避重探/告警提示人工处理，仅 `Applying` 中断或 `GatewayConfirmedDead`（宿主已退出或身份失效）才按三态 WAL 自动还原并保留用户他键手改。
 6. **E2EE 解密失败、强条件阻断与分片条目因果收敛**：主密码错误导致 `AES-256-GCM` 标签校验失败时立即中止合并；WebDAV 不支持强 ETag + `If-Match` 时绝不退化 `If-Unmodified-Since` 而是显式阻断或引导切分片模式；分片模式以条目级 `item_vv` + `unresolved_siblings` 保留未决冲突（无关更新不污染未决冲突条目因果关系），回读确认后推进已解决基线。
 7. **跨风味与向下兼容回滚**：全量新增配置（`terminal.json`、`providers/*.toml`、`app-prefs.json`）均带 `#[serde(default)]` 且 `DATA_SCHEMA_VERSION` 保持 `1`，确保 `Arbiter`（`~/.arbiter/`）与 `Arbiter Test`（`~/.arbiter-test/`）双开零碰撞，按波次独立功能开关可逐项回滚关闭。
+8. **v2 增量配置兼容与保守智能复制兜底**：移除 `AppPrefsConfig.system_notifications` 活跃字段，因 `AppPrefsConfig` 无 `deny_unknown_fields`（已核验），旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略而不触发默认配置重置；终端跨行智能合并复制严格坚持保守判定（宁可保留换行也不误拼代码块/列表/表格/提示符），并提供右键菜单「原样复制（保留换行）」、快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）及「设置 → 终端与快捷键」总开关三重兜底。
 
 ---
 
