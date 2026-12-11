@@ -1,5 +1,6 @@
 //! Arbiter 通用低内存插件系统（TOML CLI Provider + Luau + 原生声明式 UiNode）
 
+pub mod commit_ai;
 pub mod models;
 pub mod openspec;
 pub mod provider;
@@ -8,14 +9,20 @@ pub mod schema;
 pub mod sessions;
 pub mod usage;
 
+pub use commit_ai::{
+    CommitAiError, CommitAiIsolatedEnv, CommitAiOutput, CommitAiProbeResult, CommitAiRequest,
+    build_commit_ai_prompt, check_codex_managed_policies, generate_commit_message_with_ai,
+    probe_eligible_commit_ai_provider, sanitize_ai_commit_message,
+};
 pub use models::{
     DiscoveredModel, ModelCache, ModelCacheEntry, ModelDiscoveryResult, discover_provider_models,
-    load_model_cache, save_model_cache,
+    is_valid_cli_model_id, load_model_cache, merge_user_first_models,
+    models_from_provider_entries, provider_model_config_fingerprint, save_model_cache,
 };
 pub use openspec::{
-    ArchiveBaseProbeResult, CandidateRepoInfo, DESIGN_DOCS_FINGERPRINT_PREFIX,
-    GitRemoteProbeResult,
-    LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX, OpenSpecArtifactFileMeta, OpenSpecArtifactItem,
+    ArchiveBaseProbeResult, CODE_REVIEW_SCOPE_GUARD, CandidateRepoInfo,
+    DESIGN_DOCS_FINGERPRINT_PREFIX, GitRemoteProbeResult, LEGACY_V2_DESIGN_DOCS_FINGERPRINT_PREFIX,
+    OPENSPEC_DESIGN_CRITIC_SCOPE_GUARD, OpenSpecArtifactFileMeta, OpenSpecArtifactItem,
     OpenSpecArtifactStatus, OpenSpecChangeSummary, OpenSpecCliConfig, OpenSpecCliStatus,
     OpenSpecStoreEntry, OpenSpecTaskItem, OpenSpecWorkspaceSnapshot, ParallelApplyTask,
     PendingHubChange, PlanRepoPrecheckResult, ProposalLineDiff, ProposalVersionInfo,
@@ -38,10 +45,15 @@ pub use openspec::{
     load_openspec_workspace_with_primary, normalize_task_text, openspec_bug_fix_escalate_clause,
     openspec_critic_report_clause, openspec_docs_fingerprint, parse_proposal_version_header,
     parse_tasks_markdown, precheck_plan_repos, prepare_openspec_amend_explore_dispatch,
-    prepare_openspec_amend_explore_dispatch_with_prompt_dir, prepare_openspec_bug_design_revision_dispatch,
-    prepare_openspec_bug_triage_dispatch, prepare_openspec_incremental_recompute_dispatch,
+    prepare_openspec_amend_explore_dispatch_with_prompt_dir,
+    prepare_openspec_bug_design_revision_dispatch,
+    prepare_openspec_bug_design_revision_dispatch_with_prompt_dir,
+    prepare_openspec_bug_triage_dispatch, prepare_openspec_bug_triage_dispatch_with_prompt_dir,
+    prepare_openspec_incremental_recompute_dispatch,
     prepare_openspec_incremental_recompute_dispatch_with_bugs,
+    prepare_openspec_incremental_recompute_dispatch_with_bugs_and_prompt_dir,
     prepare_openspec_incremental_recompute_dispatch_with_scope,
+    prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir,
     prepare_openspec_parallel_apply_dispatch, prepare_openspec_parallel_apply_dispatch_ex,
     prepare_openspec_plan_bundle_dispatch, prepare_openspec_plan_bundle_dispatch_with_scope,
     prepare_openspec_proposal_finalize_dispatch, prepare_openspec_stage_dispatch,
@@ -60,13 +72,14 @@ pub use openspec::{
     validate_openspec_change, validate_openspec_workspace, validate_openspec_workspace_ex,
 };
 pub use provider::{
-    CliProvider, CliVersionStatus, EnvProbeCache, LaunchCommand, PromptInjectionConfig,
-    PromptInjectionMode, ResumeSpec, SessionConfigSpec, WorkspacePromptContext,
-    build_collab_prompt, build_launch_command, build_launch_command_with_model,
+    CliProvider, CliVersionStatus, EnvProbeCache, LaunchCommand, ModelSourceMode,
+    PromptInjectionConfig, PromptInjectionMode, ProviderModelEntry, ResumeSpec, SessionConfigSpec,
+    WorkspacePromptContext, build_collab_prompt, build_launch_command,
+    build_launch_command_with_model, build_launch_command_with_model_and_effort,
     build_terminal_resume_shell_cmd, builtin_shell_provider, check_provider_available,
-    check_provider_installed, collect_search_paths, collect_shell_env, default_model_flag_for_bin,
-    delete_or_disable_provider_toml, ensure_and_load_providers, extract_clean_version,
-    init_or_load_env_probe, is_builtin_provider_id, is_remote_version_newer,
+    check_provider_installed, collect_search_paths, collect_shell_env, default_effort_flag_for_bin,
+    default_model_flag_for_bin, delete_or_disable_provider_toml, ensure_and_load_providers,
+    extract_clean_version, init_or_load_env_probe, is_builtin_provider_id, is_remote_version_newer,
     load_cached_cli_version_statuses, probe_and_check_cli_updates, probe_provider_version,
     provider_has_stop_hook, refresh_env_probe_disk, render_workspace_custom_prompt,
     resolve_effective_uninstall_cmd, resolve_effective_upgrade_cmd, resolve_executable_in_env,
@@ -78,10 +91,11 @@ pub use schema::{
     SelectOption, UiNode,
 };
 pub use sessions::{
-    NativeCliSession, delete_native_session, detect_live_process_session, discover_native_sessions,
-    filter_most_specific_paths, find_latest_workspace_session, matches_strict_workspace,
-    native_session_exists, query_session_title, rename_native_session,
-    session_matches_workspace, workspace_session_match_score,
+    NativeCliSession, contains_cjk, delete_native_session, detect_live_process_session,
+    discover_native_sessions, filter_most_specific_paths, find_latest_workspace_session,
+    matches_strict_workspace, native_session_exists, pick_preferred_native_title,
+    query_session_title, rename_native_session, session_matches_workspace, short_id_fallback,
+    supports_native_session_delete, workspace_session_match_score,
 };
 pub use usage::{
     AgentQuotaCard, ModelUsageRow, ProviderUsageRow, QuotaWindowItem, UsageModalTab, UsageRange,

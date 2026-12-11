@@ -428,10 +428,6 @@ pub fn supports_native_session_rename(provider_id: &str) -> bool {
     matches!(provider_id, "agy" | "claude" | "codex" | "opencode")
 }
 
-pub fn supports_native_session_delete(provider_id: &str) -> bool {
-    matches!(provider_id, "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "gemini" | "opencode")
-}
-
 pub fn is_safe_native_session_id(sid: &str) -> bool {
     sid.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -523,11 +519,22 @@ pub fn native_session_exists(provider_id: &str, session_id: &str) -> bool {
     }
 }
 
+/// 判断指定 `provider_id` 是否支持通过原生 CLI 或本地会话存储删除底层会话
+pub fn supports_native_session_delete(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "gemini" | "opencode"
+    )
+}
+
 /// 通过 CLI 原生能力或本地会话存储删除指定会话；暂不支持原生删除的 Agent 返回 Ok(false)
 pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool> {
     let sid = session_id.trim();
     if !is_safe_native_session_id(sid) {
         bail!("无效会话 ID");
+    }
+    if !supports_native_session_delete(provider_id) {
+        return Ok(false);
     }
     match provider_id {
         "agy" => {
@@ -755,22 +762,15 @@ fn scan_agy_sessions(
                 continue;
             }
             let ann_title = read_agy_annotation_title(&agy_dir, sid);
-            let db_title = row
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(clean_title_line);
-            let preview_title = row
-                .get("preview")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(clean_title_line);
-            let title = ann_title
-                .or(db_title)
-                .or(preview_title)
-                .unwrap_or_else(|| short_id_fallback("agy", sid));
+            let db_title = row.get("title").and_then(|v| v.as_str());
+            let preview_title = row.get("preview").and_then(|v| v.as_str());
+            let summaries: Vec<&str> = db_title.into_iter().collect();
+            let title = pick_preferred_native_title(
+                ann_title.as_deref(),
+                &summaries,
+                preview_title,
+            )
+            .unwrap_or_else(|| short_id_fallback(sid));
 
             let sort_ts = row
                 .get("ts")
@@ -893,13 +893,14 @@ fn scan_agy_sessions_cli_fallback(
         } else {
             ""
         };
-        let title = read_agy_annotation_title(agy_dir, sid).unwrap_or_else(|| {
-            if raw_title.is_empty() || raw_title == "(untitled)" {
-                short_id_fallback("agy", sid)
-            } else {
-                clean_title_line(raw_title)
-            }
-        });
+        let ann_title = read_agy_annotation_title(agy_dir, sid);
+        let summaries: Vec<&str> = if raw_title.is_empty() {
+            Vec::new()
+        } else {
+            vec![raw_title]
+        };
+        let title = pick_preferred_native_title(ann_title.as_deref(), &summaries, None)
+            .unwrap_or_else(|| short_id_fallback(sid));
         let cwd = history_cwds.get(sid).cloned();
         let matches_ws = cwd
             .as_ref()
@@ -969,7 +970,7 @@ fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 fn read_agy_annotation_title(agy_dir: &Path, sid: &str) -> Option<String> {
     let p = agy_dir.join("annotations").join(format!("{sid}.pbtxt"));
     let raw = fs::read_to_string(p).ok()?;
-    parse_pbtxt_title(&raw).map(|s| clean_title_line(&s))
+    parse_pbtxt_title(&raw).and_then(|s| clean_native_title_candidate(&s))
 }
 
 fn parse_pbtxt_title(raw: &str) -> Option<String> {
@@ -1018,20 +1019,10 @@ fn query_agy_title(home: &Path, sid: &str) -> Option<String> {
     );
     let rows = run_sqlite_json(&db_path, &sql)?;
     let row = rows.first()?;
-    let title = row
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(clean_title_line);
-    if title.is_some() {
-        return title;
-    }
-    row.get("preview")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(clean_title_line)
+    let db_title = row.get("title").and_then(|v| v.as_str());
+    let preview_title = row.get("preview").and_then(|v| v.as_str());
+    let summaries: Vec<&str> = db_title.into_iter().collect();
+    pick_preferred_native_title(None, &summaries, preview_title)
 }
 
 fn rename_agy_session(home: &Path, sid: &str, new_title: &str) -> Result<()> {
@@ -1166,8 +1157,9 @@ fn scan_claude_sessions(
     }
 
     let mut sessions = Vec::with_capacity(candidates.len());
-    for (enc_matches, sort_ts, path, stem, encoded_name) in candidates {
-        let (title, cwd_opt) = parse_claude_session_meta(&path, &stem, &encoded_name);
+    for (enc_matches, sort_ts, path, stem, _encoded_name) in candidates {
+        let (title_opt, cwd_opt) = parse_claude_session_meta(&path);
+        let title = title_opt.unwrap_or_else(|| short_id_fallback(&stem));
         let matches_ws = if let Some(c) = &cwd_opt {
             matches_strict_workspace(c, workspace_cwd, mounted_repos, root_dir)
         } else {
@@ -1194,13 +1186,9 @@ fn scan_claude_sessions(
     sessions
 }
 
-fn parse_claude_session_meta(
-    path: &Path,
-    stem: &str,
-    encoded_dir: &str,
-) -> (String, Option<PathBuf>) {
+fn parse_claude_session_meta(path: &Path) -> (Option<String>, Option<PathBuf>) {
     let Ok(file) = fs::File::open(path) else {
-        return (short_id_fallback(encoded_dir, stem), None);
+        return (None, None);
     };
     let reader = BufReader::new(file);
     let mut cwd_opt = None;
@@ -1240,32 +1228,39 @@ fn parse_claude_session_meta(
                 if let Some(s) = val.get("customTitle").and_then(|v| v.as_str())
                     && !s.trim().is_empty()
                 {
-                    custom_title = Some(clean_title_line(s));
+                    custom_title = Some(s.to_string());
                 }
             }
             "ai-title" => {
                 if let Some(s) = val.get("aiTitle").and_then(|v| v.as_str())
                     && !s.trim().is_empty()
                 {
-                    ai_title = Some(clean_title_line(s));
+                    ai_title = Some(s.to_string());
                 }
             }
             "summary" => {
                 if let Some(s) = val.get("summary").and_then(|v| v.as_str())
                     && !s.trim().is_empty()
                 {
-                    summary_title = Some(clean_title_line(s));
+                    summary_title = Some(s.to_string());
                 }
             }
             _ => {}
         }
     }
 
-    let title = custom_title
-        .or(ai_title)
-        .or(summary_title)
-        .or(first_user)
-        .unwrap_or_else(|| short_id_fallback(encoded_dir, stem));
+    let mut summaries: Vec<&str> = Vec::new();
+    if let Some(ref s) = ai_title {
+        summaries.push(s.as_str());
+    }
+    if let Some(ref s) = summary_title {
+        summaries.push(s.as_str());
+    }
+    let title = pick_preferred_native_title(
+        custom_title.as_deref(),
+        &summaries,
+        first_user.as_deref(),
+    );
     (title, cwd_opt)
 }
 
@@ -1289,8 +1284,7 @@ fn find_claude_session_file(home: &Path, sid: &str, cwd: Option<&Path>) -> Optio
 
 fn query_claude_title(home: &Path, sid: &str, cwd: Option<&Path>) -> Option<String> {
     let p = find_claude_session_file(home, sid, cwd)?;
-    let (title, _) = parse_claude_session_meta(&p, sid, "claude");
-    Some(title)
+    parse_claude_session_meta(&p).0
 }
 
 fn rename_claude_session(
@@ -1324,8 +1318,7 @@ fn scan_codex_sessions(
     if db_path.is_file()
         && let Some(rows) = run_sqlite_json(
             &db_path,
-            &format!("SELECT id, cwd, rollout_path, \
-             COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message) AS title, \
+            &format!("SELECT id, cwd, rollout_path, name, title, first_user_message, \
              updated_at FROM threads WHERE archived = 0 ORDER BY updated_at DESC{};", scan_limit(full)),
         )
     {
@@ -1345,17 +1338,18 @@ fn scan_codex_sessions(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from);
-            let db_title = row
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(clean_title_line);
-            let title = index_titles
-                .get(sid)
-                .cloned()
-                .or(db_title)
-                .unwrap_or_else(|| short_id_fallback("codex", sid));
+            let custom_name = row.get("name").and_then(|v| v.as_str());
+            let db_title = row.get("title").and_then(|v| v.as_str());
+            let first_user = row.get("first_user_message").and_then(|v| v.as_str());
+            let mut summaries: Vec<&str> = Vec::new();
+            if let Some(idx_t) = index_titles.get(sid) {
+                summaries.push(idx_t.as_str());
+            }
+            if let Some(dt) = db_title {
+                summaries.push(dt);
+            }
+            let title = pick_preferred_native_title(custom_name, &summaries, first_user)
+                .unwrap_or_else(|| short_id_fallback(sid));
             let sort_ts = row
                 .get("updated_at")
                 .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
@@ -1432,15 +1426,9 @@ fn scan_codex_sessions(
             .as_ref()
             .is_some_and(|c| matches_strict_workspace(c, workspace_cwd, mounted_repos, root_dir));
         let sort_ts = file_mtime_secs(&path);
-        let fallback_dir = cwd_opt
-            .as_ref()
-            .and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "codex".to_string());
-        let title = index_titles
-            .get(&sid)
-            .cloned()
-            .or(title)
-            .unwrap_or_else(|| short_id_fallback(&fallback_dir, &sid));
+        let summaries: Vec<&str> = index_titles.get(&sid).map(String::as_str).into_iter().collect();
+        let title = pick_preferred_native_title(None, &summaries, title.as_deref())
+            .unwrap_or_else(|| short_id_fallback(&sid));
         let workspace_paths: Vec<PathBuf> = cwd_opt.iter().cloned().collect();
         sessions.push(NativeCliSession {
             provider_id: "codex".to_string(),
@@ -1465,9 +1453,9 @@ fn load_codex_index_titles(path: &Path) -> HashMap<String, String> {
         };
         if let Some(id) = val.get("id").and_then(|v| v.as_str())
             && let Some(name) = val.get("thread_name").and_then(|v| v.as_str())
-            && !name.trim().is_empty()
+            && let Some(cleaned) = clean_native_title_candidate(name)
         {
-            map.insert(id.to_string(), clean_title_line(name));
+            map.insert(id.to_string(), cleaned);
         }
     }
     map
@@ -1476,29 +1464,35 @@ fn load_codex_index_titles(path: &Path) -> HashMap<String, String> {
 fn query_codex_title(home: &Path, sid: &str) -> Option<String> {
     let codex_dir = home.join(".codex");
     let index_titles = load_codex_index_titles(&codex_dir.join("session_index.jsonl"));
-    if let Some(t) = index_titles.get(sid) {
-        return Some(t.clone());
-    }
+    let index_title = index_titles.get(sid).map(String::as_str);
+
     let db_path = codex_dir.join("state_5.sqlite");
     if db_path.is_file()
         && let Some(rows) = run_sqlite_json(
             &db_path,
             &format!(
-                "SELECT COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message) AS title \
+                "SELECT name, title, first_user_message \
                  FROM threads WHERE id = '{}' LIMIT 1;",
                 sql_escape(sid)
             ),
         )
-        && let Some(t) = rows
-            .first()
-            .and_then(|r| r.get("title"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        && let Some(row) = rows.first()
     {
-        return Some(clean_title_line(t));
+        let custom_name = row.get("name").and_then(|v| v.as_str());
+        let db_title = row.get("title").and_then(|v| v.as_str());
+        let first_user = row.get("first_user_message").and_then(|v| v.as_str());
+        let mut summaries: Vec<&str> = Vec::new();
+        if let Some(it) = index_title {
+            summaries.push(it);
+        }
+        if let Some(dt) = db_title {
+            summaries.push(dt);
+        }
+        return pick_preferred_native_title(custom_name, &summaries, first_user);
     }
-    None
+
+    let summaries: Vec<&str> = index_title.into_iter().collect();
+    pick_preferred_native_title(None, &summaries, None)
 }
 
 fn rename_codex_session(home: &Path, sid: &str, new_title: &str) -> Result<()> {
@@ -1781,6 +1775,99 @@ pub(crate) fn is_uuid_like(s: &str) -> bool {
     s.len() >= 32 && s.contains('-') && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+/// 判断文本是否包含 CJK 中文字符
+pub fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+        )
+    })
+}
+
+fn is_meaningless_title_placeholder(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "(untitled)"
+            | "untitled"
+            | "untitled session"
+            | "untitled chat"
+            | "new chat"
+            | "new session"
+            | "new conversation"
+            | "new thread"
+            | "no title"
+            | "empty"
+            | "-"
+            | "..."
+    ) || lower.starts_with("new session -")
+        || lower.starts_with("new chat -")
+}
+
+fn strip_system_injection_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("[Arbiter 协同身份:") {
+        if let Some(end) = rest.find(']') {
+            return rest[end + 1..].trim();
+        }
+        return "";
+    }
+    trimmed
+}
+
+fn clean_native_title_candidate(raw: &str) -> Option<String> {
+    for raw_line in raw.lines() {
+        let stripped = strip_system_injection_prefix(raw_line);
+        if stripped.is_empty()
+            || stripped.starts_with('<')
+            || stripped.starts_with("常用命令:")
+            || stripped.starts_with("[工作区固定提示词]")
+            || is_meaningless_title_placeholder(stripped)
+        {
+            continue;
+        }
+        let cleaned = clean_title_line(stripped);
+        if !cleaned.is_empty() && !is_meaningless_title_placeholder(&cleaned) {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// 零额外 LLM 调用的原生会话中文优先标题择优：
+/// 清洗无意义英文占位与 `[Arbiter 协同身份:...]` 系统前缀；
+/// 按「显式 `custom` > 含 CJK 的 `summaries` > 含 CJK 的 `first_user` > 其余非空候选」择优
+pub fn pick_preferred_native_title(
+    custom: Option<&str>,
+    summaries: &[&str],
+    first_user: Option<&str>,
+) -> Option<String> {
+    if let Some(c) = custom.and_then(clean_native_title_candidate) {
+        return Some(c);
+    }
+    let cleaned_summaries: Vec<String> = summaries
+        .iter()
+        .filter_map(|s| clean_native_title_candidate(s))
+        .collect();
+    if let Some(cjk_summary) = cleaned_summaries.iter().find(|s| contains_cjk(s)) {
+        return Some(cjk_summary.clone());
+    }
+    let cleaned_first_user = first_user.and_then(clean_native_title_candidate);
+    if let Some(ref cjk_user) = cleaned_first_user
+        && contains_cjk(cjk_user)
+    {
+        return Some(cjk_user.clone());
+    }
+    if let Some(first_summary) = cleaned_summaries.into_iter().next() {
+        return Some(first_summary);
+    }
+    cleaned_first_user
+}
+
 fn clean_title_line(raw: &str) -> String {
     let first = raw
         .lines()
@@ -1798,28 +1885,28 @@ fn clean_title_line(raw: &str) -> String {
 
 fn extract_message_text(content: &Value) -> Option<String> {
     if let Some(s) = content.as_str() {
-        let t = clean_title_line(s);
-        if !t.is_empty() && !t.starts_with('<') {
-            return Some(t);
-        }
-        return None;
+        return clean_native_title_candidate(s);
     }
     if let Some(arr) = content.as_array() {
         for item in arr {
-            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                let t = clean_title_line(text);
-                if !t.is_empty() && !t.starts_with('<') {
-                    return Some(t);
-                }
+            if let Some(text) = item.get("text").and_then(|v| v.as_str())
+                && let Some(cleaned) = clean_native_title_candidate(text)
+            {
+                return Some(cleaned);
             }
         }
     }
     None
 }
 
-fn short_id_fallback(prefix: &str, sid: &str) -> String {
+/// 生成中文化无标题会话占位名称
+pub fn short_id_fallback(sid: &str) -> String {
     let short: String = sid.chars().take(8).collect();
-    format!("{prefix} ({short})")
+    if short.is_empty() {
+        "未命名会话".to_string()
+    } else {
+        format!("未命名会话 ({short})")
+    }
 }
 
 fn collect_recent_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -2003,7 +2090,7 @@ fn read_grok_group_cwd(group_dir: &Path) -> Option<PathBuf> {
         .and_then(decode_percent_path)
 }
 
-fn read_grok_summary_meta(dir: &Path, sid: &str) -> (String, Option<PathBuf>, u64) {
+fn read_grok_summary_meta(dir: &Path) -> (Option<String>, Option<PathBuf>, u64) {
     let summary_path = dir.join("summary.json");
     let group_cwd = dir.parent().and_then(read_grok_group_cwd);
     let mut ts = file_mtime_secs(&summary_path).max(file_mtime_secs(&dir.join("updates.jsonl")));
@@ -2013,14 +2100,12 @@ fn read_grok_summary_meta(dir: &Path, sid: &str) -> (String, Option<PathBuf>, u6
     if let Ok(raw) = fs::read_to_string(&summary_path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
     {
-        for key in ["title", "summary", "last_turn_summary", "first_user_message"] {
-            if let Some(s) = val.get(key).and_then(|v| v.as_str())
-                && !s.trim().is_empty()
-            {
-                title = Some(clean_title_line(s));
-                break;
-            }
-        }
+        let summaries: Vec<&str> = ["title", "summary", "last_turn_summary"]
+            .into_iter()
+            .filter_map(|k| val.get(k).and_then(|v| v.as_str()))
+            .collect();
+        let first_user = val.get("first_user_message").and_then(|v| v.as_str());
+        title = pick_preferred_native_title(None, &summaries, first_user);
         if cwd.is_none()
             && let Some(c) = val
                 .get("cwd")
@@ -2039,11 +2124,7 @@ fn read_grok_summary_meta(dir: &Path, sid: &str) -> (String, Option<PathBuf>, u6
             ts = parsed_ts;
         }
     }
-    (
-        title.unwrap_or_else(|| short_id_fallback("grok", sid)),
-        cwd,
-        ts,
-    )
+    (title, cwd, ts)
 }
 
 fn find_grok_session_dir(home: &Path, sid: &str) -> Option<PathBuf> {
@@ -2094,7 +2175,8 @@ fn scan_grok_sessions(
             let Some(sid) = sp.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let (title, cwd, sort_ts) = read_grok_summary_meta(&sp, sid);
+            let (title_opt, cwd, sort_ts) = read_grok_summary_meta(&sp);
+            let title = title_opt.unwrap_or_else(|| short_id_fallback(sid));
             out.push(build_scanned_session(
                 "grok",
                 "Grok Build",
@@ -2160,7 +2242,7 @@ fn detect_grok_session(
             if exclude_ids.contains(sid) {
                 continue;
             }
-            let (_, _, ts) = read_grok_summary_meta(&sp, sid);
+            let (_, _, ts) = read_grok_summary_meta(&sp);
             if ts >= min_ts && best.as_ref().is_none_or(|(b_ts, _)| ts > *b_ts) {
                 best = Some((ts, sid.to_string()));
             }
@@ -2171,10 +2253,10 @@ fn detect_grok_session(
 
 fn query_grok_title(home: &Path, sid: &str) -> Option<String> {
     let dir = find_grok_session_dir(home, sid)?;
-    Some(read_grok_summary_meta(&dir, sid).0)
+    read_grok_summary_meta(&dir).0
 }
 
-fn read_cursor_chat_meta(dir: &Path, sid: &str) -> Option<(String, Option<PathBuf>, u64, bool)> {
+fn read_cursor_chat_meta(dir: &Path) -> Option<(Option<String>, Option<PathBuf>, u64, bool)> {
     let meta_path = dir.join("meta.json");
     let raw = fs::read_to_string(&meta_path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
@@ -2188,16 +2270,13 @@ fn read_cursor_chat_meta(dir: &Path, sid: &str) -> Option<(String, Option<PathBu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let title = ["name", "title", "firstUserMessage", "summary"]
+    let custom = val.get("name").and_then(|v| v.as_str());
+    let summaries: Vec<&str> = ["title", "summary"]
         .into_iter()
-        .find_map(|k| {
-            val.get(k)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(clean_title_line)
-        })
-        .unwrap_or_else(|| short_id_fallback("cursor-agent", sid));
+        .filter_map(|k| val.get(k).and_then(|v| v.as_str()))
+        .collect();
+    let first_user = val.get("firstUserMessage").and_then(|v| v.as_str());
+    let title = pick_preferred_native_title(custom, &summaries, first_user);
     let ts = json_ts_secs(
         val.get("updatedAtMs")
             .or_else(|| val.get("createdAtMs"))
@@ -2252,12 +2331,13 @@ fn scan_cursor_sessions(
             let Some(sid) = sp.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Some((title, cwd, sort_ts, has_conv)) = read_cursor_chat_meta(&sp, sid) else {
+            let Some((title_opt, cwd, sort_ts, has_conv)) = read_cursor_chat_meta(&sp) else {
                 continue;
             };
             if !has_conv && !sp.join("store.db").is_file() {
                 continue;
             }
+            let title = title_opt.unwrap_or_else(|| short_id_fallback(sid));
             out.push(build_scanned_session(
                 "cursor-agent",
                 "Cursor Agent",
@@ -2313,7 +2393,7 @@ fn detect_cursor_session(
             if !sp.is_dir() || exclude_ids.contains(sid) {
                 continue;
             }
-            let Some((_, cwd, ts, _)) = read_cursor_chat_meta(&sp, sid) else {
+            let Some((_, cwd, ts, _)) = read_cursor_chat_meta(&sp) else {
                 continue;
             };
             if cwd.as_deref().map(normalize_clean_path).as_ref() == Some(&term_clean)
@@ -2329,13 +2409,13 @@ fn detect_cursor_session(
 
 fn query_cursor_title(home: &Path, sid: &str) -> Option<String> {
     let dir = find_cursor_session_dir(home, sid)?;
-    read_cursor_chat_meta(&dir, sid).map(|(t, _, _, _)| t)
+    read_cursor_chat_meta(&dir).and_then(|(t, _, _, _)| t)
 }
 
 fn read_gemini_session_meta(
     path: &Path,
     proj_cwd: Option<PathBuf>,
-) -> Option<(String, String, Option<PathBuf>, u64)> {
+) -> Option<(String, Option<String>, Option<PathBuf>, u64)> {
     let raw = fs::read_to_string(path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
     let stem = path.file_stem()?.to_str()?;
@@ -2347,24 +2427,18 @@ fn read_gemini_session_meta(
         .filter(|s| !s.is_empty())
         .unwrap_or(stem)
         .to_string();
-    let title = val
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(clean_title_line)
-        .or_else(|| {
-            val.get("messages").and_then(|v| v.as_array()).and_then(|arr| {
-                arr.iter().find_map(|msg| {
-                    if msg.get("type").and_then(|v| v.as_str()) == Some("user") {
-                        msg.get("content").and_then(extract_message_text)
-                    } else {
-                        None
-                    }
-                })
-            })
+    let summary = val.get("title").and_then(|v| v.as_str());
+    let first_user = val.get("messages").and_then(|v| v.as_array()).and_then(|arr| {
+        arr.iter().find_map(|msg| {
+            if msg.get("type").and_then(|v| v.as_str()) == Some("user") {
+                msg.get("content").and_then(extract_message_text)
+            } else {
+                None
+            }
         })
-        .unwrap_or_else(|| short_id_fallback("gemini", &sid));
+    });
+    let summaries: Vec<&str> = summary.into_iter().collect();
+    let title = pick_preferred_native_title(None, &summaries, first_user.as_deref());
     let mut ts = json_ts_secs(
         val.get("lastUpdated")
             .or_else(|| val.get("last_updated"))
@@ -2432,9 +2506,10 @@ fn scan_gemini_sessions(
             if fp.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Some((sid, title, cwd, sort_ts)) =
+            if let Some((sid, title_opt, cwd, sort_ts)) =
                 read_gemini_session_meta(&fp, proj_cwd.clone())
             {
+                let title = title_opt.unwrap_or_else(|| short_id_fallback(&sid));
                 out.push(build_scanned_session(
                     "gemini",
                     "Gemini CLI",
@@ -2494,7 +2569,7 @@ fn detect_gemini_session(
 
 fn query_gemini_title(home: &Path, sid: &str) -> Option<String> {
     let file = find_gemini_session_file(home, sid)?;
-    read_gemini_session_meta(&file, None).map(|(_, t, _, _)| t)
+    read_gemini_session_meta(&file, None).and_then(|(_, t, _, _)| t)
 }
 
 pub(crate) fn opencode_db_path(home: &Path) -> PathBuf {
@@ -2534,13 +2609,10 @@ fn scan_opencode_sessions(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let title = row
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(clean_title_line)
-            .unwrap_or_else(|| short_id_fallback("opencode", sid));
+        let raw_title = row.get("title").and_then(|v| v.as_str());
+        let summaries: Vec<&str> = raw_title.into_iter().collect();
+        let title = pick_preferred_native_title(None, &summaries, None)
+            .unwrap_or_else(|| short_id_fallback(sid));
         let sort_ts = json_ts_secs(row.get("time_updated"));
         out.push(build_scanned_session(
             "opencode",
@@ -2602,12 +2674,12 @@ fn query_opencode_title(home: &Path, sid: &str) -> Option<String> {
             sql_escape(sid)
         ),
     )?;
-    rows.first()
+    let raw_title = rows
+        .first()
         .and_then(|r| r.get("title"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(clean_title_line)
+        .and_then(|v| v.as_str());
+    let summaries: Vec<&str> = raw_title.into_iter().collect();
+    pick_preferred_native_title(None, &summaries, None)
 }
 
 fn opencode_session_exists(home: &Path, sid: &str) -> bool {

@@ -1734,19 +1734,14 @@ fn render_java_backend_config_section(
 
     if multi_java.backend != JavaBackendKind::Jdtls {
         let backend_hint = match multi_java.backend {
-            JavaBackendKind::JavaAnalyzer => {
-                "当前使用 java-analyzer / lathe 后端；留空自定义命令时自动探测 `java-analyzer` 或 `lathe`"
-            }
-            JavaBackendKind::IntellijServer => {
-                "当前使用 IntelliJ Server 后端；留空自定义命令时自动探测 `intellij-server`"
-            }
-            JavaBackendKind::Custom => "当前使用自定义 Java LSP 后端；请在下方填写可执行命令",
+            JavaBackendKind::JavaAnalyzer => "留空自定义命令时自动探测 java-analyzer / lathe",
+            JavaBackendKind::IntellijServer => "留空自定义命令时自动探测 intellij-server",
+            JavaBackendKind::Custom => "请在下方填写自定义可执行命令",
             JavaBackendKind::Jdtls => "",
         };
         let markers_input = app.lsp_root_markers_inputs.get(&LspLangId::Java);
         let custom_args_summary = if multi_java.custom_args.is_empty() {
-            "无附加启动参数（可在 ~/.arbiter/lsp_servers.toml 的 [java] custom_args 中配置）"
-                .to_string()
+            "无附加启动参数".to_string()
         } else {
             format!("当前启动参数: {}", multi_java.custom_args.join(" "))
         };
@@ -1958,7 +1953,7 @@ fn render_java_backend_config_section(
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child("服务运行 JDK（需 ≥ 21）"),
+                                        .child("服务运行 JDK ≥ 21"),
                                 )
                                 .child(
                                     div()
@@ -2076,7 +2071,7 @@ fn render_java_backend_config_section(
                         .text_xs()
                         .text_color(danger_color)
                         .child(format!(
-                            "当前配置的服务运行 JDK {} ({}) 低于 jdtls 最低要求（需 ≥ 21），请切换到下方 JDK 21+、点击「自动」或一键安装 JDK 21。",
+                            "服务运行 JDK {} ({}) 版本过低（需 ≥ 21），请切换 JDK 21+ 或点击「自动」",
                             j.major,
                             j.home.display()
                         )),
@@ -2129,7 +2124,7 @@ fn render_java_backend_config_section(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("未探测到 JDK 21+，可点击右侧一键安装或浏览本地目录（JDK 8/11/17 请在下方项目运行时 JDK 池管理）"),
+                .child("未探测到 JDK 21+，可一键安装或浏览本地目录"),
         );
     }
     box_view = box_view.child(server_jdk_box);
@@ -2185,7 +2180,7 @@ fn render_java_backend_config_section(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("项目运行时 JDK 池 (java.configuration.runtimes)"),
+                                .child("项目运行时 JDK 池"),
                         )
                         .child(
                             div()
@@ -2220,7 +2215,7 @@ fn render_java_backend_config_section(
                     .border_color(theme.border.opacity(0.6))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("暂无生效的项目运行时 JDK，可开启「自动探测本机 JDK」或通过下方输入框添加本地 JDK 目录。"),
+                    .child("暂无项目运行时 JDK，可开启自动探测或从下方添加"),
             );
         } else {
             let mut rt_scroll = v_flex()
@@ -2446,10 +2441,8 @@ fn render_java_backend_config_section(
     // Lombok & 共享索引开关（无多余保存按钮，收敛至底部统一保存）
     let lombok_hint = probe
         .and_then(|p| p.lombok_jar.as_ref())
-        .map(|p| format!("当前探测 Lombok: {}", p.display()))
-        .unwrap_or_else(|| {
-            "Lombok JAR 路径（留空自动探测 ~/.arbiter/tools/lombok 或 ~/.m2）".to_string()
-        });
+        .map(|p| format!("已探测 Lombok: {}", p.display()))
+        .unwrap_or_else(|| "留空时自动探测 Lombok JAR".to_string());
 
     box_view = box_view
         .child(
@@ -2465,7 +2458,7 @@ fn render_java_backend_config_section(
                         .child(render_toggle_chip(
                             "java-opt-lombok",
                             multi_java.lombok_enabled,
-                            "启用 Lombok (-javaagent)",
+                            "启用 Lombok",
                             theme,
                             |this, _, _, cx| this.toggle_java_lsp_option("lombok_enabled", cx),
                             cx,
@@ -2483,7 +2476,7 @@ fn render_java_backend_config_section(
                         .child(render_toggle_chip(
                             "java-opt-autobuild",
                             multi_java.autobuild_enabled,
-                            "自动构建 (autobuild)",
+                            "自动构建",
                             theme,
                             |this, _, _, cx| this.toggle_java_lsp_option("autobuild_enabled", cx),
                             cx,
@@ -3029,7 +3022,7 @@ fn render_lang_detail_panel(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .truncate()
-                        .child("修改自定义命令、参数、Lombok 路径或 Root Markers 后点击保存生效"),
+                        .child("修改配置后点击保存生效"),
                 )
                 .child(
                     Button::new("lsp-detail-save-config")
@@ -3316,7 +3309,7 @@ fn render_diagnostics_tab(
         {
             format_diag_log_text(&snap)
         }
-        _ => "当前没有可展示的 LSP stderr 诊断输出（点击上方任意实例可切换查看）。".to_string(),
+        _ => "暂无 stderr 诊断输出".to_string(),
     };
 
     v_flex()
@@ -3488,8 +3481,6 @@ fn render_scheduling_tab(
     let managed_root = lsp_managed_root(&home);
     let jdtls_root = lsp_managed_dir_for_lang(&home, LspLangId::Java);
     let jdk_root = home.join("tools/jdk");
-    let config_file = home.join("lsp_servers.toml");
-    let version_cache_file = home.join("cache/lsp_version_status.json");
 
     let path_row = |label: &'static str, path: PathBuf| {
         h_flex()
@@ -3743,7 +3734,7 @@ fn render_scheduling_tab(
                 .child(render_toggle_chip(
                     "lsp-global-unload-light",
                     global.unload_light_index_when_lsp_ready,
-                    "LSP 就绪后自动释放轻量 AST 索引（降低内存占用）",
+                    "LSP 就绪后自动释放轻量 AST 索引",
                     theme,
                     |this, _, _, cx| {
                         this.update_global_lsp_config(
@@ -3770,13 +3761,11 @@ fn render_scheduling_tab(
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("托管根目录与配置文件"),
+                        .child("托管根目录"),
                 )
                 .child(path_row("多语言 LSP 托管根目录", managed_root))
                 .child(path_row("Java jdtls 托管目录", jdtls_root))
-                .child(path_row("Java JDK 托管目录", jdk_root))
-                .child(path_row("多语言 LSP 配置文件", config_file))
-                .child(path_row("远端版本缓存文件", version_cache_file)),
+                .child(path_row("Java JDK 托管目录", jdk_root)),
         )
         .child(
             h_flex()
@@ -3804,7 +3793,7 @@ fn render_scheduling_tab(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("新安装 Go / Node / Python / Rust / Homebrew 工具链后，点击重探以刷新 env_probe.json、PATH 与全部 8 语言状态"),
+                                .child("重探本机工具链并刷新 PATH 与语言状态"),
                         ),
                 )
                 .child(
@@ -4465,7 +4454,7 @@ impl ArbiterApp {
         if java_changed {
             self.restart_active_java_lsp_async(cx);
         }
-        self.set_notice(false, "已保存多语言 LSP 配置（~/.arbiter/lsp_servers.toml）", cx);
+        self.set_notice(false, "已保存多语言 LSP 配置", cx);
         self.refresh_multi_lsp_probes(cx);
         cx.notify();
     }

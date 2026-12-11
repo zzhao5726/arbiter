@@ -2793,9 +2793,12 @@ impl Render for TerminalView {
                         let need_resize = view_prepaint.update(cx, |this, _| {
                             this.cell_metrics = (cell_w, line_h, pad_x, pad_y);
                             this.last_bounds = Some(bounds);
-                            if this.last_pty_size != (target_cols, target_rows)
-                                || this.last_pty_pixels != pixels
-                            {
+                                // 提交冷却后再补发 resize；字符尺寸和像素尺寸都要稳定。
+                                if (this.last_pty_size != (target_cols, target_rows)
+                                    || this.last_pty_pixels != pixels)
+                                    && !this.term.is_paste_submitting()
+                                    && this.term.last_inject_elapsed_ms().is_none_or(|ms| ms > 300)
+                                {
                                 this.last_pty_size = (target_cols, target_rows);
                                 this.last_pty_pixels = pixels;
                                 true

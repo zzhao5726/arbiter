@@ -177,7 +177,8 @@ impl ManagedTerminal {
                 || state.synchronized_output
             {
                 Err("终端当前模式不允许单帧旁聊")
-            } else if state.state != AgentState::Idle
+            } else if self.is_paste_submitting()
+                || state.state != AgentState::Idle
                 || state.waiting_user_cooldown
                 || state
                     .last_unsubmitted_keystroke_at

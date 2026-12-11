@@ -334,35 +334,50 @@ pub fn detect_install_source_for_path(
 
 /// 返回指定语言的默认安装提示说明。
 pub fn default_install_hint(lang_id: LspLangId) -> String {
+    let home_display = arbiter_workspace::arbiter_home_display_path();
+    let base = home_display.trim_end_matches(['/', '\\']);
+    let sep = std::path::MAIN_SEPARATOR;
+    let join_display = |rel: &str| -> String {
+        #[cfg(target_os = "windows")]
+        let rel_norm = rel.replace('/', "\\");
+        #[cfg(not(target_os = "windows"))]
+        let rel_norm = rel;
+        format!("{base}{sep}{rel_norm}")
+    };
+
     match lang_id {
-        LspLangId::Java => {
-            "Eclipse jdtls + Temurin JDK 21（托管目录 ~/.arbiter/tools/jdtls 或 Homebrew）"
-                .to_string()
-        }
-        LspLangId::Go => "gopls（需本机 go；托管安装至 ~/.arbiter/tools/lsp/go/bin）".to_string(),
-        LspLangId::Cpp => {
-            "clangd（官方 Release 下载解压至 ~/.arbiter/tools/lsp/clangd，兼容 Xcode CLT / Homebrew）"
-                .to_string()
-        }
-        LspLangId::Php => {
-            "intelephense（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/php）".to_string()
-        }
-        LspLangId::TypeScript => {
-            "@vtsls/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/typescript）"
-                .to_string()
-        }
-        LspLangId::Vue => {
-            "@vue/language-server（需本机 npm；托管安装至 ~/.arbiter/tools/lsp/node/vue）"
-                .to_string()
-        }
-        LspLangId::Python => {
-            "basedpyright（优先 npm 托管至 ~/.arbiter/tools/lsp/node/python，缺失 npm 时自动降级 python3 -m venv）"
-                .to_string()
-        }
-        LspLangId::Rust => {
-            "rust-analyzer（优先 rustup component，无 rustup 时下载官方 Release 至 ~/.arbiter/tools/lsp/rust/bin）"
-                .to_string()
-        }
+        LspLangId::Java => format!(
+            "Eclipse jdtls + Temurin JDK 21（托管目录 {} 或 Homebrew）",
+            join_display("tools/jdtls")
+        ),
+        LspLangId::Go => format!(
+            "gopls（需本机 go；托管安装至 {}）",
+            join_display("tools/lsp/go/bin")
+        ),
+        LspLangId::Cpp => format!(
+            "clangd（官方 Release 下载解压至 {}，兼容 Xcode CLT / Homebrew）",
+            join_display("tools/lsp/clangd")
+        ),
+        LspLangId::Php => format!(
+            "intelephense（需本机 npm；托管安装至 {}）",
+            join_display("tools/lsp/node/php")
+        ),
+        LspLangId::TypeScript => format!(
+            "@vtsls/language-server（需本机 npm；托管安装至 {}）",
+            join_display("tools/lsp/node/typescript")
+        ),
+        LspLangId::Vue => format!(
+            "@vue/language-server（需本机 npm；托管安装至 {}）",
+            join_display("tools/lsp/node/vue")
+        ),
+        LspLangId::Python => format!(
+            "basedpyright（优先 npm 托管至 {}，缺失 npm 时自动降级 python3 -m venv）",
+            join_display("tools/lsp/node/python")
+        ),
+        LspLangId::Rust => format!(
+            "rust-analyzer（优先 rustup component，无 rustup 时下载官方 Release 至 {}）",
+            join_display("tools/lsp/rust/bin")
+        ),
     }
 }
 

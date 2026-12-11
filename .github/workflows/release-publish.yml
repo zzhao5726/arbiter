@@ -1,5 +1,7 @@
 name: Publish & Govern Releases
 
+run-name: "${{ github.event_name == 'workflow_run' && format('Publish Release <- Build #{0} ({1})', github.event.workflow_run.run_number, github.event.workflow_run.head_branch) || (github.event_name == 'delete' && format('Cleanup Deleted {0}: {1}', github.event.ref_type, github.event.ref)) || (github.event_name == 'pull_request_target' && format('Cleanup Closed PR #{0}', github.event.pull_request.number)) || (github.event_name == 'schedule' && 'Reconcile Releases (scheduled)') || format('Manual Governance ({0})', github.event.inputs.action || github.event_name) }}"
+
 on:
   workflow_run:
     workflows:

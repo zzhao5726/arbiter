@@ -435,7 +435,7 @@ pub(crate) fn render_bugs_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Bug,
                 "请先选择工作区",
-                "在左侧工作空间栏选择工作区后查看测试缺陷",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -738,7 +738,6 @@ pub(crate) fn render_bugs_view(
     };
 
     let list_body: AnyElement = if filtered.is_empty() {
-        let search_clear = search_input.clone();
         v_flex()
             .w_full()
             .px_4()
@@ -756,21 +755,6 @@ pub(crate) fn render_bugs_view(
                         "当前筛选下无匹配缺陷"
                     }),
             )
-            .when(!all_bugs.is_empty() && has_any_filter, |el| {
-                el.child(
-                    Button::new("bugs-empty-reset-filter")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .label("重置筛选")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.board_bug_filter.insert(ws_id, BugFilterTab::All);
-                            this.board_bug_severity_filter = None;
-                            this.board_bug_search.clear();
-                            search_clear.update(cx, |i, cx| i.set_value("", window, cx));
-                            cx.notify();
-                        })),
-                )
-            })
             .into_any_element()
     } else if !app.board_bug_group_by_kind {
         let mut col = v_flex().w_full();
@@ -835,7 +819,6 @@ pub(crate) fn render_bugs_view(
             cx,
         )
     } else {
-        let search_clear = search_input;
         v_flex()
             .size_full()
             .items_center()
@@ -849,27 +832,14 @@ pub(crate) fn render_bugs_view(
                     "未匹配到缺陷"
                 },
                 if all_bugs.is_empty() {
-                    "在测试或开发过程中发现问题时，点击「提 Bug」记录并触发 AI 归因闭环"
+                    "可点击右上角提 Bug"
+                } else if has_any_filter {
+                    ""
                 } else {
-                    "调整上方状态、严重级或关键词筛选条件，或提报新的缺陷"
+                    "可调整筛选条件"
                 },
                 &theme,
             ))
-            .when(!all_bugs.is_empty() && has_any_filter, |el| {
-                el.child(
-                    Button::new("bugs-detail-reset-filter")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .label("重置筛选")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.board_bug_filter.insert(ws_id, BugFilterTab::All);
-                            this.board_bug_severity_filter = None;
-                            this.board_bug_search.clear();
-                            search_clear.update(cx, |i, cx| i.set_value("", window, cx));
-                            cx.notify();
-                        })),
-                )
-            })
             .into_any_element()
     };
 
@@ -1024,21 +994,23 @@ fn render_bug_detail_pane(
                         let ls_abs = local_state.clone();
                         let req_in_abs = inline_req_input.clone();
                         header_actions = header_actions
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-link-ext")))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::GitPullRequest)
-                                    .label(link_label)
-                                    .tooltip(if is_local_mode {
-                                        "检测本地 proposal.md 变化并关联到当前 Bug"
-                                    } else {
-                                        "拉取远端 proposal.md 更新并关联到当前 Bug"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.link_external_proposal_for_bug(bug_id, cx);
-                                    })),
-                            )
+                            .when(!ext_update_detected, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("bug-{bug_id}-hdr-link-ext")))
+                                        .primary()
+                                        .with_size(Size::XSmall)
+                                        .icon(LucideIcon::GitPullRequest)
+                                        .label(link_label)
+                                        .tooltip(if is_local_mode {
+                                            "检测本地 proposal.md 变化并关联到当前 Bug"
+                                        } else {
+                                            "拉取远端 proposal.md 更新并关联到当前 Bug"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.link_external_proposal_for_bug(bug_id, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!("bug-{bug_id}-hdr-probe")))
                                     .secondary()
@@ -1244,6 +1216,9 @@ fn render_bug_detail_pane(
                             )
                         })
                         .when_some(bug.fix_task_key.clone(), |el, k| {
+                            let status_suffix = fix_status
+                                .map(|s| format!(" · {}", s.label()))
+                                .unwrap_or_default();
                             let round_suffix = fix_task
                                 .filter(|t| t.review_rounds > 0)
                                 .map(|t| format!(" · 第{}轮", t.review_rounds))
@@ -1259,10 +1234,14 @@ fn render_bug_detail_pane(
                                     .font_family("Menlo")
                                     .text_xs()
                                     .text_color(tokens.text_secondary)
-                                    .child(format!("修复 #{k}{round_suffix}")),
+                                    .child(format!("修复 #{k}{status_suffix}{round_suffix}")),
                             )
                         })
                         .when_some(bug.linked_proposal_version, |el, ver| {
+                            let rev_suffix = bug
+                                .linked_amendment_rev
+                                .map(|r| format!(" · 修订#{r}"))
+                                .unwrap_or_default();
                             el.child(
                                 div()
                                     .px_1p5()
@@ -1274,7 +1253,7 @@ fn render_bug_detail_pane(
                                     .font_family("Menlo")
                                     .text_xs()
                                     .text_color(tokens.text_secondary)
-                                    .child(format!("关联提案 v{ver}")),
+                                    .child(format!("关联提案 v{ver}{rev_suffix}")),
                             )
                         }),
                 )
@@ -1295,14 +1274,14 @@ fn render_bug_detail_pane(
                 .text_xs()
                 .text_color(tokens.text_muted)
                 .child(format!(
-                    "提报人：@{}",
+                    "@{}",
                     if bug.reporter.is_empty() {
                         "user"
                     } else {
                         bug.reporter.as_str()
                     }
                 ))
-                .child(format!("创建时间：{}", format_bug_ts(bug.created_at)))
+                .child(format_bug_ts(bug.created_at))
                 .when_some(bug.req_external_note.clone(), |el, note| {
                     el.child(format!("外部备注：{note}"))
                 })
@@ -1464,12 +1443,12 @@ fn render_bug_detail_pane(
     }
 
     // AI 归因与改判区
-    let triage_status_pill = if confirmed {
-        ui_tokens::status_pill("已确认", &tokens.success)
+    let triage_status_pill: Option<AnyElement> = if confirmed {
+        Some(ui_tokens::status_pill("已确认", &tokens.success).into_any_element())
     } else if bug.triage.is_some() {
-        ui_tokens::status_pill("AI 建议 · 待确认", &tokens.warning)
+        Some(ui_tokens::status_pill("AI 建议 · 待确认", &tokens.warning).into_any_element())
     } else {
-        ui_tokens::status_pill("待归因", &tokens.info)
+        None
     };
 
     let mut triage_card = v_flex()
@@ -1502,7 +1481,7 @@ fn render_bug_detail_pane(
                                 .text_color(tokens.text_primary)
                                 .child("AI 归因与改判"),
                         )
-                        .child(triage_status_pill),
+                        .when_some(triage_status_pill, |el, pill| el.child(pill)),
                 )
                 .when_some(
                     bug.triage
@@ -1520,20 +1499,6 @@ fn render_bug_detail_pane(
         );
 
     if let Some(t) = bug.triage.as_ref() {
-        let mut evidence_parts: Vec<String> = Vec::new();
-        if let Some(rt) = bug.related_task.as_deref() {
-            evidence_parts.push(format!("关联任务 #{rt}"));
-        }
-        if let Some(fk) = bug.fix_task_key.as_deref() {
-            evidence_parts.push(format!("修复任务 #{fk}"));
-        }
-        if let Some(ver) = bug.linked_proposal_version {
-            evidence_parts.push(format!("关联提案 v{ver}"));
-        }
-        if let Some(cat) = t.confirmed_at {
-            evidence_parts.push(format!("确认于 {}", format_bug_ts(cat)));
-        }
-
         triage_card = triage_card
             .child(
                 h_flex()
@@ -1580,36 +1545,13 @@ fn render_bug_detail_pane(
                                 t.reason.trim().to_string()
                             }),
                     ),
-            )
-            .when(!evidence_parts.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(tokens.text_secondary)
-                                .child("定位依据："),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .text_color(tokens.text_secondary)
-                                .child(evidence_parts.join(" · ")),
-                        ),
-                )
-            });
+            );
     } else {
         triage_card = triage_card.child(
             div()
                 .text_xs()
                 .text_color(tokens.text_secondary)
-                .child("尚未生成归因结论，可点击上方「AI 归因」自动分析，或直接点击下方类型手动确认："),
+                .child("暂无归因结论，可直接手动定性"),
         );
     }
 
@@ -1748,7 +1690,11 @@ fn render_bug_detail_pane(
                                 .overflow_hidden()
                                 .bg(ui_tokens::surface_sidebar(theme))
                                 .child(
-                                    img(ImageSource::from(path.clone()))
+                                    img(crate::image_cache::thumbnail_image_source(
+                                        path.clone(),
+                                        320,
+                                        200,
+                                    ))
                                         .id(SharedString::from(format!(
                                             "bug-{bug_id}-img-el-{idx}"
                                         )))
@@ -1902,12 +1848,13 @@ fn render_bug_detail_pane(
             div().w_full().p_4().child(
                 if let Some(content) = doc_content.filter(|s| !s.trim().is_empty()) {
                     let img_dir = doc_base_dir.clone();
-                    TextView::markdown(
-                        SharedString::from(format!("bug-doc-md-{ws_id}-{bug_id}")),
-                        content,
-                    )
+                    let md_id = SharedString::from(format!("bug-doc-md-{ws_id}-{bug_id}"));
+                    TextView::markdown(md_id.clone(), content)
                     .plugin(FrontmatterPlugin)
-                    .plugin(crate::mermaid_plugin::MermaidPlugin::new(theme.is_dark()))
+                    .plugin(crate::mermaid_plugin::MermaidPlugin::new_for_host(
+                        theme.is_dark(),
+                        md_id,
+                    ))
                     .selectable(true)
                     .scrollable(false)
                     .image_source(move |uri| {
@@ -1969,7 +1916,7 @@ fn render_bug_detail_pane(
         );
 
     // 底部流转时间线（倒序展示完整 BugEvent 与关联编号）
-    let timeline_section = render_bug_timeline_section(bug, fix_task, &tokens);
+    let timeline_section = render_bug_timeline_section(bug, &tokens);
 
     let scroll_body = v_flex()
         .id(SharedString::from(format!("bug-detail-scroll-{bug_id}")))
@@ -1995,7 +1942,6 @@ fn render_bug_detail_pane(
 
 fn render_bug_timeline_section(
     bug: &BugRecord,
-    fix_task: Option<&FlowTask>,
     tokens: &UiTokens,
 ) -> Div {
     let mut section = v_flex()
@@ -2029,46 +1975,6 @@ fn render_bug_timeline_section(
                                 .text_color(tokens.text_primary)
                                 .child(format!("流转时间线 ({})", bug.history.len())),
                         ),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .when_some(bug.related_task.as_deref(), |el, rt| {
-                            el.child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(tokens.text_secondary)
-                                    .child(format!("原任务 #{rt}")),
-                            )
-                        })
-                        .when_some(bug.fix_task_key.as_deref(), |el, fk| {
-                            let status_lbl = fix_task
-                                .map(|t| format!(" ({})", t.status.label()))
-                                .unwrap_or_default();
-                            el.child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(tokens.text_secondary)
-                                    .child(format!("修复任务 #{fk}{status_lbl}")),
-                            )
-                        })
-                        .when_some(bug.linked_proposal_version, |el, ver| {
-                            let rev_lbl = bug
-                                .linked_amendment_rev
-                                .map(|r| format!(" · 修订#{r}"))
-                                .unwrap_or_default();
-                            el.child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(tokens.text_secondary)
-                                    .child(format!("提案 v{ver}{rev_lbl}")),
-                            )
-                        }),
                 ),
         );
 

@@ -257,14 +257,15 @@ fn render_ui_node(
                 .child(text.clone())
                 .into_any_element()
         }
-        UiNode::Markdown { content } => TextView::markdown(
-            SharedString::from(format!("plugin-md-{panel_id}-{cur_id}")),
-            content.clone(),
-        )
-        .plugin(crate::mermaid_plugin::MermaidPlugin::new(
-            theme.mode.is_dark(),
-        ))
-        .into_any_element(),
+        UiNode::Markdown { content } => {
+            let md_id = SharedString::from(format!("plugin-md-{panel_id}-{cur_id}"));
+            TextView::markdown(md_id.clone(), content.clone())
+                .plugin(crate::mermaid_plugin::MermaidPlugin::new_for_host(
+                    theme.mode.is_dark(),
+                    md_id,
+                ))
+                .into_any_element()
+        }
         UiNode::CodeBlock { language, code } => {
             let term_pal = ui_tokens::UiTokens::from_theme(theme).terminal;
             v_flex()
