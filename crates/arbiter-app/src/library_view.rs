@@ -1727,9 +1727,10 @@ fn render_editor(
                     SyncScope::Global
                 };
                 let paths: BTreeSet<_> =
-                    arbiter_library::rule_routes(scope, &instruction.metadata.targets)
+                    arbiter_library::rule_routes(&target, scope, &instruction.metadata.targets)
                         .into_iter()
-                        .map(|route| route.path.resolve(&target))
+                        .flat_map(|route| std::iter::once(route.path).chain(route.additional_path))
+                        .map(|path| path.resolve(&target))
                         .collect();
                 page = page.children(paths.into_iter().map(|path| {
                     div()

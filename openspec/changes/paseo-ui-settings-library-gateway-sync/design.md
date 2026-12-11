@@ -8,8 +8,9 @@
 2. **零 SQLite、零本地 ONNX 推理引擎（A1）与无外部 JS 运行时原则**：记忆引擎（Wave 3）与网关账本（Wave 4）主存储均采用纯文件（Markdown+Frontmatter / JSON / JSONL），不引入 SQLite 原生依赖，且按 **A1** 彻底移除 `tract-onnx` 与 `tokenizers` 本地 ONNX 推理依赖；按 **B1** 将完整 HTTP/SSE 网关、MCP Router 与 Luau 中间件服务端收口于 `arbiter-ctl` 单二进制静态链接运行，复用既有 `mlua`（0.12.3 `luau` feature）沙箱，不强绑外部 Bun/Node 运行时。
 3. **既有 OpenSpec 规范红线严守**：
    - `workspace-session-ui-simplification`：侧边栏精简后**必须保留**活跃会话行非悬停态常驻弱化等宽 `@agent_name`、Tooltip 首行 `标题 (@agent_name · Provider · 模型)`、以及 `created_at_unix` 持久化创建时间倒序排列；
-   - `agent-collab-transparency-and-naming`：严格保留 3 能力槽位（`planning`/`critic`/`implement`）双层路由、`build_launch_command_with_model` 参数安全注入与去重、Stop-Hook 状态机及 1s `stop_idle_grace`；
-   - `board-stage-workflow-and-delivery`：保持看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构、单入口去重与极简文案原则（仅对交付抽屉归档卡片的成功态日志默认折叠与过时提示收起做轻量展示简化，不改变 5 主 Tab 双栏架构）；
+   - `agent-collab-transparency-and-naming`：严格保留 3 能力槽位（`planning`/`critic`/`implement`）双层路由、`build_launch_command_with_model` 参数安全注入（含 v4 `auto_approve_args` 去重与 Codex `resume` 前置顺序）与去重、Stop-Hook 状态机及 1s `stop_idle_grace`；v4 补齐 7 款内置 Provider 顶层 `approval_patterns` 修正、`{{arbiter_ctl}}` Hook 模板展开与多 Agent `Idle`/`Busy`/`WaitingApproval` 全链路感知及投递防误触发队列；v7 增量补齐 Claude `SessionStart` 静音就绪 Hook（与 `Stop` 分离不触发完成通知）与存量迁移、未信任目录弹窗特征（`Quick safety check`/`trust this folder`）、PTY 可见输出跳过纯 ANSI 控制序列、独立于欢迎页动画的空闲提示符连续稳定计时（`Starting` 约 1.5s / 非 Turn 约 5s）及冷启动超时保护就绪自愈；
+   - `board-stage-workflow-and-delivery`：保持看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构、单入口去重与极简文案原则；v5 对看板全流程进行交互重构（弹窗单模式单蓝色主按钮 `⌘+Enter` 与智能预选、5 阶段列表头状态驱动单一主按钮 + 显性目标终端胶囊、详情顶栏 `1主 + 1次 + ···` 与自然动词统一、子页操作去重降噪、交付页刷新收口及按 `<slot>:<sub_stage>` 细分阶段复用），v6 补齐 `FlowRuntimeOverlay.pending_amend_explore` 持久化闭环、状态条去重及需求/方案冗余漂移横幅清理与开发页单横幅互斥，零破坏保留双栏核心拓扑；
+   - `openspec-doc-standards-and-apply-loop`：新增/演进 `proposal.md` 生成与修订必须遵循「终态整体融合（Single Cohesive PRD）」规范，禁止将增量补丁直接堆砌到章节末尾；
    - `usage`：保持套餐余量**按需点击查询、绝不设后台轮询**红线。
 4. **显式规范演进（MODIFIED）与不可丢失条款声明**：
    - `lsp-service-management`：顶栏移除常驻 `LSP` 独立按钮及折叠态孤立齿轮，将 LSP 管理收敛至主画布「设置中心 → LSP 语言服务」；支持将 `LSP` 固定于侧栏底部 1+4 横向图标栏与 `42px` 折叠 Mini Icon Rail，取消固定时 LSP Error 红点自动回退挂至最左固定「设置 (⚙)」图标；保留代码视图工具栏 LSP 徽章、macOS 菜单栏「LSP 语言服务管理...」直达、`LspTaskKey` 并发通道隔离，以及 `execute_lsp_plan_task(Java)` 清空 `selected_java_home` 前双守卫、`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`、`select_*_override` 入口守卫与 `java_lsp_check_seq` 代际刷新，零退化保留全 8 语言管理能力。
@@ -32,12 +33,13 @@
 ### 2.1 分波次技术目标
 | 波次 | 核心技术目标 | 关键落地模块 |
 | :--- | :--- | :--- |
-| **Wave 1** | Paseo 极简顶栏（移除折叠态孤立齿轮）；侧栏展开态 `1+4` 单行等宽纯图标底栏（最左固定设置 + 右侧最多 4 项自选，LSP 未固定时红点回退挂回设置）与折叠态 `42px` Mini Icon Rail；全量 9 项内嵌「设置中心」（`通用与外观`、`终端与快捷键`、`资源库`、`用量`、`会话管理`、`Agent 与协同`、`LSP 语言服务`、`同步与备份`、`关于与更新`；「供应商与网关」迁入资源库第 6 页签）；`⌘,` 直达 `General` 与菜单栏直达项、退出全局画布主动释放大缓存；内置 Provider 新增 `mimo` 与 `hermes` 并**移除 `grok` `--add-dir` 参数与老配置迁移清理**；「用量」清除原始 JSON 与「尚未接入 RTK 采集」死占位并接入结构化 RTK KPI 卡片；Orca 三项交互与旁聊；交付归档面板简化 | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `orca_overlays.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `board/deliver_drawer.rs`, `modals.rs`, `lsp_ui.rs`, `self_check.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
-| **Wave 2** | 对标 Ghostty/iTerm2 补齐 PTY 协议与渲染：鼠标全透传、Kitty Keyboard、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、**行级 `ShapedLine` LRU 缓存上限收紧（`256~512` 行）并在终端隐藏/切工作区时主动清理**、连续 ASCII 合并整形 + **相邻同样式非 ASCII/CJK 字符整段合并整形按实际 `col * cell_w` 锚定定位（既防 CJK 步进错位又防逐字整形内存膨胀）**、WCAG Minimum Contrast、可配置字体/配色主题、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/跨行选区保守智能合并复制（含宽字符起点边界对齐、原样复制入口与设置开关）/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、关闭确认、非活跃窗格变暗、多窗格广播红框与 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
-| **Wave 3** | 内建 `arbiter-library` **6 页签**深度对标 Magpie（`指令` / `Skills` / `MCP` / `记忆` / `RTK` / `供应商与网关`）：界面与同步仅保留「指令」暂移除「规则」（保留物理 `rules/` 与 CLI 兼容）；全面消灭裸 JSON/复合手敲输入框；新增本机已有 Agent 配置（`~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.grok/`、`~/.config/opencode/`）一键扫描导入；MCP 支持真实连接探测与逐 Tool `alwaysLoad` 图形复选框 + Router/Code Mode；**A1 移除 `tract-onnx`/`tokenizers`**，纯文件 Memory 改为零 ONNX 纯词法/BM25 检索 + 筛选芯片 + 中文下拉 + 全表单蒸馏；RTK 解析 `rtk gain --format json` 真实指标渲染 4 KPI 卡；取消未开资源库 10s 后台全盘扫描改按需刷新；保留外科同步引擎与 `arbiter-ctl library ...` | `crates/arbiter-library`, `crates/arbiter-ctl`, `crates/arbiter-plugin`, `arbiter-app` (`library_view.rs`) |
+| **Wave 1** | Paseo 极简顶栏（移除折叠态孤立齿轮）；侧栏展开态 `1+4` 单行等宽纯图标底栏（最左固定设置 + 右侧最多 4 项自选，LSP 未固定时红点回退挂回设置）与折叠态 `42px` Mini Icon Rail；全量 9 项内嵌「设置中心」（`通用与外观`、`终端与快捷键`、`资源库`、`用量`、`会话管理`、`Agent 与协同`、`LSP 语言服务`、`同步与备份`、`关于与更新`；「供应商与网关」迁入资源库第 6 页签）；`⌘,` 直达 `General` 与菜单栏直达项、退出全局画布主动释放大缓存；内置 Provider 新增 `mimo` 与 `hermes`、**移除 `grok` `--add-dir` 参数与老配置迁移清理**，**新增 `auto_approve` 免审批启动（默认开启）与 `auto_approve_args` 去重注入（v4）**；「用量」清除原始 JSON 与「尚未接入 RTK 采集」死占位并接入结构化 RTK KPI 卡片；Orca 三项交互与旁聊；交付归档面板简化 | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `orca_overlays.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `board/deliver_drawer.rs`, `modals.rs`, `lsp_ui.rs`, `self_check.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
+| **Wave 2** | 对标 Ghostty/iTerm2 补齐 PTY 协议与渲染：鼠标全透传、Kitty Keyboard、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、**行级 `ShapedLine` LRU 缓存上限收紧（`256~512` 行）并在终端隐藏/切工作区时主动清理**、连续 ASCII 合并整形 + **相邻同样式非 ASCII/CJK 字符整段合并整形按实际 `col * cell_w` 锚定定位（既防 CJK 步进错位又防逐字整形内存膨胀）**、WCAG Minimum Contrast、可配置字体/配色主题、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/**v4 升级跨行选区智能合并复制（同列表项内软折行合并、词宽排版软折行语义、标点放宽与 `|`/`@`/`<` 收窄、中英词边界单空格、宽字符边界对齐与原样复制）**/**v6 纯图片粘贴区分 AI CLI 与 Shell 回归原生贴图（兼容 Kitty Keyboard 协议与文件拖拽/右键路径兜底）**/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、关闭确认、非活跃窗格变暗、多窗格广播红框与 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
+| **Wave 3** | 内建 `arbiter-library` **6 页签**深度对标 Magpie（`指令` / `Skills` / `MCP` / `记忆` / `RTK` / `供应商与网关`）：界面与同步仅保留「指令」暂移除「规则」（保留物理 `rules/` 与 CLI 兼容）；全面消灭裸 JSON/复合手敲输入框；新增本机已有 Agent 配置（`~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.gemini/config/`、`~/.grok/`、`~/.config/opencode/`）一键扫描导入与登录 Shell `PATH` 统一已安装 Agent 探测（消除 `.gemini/` 对 `gemini` 的共享目录误判，校正 `agy` Antigravity CLI 路径至 `~/.gemini/config/`）；MCP 支持真实连接探测与逐 Tool `alwaysLoad` 图形复选框 + Router/Code Mode；**A1 移除 `tract-onnx`/`tokenizers`**，纯文件 Memory 改为零 ONNX 纯词法/BM25 检索 + 筛选芯片 + 中文下拉 + 全表单蒸馏；RTK 解析 `rtk gain --format json` 真实指标渲染 4 KPI 卡；取消未开资源库 10s 后台全盘扫描改按需刷新；保留外科同步引擎与 `arbiter-ctl library ...` | `crates/arbiter-library`, `crates/arbiter-ctl`, `crates/arbiter-plugin`, `arbiter-app` (`library_view.rs`) |
 | **Wave 4** | 内建 `arbiter-gateway` 本地 HTTP/SSE 网关（`127.0.0.1:13425`），**B1 由 `arbiter-ctl` 单二进制宿主运行服务端、`arbiter` GUI 仅留轻量控制客户端并复用全局单例 HTTP Client**；取消未启动/未开页签的 2s 空转轮询与每次探活重建 `sysinfo::System`；迁入资源库第 6 页签全图形化表单（预设模板、5 策略可视化路由组、意图路由、Live Inspector、Luau 中间件选择器、常见 Agent 一键预设接管开关、双模式生命周期与 `0o600` 凭据安全） | `crates/arbiter-gateway`, `crates/arbiter-ctl`, `crates/arbiter-app` (`library_view.rs`, `gateway_settings.rs`, `gateway_inspector_view.rs`, `usage_view.rs`, `side_chat_drawer.rs`), `arbiter-plugin` |
-| **Wave 5** | 内建 `arbiter-sync` 跨设备 E2EE 同步（Argon2id + AES-256-GCM）：白名单同步（含侧栏快捷入口偏好 `rail_pinned_entries` 与指令/Skills/MCP/Memory/RTK）及本机私有路径/本地派生缓存隔离；Git 私有仓 / WebDAV / S3 / 本地加密包 4 后端；Memory UUID + `updated_at` + tombstone 双向增量合并；配置条目级冲突备份与 Diff 解决器；拉取后联动资源库 Apply | `crates/arbiter-sync`, `crates/arbiter-app` (`settings_view.rs`) |
+| **Wave 5** | 内建 `arbiter-sync` 跨设备 E2EE 同步（Argon2id + AES-256-GCM）：白名单同步（含侧栏快捷入口偏好 `rail_pinned_entries`、`providers/*.toml` 含 `auto_approve` 配置与指令/Skills/MCP/Memory/RTK）及本机私有路径/本地派生缓存隔离；Git 私有仓 / WebDAV / S3 / 本地加密包 4 后端；Memory UUID + `updated_at` + tombstone 双向增量合并；配置条目级冲突备份与 Diff 解决器；拉取后联动资源库 Apply | `crates/arbiter-sync`, `crates/arbiter-app` (`settings_view.rs`) |
 | **跨波次专项 (v3)** | 安装包包体积与运行时内存全链路瘦身（A1 移除 `tract-onnx`/`tokenizers` + B1 网关单二进制承载 + YAML/TOML/HTTP 去重 + Release `strip` + 5 处运行时内存/缓存/空转治理） | `Cargo.toml`, `arbiter-library`, `arbiter-gateway`, `arbiter-ctl`, `arbiter-app`, `arbiter-plugin`, `arbiter-sync` |
+| **增量协同专项 (v4/v5/v6/v7)** | 多 Agent 权限态全链路感知（7 款 Provider 顶层 `approval_patterns` 修复、`{{arbiter_ctl}}` 展开与 Claude/Gemini Hook 迁移、尾屏非空行窗口/单键退出/`Busy` 超时静默归 Idle）与安全排队投递（`WaitingApproval` 排队、Bracketed Paste 检测、分片长度延时、Kitty Enter 编码、出队解耦与失败回插队头）；OpenSpec 终态整体融合 PRD 规范；看板全流程交互重构与 `<slot>:<sub_stage>` 细分阶段复用；v6 补齐单通道反馈与关于更新告警消退、待拍板探索上下文持久化闭环与横幅互斥清理、登录 Shell Agent 探测与 Antigravity CLI 路径校正、PTY 纯图片原生贴图；v7 补齐多 Agent 冷启动静音就绪（Claude `SessionStart` Hook 与存量合并迁移、信任目录弹窗特征补齐）、PTY 可见输出跳过纯 ANSI 控制序列与空闲提示符连续稳定计时（免疫欢迎页局部扫光动画）及冷启动超时保护就绪自愈 | `arbiter-plugin` (`provider.rs`, `openspec.rs`), `arbiter-swarm` (`protocol.rs`, `terminal.rs`, `triggers.rs`, `hub.rs`, `flow.rs`), `arbiter-ctl` (`main.rs`), `arbiter-library` (`scope.rs`, `agents.rs`, `mcp/local_scan.rs`), `arbiter-app` (`modals.rs`, `settings_view.rs`, `side_chat_drawer.rs`, `terminal_view.rs`, `library_view.rs`, `board/*.rs`) |
 
 ### 2.2 非目标边界（Non-Goals）
 1. 不做针对 Magpie 或其他第三方工具私有数据库的历史迁移或卸载清理（资源库仅支持按标准文件格式扫描导入本机已有 Agent 目录下的指令、Skills 与 MCP 配置）。
@@ -58,14 +60,14 @@
 
 ```mermaid
 flowchart TD
-    APP["arbiter-app (主窗口 · 极简顶栏 · 1+4底栏 · 42px Mini Rail)<br/>GlobalCanvasView: 资源库(6页签) | 用量 | 会话 | 设置中心(9分组)<br/>Orca: 决策队列 | 通知铃铛 | 行级批注 | 策略A旁聊<br/>PTY渲染: 收紧512行缓存 | CJK合并网格对齐 | 广播 | 透视器"]
+    APP["arbiter-app (主窗口 · 极简顶栏 · 1+4底栏 · 42px Mini Rail)<br/>GlobalCanvasView: 资源库(6页签) | 用量 | 会话 | 设置中心(9分组) | 单通道反馈<br/>看板v5/v6: 单主CTA+目标胶囊 | 探索闭环 | 横幅清理互斥 | 1+1+more顶栏 | Orca旁聊<br/>PTY渲染: 收紧512行缓存 | CJK合并网格对齐 | Smart复制v4 | 原生贴图v6 | 广播 | 透视器"]
     WS["arbiter-workspace<br/>arbiter_home() / AppFlavor / atomic_write_bytes / DATA_SCHEMA_VERSION"]
-    SW["arbiter-swarm<br/>PTY内核 / OSC 7,8,9;4,133 / DEC 1004,2026 / Triggers & 审批"]
-    PLG["arbiter-plugin<br/>26内置CLI(mimo,hermes,grok修复) / side_chat_command / Digest与网关env"]
-    LIB["arbiter-library (Wave 3 · 零ONNX)<br/>外科同步(library_applied) / 本机扫描导入 / 6页签结构化 / 纯文件Memory+BM25 / Distill"]
+    SW["arbiter-swarm<br/>PTY内核(ANSI过滤) / Triggers与审批流 / 冷启动静音就绪·提示符稳定计时·超时自愈 / 排队投递与细分阶段复用"]
+    PLG["arbiter-plugin<br/>26内置CLI(免审批/approval_patterns/SessionStart与信任弹窗迁移/grok修复) / OpenSpec终态融合"]
+    LIB["arbiter-library (Wave 3 · 零ONNX)<br/>登录Shell探测(去误判/agy路径校正) / 外科同步 / 本机扫描导入 / 6页签结构化 / 纯文件Memory+BM25"]
     GW["arbiter-gateway (Wave 4 · B1 Feature拆分)<br/>default: 轻量控制客户端(单例HTTP) | feature=server: HTTP/SSE · MCP Router · Luau · 5策略组"]
     SYNC["arbiter-sync (Wave 5)<br/>Argon2id+AES-256-GCM / Git,WebDAV,S3,Local / Tombstone增量合并"]
-    CTL["arbiter-ctl (B1 网关唯一服务端宿主)<br/>spec & repo / memory-mcp / library CLI / gateway serve"]
+    CTL["arbiter-ctl (B1 网关唯一服务端宿主)<br/>spec & repo / hook ready / memory-mcp / library CLI / gateway serve"]
     PTY["arbiter-pty-host<br/>Resize/Create 透传 pixel_width & pixel_height"]
 
     APP --> WS
@@ -200,6 +202,32 @@ stateDiagram-v2
     }
 ```
 
+### 3.5 多 Agent 冷启动就绪、权限态感知、单键退出与协同防误投递状态机（v4/v7）
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting: "spawn(非shell initial_ready_confirmed=Some(false)) / attach_hosted(Some(false)或旧记录无重放正向证据,禁3.5s静默与预分配ID/resume初值放行)"
+    [*] --> Idle: "attach_hosted 挂接已就绪宿主(Some(true)或旧记录无弹窗且具备重放正向屏显/模式证据 -> awaiting_initial_ready=false, 立即正常出队)"
+    Starting --> Idle: "ColdStartReady: 路径A(SessionStart无弹窗) / 路径B(BRACKETED_PASTE>=1.2s / ready_patterns>=3.5s / 提示符>=1.5s); 或IPC Stop无弹窗原子清标(同步Some(true))"
+    Starting --> Starting: "当前分支无正向就绪证据慢启动维持 Starting; awaiting_initial_ready 期间统一拦截普通/人工/强制投递"
+    Starting --> ColdStartTimedOut: "(可选: 已启用25s超时保护的预览合流基线) 置cold_start_timed_out -> CancelScope::ColdStartTimedOut 取消自动评审"
+    ColdStartTimedOut --> Idle: "(可选预览基线) 含确认后SessionStart/5s稳定提示符/首个Stop的首次就绪 -> 清cold_start_timed_out 仅恢复在队普通派发"
+    Starting --> WaitingApproval: "尾屏20行命中未信任目录或启动审批弹窗 (spawn/未就绪宿主保留awaiting_initial_ready=true; 已就绪宿主保留实时阻塞)"
+    Idle --> Busy: "派发 / 非审批提交 / PreToolUse (清awaiting_initial_ready=false, silent_idle=false)"
+    Busy --> Idle: "路径A(awaiting_initial_ready且SessionStart无弹窗)/路径B(5s提示符兜底)->ColdStartReady; IPC Stop无弹窗原子清标/Turn恢复->TurnIdle"
+    Busy --> WaitingApproval: "Notification(permission_prompt|elicitation_dialog) / 尾屏20行Triggers命中 / IPC Stop遇在场弹窗拒转"
+    Idle --> WaitingApproval: "尾屏20行非空窗口Triggers命中"
+    WaitingApproval --> Busy: "单键审批(1/2/3/y/n/a)或Enter确认 (冷启动期保留awaiting_initial_ready=true且禁强投递)"
+    WaitingApproval --> Starting: "冷启动期(awaiting_initial_ready=true)按Esc不直转Idle, 回退Starting等正向就绪"
+    WaitingApproval --> Idle: "已就绪期Esc取消(+1s宽限) / IPC Stop(无在场弹窗原子清awaiting_initial_ready) / >30s已消退"
+    WaitingApproval --> QueuedWait: "派发或人工发送进入待投递队列(禁止抢写PTY)"
+    QueuedWait --> Idle: "调度循环解耦sysinfo出队(要求 !is_awaiting_initial_ready())"
+    Idle --> Delivering: "BRACKETED_PASTE按需包封 + 分片延时 + Kitty Enter编码"
+    Delivering --> Busy: "inject_bracketed_paste 写入成功(清awaiting_initial_ready=false)"
+    Delivering --> RequeuedHead: "写PTY失败回插队列头部等待重试"
+    RequeuedHead --> QueuedWait
+```
+
 ---
 
 ## 4. 关键设计决策
@@ -213,7 +241,7 @@ stateDiagram-v2
 | `app-prefs.json` | Wave 1 | 默认 | 主题模式、侧栏底部固定快捷项 `rail_pinned_entries: Vec<RailPinnedEntry>`（最多 4 项，默认 `[Library, Usage, Agents, Lsp]`）、应用内通知弹窗与提示音开关、决策队列快捷键等应用通用偏好（移除 `AppPrefsConfig.system_notifications` 活跃字段与设置页「系统通知」开关及 `osascript` 触发，因 `AppPrefsConfig` 无 `deny_unknown_fields`[已核验]，旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略） |
 | `terminal.json` | Wave 1/2 | 默认 | 扩展既有 `TerminalPrefsConfig`：字体族、Nerd/CJK 回退、行高倍率、连字、配色主题 ID、Minimum Contrast 开关与阈值、`Option as Meta`、选中即复制、`smart_copy_unwrap`（智能合并跨行复制开关，默认 `true`）、滚动回底策略、自定义 Triggers、Shell Integration 开关 |
 | `model-pricing.json` | Wave 1 | 默认 | 内置可编辑模型输入/缓存/输出单价表（USD / 1M tokens） |
-| `providers/*.toml` | Wave 1 | 默认 | 新增 `mimo.toml`、`hermes.toml`；全量 `CliProvider` 扩展 `side_chat_command`；**移除 `grok.toml` 的 `extra_dir_args = ["--add-dir", "{{dir}}"]` 并在加载老配置时自动清理** |
+| `providers/*.toml` | Wave 1 / v4 | 默认 | 新增 `mimo.toml`、`hermes.toml`；全量 `CliProvider` 扩展 `side_chat_command`、`auto_approve`（默认 `true`）与 `auto_approve_args`；**移除 `grok.toml` 的 `extra_dir_args`**；**v4 将 7 款内置 Provider 的 `approval_patterns` 移回顶层作用域，并在 `ensure_and_load_providers` 对缺失/失效存量配置自动迁移回填（含 Claude `Notification` matcher 与工具恢复 Hook、Gemini `Notification` 参数）** |
 | `library/instructions/*.md` | Wave 3 | 默认 | 全局与项目级指令（YAML Frontmatter + Markdown）；v3 起 UI 与导入/同步仅保留指令，既有历史 `library/rules/*.md` 物理文件与 CLI 保留兼容不破坏 |
 | `library/skills/<skill-id>/` | Wave 3 | 默认 | 统一技能目录（含 `SKILL.md` 与脚本资源） |
 | `library/mcp.json` & `rtk.json` | Wave 3 | 默认 | MCP Server 统一定义（含 `alwaysLoad` / `code_mode`）与 RTK 受管开关 |
@@ -225,6 +253,7 @@ stateDiagram-v2
 | `gateway/middlewares/*.luau` | Wave 4 | 默认 | 网关扩展 Luau 中间件脚本 |
 | `gateway/ledger/YYYY-MM-DD.jsonl` | Wave 4 | 默认 | 网关实时路由与 Token/费用按日 JSONL 账本 |
 | `sync/config.json` & `sync/state.json` & `sync/conflicts/` | Wave 5 | `0o600` | E2EE 同步后端配置（不含明文主密码）、`base_sha256` 条目状态与冲突备份 |
+| `workspaces/<ws_id>/flows/*.json` | Wave 1 / v6 | 默认 | 看板阶段流转运行时扩展字段 `FlowRuntimeOverlay.pending_amend_explore: Option<PendingAmendExplore>`（全字段 `#[serde(default)]`：`proposal_sha256`、探索摘要文件路径 `summary_path`、探索 Agent 会话键 `session_id` / `agent_name`、关联 BUG ID 列表 `bug_ids`、`banner_dismissed: bool`），用于跨重启恢复未消费的「拍板更新」待决策探索闭环 |
 
 ---
 
@@ -271,10 +300,13 @@ stateDiagram-v2
   3. `资源库`：直接内嵌主画布资源库内容组件（6 页签：`指令` / `Skills` / `MCP` / `记忆` / `RTK` / 迁入的 `供应商与网关`）；
   4. `用量`：直接内嵌主画布用量中心组件（结构化 RTK 累计节省 KPI 卡片与输入/输出对比条、可编辑模型单价表、按需查询余量与按日/按项目费用，**v3 彻底清除原始 JSON 字符串打印与矛盾的“尚未接入 RTK 采集”占位文案**）；
   5. `会话管理`：直接内嵌主画布会话中心组件（支持跨项目/当前工作区筛选、按 Agent/关键词/时间过滤、元数据预览、一键恢复与批量重命名删除）；
-  6. `Agent 与协同`：复用抽离自 `modals.rs` 的 `render_cli_settings_content`、`render_openspec_engine_card`、`render_global_stage_routes_card`（保留 `render_cli_edit_submodal` 作为编辑/新建自定义 Provider 弹窗），并在卡片内展示绑定供应商与资源库已同步资产摘要；
+  6. `Agent 与协同`：复用抽离自 `modals.rs` 的 `render_cli_settings_content`、`render_openspec_engine_card`、`render_global_stage_routes_card`（保留 `render_cli_edit_submodal` 作为编辑/新建自定义 Provider 弹窗），并在卡片内展示绑定供应商与资源库已同步资产摘要；**v4 在 `render_cli_settings_content` 与 `render_cli_edit_submodal` 中补充「免审批快速启动（`auto_approve`，默认开启）」总开关与对应的 `auto_approve_args` 只读提示/自定义参数编辑**；**v5 将阶段会话复用下拉选项文案升级为清晰表达「按子阶段复用（`<slot>:<sub_stage>`）」语义，消除误解为同名串台**；
   7. `LSP 语言服务`：从 `lsp_ui.rs` 抽离 `render_lsp_settings_content` 完整嵌入设置中心右栏，原 `ArbiterApp` 内的 `LspTaskKey` 并发状态机、`lsp_env_probing`、`started_java_epoch`、`java_lsp_check_seq` 与 `merge_java_lsp_status` **完全原样保留**，菜单栏「LSP 语言服务管理...」与代码视图工具栏 LSP 徽章统一切换至 `GlobalCanvasView::Settings(SettingsSection::Lsp)`；
   8. `同步与备份`：Wave 5 接入 E2EE 后端与冲突解决入口（含 `rail_pinned_entries` 侧栏快捷偏好同步）；
-  9. `关于与更新`：抽离自 `modals.rs` 的更新通道/测试版追踪/版本信息卡片。
+  9. `关于与更新`：抽离自 `modals.rs` 的更新通道/测试版追踪/版本信息卡片；v6 收敛为行内告警单通道提示（点击「正式版」保留当前实时版本检查逻辑；切通道拒切 `updater_channel_switch_error`、手动点检查更新结果、拉取测试版清单异常 `updater_test_releases_error` 仅行内渲染，严禁同时触发右下角 `set_notice` Toast；行内提示条右上角提供 `×` 手动关闭，并在无新交互约 `8s`、离开「关于与更新」页面或发起下一次切通道/检查操作时自动清空）。
+- **全应用行内反馈与全局 Toast 单通道原则（v6）**：
+  - 当触发操作的设置页面、抽屉或弹窗当前处于可见打开态且自带行内错误/状态容器时，反馈 MUST 仅在该行内区域渲染一次，禁止同时弹右下角全局 Toast（`set_notice`）；除 `关于与更新` 外，一并治理 `side_chat_drawer.rs` 旁聊发送失败/提示、Git 批量删除远程分支弹窗反馈及三方合并冲突解决器反馈等重复通道；
+  - 全局 Toast 仅允许用于无内置反馈区的全局操作，或无可见触发页面的后台静默事件（如后台自动检查更新发现新版本或安装包后台下载完成）。
 - **快捷入口与菜单栏路由**（v3：`5-⌘, 直达通用`）：
   - **`⌘,` / `Ctrl+,`** 默认打开 **`GlobalCanvasView::Settings(SettingsSection::General)`**（「通用与外观」）；
   - macOS 菜单栏保留并精确路由 `CLI / Agent 设置...`（→ `SettingsSection::Agents`）、`LSP 语言服务管理...`（→ `SettingsSection::Lsp`）、`会话管理...`（→ `SettingsSection::Sessions`）等直达项；「供应商与网关」不再位于设置中心左侧导航，而是通过 `资源库 → 供应商与网关` 第 6 页签访问。
@@ -313,6 +345,28 @@ stateDiagram-v2
   - 从 `crates/arbiter-plugin/src/provider.rs` 内置 `grok.toml` 移除 `extra_dir_args = ["--add-dir", "{{dir}}"]`（置为空）；
   - 在 `ensure_and_load_providers` 加载存量用户 `~/.arbiter/providers/grok.toml`（及测试版目录）时，自动探测并清除遗留的 `extra_dir_args = ["--add-dir", "{{dir}}"]` 配置并置 `dirty = true` 写回，确保升级用户零手工干预即恢复；
   - 在 `crates/arbiter-app/src/self_check.rs` 新增 `grok` Worktree 启动参数不包含 `--add-dir` 的自检断言。
+- **内置 Agent 免审批启动模式、顶层 `approval_patterns` 修复与 `{{arbiter_ctl}}` Hook 模板迁移（v4）**：
+  - `CliProvider`（`crates/arbiter-plugin/src/provider.rs`）新增字段：
+    ```rust
+    #[serde(default = "default_auto_approve")] // 返回 true
+    pub auto_approve: bool,
+    #[serde(default)]
+    pub auto_approve_args: Vec<String>,
+    ```
+  - **全系列内置 `auto_approve_args` 矩阵与 Codex `resume` 顺序规则**（与 `proposal.md` §2 严格对齐）：
+    - `claude`：`["--dangerously-skip-permissions"]`（若默认参数已含 `--permission-mode` 或 `--dangerously-skip-permissions` 则跳过；特权环境或新建 Worktree 信任弹窗由审批状态机兜底）；
+    - `codex`：`["-a", "never", "-s", "workspace-write"]`（工作区沙箱内免审批，注入位置严格置于 `resume <session_id>` 子命令**之前**，即 `codex ... -a never -s workspace-write resume <id>`，已含 `-a`、`--ask-for-approval` 或 `--dangerously-bypass-approvals-and-sandbox` 时跳过）；
+    - `agy`：`["--dangerously-skip-permissions"]`（已含同名或等价权限模式参数时跳过）；
+    - `grok`：`["--always-approve"]`（已含 `--permission-mode` 或 `--always-approve` 时跳过）；
+    - `cursor-agent`：`["--yolo", "--trust"]`（已含 `--yolo` / `--trust` 时去重）；
+    - `gemini`：`["--yolo"]`（可在设置页编辑或清空）；
+    - `opencode` 及其他自定义/未验证 CLI：`[]`（默认为空，严禁对未验证 CLI 盲注未知参数）。
+  - **参数冲突去重注入与存量回填**：当 `provider.auto_approve == true` 时，`build_launch_command_with_model`（`provider.rs`）向启动命令注入 `provider.auto_approve_args`，并按 flag-key 去重规则（保留 `extra_args` 或模型参数中已存在的同类/等价权限标志，不重复追加）；同时在 `ensure_and_load_providers` 对存量 `providers/*.toml` 按内置档案缺键自动回填 `auto_approve` 与 `auto_approve_args`；用户通过「设置 → Agent 与协同」或 `providers/*.toml` 显式设置 `auto_approve = false` 时跳过注入。
+  - **修复 7 款内置 Provider TOML `approval_patterns` 作用域错位与未信任目录弹窗补缺（`provider.rs`）**：当前内置 TOML 模板将 `approval_patterns = [...]` 写在 `[resume]` 或 `[session_config]` 子表之后（实证 `provider.rs` L1501/1538/1562/1606/1629/1652/1674），导致被 `toml` crate 解析为子表字段并被 `serde` 静默丢弃；必须将 `agy`、`claude`、`codex`、`gemini`、`grok`、`opencode`、`cursor-agent` 的 `approval_patterns` 全部移至**顶层表（所有 `[...]` 子表之前）**；**v7 为 `claude.toml` 增补新工作树未信任目录确认弹窗特征（`"Quick safety check"`、`"trust this folder"`）防止未信任弹窗在冷启动被误判就绪**，同时在 `ensure_and_load_providers` 回填存量 `providers/*.toml` 时不仅支持空列表整体回填（包括误落入 `[resume]`/`[session_config]` 的遗留字段），还须对存量 `claude.toml` 按内置 `approval_patterns` **增量合并补缺**并置 `dirty = true` 写回。
+  - **`{{arbiter_ctl}}` 模板占位符展开与存量 Claude/Gemini Hook 自动迁移**：
+    - `resolve_session_config`（`provider.rs:1157`）在展开 `session_config.template` 时除 `{{agent_name}}`、`{{collab_prompt}}` 外，必须支持将 `{{arbiter_ctl}}` 替换为当前实际可执行文件路径，使 `codex`/`gemini`/`opencode`/`copilot`/`qwen`/`kiro` 等通过 Hook 上报状态时**彻底摆脱对系统 `PATH` 中存在 `arbiter-ctl` 的隐含依赖**；
+    - `claude` 内置模板：新增 `"SessionStart": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook ready"}]}]` 显式静音就绪 Hook，与 Turn 结束 `"Stop"`（`"{{arbiter_ctl}} hook idle"`）严格分离，防止刚启动即误发「Agent 任务完成」铃铛/弹窗通知；`Notification` Hook 增加 `"matcher": "permission_prompt|elicitation_dialog"` 精准上报 `waiting_approval`，同时补齐工具恢复态 Hook（`PreToolUse` / `PostToolUse`）及时触发 `arbiter-ctl hook busy`，避免审批放行后长期滞留 `WaitingApproval`；
+    - `gemini` 内置模板补全 `Notification` 事件上报 `waiting_approval`；升级 `migrate_builtin_session_hooks`（不局限于仅匹配旧 `LEGACY_COMMANDS` 时才执行），对存量 `claude.toml` / `gemini.toml` 检测缺失 `SessionStart` / `{{arbiter_ctl}} hook ready` 或旧版失效 Hook 时增量合并写回并保留用户既有自定义 Hook。
 
 #### 4.2.4 Orca 三项交互与策略 A 旁聊数据结构表
 
@@ -357,7 +411,90 @@ stateDiagram-v2
 
 #### 4.2.5 交付/归档面板展示简化（`crates/arbiter-app/src/board/deliver_drawer.rs`）
 - **归档结果日志按成败分流折叠**：在 `ArbiterApp` 新增按 `repo_name` 键控的展开集合 `archive_report_expanded_logs: HashSet<String>`（新一轮归档或切换工作区时清空）。对于 `item.ok == true` 的仓库条目，默认折叠原始英文 `openspec archive` CLI stdout/stderr（`item.message`），仅展示紧凑摘要行（`成功` 胶囊 + 仓库名/`(总仓)` + `knowledge_path` 胶囊 + 从 `item.message` 提取的精简规范同步计数如「同步 N 项规范」+ 非空日志时的「查看日志 ▸ / 收起日志 ▾」切换按钮）；对于 `item.ok == false` 的条目，默认展开错误详情以便排查。
-- **归档完成后收起过时提示与顶部说明修正**：统一判定 `is_archived = last_archive_report.as_ref().is_some_and(|r| r.all_ok) || app.has_executed_irreversible_archive_action() || crate::board::is_overlay_archived(&overlay)`。当 `is_archived == true` 时：① 自动抑制 `needs_base_confirm`（收起过时的「未记录建树基准」黄色确认条与黄色卡片边框）；② 顶部状态胶囊改显「已归档」（成功色调）替代「未绑定活跃变更」，顶部说明改为归档完成后操作引导，避免刚归档成功却提示“未绑定变更，已禁点归档”。当 `!is_archived && needs_base_confirm` 时，将原冗长确认提示压缩为单行短文案（如 `未记录建树基准，当前推导为「<source>」（可右侧改选）`），完整原因收进 `.tooltip(...)`。
+- **归档完成后收起过时提示与顶部说明修正**：统一判定 `is_archived = last_archive_report.as_ref().is_some_and(|r| r.all_ok) || app.has_executed_irreversible_archive_action() || crate::board::is_overlay_archived(&overlay)`。当 `is_archived == true` 时：① 自动抑制 `needs_base_confirm`（收起过时的「未记录建树基准」黄色确认条与黄色卡片边框）；② 顶部状态胶囊改显「已归档」（成功色调）替代「未绑定活跃变更」，顶部说明改为归档完成后操作引导，避免刚归档成功却提示“未绑定变更，已禁点归档”。当 `!is_archived && needs_base_confirm` 时，将原冗长确认提示压缩为单行短文案（如 `未记录建树基准，当前推导为「<source>」（可右侧改选）`），完整原因收进 `.tooltip(...)`。**v5 将交付页顶部刷新按钮精简为纯图标按钮**（带明确 Tooltip）。
+
+#### 4.2.6 多 Agent 冷启动就绪、权限态全链路感知、单键退出与协同防误投递队列（v4/v7）
+1. **Triggers 尾屏非空行窗口扫描（`crates/arbiter-swarm/src/terminal/triggers.rs`）**：
+   - 修复原 `lines.iter().rev().take(6)` 在终端下半屏留白时完全失效的缺陷：从终端底部向上过滤空白行，扫描**最后 20 行非空屏幕行**（先判触发规则，仍优先匹配实时 PTY chunk + 尾屏上下文窗口）；并对旧审批历史残留提供退场消退保护（参见 §5 边界规则）。
+2. **单键确认/拒绝退出权限态与非 Turn `Busy` 静默兜底恢复（`crates/arbiter-swarm/src/terminal.rs`）**：
+   - **单键审批退出**：当 `state == AgentState::WaitingApproval` 时，用户在终端直接输入单键审批快捷键（`'1'`/`'2'`/`'3'`/`'y'`/`'n'`/`'a'` 及其大写/换行变体）立即转换状态至 `AgentState::Busy`（并刷新最近交互时间）；输入 `Esc`（`\x1b`）取消审批弹窗时直接转回 `AgentState::Idle`，不再依赖回车键 `\r` 才解除阻塞；
+   - **非 Turn `Busy` 静默超时兜底**：修复 Stop-Hook 型 Agent 在执行完系统信任弹窗、斜杠内部命令或中断等**不触发 Stop Hook** 的事件后因仅检查 `ctrl_c_interrupt_at + 3s` 而永久卡死在 `Busy` 的问题——当处于 `Busy` 且未收到 Stop Hook、距离最后有效输出静默超过兜底阈值（如 `> 5s`）、无挂起未提交键入冷却，且屏幕末尾呈现空闲输入提示符并排除持续旋转进度/活跃子任务状态时，安全将状态降级回 `AgentState::Idle` 供看板调度感知与派发。
+3. **派发队列对 `WaitingApproval` 防护与安全写入（`crates/arbiter-swarm/src/hub.rs` & `terminal.rs`）**：
+   - **拦截人工/协同向权限态直写 PTY**：`hub.rs` 协同派发队列与 `human_sender` 派发入口除检查 `Starting` 外，必须同样检查 `WaitingApproval`（禁止在终端弹窗等待审批时把消息当普通键入强行顶进选项），统一入待投递队列并记录提示，待权限确认且回归 `Idle` 后自动投递；
+   - **`inject_bracketed_paste` 协议感知与时序加固（`terminal.rs`）**：
+     - 仅当目标终端真实开启 `TermMode::BRACKETED_PASTE`（`is_bracketed_paste_enabled()`）时才包裹 `\x1b[200~...\x1b[201~`，否则直写纯文本（避免未协商模式泄露控制转义字符到命令行）；
+     - 取消固定 `180ms` 硬编码等待，改为按写入字节长度分段自适应延迟（如短文本 `<= 256B` 约 `80ms`，中长文本按分块规模递增并在末尾确保 TUI 完成粘贴消化）再发送提交回车；
+     - 回车提交遵循目标终端 Kitty Keyboard 协商位（当开启 `bit 3` `REPORT_ALL_KEYS_AS_ESC` 时编码 `\x1b[13u`，其余发 `\r`）；
+   - **`start_scheduler_loop` 解耦 `sysinfo` 与写入失败回插（`hub.rs`）**：
+     - 将 `Idle` 队列出队判定从 `if let Some(sys_ref) = sys.as_ref()` 资源采样分支中解耦，避免采集暂不可用或未就绪时永远饿死待发队列；
+     - 校验 `inject_bracketed_paste(text)` 的返回值：若 PTY 写入返回 `Err` 或状态突然回切至阻塞态，**不得静默吞错丢弃消息**，必须立即将消息**回插（push_front）至该终端待发队列头部**等待下次 `Idle` 窗口重试。
+4. **冷启动静音就绪、跨信任保留、流式 ANSI 过滤与条件超时自愈（v7，`arbiter-ctl/src/main.rs`、`arbiter-pty-host/src/protocol.rs`、`arbiter-swarm/src/{protocol.rs,hub.rs,terminal.rs,terminal/stream.rs}`、`arbiter-app/src/orca_overlays.rs`）**：
+   - **静音就绪、跨信任等待保留与 `IdleSettleOutcome` 全链路抑制**：
+     - `arbiter-ctl hook` 新增 `"ready" | "session-start" | "claude-session-start"` 分支；`IpcRequest::NotifyState` 增量扩充 `#[serde(default)] silent: bool`（兼容旧客户端默认 `false`）；`hub.rs` 处理 `IpcRequest::NotifyState { state, silent }` 时，若 `silent == true && state == AgentState::Idle` 仅调用 `term.mark_session_start_ready()` 而不置 `stop_idle_at` 与 `Self::mark_stop_hook_hint_locked()`。
+     - 在 `TermState` 引入 `awaiting_initial_ready: bool` 与 `last_idle_silent: bool`（暴露 `ManagedTerminal::is_awaiting_initial_ready(&self) -> bool` 与 `is_last_idle_silent() -> bool`，供 `crates/arbiter-app/src/orca_overlays.rs` 的 `TerminalObservation` 记录 `silent_idle: bool`），严格区分 **新拉起（`spawn`）vs 宿主挂接恢复（`attach_hosted`）** 初始化与持久化边界，以及 **IPC 直接 `Stop` 原子清标** 路径：
+       - **宿主元数据三态持久化与 `attach_hosted` 挂接恢复决策（`arbiter-pty-host/src/protocol.rs`、`terminal.rs:2051-2068`）**：
+         - 在 `HostTerminalMeta` 增量扩充向后兼容字段 `#[serde(default)] pub initial_ready_confirmed: Option<bool>`（无 `deny_unknown_fields`，旧版宿主记录反序列化为 `None`）。`build_term_runtime`（`spawn`）对非 `shell` 初始置 `initial_ready_confirmed = Some(false)`、`awaiting_initial_ready = true`（`shell` 置 `Some(true)`、`awaiting_initial_ready = false`）；凡任意合法路径将 `awaiting_initial_ready` 从 `true` 清零（`try_settle_idle` `ColdStartReady`、IPC `apply_stop_idle_hook`、`inject_bracketed_paste`、非审批提交、`PreToolUse`/`PostToolUse`），均在释放 `state` 锁后调用 `self.sync_host_meta()` 持久化为 `initial_ready_confirmed = Some(true)`。
+         - `attach_hosted` 历史重放完毕后置 `last_idle_silent = false`，按 `!effective_alive -> Exited`、`shell -> Busy`（`awaiting_initial_ready = false`），并对存活非 `shell` 终端严格按 `meta.initial_ready_confirmed` 三态分流（**严禁把进程存活或 `last_output_age_ms >= 3500` 静默等同首次就绪**）：
+           1. `Some(true)`（已确认完成首次就绪的既有宿主会话）：置 `awaiting_initial_ready = false`；尾屏 20 行命中 `approval_patterns` 置 `WaitingApproval`（保留实时审批阻塞），否则按 `last_output_age_ms < 3500 -> Busy` / `>= 3500 -> Idle` 恢复，既有空闲会话立即正常出队。
+           2. `Some(false)`（宿主仍处于首次启动阶段）：维持 **`awaiting_initial_ready = true`**；尾屏 20 行命中审批/未信任弹窗置 `WaitingApproval`，否则**取消按 `last_output_age_ms >= 3500` 静默推断 `Idle`**，一律恢复为 **`AgentState::Starting`**（保留 `restored_last_output_at`），普通待发消息继续留队直到后续经 `try_settle_idle` 正向门控或 IPC `apply_stop_idle_hook` 就绪并同步 `Some(true)` 后才出队。
+           3. `None`（旧版 `arbiter-pty-host` 历史记录兼容，**严禁将 `session_id.is_some()` 或 `first_message_sent` 单独作为已就绪证据**——因 `hub.rs:1168-1173, 1385, 1398, 1441, 1454` 会在拉起 Claude 前预分配 `session_id` 并对 `resume` 预置 `first_message_sent = true`）：① 尾屏 20 行命中 `approval_patterns` 时一律置 `WaitingApproval` 且**维持 `awaiting_initial_ready = true`**（严禁凭上述两字段清标导致 `Esc` 或确认后强投递绕过首次就绪门控）；② 无在场审批弹窗时，**仅当**重放后的当前终端明确具备正向就绪证据——`(expects_bracketed_paste && TermMode::BRACKETED_PASTE)`、`(!ready_patterns.is_empty() && 尾屏匹配)` 或 `has_idle_input_prompt(&guard)`——才判定为确有证据的既有已就绪会话，置 `awaiting_initial_ready = false`（按 `last_output_age_ms` 恢复 `Idle`/`Busy` 立即正常出队，并经 `sync_host_meta()` 回写 `Some(true)`）；③ 无在场弹窗且无上述正向屏显/模式证据时（即便携带预分配 `session_id`、`resume` `first_message_sent = true` 或静默 `>= 3.5s`），一律 Fail-Closed 恢复为 **`AgentState::Starting` + `awaiting_initial_ready = true`** 留队，直到后续收到有效就绪信号（`SessionStart` / 正向屏显或提示符 / 有效 `Stop`）同步 `Some(true)` 后才出队。
+       - **跨 `WaitingApproval` 保留首次就绪语义与冷启动 `Esc` 回退 `Starting`**：`Starting -> WaitingApproval` 保持 `awaiting_initial_ready = true`；在 `terminal.rs` `write_user_input_with_scroll` 单键（`1/2/3/y/n/a`）或 `Enter` 确认信任弹窗转入 `Busy` 时**维持 `awaiting_initial_ready = true`**（不视作用户提交真实 Turn）；若处于 `WaitingApproval && awaiting_initial_ready` 时用户按 `Esc`（`\x1b`），**严禁**仅凭 PTY 写入成功直接转 `Idle` 或清标，必须回退为 **`AgentState::Starting`**（保持 `awaiting_initial_ready = true`、`stop_idle_at = None`、清空 `session_ready_at = None` 与 `idle_prompt_stable_since = None` 并刷新 `last_output_at`），直到弹窗实际消退且出现正向就绪证据才结算 `Idle`（已就绪终端 `awaiting_initial_ready == false` 的常规审批 `Esc` 维持 `Idle` + 1s `stop_idle_at` 宽限不变）。
+       - **IPC 直接非静音 `NotifyState { Idle, silent: false }`（`hub.rs:3071-3095`）审批门控与原子清标**：新增 `ManagedTerminal::apply_stop_idle_hook(&self) -> bool` 取代原有无守卫 `set_explicit_state(Idle)` + `mark_stop_idle()` + 无条件 `mark_stop_hook_hint_locked()`。在单锁内先执行尾屏 20 行非消费式实时审批/信任弹窗检查：① 若尾屏仍命中审批或未信任目录弹窗，**拒绝转 `Idle`**，维持/切入 `AgentState::WaitingApproval`、保留 `guard.awaiting_initial_ready` 原值不变、不置 `stop_idle_at` 并返回 `false`（`hub.rs` 跳过 `mark_stop_hook_hint_locked()` 且继续拦队）；② 若尾屏无在场弹窗，单锁内原子置 `guard.state = AgentState::Idle`、**清 `guard.awaiting_initial_ready = false`**、置 `guard.last_idle_silent = false`、清空 `session_ready_at`/`idle_prompt_stable_since`/`ctrl_c_interrupt_at`、重置触发去重并置 `guard.stop_idle_at = Some(Instant::now())`（预览合流基线同步清 `cold_start_timed_out = false`），返回 `true` 后 `hub.rs` 执行 `mark_stop_hook_hint_locked(...)`。由此保证：没有 `SessionStart` Hook 仅收到首个有效 `Stop`（`silent = false`）的新拉起终端在弹窗不在场时可清标恢复出队，而已就绪终端（`awaiting_initial_ready == false`）完整保留既有 `Stop` Hint、`AgentCompleted` 与蒸馏行为。
+       - **全链路统一 `awaiting_initial_ready` 投递门控（拦截普通/人工/强制投递，保留已就绪终端正常 `Busy` 强投递）**：在冷启动信任等待、`Esc` 回退 `Starting` 及确认信任后待首次就绪整段期间，统一阻断所有绕过路径——① `hub.rs:2206-2213` 人工发送入队判定新增 `&& !term.is_awaiting_initial_ready()` 守卫，不得插入 `ws.forced_deliveries`；② `hub.rs:715-724` 调度循环领取跳过条件新增 `|| term.is_awaiting_initial_ready()`，统一拦下普通、人工与强制队列领取；③ `terminal.rs:2887-2895` `try_inject_bracketed_paste` 最终准入条件新增 `|| (guard.awaiting_initial_ready && self.provider_id != "shell")`（无论 `idle_only` 真假均拦截）。一旦首次就绪或 `attach_hosted` 恢复将 `awaiting_initial_ready` 置 `false`，对已就绪终端正常 `Busy` Turn 期间的人工强投递行为完全保留不受影响。
+       - **真实后续 Turn 清标恢复通知**：仅当首次就绪结算完成后发生正式派发（`inject_bracketed_paste`）、非审批用户提交回车（`is_submit` 且非 `WaitingApproval`）或 `PreToolUse`/`PostToolUse`（`NotifyState { state: Busy }`）时，确保 `awaiting_initial_ready = false` 与 `last_idle_silent = false`；此后真实 `Stop`（`silent = false`）或 Turn 后 `Busy -> Idle` 均置 `last_idle_silent = false` 并触发正常提示。
+       - **`hub.rs` 与 `orca_overlays.rs` 双重抑制**：`ColdStartReady` 与 `TurnIdle` 在 `hub.rs` `start_scheduler_loop` 均置 `changed = true`、在 `!term.is_awaiting_initial_ready()` 下放行待发队列出队并纳入会话探测/同步（`probe_tasks` / `sync_candidates`）；**仅 `TurnIdle`（及 IPC `apply_stop_idle_hook`）加入 `idle_agents` / 调用 `mark_stop_hook_hint_locked()`**；同时 `crates/arbiter-app/src/orca_overlays.rs:359-382` `refresh_orca` 增加 **`!curr.silent_idle`** 守卫，严禁信任确认后的 `WaitingApproval/Busy -> Idle` 误触发「终端已恢复空闲」/「任务已完成响应」通知或 `distill_completed`。
+   - **跨批次流式 ANSI 状态过滤与 DEC 2026 既有 `150ms / 2 MiB` 提交时机（`terminal/stream.rs`）**：
+     - 废除按切片无状态扫描的 `has_visible_text_change(bytes)`，在 `TerminalStream` 内持久化轻量 **跨批次 ANSI 可见性扫描状态**（随 `reset_epoch` 变更才重置，跨 PTY `process_live_pty_batch` 与 `advance_until_terminated` / `apply_bytes` 切片保持 Esc/CSI 参数中间态、OSC/DCS/APC/PM/SOS 字符串态直至 BEL/`\x1b\\`/终结符），彻底避免被分包拆断的控制序列半截参数被误判为可见输出。
+     - 明确 **DEC 2026 同步输出（`CSI ? 2026 h` .. `l`）严格沿用现有 `150ms / 2 MiB` 参数与提交时机**：同步缓冲阶段入账字节（`sync_buffer`）不刷新 `output.visible`；仅当 `TerminalStream::flush` 因收到 `CSI ? 2026 l`、或沿用 `crates/arbiter-swarm/src/terminal/stream.rs:15-16` 与 §4.3.1 既有的 **`SYNC_TIMEOUT = 150ms`** / **`MAX_SYNC_BYTES = 2 MiB`** / `finish` 调用 `apply_bytes` 提交渲染切片时，才经流式扫描器判定并设置 `output.visible`，严禁缩短至 `50ms`/`512KiB` 导致正常帧被提前拆开闪烁。纯控制帧保持 `last_output_at` 不变，含真实可打印文本的混合帧在提交瞬间刷新 `last_output_at`。
+   - **拆分显式 `SessionStart` 与屏幕提示符兜底两条巡检结算路径（`terminal.rs` `try_settle_idle`；IPC `Stop` 走原子 `apply_stop_idle_hook`）**：
+     - **`process_live_pty_batch` 保留 `&& guard.state != AgentState::Starting` 守卫**：非 Stop-Hook 终端在冷启动首波屏幕输出到达时**不得**立即从 `Starting` 抢转为 `Busy`，保持处于 `Starting` 以等待正向就绪门控与 `idle_prompt_stable_since`（~1.5s）稳定判定。
+     - 在 `TermState` 新增 `idle_prompt_stable_since: Option<Instant>`（于 `WaitingApproval`、用户未提交键入、派发写入、显式转 `Busy` 或 `has_idle_input_prompt` 为假时清零；`try_settle_idle` 确认 `has_idle_input_prompt(&guard)` 且尾屏 20 行未命中审批/未信任目录弹窗时 `get_or_insert_with(Instant::now)`），并将 `try_settle_idle` 的两条巡检结算路径明确拆分为独立分支（避免相互掣肘）：
+       - **路径 A · 显式 `SessionStart` 静音就绪（最高优分支，独立于屏幕提示符与键入冷却）**：适用于 `AgentState::Starting` 或 `AgentState::Busy && guard.awaiting_initial_ready`；**前提仅为** `guard.session_ready_at` 满足短防抖（`300~500ms`）且尾屏 20 行未命中审批/未信任目录弹窗（**不要求** `has_idle_input_prompt(&guard)` 成立，亦**不要求** 10s 未提交键入冷却）。满足即转入 `Idle`、清 `awaiting_initial_ready = false`、置 `last_idle_silent = true`、`stop_idle_at = None`，返回 **`IdleSettleOutcome::ColdStartReady`**（保障“有 Hook 但提示符尚未出现/不可识别”场景顺利静音就绪）。
+       - **路径 B · 无显式 Hook 时的屏幕/提示符兜底路径（仅未走路径 A 时判定；显式 `Stop` 走 IPC `apply_stop_idle_hook`）**：
+         - **`Starting -> Idle`（仅允许正向证据，取消“无证据 3.5s 纯静默直接 Idle”宽松放行）**：必须开启 `BRACKETED_PASTE`（`expects_bracketed_paste`）且静默 `>= 1200ms`、非空 `ready_patterns` 命中尾屏且静默 `>= 3500ms`、或 `idle_prompt_stable_since >= 1500ms`（免疫欢迎页扫光动画），且尾屏未命中审批/信任弹窗 -> 清 `awaiting_initial_ready = false`、置 `last_idle_silent = true`、`stop_idle_at = None`，返回 `IdleSettleOutcome::ColdStartReady`；**无任何就绪证据的慢启动维持 `Starting`（不提前转 `Idle` 且由 `awaiting_initial_ready` 统一拦下所有投递）**。
+         - **Stop-Hook 非 Turn 与信任确认后无 Hook `Busy -> Idle`**：要求无未提交键入冷却（`>= 10s`）**且** `has_idle_input_prompt(&guard)` **且**尾屏未命中审批/信任弹窗，同时满足 `ctrl_c_interrupt_at >= 3s`、静默 `>= 5s` 或 `idle_prompt_stable_since >= 5s`（免疫欢迎页动画）任一 -> 若 `awaiting_initial_ready == true` 则清 `awaiting_initial_ready = false`、置 `last_idle_silent = true`、`stop_idle_at = None` 返回 **`IdleSettleOutcome::ColdStartReady`**；否则置 `last_idle_silent = false` 返回 **`IdleSettleOutcome::TurnIdle`**。
+   - **冷启动超时保护的条件契约（区分当前分支 vs 预览合流基线，`hub.rs`、`terminal.rs`）**：
+     - **当前分支（`paseo-ui-settings-library-gateway-sync`）**：不含 `cold_start_timed_out` 状态位与 `CancelScope::ColdStartTimedOut`（不新增在途自动评审跟踪与取消回滚机制）；本分支严格落实正向准入门控与 `Starting` 守卫，保证无正向就绪证据的慢启动维持 `Starting` 不提前放行 `Idle`/不出队。
+     - **已启用 25s 超时保护及取消机制的预览合流基线**：当 `Starting` 持续 `>= 25s`（`COLD_START_TIMEOUT_SECS = 25`）置位 `cold_start_timed_out = true` 并经 `CancelScope::ColdStartTimedOut` 取消回滚自动评审、保留普通待发队列时，任何后续首次就绪路径（含直通 `Starting -> Idle`、显式 `SessionStart`/`Stop`，以及**信任确认后经 `SessionStart` 或 5s 稳定提示符恢复 `Idle`**）均须同步清除 `cold_start_timed_out = false`，仅恢复仍在队列中的普通派发出队，**已被 `CancelScope::ColdStartTimedOut` 取消回滚的自动评审任务保持已取消状态、绝不“复活”重投**。
+
+#### 4.2.7 看板全流程交互升级与细分阶段会话复用（v5）
+1. **需求变更与新建需求弹窗单模式唯一主按钮与智能预选（`crates/arbiter-app/src/modals.rs`）**：
+   - 取消顶部模式切换与底栏双提交按钮冲突，任何模式下底栏仅保留 **`取消` + `1 个唯一蓝色主按钮`**（`⌘+Enter` 严格等价触发该主按钮）；同步收敛 `提案探索`、`BUG 修复` 弹窗为单模式唯一主按钮；
+   - **「发起变更」弹窗智能预选**：顶部两段切换精简为 `只读探索`（底栏主按钮 `开始探索`）与 `修订需求`（底栏主按钮 `更新文档` / `拍板更新`），两模式左下角保留一致会话选择器；尚未探索时默认选中 `只读探索`；检测到存在有效探索摘要落盘或原探索会话在线时，自动默认切换至 `修订需求`（主按钮 `拍板更新`）并预选原探索会话（用户仍可手动切回 `只读探索` 追加分析）；当用户在选中既有探索会话作为显式投递目标时，**显式会话选择优先级高于全局阶段复用策略**；
+   - **「新建需求」弹窗收口**：`需求孵化` 模式底栏仅留 `开始孵化`（取消并排次按钮 `定稿需求`），`直接建变更` 模式仅留 `创建提案`。
+2. **看板 5 主阶段顶栏状态驱动主 CTA、派发目标胶囊、`···` 分区与详情头规范（`crates/arbiter-app/src/board/*.rs`）**：
+   - **5 大 Tab（`需求 | 方案 | 开发 | BUG | 交付`）头部动态单一主按钮 + 外露派发目标胶囊 + 精简 `···` 菜单**：
+     - 在 `需求`、`方案`、`开发` 三个涉及 AI 派发动作的阶段，顶栏主 CTA 左侧外露紧凑 **「派发目标胶囊」**（展示当前生效路由或预选在线会话，点击主按钮前一目了然且可直接切换）；`···` 菜单精简为清晰分区的纯工具菜单（切换/绑定变更、规范与回退工具、协同开关与流转历史）；
+     - `需求` Tab：派发运行中禁用主按钮并显示 `处理中...`；探索摘要就绪自动切换主按钮为 `拍板更新`（活跃/就绪横幅同步提供一步直达）；常规已有提案态主按钮统一称 `发起变更`（消除与弹窗内动作重名）；
+     - `方案` Tab：检测到需求漂移时顶栏主按钮自动升格为 `增量同步`；生成/挑刺/修订运行中禁用主按钮；挑刺通过且已有任务时改称 `进入开发`（缺失任务时称 `生成任务`）；
+     - `开发` Tab：有就绪待办时显示 `开始执行 (N)`；无可用待办或全员执行中时禁用提示；全部完成且无未闭环缺陷时切换为 `前往交付`；
+     - `BUG` Tab：依据阶段状态展示单一主 CTA（`triage` → 归因/生成修复方案、`designing` → 开始修复、`verifying` → 关闭验证）；
+     - `交付` Tab：顶栏刷新操作收敛为纯图标刷新按钮（带明确 Tooltip），避免次级按钮占用主视觉位置。
+   - **详情顶栏严格 `1 主 + 1 次 + ···` 与自然动词统一**：
+     - 统一 5 组自然动词：`推进状态` → `派发执行`、`通过勾选` → `审查通过`、`开发者改需求` → `站内改需求`、`等产品改需求` → `待外部更新`、`需求已吸收` → `无需修复`；
+     - 任务与 BUG 详情头部最多平铺 `1 个主动作 + 1 个高频次动作`，将 `编辑`、`删除`、`认领`、`标记完成`、`反馈方案不足`、`检查更新` 等低频或管理项收口至详情头部 `···` 菜单；消除进行中任务详情头与下方空闲提示条/离线告警横幅的重复按钮。
+   - **子页与空闲提示降噪**：
+     - **「方案 → 挑刺与校验」**：按左侧选中项精确分流动作（「方案挑刺」仅留 `标为通过` / `重新挑刺`，「规范校验」仅留 `重新校验`）；
+     - **「需求 → 变更记录」**：头部仅保留最紧迫的 1～2 个动作，次要动作收进子页 `···`；
+     - **终端空闲提示条**：仅保留 `查看终端` 与 `× 忽略` 两个动作，移除在提示条中内嵌的冗余快捷投递按钮。
+3. **细分阶段会话复用（`<slot>:<sub_stage>`，15 个业务子阶段全覆盖）**：
+   - 在 `crates/arbiter-swarm/src/flow.rs` 中将阶段会话标记（`phase_tag` / `stage_tags`）由粗粒度 3 槽位升级为细粒度 **`<slot>:<sub_stage>`**：
+     - `StageSlot::from_tag(tag)` 必须兼容识别 `<slot>:<sub_stage>` 前缀并映射到对应能力槽位（仍严格对 `code_review:<change_key>` 返回 `None` 维持隔离）；
+     - 完整纳入 15 个细分 `phase_tag`：`planning:discovery`、`planning:proposal`、`planning:amend_explore`、`planning:amend`、`planning:plan`（由规划方案、增量重算与按挑刺修订共享复用）、`planning:overall-design`、`planning:design`、`planning:specs`、`planning:tasks`、`planning:test-plan`、`planning:bug_triage`、`planning:bug_design`、`critic:design`、`code_review:<change_key>`、`implement:apply`、`implement:bug_fix`；
+   - **复用命中与标题解耦规则**：复用匹配仅判定当前活跃存活终端的精确 `phase_tag == target_phase_tag`（与用户自定义重命名的会话标题 `custom_title` 彻底解耦）；对升级前遗留仅带粗粒度标签（无 `:sub_stage` 后缀）的历史终端忽略新细分阶段自动复用，由当前子阶段首跑新建准确标签会话后开始稳定复用（两段式变更中弹窗显式预选原在线探索会话时优先级高于阶段复用策略）。
+4. **待拍板探索上下文持久化闭环与状态条去重（v6，`flow.rs`、`state.rs`、`board/*.rs`）**：
+   - **持久化模型**：在 `crates/arbiter-swarm/src/flow.rs` 的 `FlowRuntimeOverlay` 新增 `#[serde(default)] pub pending_amend_explore: Option<PendingAmendExplore>`，落盘基线 `proposal.md` 内容 SHA-256 指纹、探索摘要文件路径、原探索会话标识（`agent_name` / `session_id`）、关联 BUG IDs 及状态条折起标记 `banner_dismissed`；工作区加载或重启后自动恢复未消费探索上下文，并在 `proposal.md` 摘要指纹/版本号已前进消费时自动清理。
+   - **运行态与就绪态状态条收敛**：触发影响探索期间，主按钮禁用（`处理中...`），需求状态条呈现 `影响探索中 · @agent（运行中）`；原探索目标回归空闲且摘要文件存在未被消费时，切换为 `探索结论已就绪 · @agent`，状态条仅提供点击聚焦跳转原探索终端与右侧 `×` 关闭图标（关闭仅设 `banner_dismissed = true` 隐藏状态条，严禁销毁底层 `pending_amend_explore` 状态，也不在横幅内堆砌多余动作按钮），顶栏主按钮同步稳定为 `拍板更新`；
+   - **弹窗预选、显式放弃与消费清场**：在存在未消费探索上下文时点「拍板更新」或「发起变更」打开弹窗，自动切换 `修订需求`（主按钮 `拍板更新`）、回填摘要路径/内容并预选原在线探索会话与关联 BUG，同时在弹窗内提供显式的 `放弃本轮探索` 清理入口；完成需求更新或点击 `放弃本轮探索` 后立即清空 `pending_amend_explore` 并恢复顶栏 `发起变更`。
+5. **需求与方案冗余漂移横幅清理及开发页单横幅互斥（v6，`board/req_view.rs`、`design_view.rs`、`tasks_view.rs`）**：
+   - **需求页（`req_view.rs:326-338`）**：移除「需求 → 提案」页基于本地基线差异弹出的黄色漂移横幅（`has_local_drift`），改为仅在「变更记录」二级子 Tab 显示轻量小红点提示，且提案详情顶部版本/基线标签支持点击直达「变更记录」；「需求 → 提案」顶部仅当协同模式 Git 远端存在真实可拉取新提交（`can_safe_pull` / `has_remote_update`）时保留外部更新提示横幅；
+   - **方案页（`design_view.rs:426-439`）**：移除与顶栏主 CTA「增量同步」重义冗余的 `design-proposal-drift-banner` 黄色横幅，仅在副栏保留轻量状态指示点与提示；
+   - **开发页（`tasks_view.rs:1943-1961`）**：将 `dispatch_bar_el` 计算提前至 `drift_banner_el` 判定之前，并在 `drift_banner_el` 渲染条件补充 `&& dispatch_bar_el.is_none()`，严格保证顶部活跃派发横幅与「方案已修订 · 待核对任务」黄色横幅单条互斥展示。
+
+#### 4.2.8 OpenSpec 需求文档终态整体融合生成与修订规范（`crates/arbiter-plugin/src/openspec.rs`，v4/v5）
+- 在生成与增量修订 `proposal.md` 提示词模板（`build_proposal_prompt` / `build_amend_prompt` 等）中明确区分「首次立项定稿」与「后续需求修订」并注入强制规范——**终态整体融合（Single Cohesive PRD）**：
+  - 当需求文档已有既有内容进行增量修订时，必须以当前需求唯一终态真相源对正文进行整体融通改写，保持单一 `# 需求标题`、连贯的业务模块章节与一张统一的 `## 验收标准` 完整表格；
+  - 被推翻或调整的旧条款必须**原地改写或直接删除**，不得残留对比旧版调整过程的补丁式措辞；**严禁**在正文、标题、能力列表或验收标准中夹带版本补丁标签（如 `[v4]`/`v5 新增`）或内部探索代号，版本演进历史严格收口至文末唯一的 `## 变更记录` 表格。
 
 ---
 
@@ -395,7 +532,11 @@ stateDiagram-v2
      - 统一 Triggers 引擎：`TerminalTriggerRule { id, pattern, case_sensitive, action: TriggerAction { ApprovalDetect, Highlight { fg, bg }, Notify { title } }, enabled }`，整合原有 6 条内置审批正则与自定义规则；
      - `extract_grid_text_with_mode` / `extract_grid_text_from_term` 选区提取升级：
        - **宽字符起点边界对齐**：提取选区时，若起点 `col_start > 0` 落于 `Flags::WIDE_CHAR_SPACER`，先将 `col_start -= 1` 对齐至完整全角字符主格（`Raw` 与 `Smart` 模式均生效，防止丢首字）；
-       - **复制行合并模式 `CopyLineJoinMode { Raw, Smart }`**：保留 `extract_grid_text` 默认走 `Raw`（供列选区、旁聊上下文摘录及「原样复制」使用）；`Smart` 模式在 `WRAPLINE` 正常拼接之外，对未带 `WRAPLINE` 但明显属于 TUI（Ink/Ratatui/Bubbletea）自然语言词折行的相邻行执行保守智能合并：剥离续行公共左缩进（`trim_start`），CJK/全角字符相邻直接拼接、ASCII 词间补单空格；遇到空行、代码块围栏（```` ``` ```` / `~~~`）、列表/标题/引用/复选框项（`- `、`* `、`+ `、`• `、`1. `、`# `、`> `、`[ ]`/`[x]` 等）、表格/Box-Drawing 框线、命令提示符/日志时间戳/Diff 行、缩进层级突变或未接近折行右边界的短行/强句末标点结尾行时严格保留换行。
+       - **复制行合并模式 `CopyLineJoinMode { Raw, Smart }`**：保留 `extract_grid_text` 默认走 `Raw`（供列选区、旁聊上下文摘录及「原样复制」使用）；`Smart` 模式在 `WRAPLINE` 正常拼接之外，对未带 `WRAPLINE` 但明显属于 TUI（Ink/Ratatui/Bubbletea）自然语言词折行的相邻行执行智能合并（v4 升级语义）：
+        1. 剥离续行缩进后，**列表项内部软折行正常合并**（如 `- 第一条...` 后紧接同段缩进折行续行应合并为完整列表项；仅在下一行本身开启**新的**列表项/标题/引用/复选框/代码块围栏/表格框线/命令提示符/Diff 行前保留换行）；
+        2. **以排版词宽语义判定软折行**（弃用固定硬编码列宽门槛）：结合当前终端网格参考右边界与「当前行尾部剩余列宽 < 下一行首个不可拆单词块显示宽度（含前导空白/短词越界测算）」识别 Ink/Ratatui 因词长触边产生的提前换行，同时兼顾长段落参考宽度；
+        3. **放宽标点与括号断行、收窄特殊符号误伤**：仅句号/问号/感叹号等明确强终结符且明显未贴近折行右边界时保留换行；取消对普通逗号/冒号/括号/引语行尾行的保守硬断开；`>` / `|` / `@` / `<` 仅在真实命中 Markdown 引用块、Markdown 表格分隔、日志/Diff 标记或终端命令提示符上下文时触发断行，避免正文内含上述字符被误折断；
+        4. **中英词边界单空格规则**：相邻行拼接处若两端均为 CJK/全角字符则直接无缝拼接；若涉及 ASCII 单词且原始折行处于词边界（一侧英文词尾、另一侧为中文或另一英文词首），保留/补足**单个空格**（如 `使用 Codex 模型` 复制后保持清晰词距，而英文连字符/明确无空格半词按原逻辑处理）。
 
 #### 4.3.2 渲染性能、排版与交互设计（`terminal_view.rs` & `swarm_view.rs` & `ui_tokens.rs`）
 - **鼠标透传**：`on_mouse_down` / `on_mouse_move` / `on_mouse_up` 在鼠标追踪开启时按 `snap.sgr_mouse`（`\x1b[<{btn};{col};{row}M/m`）或 X10（`\x1b[M...`）编码坐标（1-based）写入 PTY（1002 仅按下移动报告，1003 悬停移动均报告）。按住 `Shift` 可在本地框选。Agent 窗格普通右击保留选区并打开 Arbiter 菜单，`Option/Alt + 右击` 向 PTY 透传普通右键。Shell 窗格按原有规则透传右键。
@@ -414,7 +555,7 @@ stateDiagram-v2
 - **字体族、主题与原生手感**：
   - `TerminalPrefsConfig`（`~/.arbiter/terminal.json`，全 `#[serde(default)]`）扩展：`font_family`（默认自动选 `"Menlo"` / `"JetBrains Mono"` 等本机可用等宽字体）、`fallback_fonts`（Nerd Font / CJK 回退链表）、`line_height_scale`（默认 `1.45`）、`ligatures: bool`（默认 `false`）、`theme_id: String`（内置 `arbiter-dark`、`catppuccin-mocha`、`tokyo-night`、`one-dark`、`github-light`、`catppuccin-latte` 及 `"system-auto"`）、`min_contrast: f32`、`cursor_style`、`cursor_blink`、`option_as_meta: OptionAsMeta { None, Left, Both }`、`copy_on_select: bool`、`smart_copy_unwrap: bool`（默认 `true`）、`scroll_on_keystroke: bool`、`shell_integration: bool`、`confirm_close_active: bool`、`dim_inactive_panes: bool`、`word_separators: String`、`triggers: Vec<TerminalTriggerRule>`。
   - Box-Drawing（`U+2500..=U+257F`）与 Block Elements（`U+2580..=U+259F`）使用像素级对齐几何矩形/线段直绘，消除行间 1px 缝隙。
-  - 交互安全：`Option+拖拽` 启用矩形列选区；默认 `⌘C`（非 macOS `Ctrl+Shift+C`）、`copy_on_select` 与右键「复制」遵循 `smart_copy_unwrap`，终端右键菜单新增「原样复制（保留换行）」并配独立快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）始终走 `CopyLineJoinMode::Raw`；非 `bracketed_paste` 下粘贴含 `\n` 的多行文本时弹出防误执行确认框（显示待粘贴行预览）；当 `display_offset > 0` 回看历史时，任何流式输出严禁改变 `display_offset`（严格锁死视口）；关闭终端前若 `has_active_children()` 为真且开启 `confirm_close_active` 则弹窗确认；多窗格下非聚焦窗格叠加轻量半透明遮罩（`opacity 0.12`），开启广播输入时外框强制渲染 `2px` 醒目红框并在顶栏/pane 顶部显示「广播输入中」警示条。
+  - 交互安全：`Option+拖拽` 启用矩形列选区；默认 `⌘C`（非 macOS `Ctrl+Shift+C`）、`copy_on_select` 与右键「复制」遵循 `smart_copy_unwrap`，终端右键菜单新增「原样复制（保留换行）」并配独立快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）始终走 `CopyLineJoinMode::Raw`；**v6 PTY 纯图片粘贴回归 AI CLI 原生行为与 Shell 兜底（`terminal_view.rs` `paste_from_clipboard` / `on_key_down`）**：当剪贴板仅包含纯位图截图（无 `ExternalPaths` 且无纯文本）且当前终端为交互式 AI CLI / TUI（`provider_id != "shell"`）时，严禁将位图静默落盘至 `~/.arbiter/clipboard/paste-*.png` 后改插文件路径字符串，而是透传原生图片粘贴按键信号（保障 `Ctrl+V` / `⌘V` 在 Kitty Keyboard 协议下对 `agy`/`claude`/`codex`/`gemini`/`opencode` 等按原生图片块交互生效）；Finder/文件管理器复制的文件列表与窗口拖拽路径格式化保留不变；仅针对纯 `shell` 会话（`provider_id == "shell"`）或显式通过右键菜单「粘贴图片为路径」触发时，方保留截图写盘并插入引号转义路径的兜底行为；非 `bracketed_paste` 下粘贴含 `\n` 的多行文本时弹出防误执行确认框（显示待粘贴行预览）；当 `display_offset > 0` 回看历史时，任何流式输出严禁改变 `display_offset`（严格锁死视口）；关闭终端前若 `has_active_children()` 为真且开启 `confirm_close_active` 则弹窗确认；多窗格下非聚焦窗格叠加轻量半透明遮罩（`opacity 0.12`），开启广播输入时外框强制渲染 `2px` 醒目红框并在顶栏/pane 顶部显示「广播输入中」警示条。
 
 ---
 
@@ -422,7 +563,11 @@ stateDiagram-v2
 
 #### 4.4.1 外科同步引擎、仅保留指令、本机扫描导入与按需刷新
 - **仅保留「指令」暂移除「规则」（v3）**：资源库第 1 页签精简命名为「指令（Instructions）」，UI、本机导入与同步入口暂时移除「规则（Rules）」按钮、表单与展示概念（磁盘既有 `library/rules/*.md` 物理文件与既有 CLI 兼容结构保持非破坏性留存，不作迁移删除）。
-- **本机已有 Agent 配置一键扫描并导入（v3）**：新增本机扫描发现器 `scan_local_agent_configs()`，自动探测 `~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.grok/`、`~/.config/opencode/` 等已安装 Agent 目录下的现有指令文档、Skills 目录与 MCP Server 定义，在 UI 弹出扫描结果预览弹窗，支持按项勾选并一键导入至 `~/.arbiter/library/`。
+- **本机已有 Agent 配置一键扫描并导入（v3/v6）**：新增本机扫描发现器 `scan_local_agent_configs()`，自动探测 `~/.claude/`、`~/.codex/`、`~/.gemini/`、**`~/.gemini/config/`**、`~/.grok/`、`~/.config/opencode/` 等已安装 Agent 目录下的现有指令文档、Skills 目录与 MCP Server 定义，在 UI 弹出扫描结果预览弹窗，支持按项勾选并一键导入至 `~/.arbiter/library/`。
+- **登录 Shell 统一本机已安装 Agent 探测、去共享目录误判与 Antigravity CLI 路径校正（v6，`arbiter-library/src/{scope.rs,agents.rs,mcp/local_scan.rs}`、`library_view.rs`）**：
+  - **统一登录 Shell `PATH` 探测**：`arbiter-library` 本机已安装 Agent 探测与「设置 → Agent 与协同」共享同一套完整登录 Shell（`login_shell_path`）可执行命令解析能力，消除桌面 GUI 进程因精简 `PATH` 导致的漏判盲区，资源库「仅已安装」筛选芯片直接基于该统一探测器判定；
+  - **消除 `~/.gemini/` 共享父目录对 `Gemini` 的误判**：由于 `~/.gemini/` 同时承接 `agy`（Antigravity）与 `gemini` 子目录，**严禁仅因 `~/.gemini/` 目录存在就判定 `gemini` 已安装**——`Gemini` 的已安装判定 MUST 校验 `gemini` 可执行二进制存在；
+  - **`Antigravity (agy)` 探测与真实 CLI 路径校正**：`agy` 探测同时覆盖 `agy` 可执行二进制与 `~/.gemini/antigravity-cli/`、`~/.gemini/config/`、`~/.gemini/antigravity/` 数据目录；将 `arbiter-library/src/agents.rs` 中 `agy` 的指令、Skills 与 MCP 目标/探测路径校正为真实 Antigravity CLI 路径 `~/.gemini/config/`（如 `~/.gemini/config/AGENTS.md` / `~/.gemini/config/skills/` / `~/.gemini/config/mcp_config.json` / `~/.gemini/config/hooks.json`），当本机共存 IDE 目录 `~/.gemini/antigravity/` 时按目标兼容写入并纳入审计追踪。
 - **取消 10s 常驻后台扫描，改为按需刷新（v3）**：彻底移除 `library_view.rs` 中每 10 秒全盘定时扫描全部项目的后台定时器；仅在打开资源库页签、执行显式导入/保存/同步/探测操作或应用窗口重新聚焦时按需触发增量刷新。
 - **区分「受管写入目标（`write_target`）」与「宿主机外部实际读取者集合（`effective_readers`）」**（守住原有全覆盖与条件回退安全红线）：
   - 用户是否在 Arbiter 内设置 `provider.enabled = false`（`provider.rs:1621` 仅控制是否在 Arbiter UI 中隐藏启动项）**绝不能阻止用户在终端中直接启动宿主机已安装的外部 CLI**！同时，外部 CLI 往往不仅读单一固定路径，还存在**条件回退读取**——例如外部 OpenCode 会原生读取 `<proj>/AGENTS.md`，而**当 `<proj>/AGENTS.md` 不存在时，OpenCode 会自动回退读取 `<proj>/CLAUDE.md`**（见 `opencode.ai/docs/instructions#claude-md-fallback`）；`codex`、`hermes` 亦在外部终端直接读取 `<proj>/AGENTS.md`。
@@ -440,7 +585,7 @@ stateDiagram-v2
 | :--- | :--- | :--- | :--- | :--- |
 | `claude` | `~/.claude/CLAUDE.md` / `<proj>/CLAUDE.md`（无 `AGENTS.md` 时外部 OpenCode 会条件回退读取） | `~/.claude/skills/` / `<proj>/.claude/skills/` | `~/.claude.json` (`mcpServers`) / `<proj>/.mcp.json` | `~/.claude/settings.json` (`hooks.PreToolUse`) |
 | `codex` | `~/.codex/AGENTS.md` / `<proj>/AGENTS.md` | `~/.codex/skills/` / `<proj>/.agents/skills/` | `~/.codex/config.toml` (`[mcp_servers.*]`) | `~/.codex/hooks.json` / 指令映射 |
-| `agy` | `~/.gemini/antigravity/rules/arbiter.md` / `<proj>/.agent/rules/arbiter.md` | `~/.gemini/antigravity/skills/` / `<proj>/.agent/skills/` | `~/.gemini/antigravity/mcp_config.json` | `~/.gemini/config/hooks.json` / plugin hooks |
+| `agy` | `~/.gemini/config/AGENTS.md`（IDE 共存兼容 `~/.gemini/antigravity/rules/arbiter.md`）/ `<proj>/.agent/rules/arbiter.md` | `~/.gemini/config/skills/`（IDE 兼容 `~/.gemini/antigravity/skills/`）/ `<proj>/.agent/skills/` | `~/.gemini/config/mcp_config.json`（IDE 兼容 `~/.gemini/antigravity/mcp_config.json`） | `~/.gemini/config/hooks.json` / plugin hooks |
 | `gemini` | `~/.gemini/GEMINI.md` / `<proj>/GEMINI.md` | `~/.gemini/skills/` | `~/.gemini/settings.json` (`mcpServers`) | `~/.gemini/settings.json` (`hooks.PreToolUse`) |
 | `cursor-agent` | `~/.cursor/rules/arbiter.mdc` / `<proj>/.cursor/rules/` | `~/.cursor/skills/` / `<proj>/.cursor/skills/` | `~/.cursor/mcp.json` / `<proj>/.cursor/mcp.json` | `~/.cursor/hooks.json` |
 | `opencode` | `~/.config/opencode/AGENTS.md` / `<proj>/.opencode/arbiter-rules.md`（真独享；原生亦读 `AGENTS.md`，无后者时回退读 `CLAUDE.md`） | `~/.config/opencode/skills/` | `~/.config/opencode/opencode.json` (`mcp`) | `~/.config/opencode/hooks/` 或 plugin 配置 |
@@ -602,7 +747,7 @@ fn select_candidate(group, candidates, session_key, now):
 | 资源库资产（`instructions/`、`skills/`、`mcp.json`、`rtk.json`、`memories/` 含 tombstone，历史 `rules/` 按需兼容） | 工作区/项目本机绝对路径（`projects.json` `root_path`/`cwd`、`worktree-bases.json`） |
 | `terminal.json`（字体/主题/配色/Triggers/手感偏好）与 `app-prefs.json`（含侧栏快捷入口偏好 `rail_pinned_entries`） | 单机二进制与工具覆写路径（`java_lsp.json` 路径、`openspec-cli.json` 本机命令） |
 | 供应商池非机密定义 + E2EE 加密后的 `credentials.json` + 路由组 | 派生与环境缓存（`cache/*`、`cli-env-cache.json`、`model-cache.json`、本地构建与临时派生索引缓存） |
-| 自定义 Provider `providers/*.toml` 与 `stage_agent_routes.json` | 运行时临时态（`run/*`、`prompts/*`、`gateway/ledger/*.jsonl`、终端历史、日志） |
+| 自定义及内置扩展 Provider `providers/*.toml`（含 `auto_approve` / `auto_approve_args` 配置）与 `stage_agent_routes.json` | 运行时临时态（`run/*`、`prompts/*`、`gateway/ledger/*.jsonl`、终端历史、日志） |
 
 - **网关凭据**：本机用独立设备密钥加密 `gateway/credentials.json`。同步将凭据映射写入 E2EE 信封，在目标设备用其本机密钥重新加密。`gateway/credentials.key` 不进入同步范围。
 - **E2EE 信封格式**：使用 `Argon2id`（`m_cost=65536 KiB, t_cost=3, p_cost=1`）+ 随机 16B `salt` 从用户主密码派生 256-bit 主密钥（可选存入系统钥匙串免每次输入），每个条目独立随机 12B `nonce` 经 `AES-256-GCM` 加密，附 `item_sha256`（明文哈希用于增量去重与三路比较，但不泄露条目内容）：
@@ -654,4 +799,7 @@ fn select_candidate(group, candidates, session_key, now):
 5. **全局接管防断网恢复、默认退出闭环、跨风味严格互斥与网关三态探活**：未开启常驻后台时 `KillAll` 与 `state.rs:4740` 无忙碌默认退出均须按租约三态逐键还原并停机；跨风味共享外部文件经 `.lock` 严格互斥拒绝；单风味严格区分 `Applying` 未完成事务（`tx_pid`）与 `Active` 服务网关宿主，经 `probe_lease_gateway` 判定三态——`GatewayAlive` 直接 Attach 复用，`GatewayUnverifiedTransient`（如单次 500ms 健康探活超时）严禁误回滚，保留接管与租约并退避重探/告警提示人工处理，仅 `Applying` 中断或 `GatewayConfirmedDead`（宿主已退出或身份失效）才按三态 WAL 自动还原并保留用户他键手改。
 6. **E2EE 解密失败、强条件阻断与分片条目因果收敛**：主密码错误导致 `AES-256-GCM` 标签校验失败时立即中止合并；WebDAV 不支持强 ETag + `If-Match` 时绝不退化 `If-Unmodified-Since` 而是显式阻断或引导切分片模式；分片模式以条目级 `item_vv` + `unresolved_siblings` 保留未决冲突（无关更新不污染未决冲突条目因果关系），回读确认后推进已解决基线。
 7. **跨风味与向下兼容回滚**：全量新增配置（`terminal.json`、`providers/*.toml`、`app-prefs.json`）均带 `#[serde(default)]` 且 `DATA_SCHEMA_VERSION` 保持 `1`，确保 `Arbiter`（`~/.arbiter/`）与 `Arbiter Test`（`~/.arbiter-test/`）双开零碰撞，按波次独立功能开关可逐项回滚关闭。
-8. **v2 增量配置兼容与保守智能复制兜底**：移除 `AppPrefsConfig.system_notifications` 活跃字段，因 `AppPrefsConfig` 无 `deny_unknown_fields`（已核验），旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略而不触发默认配置重置；终端跨行智能合并复制严格坚持保守判定（宁可保留换行也不误拼代码块/列表/表格/提示符），并提供右键菜单「原样复制（保留换行）」、快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）及「设置 → 终端与快捷键」总开关三重兜底。
+8. **v2 增量配置兼容与保守智能复制兜底**：移除 `AppPrefsConfig.system_notifications` 活跃字段，因 `AppPrefsConfig` 无 `deny_unknown_fields`（已核验），旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略而不触发默认配置重置；终端跨行智能合并复制提供右键菜单「原样复制（保留换行）」、快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）及「设置 → 终端与快捷键」总开关三重兜底。
+9. **v4/v5 免审批配置边界、历史审批残留消退与细分阶段向后兼容**：`auto_approve` 默认开启但不强迫盲注——已验证默认免审批参数的 6 款内置 Provider（`claude`、`codex`、`agy`、`grok`、`cursor-agent`、`gemini`）按规范注入，而 `opencode` 及其他自定义/未验证 CLI `auto_approve_args` 安全留空 `[]`；Codex 恢复会话必须保证 `-a never -s workspace-write` 置于 `resume` 子命令前，且尊重用户显式设置 `auto_approve = false` 或手动传入同类权限标志时的去重优先权；尾屏 20 行扫描需配合触发消退与工具恢复 Hook/单键审批退场，防止屏幕上部尚未滚走的历史审批询问文本反复误触发 `WaitingApproval`；旧会话仅携带粗粒度 `phase_tag`（如仅 `"planning"` 无 `:sub_stage`）时**不参与**新细分阶段自动复用，确保阶段切换零串台。
+10. **v6 单通道反馈、探索状态兼容、探测去误判与 PTY 原生贴图降级边界**：`关于与更新` 约 8s 自动消退计时器在离页或发起下次检查时必须取消/丢弃旧句柄避免覆盖新结果；存量 `flows/*.json` 缺省 `pending_amend_explore` 时反序列化为 `None` 不影响旧变更加载，`×` 隐藏状态条仅更新 `banner_dismissed` 且重启后在未消费前仍恢复「拍板更新」上下文；`Gemini` 仅存在 `~/.gemini/` 时必须判定未安装而不因父目录误报，GUI 受限于精简环境无法探测时自动走登录 Shell 解析；PTY 纯图片粘贴遇到纯 `shell` 会话、右键「粘贴图片为路径」及 Finder 文件列表复制时保持落盘/路径插入兜底，确保日常终端脚本使用不受影响。
+11. **v7 冷启动跨信任统一门控、三态挂接边界、IPC Stop 原子清标与条件超时边界**：`HostTerminalMeta` 新增 `#[serde(default)] initial_ready_confirmed: Option<bool>`（`spawn` 非 `shell` 置 `Some(false)`，首次就绪清标后经 `sync_host_meta()` 持久化为 `Some(true)`）；`attach_hosted` 严格按三态区分恢复——`Some(true)` 放行既有 `Idle` 出队并保留实时审批阻塞，`Some(false)` 严禁靠 `last_output_age_ms >= 3500` 静默推断 `Idle` 而是恢复 `Starting`/`WaitingApproval` 继续留队直至正向就绪，`None` 旧宿主记录**彻底移除 `first_message_sent`/`session_id` 证据规则**，弹窗分支一律保 `awaiting_initial_ready = true`，无弹窗仅凭重放当前进程正向屏显/模式证据（`BRACKETED_PASTE` / `ready_patterns` / `has_idle_input_prompt`）兼容恢复既有会话，无正向证据（含仅带预分配 ID 或 `resume` 初值且静默 `>= 3.5s`）按 `Starting` + `awaiting_initial_ready = true` Fail-Closed；新拉起非静音 IPC `NotifyState { Idle, silent: false }` 改走原子 `apply_stop_idle_hook`（有在场弹窗拒转，无弹窗原子转 `Idle` 清 `awaiting_initial_ready` 并同步 `Some(true)`）；冷启动 `Esc` 回 `Starting` 并保持 `awaiting_initial_ready = true`，三处投递门控阻断冷启动期普通/人工/强制投递（已就绪保留 `Busy` 强投递）；`try_settle_idle` 拆分显式 `SessionStart` 与 5s 提示符兜底；`TerminalStream` 沿用 `150ms`/`2 MiB`；预览合流基线在任意首次就绪恢复均清标恢复在队普通派发、不复活已取消自动评审。

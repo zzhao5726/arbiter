@@ -13,6 +13,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::{FrontmatterPlugin, TextView};
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,8 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::subbar::{
-    render_board_subbar, render_compact_list_row, render_drift_banner, render_dual_pane_workspace,
-    SubbarItem,
+    SubbarItem, render_board_subbar, render_compact_list_row, render_dual_pane_workspace,
 };
 use crate::state::{
     decode_markdown_image_local_path, is_image_preview_file, resolve_markdown_image_source,
@@ -122,6 +122,13 @@ fn bug_stage_tone<'a>(tokens: &'a UiTokens, stage: &str) -> &'a SemanticTone {
     }
 }
 
+fn bug_stage_label(stage: &str) -> &str {
+    match stage {
+        "等产品改需求" => "待外部更新",
+        other => other,
+    }
+}
+
 fn bug_event_action_label(action: &str) -> &str {
     match action {
         "reported" => "提报缺陷",
@@ -131,11 +138,11 @@ fn bug_event_action_label(action: &str) -> &str {
         "revision_dispatched" => "派发修订",
         "revision_synced" => "方案已同步",
         "fix_task_linked" => "关联修复任务",
-        "req_external_pending" => "等产品改需求",
+        "req_external_pending" => "待外部更新",
         "req_local_amending" => "发起需求修订",
         "req_proposal_synced" => "关联需求提案",
         "req_amend_bound" => "绑定需求修订",
-        "closed_absorbed" => "需求已吸收关闭",
+        "closed_absorbed" => "无需修复",
         "closed" | "closed_verified" => "验证通过关闭",
         "reopened" => "重开缺陷",
         other => other,
@@ -283,11 +290,8 @@ fn has_external_proposal_update(
     if app.external_proposal_drift.as_ref().is_some_and(|d| {
         d.local_drifted
             || !d.diff_unified.trim().is_empty()
-            || d.remote_probe.as_ref().is_some_and(|p| {
-                p.behind_count > 0
-                    || p.default_branch_behind_count > 0
-                    || !p.default_branch_proposal_diff.trim().is_empty()
-            })
+            || d.has_upstream_update()
+            || d.has_default_branch_update()
     }) {
         return true;
     }
@@ -420,6 +424,120 @@ fn collect_bug_attachments(
 }
 
 /// BUG 独立双栏工作台视图
+fn visible_bug_stage(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    bug: &BugRecord,
+    tasks: &[FlowTask],
+) -> Option<&'static str> {
+    let stage = bug_stage(bug, tasks);
+    let tab = app
+        .board_bug_filter
+        .get(&ws_id)
+        .copied()
+        .unwrap_or_default();
+    (bug_matches_tab(stage, tab)
+        && app
+            .board_bug_severity_filter
+            .is_none_or(|severity| severity == bug.severity)
+        && bug_matches_query(bug, &app.board_bug_search))
+    .then_some(stage)
+}
+
+fn bug_list_order(bug: &BugRecord) -> (bool, u8, std::cmp::Reverse<u32>) {
+    (
+        bug.closed_at.is_some(),
+        bug_severity_rank(bug.severity),
+        std::cmp::Reverse(bug.id),
+    )
+}
+
+pub(super) fn render_bugs_primary_cta(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let (bugs, tasks) = app.hub.flow_bugs(ws_id);
+    let selected = app.board_selected_bug_id.get(&ws_id).copied();
+    let bug = bugs
+        .iter()
+        .filter_map(|bug| visible_bug_stage(app, ws_id, bug, &tasks).map(|stage| (bug, stage)))
+        .min_by_key(|(bug, _)| (Some(bug.id) != selected, bug_list_order(bug)));
+    let button = Button::new("board-primary-bugs")
+        .primary()
+        .with_size(Size::XSmall);
+    let Some((bug, stage)) = bug.filter(|(bug, _)| bug.closed_at.is_none()) else {
+        return button
+            .label("提 Bug")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_bug_modal(window, cx);
+            }))
+            .into_any_element();
+    };
+    let bug_id = bug.id;
+    match stage {
+        "待归因" => {
+            let cfg = app.hub.workspace_flow_config(ws_id);
+            button
+                .label("归因")
+                .disabled(cfg.mode == FlowMode::Scratch || cfg.active_change.is_none())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.bug_dispatch_triage(bug_id, window, cx);
+                }))
+        }
+        "待验证" => button
+            .label("关闭验证")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.bug_verify_pass(bug_id, cx);
+            })),
+        "等产品改需求" => {
+            button
+                .label("关联更新")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.link_external_proposal_for_bug(bug_id, cx);
+                }))
+        }
+        "待分流" | "修订中"
+            if bug
+                .triage
+                .as_ref()
+                .is_some_and(|triage| triage.kind == BugKind::Requirement) =>
+        {
+            button
+                .label("站内改需求")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_amend_requirement_modal_for_bug(bug_id, window, cx);
+                }))
+        }
+        "修订中"
+            if bug
+                .triage
+                .as_ref()
+                .is_some_and(|triage| triage.kind == BugKind::Design) =>
+        {
+            button
+                .label("生成修复方案")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dispatch_bug_design_revision(window, cx);
+                }))
+        }
+        _ => {
+            let fix_is_ready = bug.fix_task_key.as_ref().is_some_and(|key| {
+                tasks
+                    .iter()
+                    .any(|task| &task.key == key && task.status == SwarmTaskStatus::Todo)
+            });
+            button
+                .label("开始修复")
+                .disabled(bug.revision_pending || !fix_is_ready)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.bug_dispatch_fix(bug_id, window, cx);
+                }))
+        }
+    }
+    .into_any_element()
+}
+
 pub(crate) fn render_bugs_view(
     app: &mut ArbiterApp,
     window: &mut Window,
@@ -644,30 +762,10 @@ pub(crate) fn render_bugs_view(
 
     let mut filtered: Vec<(BugRecord, &'static str)> = all_bugs
         .iter()
-        .filter_map(|b| {
-            let st = bug_stage(b, &tasks);
-            if !bug_matches_tab(st, active_tab) {
-                return None;
-            }
-            if let Some(sev) = app.board_bug_severity_filter
-                && b.severity != sev
-            {
-                return None;
-            }
-            if !bug_matches_query(b, &app.board_bug_search) {
-                return None;
-            }
-            Some((b.clone(), st))
-        })
+        .filter_map(|b| visible_bug_stage(app, ws_id, b, &tasks).map(|stage| (b.clone(), stage)))
         .collect();
 
-    filtered.sort_by_key(|(b, _)| {
-        (
-            b.closed_at.is_some(),
-            bug_severity_rank(b.severity),
-            std::cmp::Reverse(b.id),
-        )
-    });
+    filtered.sort_by_key(|(b, _)| bug_list_order(b));
 
     let selected_bug_id = app
         .board_selected_bug_id
@@ -711,7 +809,9 @@ pub(crate) fn render_bugs_view(
             bug_severity_tone(&tokens, bug.severity).fg
         };
         let prefix = SharedString::from(format!("{} BUG-{}", bug.severity.as_str(), bid));
-        let trailing = ui_tokens::status_pill(stage, bug_stage_tone(&tokens, stage)).into_any_element();
+        let trailing =
+            ui_tokens::status_pill(bug_stage_label(stage), bug_stage_tone(&tokens, stage))
+                .into_any_element();
         let ls = ls_for_rows.clone();
         render_compact_list_row(
             SharedString::from(format!("bug-row-{bid}")),
@@ -920,28 +1020,40 @@ fn render_bug_detail_pane(
         .and_then(|k| tasks.iter().find(|t| t.key == k));
     let fix_status = fix_task.map(|t| t.status);
 
-    // 顶部外部需求更新提示横幅（当处于「等产品改需求」且探测到变更时）
     let ext_update_detected = stage == "等产品改需求"
         && has_external_proposal_update(app, ws_id, overlay, snap);
     let top_banner = ext_update_detected.then(|| {
-        let btn_lbl = if is_local_mode {
-            "一键关联"
-        } else {
-            "拉取关联"
-        };
-        render_drift_banner(
-            SharedString::from(format!("bug-{bug_id}-ext-drift-banner")),
-            &tokens.warning,
-            "检测到外部需求更新",
-            btn_lbl,
-            move |this, _, cx| {
-                this.link_external_proposal_for_bug(bug_id, cx);
-            },
-            cx,
-        )
+        h_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(px(ui_tokens::RADIUS_MD))
+            .border_1()
+            .border_color(tokens.warning.border)
+            .bg(tokens.warning.bg)
+            .text_xs()
+            .text_color(tokens.warning.fg)
+            .child(Icon::new(LucideIcon::GitPullRequest).size(px(14.)))
+            .child("检测到外部需求更新")
     });
+    let external_pending = bug.req_change_status == Some(BugReqChangeStatus::ExternalPending);
+    let local_amending = bug.req_change_status == Some(BugReqChangeStatus::LocalAmending);
+    let open_inline_req = {
+        let local_state = local_state.clone();
+        let input = inline_req_input.clone();
+        move |app: &mut ArbiterApp, action, window: &mut Window, cx: &mut Context<ArbiterApp>| {
+            app.bug_pending_action = None;
+            local_state.update(cx, |state, cx| {
+                state.inline_req_action = Some((bug_id, action));
+                input.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.focus(window, cx);
+                });
+            });
+            cx.notify();
+        }
+    };
 
-    // 核心主动作按钮区（2–6 字短语）
     let mut header_actions = h_flex().flex_shrink_0().items_center().gap_2();
     if bug.closed_at.is_none() {
         if !confirmed {
@@ -1014,152 +1126,72 @@ fn render_bug_detail_pane(
                         || stage == "等产品改需求"
                         || stage == "修订中" =>
                 {
-                    let req_status = bug.req_change_status;
-                    if req_status == Some(BugReqChangeStatus::ExternalPending) {
-                        let link_label = if is_local_mode {
-                            "一键关联"
-                        } else {
-                            "拉取关联"
-                        };
-                        let ls_abs = local_state.clone();
-                        let req_in_abs = inline_req_input.clone();
-                        header_actions = header_actions
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-link-ext")))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::GitPullRequest)
-                                    .label(link_label)
-                                    .tooltip(if is_local_mode {
-                                        "检测本地 proposal.md 变化并关联到当前 Bug"
-                                    } else {
-                                        "拉取远端 proposal.md 更新并关联到当前 Bug"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.link_external_proposal_for_bug(bug_id, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-probe")))
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::RefreshCw)
-                                    .label("检查更新")
-                                    .disabled(app.external_drift_probing)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.check_external_proposal_drift(true, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-absorbed")))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .label("需求已吸收")
-                                    .tooltip("需求已吸收·无需修复任务")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.bug_pending_action = None;
-                                        ls_abs.update(cx, |s, cx| {
-                                            s.inline_req_action = Some((bug_id, InlineReqAction::CloseAbsorbed));
-                                            req_in_abs.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                                i.focus(window, cx);
-                                            });
-                                        });
-                                        cx.notify();
-                                    })),
-                            );
-                    } else if req_status == Some(BugReqChangeStatus::ProposalSynced) {
-                        let ls_abs = local_state.clone();
-                        let req_in_abs = inline_req_input.clone();
-                        header_actions = header_actions
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-absorbed")))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::CircleCheck)
-                                    .label("需求已吸收")
-                                    .tooltip("需求已吸收·无需修复任务")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.bug_pending_action = None;
-                                        ls_abs.update(cx, |s, cx| {
-                                            s.inline_req_action = Some((bug_id, InlineReqAction::CloseAbsorbed));
-                                            req_in_abs.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                                i.focus(window, cx);
-                                            });
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-dev-amend")))
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .label("开发者改需求")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_amend_requirement_modal_for_bug(bug_id, window, cx);
-                                    })),
-                            );
+                    if external_pending {
+                        header_actions = header_actions.child(
+                            Button::new("bug-hdr-link-ext")
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::GitPullRequest)
+                                .label(if is_local_mode {
+                                    "一键关联"
+                                } else {
+                                    "拉取关联"
+                                })
+                                .tooltip(if is_local_mode {
+                                    "检测本地 proposal.md 变化并关联到当前 Bug"
+                                } else {
+                                    "拉取远端 proposal.md 更新并关联到当前 Bug"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.link_external_proposal_for_bug(bug_id, cx);
+                                })),
+                        );
                     } else {
-                        // 待分流 (None) 或 LocalAmending
-                        let ls_ext = local_state.clone();
-                        let req_in_ext = inline_req_input.clone();
-                        let ls_abs = local_state.clone();
-                        let req_in_abs = inline_req_input.clone();
-                        header_actions = header_actions
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-dev-amend")))
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::FilePenLine)
-                                    .label("开发者改需求")
-                                    .tooltip("携带当前 Bug 上下文发起站内需求变更并精准绑定回写")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_amend_requirement_modal_for_bug(bug_id, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("bug-{bug_id}-hdr-ext-wait")))
-                                    .secondary()
-                                    .with_size(Size::XSmall)
-                                    .label("等产品改需求")
-                                    .tooltip("标记为等待外部更新并自动探测规范仓漂移")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.bug_pending_action = None;
-                                        ls_ext.update(cx, |s, cx| {
-                                            s.inline_req_action =
-                                                Some((bug_id, InlineReqAction::MarkExternalPending));
-                                            req_in_ext.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                                i.focus(window, cx);
-                                            });
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(req_status == Some(BugReqChangeStatus::LocalAmending), |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "bug-{bug_id}-hdr-absorbed"
-                                    )))
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .label("需求已吸收")
-                                    .tooltip("需求已吸收·无需修复任务")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.bug_pending_action = None;
-                                        ls_abs.update(cx, |s, cx| {
-                                            s.inline_req_action =
-                                                Some((bug_id, InlineReqAction::CloseAbsorbed));
-                                            req_in_abs.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                                i.focus(window, cx);
-                                            });
-                                        });
-                                        cx.notify();
-                                    })),
+                        let synced =
+                            bug.req_change_status == Some(BugReqChangeStatus::ProposalSynced);
+                        let dev_amend = Button::new("bug-hdr-dev-amend")
+                            .with_size(Size::XSmall)
+                            .label("站内改需求")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_amend_requirement_modal_for_bug(bug_id, window, cx);
+                            }));
+                        let open_inline_req = open_inline_req.clone();
+                        if synced {
+                            header_actions = header_actions
+                                .child(
+                                    Button::new("bug-hdr-absorbed")
+                                        .primary()
+                                        .with_size(Size::XSmall)
+                                        .icon(LucideIcon::CircleCheck)
+                                        .label("无需修复")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            open_inline_req(
+                                                this,
+                                                InlineReqAction::CloseAbsorbed,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
                                 )
-                            });
+                                .child(dev_amend.secondary());
+                        } else {
+                            header_actions = header_actions
+                                .child(dev_amend.primary().icon(LucideIcon::FilePenLine))
+                                .child(
+                                    Button::new("bug-hdr-ext-wait")
+                                        .secondary()
+                                        .with_size(Size::XSmall)
+                                        .label("待外部更新")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            open_inline_req(
+                                                this,
+                                                InlineReqAction::MarkExternalPending,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        }
                     }
                 }
                 _ => {
@@ -1180,7 +1212,7 @@ fn render_bug_detail_pane(
                             .primary()
                             .with_size(Size::XSmall)
                             .icon(LucideIcon::ArrowRight)
-                            .label("派发修复")
+                            .label("派发执行")
                             .disabled(block_reason.is_some())
                             .tooltip(block_reason.unwrap_or("将修复任务派发给执行终端").to_string())
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1190,6 +1222,69 @@ fn render_bug_detail_pane(
                 }
             }
         }
+    }
+
+    if bug.closed_at.is_none() {
+        let w = cx.weak_entity();
+        let ls = local_state.clone();
+        let probing = app.external_drift_probing;
+        header_actions = header_actions.child(
+            Button::new("bug-hdr-tools")
+                .ghost()
+                .with_size(Size::XSmall)
+                .icon(LucideIcon::Ellipsis)
+                .tooltip("缺陷操作")
+                .dropdown_menu(move |mut menu, _, _| {
+                    if external_pending {
+                        let w = w.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new("检查更新").disabled(probing).on_click(
+                                move |_, _, cx| {
+                                    if let Some(entity) = w.upgrade() {
+                                        entity.update(cx, |app, cx| {
+                                            app.check_external_proposal_drift(true, cx)
+                                        });
+                                    }
+                                },
+                            ));
+                    }
+                    if external_pending || local_amending {
+                        let w = w.clone();
+                        let open_inline_req = open_inline_req.clone();
+                        menu = menu.item(PopupMenuItem::new("无需修复").on_click(
+                            move |_, window, cx| {
+                                if let Some(entity) = w.upgrade() {
+                                    entity.update(cx, |app, cx| {
+                                        open_inline_req(
+                                            app,
+                                            InlineReqAction::CloseAbsorbed,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ));
+                    }
+                    let w = w.clone();
+                    let ls = ls.clone();
+                    menu.item(
+                        PopupMenuItem::new("关闭为非缺陷").on_click(move |_, window, cx| {
+                            if let Some(entity) = w.upgrade() {
+                                entity.update(cx, |app, cx| {
+                                    ls.update(cx, |state, _| state.inline_req_action = None);
+                                    app.bug_start_pending_action(
+                                        bug_id,
+                                        BugPendingAction::CloseInvalid,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    )
+                }),
+        );
     }
 
     // 详情头部卡片
@@ -1225,7 +1320,7 @@ fn render_bug_detail_pane(
                             bug_severity_tone(&tokens, bug.severity),
                         ))
                         .child(ui_tokens::status_pill(
-                            stage,
+                            bug_stage_label(stage),
                             bug_stage_tone(&tokens, stage),
                         ))
                         .when_some(bug.related_task.clone(), |el, t| {
@@ -1373,21 +1468,19 @@ fn render_bug_detail_pane(
         );
     }
 
-    // 内联表单区：等产品改需求备注 / 需求已吸收关闭说明
+    // 内联表单区：外部更新备注与关闭说明
     if let Some((pid, action)) = inline_req_action
         && pid == bug_id
     {
         let (hint, ok_label, required) = match action {
             InlineReqAction::MarkExternalPending => (
-                "标记为等产品改需求，可填写外部需求单号或备注（可选）",
+                "标记为待外部更新，可填写外部需求单号或备注（可选）",
                 "确认标记",
                 false,
             ),
-            InlineReqAction::CloseAbsorbed => (
-                "需求已吸收 · 无需修复任务，填写说明后关闭（必填）",
-                "确认关闭",
-                true,
-            ),
+            InlineReqAction::CloseAbsorbed => {
+                ("无需修复，填写说明后关闭（必填）", "确认关闭", true)
+            }
         };
         let ls_submit = local_state.clone();
         let ls_cancel = local_state.clone();
@@ -1427,7 +1520,7 @@ fn render_bug_detail_pane(
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let val = in_submit.read(cx).value().trim().to_string();
                                     if required && val.is_empty() {
-                                        this.set_notice(true, "请先填写需求已吸收说明", cx);
+                                        this.set_notice(true, "请先填写无需修复的说明", cx);
                                         return;
                                     }
                                     match action {
@@ -1619,7 +1712,6 @@ fn render_bug_detail_pane(
             BugKind::Impl,
             BugKind::Design,
             BugKind::Requirement,
-            BugKind::Invalid,
         ] {
             let is_current_confirmed = confirmed && suggested_kind == Some(kind);
             let is_ai_suggested = !confirmed && suggested_kind == Some(kind);
@@ -1636,23 +1728,14 @@ fn render_bug_detail_pane(
             .with_size(Size::XSmall)
             .label(label)
             .disabled(is_current_confirmed)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 ls.update(cx, |s, _| s.inline_req_action = None);
-                if kind == BugKind::Invalid {
-                    this.bug_start_pending_action(
-                        bug_id,
-                        BugPendingAction::CloseInvalid,
-                        window,
-                        cx,
-                    );
+                let reason = if is_ai_suggested {
+                    String::new()
                 } else {
-                    let reason = if is_ai_suggested {
-                        String::new()
-                    } else {
-                        format!("用户改判为 {}", bug_kind_label(kind))
-                    };
-                    this.bug_confirm_triage(bug_id, kind, reason, cx);
-                }
+                    format!("用户改判为 {}", bug_kind_label(kind))
+                };
+                this.bug_confirm_triage(bug_id, kind, reason, cx);
             }));
             let styled_btn = if is_current_confirmed || is_ai_suggested {
                 btn.primary()

@@ -292,6 +292,11 @@ pub enum ClientMessage {
         #[serde(default)]
         pixel_height: u16,
     },
+    WritePty {
+        req_id: u64,
+        terminal_id: Uuid,
+        data: Vec<u8>,
+    },
     KillTerminal {
         req_id: u64,
         terminal_id: Uuid,
@@ -316,8 +321,13 @@ pub enum ServerMessage {
         protocol_version: u32,
         host_version: String,
         host_pid: u32,
+        #[serde(default)]
+        pty_write_ack: bool,
     },
     Pong {
+        req_id: u64,
+    },
+    PtyWriteAck {
         req_id: u64,
     },
     TerminalList {

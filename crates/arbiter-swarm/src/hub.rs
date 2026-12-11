@@ -49,8 +49,8 @@ use crate::protocol::{
     SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 use crate::terminal::{
-    HostedAttachConfig, ManagedTerminal, TerminalPalette, TerminalSpawnConfig, TerminalTriggerRule,
-    collect_descendant_pids, empty_process_tree, refresh_process_tree,
+    HostedAttachConfig, InboxWriteStatus, ManagedTerminal, TerminalPalette, TerminalSpawnConfig,
+    TerminalTriggerRule, collect_descendant_pids, empty_process_tree, refresh_process_tree,
 };
 
 const MAX_AUTO_HOPS: u32 = 6;
@@ -67,8 +67,17 @@ pub struct PendingMessage {
     pub content: String,
     #[serde(default)]
     pub is_auto_hop: bool,
+    #[serde(default)]
+    pub delivery_kind: String,
+    #[serde(default)]
+    pub submission_uncertain: bool,
 }
 
+struct InFlightMessage {
+    terminal_id: Uuid,
+    message: PendingMessage,
+    count_auto_hop: bool,
+}
 /// 待后台静默拉起变更专属代码审查会话（`code_review:<change_key>`）的投递请求
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCodeReviewRequest {
@@ -142,6 +151,8 @@ pub struct WorkspaceSessionRecord {
 struct WorkspaceSwarmState {
     terminals: Vec<Arc<ManagedTerminal>>,
     inboxes: HashMap<String, VecDeque<PendingMessage>>,
+    in_flight: HashMap<String, InFlightMessage>,
+    forced_deliveries: HashMap<String, usize>,
     auto_hop_count: u32,
     circuit_broken: bool,
     timeline: Vec<TimelineEvent>,
@@ -599,9 +610,8 @@ impl SwarmHub {
                 let mut fp_targets: Vec<(Uuid, PathBuf, String, WorkspaceFlowConfig, u64)> =
                     Vec::new();
 
-                if let Some(sys_ref) = sys.as_ref()
-                    && let Ok(mut map) = hub.workspaces.lock()
-                {
+                let mut pending_deliveries = Vec::new();
+                if let Ok(mut map) = hub.workspaces.lock() {
                     let now_secs = now_unix().max(0) as u64;
 
                     for (&ws_id, ws_state) in map.iter_mut() {
@@ -619,7 +629,7 @@ impl SwarmHub {
                         let mut idle_agents: Vec<String> = Vec::new();
                         let mut busy_agents: Vec<String> = Vec::new();
                         for term in &ws_state.terminals {
-                            let settled_idle = term.try_settle_idle(sys_ref, 2000);
+                            let settled_idle = term.try_settle_idle(sys.as_ref(), 2000);
                             if settled_idle {
                                 changed = true;
                                 if term.provider_id != "shell" {
@@ -661,7 +671,10 @@ impl SwarmHub {
                                     now_secs.saturating_sub(term.spawned_unix) <= 30;
                                 let need_probe = settled_idle
                                     || (periodic_probe && (cur_sid.is_none() || recently_started));
-                                if need_probe && let Some(root_pid) = term.child_pid() {
+                                if need_probe
+                                    && let Some(sys_ref) = sys.as_ref()
+                                    && let Some(root_pid) = term.child_pid()
+                                {
                                     let pids = collect_descendant_pids(root_pid, sys_ref);
                                     probe_tasks.push(SessionProbeTask {
                                         ws_id: *ws_id,
@@ -700,83 +713,94 @@ impl SwarmHub {
                             }
                         }
 
-                        // 出队唤醒 Idle 终端（熔断态仅跳过 is_auto_hop 消息，允许人工/系统直达消息出队防队头阻塞）
-                        let mut inbox_dirty = false;
+                        // 领取时保留原消息，应用重启后由人核对未结束的投递。
+                        let first_claim = pending_deliveries.len();
                         for term in &ws_state.terminals {
-                            if term.agent_state() != AgentState::Idle
+                            let name = &term.agent_name;
+                            let forced = ws_state.forced_deliveries.contains_key(name);
+                            let state = term.agent_state();
+                            if ws_state.in_flight.contains_key(name)
+                                || (state != AgentState::Idle && !(forced && state == AgentState::Busy))
                                 || term.is_in_stop_idle_grace()
                             {
                                 continue;
                             }
-                            let has_msg = ws_state.inboxes.get(&term.agent_name).is_some_and(|q| {
-                                q.iter().any(|m| !ws_state.circuit_broken || !m.is_auto_hop)
-                            });
-                            if !has_msg {
+
+                            let Some(queue) = ws_state.inboxes.get_mut(name) else {
+                                continue;
+                            };
+                            if queue.front().is_some_and(|message| message.submission_uncertain) {
                                 continue;
                             }
-
-                            if term.is_in_user_typing_cooldown() {
+                            let index = if forced || !ws_state.circuit_broken {
+                                (!queue.is_empty()).then_some(0)
+                            } else {
+                                queue.iter().position(|message| !message.is_auto_hop)
+                            };
+                            let Some(index) = index else { continue };
+                            let count_auto_hop = queue[index].is_auto_hop && !forced;
+                            if count_auto_hop {
+                                if ws_state.auto_hop_count >= MAX_AUTO_HOPS {
+                                    ws_state.circuit_broken = true;
+                                    Self::save_inboxes_disk_locked(&hub.arbiter_home, *ws_id, ws_state);
+                                    changed = true;
+                                    continue;
+                                }
+                                let reserved_hops = ws_state.in_flight.values()
+                                    .filter(|pending| pending.count_auto_hop)
+                                    .count() as u32;
+                                if ws_state.auto_hop_count + reserved_hops >= MAX_AUTO_HOPS {
+                                    continue;
+                                }
+                            }
+                            if !forced && term.is_in_user_typing_cooldown() {
                                 term.set_waiting_cooldown(true);
                                 changed = true;
                                 continue;
                             }
-
-                            let popped = ws_state.inboxes.get_mut(&term.agent_name).and_then(|q| {
-                                if ws_state.circuit_broken {
-                                    q.iter()
-                                        .position(|m| !m.is_auto_hop)
-                                        .and_then(|idx| q.remove(idx))
-                                } else {
-                                    q.pop_front()
+                            let Some(message) = queue.remove(index) else { continue };
+                            if let Some(count) = ws_state.forced_deliveries.get_mut(name) {
+                                *count -= 1;
+                                if *count == 0 {
+                                    ws_state.forced_deliveries.remove(name);
                                 }
+                            }
+                            let text = format_injected_message(
+                                &message.from,
+                                &message.from_header,
+                                &message.content,
+                            );
+                            ws_state.in_flight.insert(name.clone(), InFlightMessage {
+                                terminal_id: term.terminal_instance_id(),
+                                message,
+                                count_auto_hop,
                             });
-                            if let Some(msg) = popped {
-                                if msg.is_auto_hop {
-                                    ws_state.auto_hop_count += 1;
-                                    if ws_state.auto_hop_count > MAX_AUTO_HOPS {
-                                        ws_state.circuit_broken = true;
-                                        ws_state
-                                            .inboxes
-                                            .entry(term.agent_name.clone())
-                                            .or_default()
-                                            .push_front(msg);
-                                        inbox_dirty = true;
-                                        changed = true;
-                                        continue;
-                                    }
+                            pending_deliveries.push((term.clone(), text, forced));
+                        }
+                        if pending_deliveries.len() > first_claim
+                            && !Self::save_inboxes_disk_locked(&hub.arbiter_home, *ws_id, ws_state)
+                        {
+                            for (term, _, _) in pending_deliveries.drain(first_claim..) {
+                                if let Some(claim) = ws_state.in_flight.remove(&term.agent_name) {
+                                    ws_state.inboxes.entry(term.agent_name.clone())
+                                        .or_default().push_front(claim.message);
                                 }
-                                inbox_dirty = true;
-                                let text = format_injected_message(
-                                    &msg.from,
-                                    &msg.from_header,
-                                    &msg.content,
-                                );
-                                let _ = term.inject_bracketed_paste(text);
-                                let to_label =
-                                    format_actor_label(&ws_state.terminals, &term.agent_name);
-                                let from_label = msg.from_label.clone().or_else(|| {
-                                    format_actor_label(&ws_state.terminals, &msg.from)
-                                });
-                                Self::append_timeline_disk(
-                                    &hub.arbiter_home,
-                                    &mut ws_state.timeline,
-                                    TimelineEvent {
-                                        timestamp: now_unix(),
-                                        workspace_id: *ws_id,
-                                        from: msg.from,
-                                        to: term.agent_name.clone(),
-                                        from_label,
-                                        to_label,
-                                        kind: "delivered".to_string(),
-                                        summary: summarize(&msg.content),
-                                    },
-                                );
-                                changed = true;
                             }
                         }
-                        if inbox_dirty {
-                            Self::save_inboxes_disk_locked(&hub.arbiter_home, *ws_id, ws_state);
-                        }
+                    }
+                }
+
+                for (term, text, forced) in pending_deliveries {
+                    let worker_hub = hub.clone();
+                    let worker_term = term.clone();
+                    if let Err(error) = thread::Builder::new()
+                        .name("arbiter-inbox-delivery".into())
+                        .spawn(move || {
+                            let outcome = worker_term.try_inject_bracketed_paste(text, !forced);
+                            worker_hub.finish_inbox_delivery(&worker_term, outcome);
+                        })
+                    {
+                        hub.finish_inbox_delivery(&term, Err(error.into()));
                     }
                 }
 
@@ -1621,6 +1645,8 @@ impl SwarmHub {
             if ws_state.inboxes.remove(agent_name).is_some() {
                 inbox_removed = true;
             }
+            inbox_removed |= ws_state.in_flight.remove(agent_name).is_some();
+            ws_state.forced_deliveries.remove(agent_name);
             if !self.is_workspace_restored(workspace_id) {
                 let prev_len = ws_state.saved_terminals.as_ref().map(Vec::len);
                 Self::remove_agent_from_saved_cache(
@@ -2088,124 +2114,175 @@ impl SwarmHub {
         self.notify_ui();
     }
 
-    /// 人类确认投递处于 10 秒打字冷却挂起的消息
-    pub fn flush_pending_cooldown(&self, workspace_id: Uuid, agent_name: &str) -> Result<usize> {
-        let mut map = self
-            .workspaces
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
-        let Some(ws) = map.get_mut(&workspace_id) else {
-            return Ok(0);
-        };
-        let Some(term) = ws
-            .terminals
-            .iter()
-            .find(|t| t.agent_name == agent_name)
-            .cloned()
-        else {
-            return Ok(0);
-        };
-        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
-        let mut count = 0;
-        while let Some(msg) = ws
-            .inboxes
-            .get_mut(agent_name)
-            .and_then(VecDeque::pop_front)
-        {
-            let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
-            if let Err(err) = term.inject_bracketed_paste(text) {
-                Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
-                return Err(err);
-            }
-            let from_label = msg
-                .from_label
-                .clone()
-                .or_else(|| format_actor_label(&ws.terminals, &msg.from));
-            Self::append_timeline_disk(
-                &self.arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id,
-                    from: msg.from,
-                    to: term.agent_name.clone(),
-                    from_label,
-                    to_label: to_label.clone(),
-                    kind: "delivered".to_string(),
-                    summary: summarize(&msg.content),
-                },
-            );
-            count += 1;
-        }
-        if count > 0 {
-            Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
-        }
-        term.set_waiting_cooldown(false);
-        self.notify_ui();
-        Ok(count)
+    pub fn pending_submission_review_agents(&self, workspace_id: Uuid) -> Vec<String> {
+        let Ok(map) = self.workspaces.lock() else { return Vec::new() };
+        let Some(ws) = map.get(&workspace_id) else { return Vec::new() };
+        let mut agents: Vec<_> = ws.inboxes.iter()
+            .filter(|(_, queue)| queue.front().is_some_and(|message| message.submission_uncertain))
+            .map(|(name, _)| name.clone())
+            .collect();
+        agents.sort();
+        agents
     }
 
-    /// 队列逃生阀：手动立即出队并投递目标终端队列中的下一条待发消息（单条串行防多条并发粘连）
-    pub fn force_deliver_next_queued(&self, workspace_id: Uuid, agent_name: &str) -> Result<bool> {
-        let clean = agent_name.trim().trim_start_matches('@');
-        let mut map = self
-            .workspaces
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
-        let Some(ws) = map.get_mut(&workspace_id) else {
+    pub fn pending_submission_review_message(
+        &self,
+        workspace_id: Uuid,
+        agent_name: &str,
+    ) -> Option<String> {
+        let map = self.workspaces.lock().ok()?;
+        let message = map.get(&workspace_id)?.inboxes.get(agent_name)?.front()?;
+        message.submission_uncertain.then(|| message.content.clone())
+    }
+
+    /// 用户已在终端检查草稿，移除待确认记录并继续处理后续消息。
+    pub fn resolve_pending_submission(&self, workspace_id: Uuid, agent_name: &str) -> Result<bool> {
+        let mut map = self.workspaces.lock().map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let Some(ws) = map.get_mut(&workspace_id) else { return Ok(false) };
+        let Some(queue) = ws.inboxes.get_mut(agent_name) else { return Ok(false) };
+        let Some(message) = queue.pop_front_if(|message| message.submission_uncertain) else {
             return Ok(false);
         };
-        let Some(term) = ws
-            .terminals
-            .iter()
-            .find(|t| t.agent_name == clean && t.is_alive())
-            .cloned()
-        else {
-            return Ok(false);
-        };
-        let Some(msg) = ws
-            .inboxes
-            .get_mut(clean)
-            .and_then(VecDeque::pop_front)
-        else {
-            return Ok(false);
-        };
-        let text = format_injected_message(&msg.from, &msg.from_header, &msg.content);
-        if let Err(e) = term.inject_bracketed_paste(text) {
-            ws.inboxes
-                .entry(clean.to_string())
-                .or_default()
-                .push_front(msg);
-            return Err(e);
+        if !Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws) {
+            ws.inboxes.entry(agent_name.to_string()).or_default().push_front(message);
+            bail!("无法保存待确认消息的处理结果，原消息仍在队首");
         }
-        let to_label = format_actor_label(&ws.terminals, &term.agent_name);
-        let from_label = msg
-            .from_label
-            .clone()
-            .or_else(|| format_actor_label(&ws.terminals, &msg.from));
         Self::append_timeline_disk(
             &self.arbiter_home,
             &mut ws.timeline,
             TimelineEvent {
                 timestamp: now_unix(),
                 workspace_id,
-                from: msg.from,
-                to: term.agent_name.clone(),
-                from_label,
-                to_label,
-                kind: "delivered".to_string(),
-                summary: summarize(&msg.content),
+                from: "user".to_string(),
+                to: agent_name.to_string(),
+                from_label: None,
+                to_label: format_actor_label(&ws.terminals, agent_name),
+                kind: "submission_review_resolved".to_string(),
+                summary: summarize(&message.content),
             },
         );
-        term.set_waiting_cooldown(false);
         drop(map);
         self.notify_ui();
         Ok(true)
     }
 
-    /// 共享内部投递逻辑（空闲即刻唤醒注入，忙或用户输入冷却则入队）
+    /// 人类确认投递排队消息，由后台逐条提交。
+    pub fn flush_pending_cooldown(&self, workspace_id: Uuid, agent_name: &str) -> Result<usize> {
+        let mut map = self.workspaces.lock().map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let Some(ws) = map.get_mut(&workspace_id) else {
+            return Ok(0);
+        };
+        let Some(term) = ws.terminals.iter()
+            .find(|term| term.agent_name == agent_name && term.is_alive())
+        else {
+            return Ok(0);
+        };
+        let count = ws.inboxes.get(agent_name)
+            .filter(|queue| queue.front().is_none_or(|message| !message.submission_uncertain))
+            .map_or(0, VecDeque::len);
+        if count > 0 {
+            ws.forced_deliveries.insert(agent_name.to_string(), count);
+        }
+        term.set_waiting_cooldown(false);
+        drop(map);
+        self.notify_ui();
+        Ok(count)
+    }
+
+    /// 授权后台立即投递下一条队列消息，连续按键仍由同一终端串行提交。
+    pub fn force_deliver_next_queued(&self, workspace_id: Uuid, agent_name: &str) -> Result<bool> {
+        let clean = agent_name.trim().trim_start_matches('@');
+        let mut map = self.workspaces.lock().map_err(|e| anyhow::anyhow!("Hub 锁异常: {e}"))?;
+        let Some(ws) = map.get_mut(&workspace_id) else { return Ok(false) };
+        let count = ws.inboxes.get(clean)
+            .filter(|queue| queue.front().is_none_or(|message| !message.submission_uncertain))
+            .map_or(0, VecDeque::len);
+        if count == 0 || !ws.terminals.iter().any(|term| term.agent_name == clean && term.is_alive()) {
+            return Ok(false);
+        }
+        let forced = ws.forced_deliveries.entry(clean.to_string()).or_default();
+        if *forced >= count {
+            return Ok(false);
+        }
+        *forced += 1;
+        drop(map);
+        self.notify_ui();
+        Ok(true)
+    }
+
+    /// 后台提交得到结果后，提交时间线或将消息原样放回队首。
+    fn finish_inbox_delivery(&self, term: &ManagedTerminal, outcome: Result<InboxWriteStatus>) {
+        if let Err(error) = &outcome {
+            eprintln!("[arbiter-swarm] 向 @{} 投递失败: {error:#}", term.agent_name);
+        }
+        let Ok(mut map) = self.workspaces.lock() else { return };
+        let workspace_id = term.workspace_id();
+        let Some(ws) = map.get_mut(&workspace_id) else { return };
+        let name = &term.agent_name;
+        if !ws.in_flight.get(name).is_some_and(|item| item.terminal_id == term.terminal_instance_id()) {
+            return;
+        }
+        let Some(in_flight) = ws.in_flight.remove(name) else { return };
+        let mut message = in_flight.message;
+        if let Ok(status @ (InboxWriteStatus::Confirmed | InboxWriteStatus::SentWithoutAck)) = outcome {
+            if in_flight.count_auto_hop {
+                ws.auto_hop_count += 1;
+            }
+            let from_label = message.from_label.or_else(|| format_actor_label(&ws.terminals, &message.from));
+            let to_label = format_actor_label(&ws.terminals, name);
+            Self::append_timeline_disk(
+                &self.arbiter_home,
+                &mut ws.timeline,
+                TimelineEvent {
+                    timestamp: now_unix(),
+                    workspace_id,
+                    from: message.from,
+                    to: name.clone(),
+                    from_label,
+                    to_label,
+                    kind: if matches!(status, InboxWriteStatus::SentWithoutAck) {
+                        "sent_without_pty_ack".to_string()
+                    } else if message.delivery_kind.is_empty() {
+                        "delivered".to_string()
+                    } else {
+                        message.delivery_kind
+                    },
+                    summary: summarize(&message.content),
+                },
+            );
+        } else {
+            if let Ok(InboxWriteStatus::SubmissionUncertain(error)) = outcome {
+                if let Some(error) = error {
+                    eprintln!("[arbiter-swarm] 向 @{name} 写入正文后无法确认提交: {error:#}");
+                }
+                message.submission_uncertain = true;
+                let to_label = format_actor_label(&ws.terminals, name);
+                Self::append_timeline_disk(
+                    &self.arbiter_home,
+                    &mut ws.timeline,
+                    TimelineEvent {
+                        timestamp: now_unix(),
+                        workspace_id,
+                        from: message.from.clone(),
+                        to: name.clone(),
+                        from_label: message.from_label.clone(),
+                        to_label,
+                        kind: "submission_uncertain".to_string(),
+                        summary: summarize(&message.content),
+                    },
+                );
+            }
+            ws.inboxes.entry(name.clone()).or_default().push_front(message);
+            ws.forced_deliveries.remove(name);
+        }
+        Self::save_inboxes_disk_locked(&self.arbiter_home, workspace_id, ws);
+        drop(map);
+        self.notify_ui();
+    }
+
+    /// 共用投递入口，先持久化，后台根据终端状态投递。
     fn deliver_or_enqueue_locked(
-        arbiter_home: &PathBuf,
+        arbiter_home: &Path,
         ws_id: Uuid,
         ws: &mut WorkspaceSwarmState,
         target: &str,
@@ -2213,100 +2290,58 @@ impl SwarmHub {
         payload: String,
         delivered_kind: &str,
         is_auto_hop: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         #[cfg(test)]
         if std::mem::take(&mut ws.fail_next_delivery) {
             bail!("模拟 PTY 注入失败");
         }
         let clean = target.trim().trim_start_matches('@');
-        let term = ws
-            .terminals
-            .iter()
-            .find(|t| t.agent_name == clean && t.is_alive())
-            .with_context(|| format!("工作区中未找到在线终端 @{clean}"))?
-            .clone();
-
-        let from_header = format_sender_header(&ws.terminals, from);
+        let term = ws.terminals.iter()
+            .find(|term| term.agent_name == clean && term.is_alive())
+            .with_context(|| format!("工作区中未找到在线终端 @{clean}"))?;
         let from_label = format_actor_label(&ws.terminals, from);
         let to_label = format_actor_label(&ws.terminals, clean);
-
-        if is_auto_hop && (ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS) {
+        let queue = ws.inboxes.entry(clean.to_string()).or_default();
+        if is_human_actor(from)
+            && term.agent_state() == AgentState::Busy
+            && queue.is_empty()
+            && !ws.in_flight.contains_key(clean)
+            && !term.is_in_stop_idle_grace()
+        {
+            ws.forced_deliveries.insert(clean.to_string(), 1);
+        }
+        if is_auto_hop && ws.auto_hop_count >= MAX_AUTO_HOPS {
             ws.circuit_broken = true;
-            ws.inboxes
-                .entry(clean.to_string())
-                .or_default()
-                .push_back(PendingMessage {
-                    from: from.to_string(),
-                    from_header,
-                    from_label,
-                    content: payload,
-                    is_auto_hop: true,
-                });
-            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
-            return Ok(false);
         }
-
-        let human_sender = is_human_actor(from);
-        let can_inject_now = !term.is_in_stop_idle_grace()
-            && if human_sender {
-                term.agent_state() != AgentState::Starting
-            } else {
-                term.agent_state() == AgentState::Idle && !term.is_in_user_typing_cooldown()
-            };
-
-        if can_inject_now {
-            let injected = format_injected_message(from, &from_header, &payload);
-            term.inject_bracketed_paste(injected)?;
-            if is_auto_hop {
-                ws.auto_hop_count += 1;
-                Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
-            }
-            Self::append_timeline_disk(
-                arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id: ws_id,
-                    from: from.to_string(),
-                    to: clean.to_string(),
-                    from_label,
-                    to_label,
-                    kind: delivered_kind.to_string(),
-                    summary: summarize(&payload),
-                },
-            );
-            Ok(true)
-        } else {
-            if term.is_in_user_typing_cooldown() {
-                term.set_waiting_cooldown(true);
-            }
-            ws.inboxes
-                .entry(clean.to_string())
-                .or_default()
-                .push_back(PendingMessage {
-                    from: from.to_string(),
-                    from_header,
-                    from_label: from_label.clone(),
-                    content: payload.clone(),
-                    is_auto_hop,
-                });
-            Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
-            Self::append_timeline_disk(
-                arbiter_home,
-                &mut ws.timeline,
-                TimelineEvent {
-                    timestamp: now_unix(),
-                    workspace_id: ws_id,
-                    from: from.to_string(),
-                    to: clean.to_string(),
-                    from_label,
-                    to_label,
-                    kind: "queued".to_string(),
-                    summary: summarize(&payload),
-                },
-            );
-            Ok(false)
+        if term.is_in_user_typing_cooldown() {
+            term.set_waiting_cooldown(true);
         }
+        let summary = summarize(&payload);
+        queue.push_back(PendingMessage {
+            from: from.to_string(),
+            from_header: format_sender_header(&ws.terminals, from),
+            from_label: from_label.clone(),
+            content: payload,
+            is_auto_hop,
+            delivery_kind: delivered_kind.to_string(),
+            submission_uncertain: false,
+        });
+        Self::save_inboxes_disk_locked(arbiter_home, ws_id, ws);
+        Self::append_timeline_disk(
+            arbiter_home,
+            &mut ws.timeline,
+            TimelineEvent {
+                timestamp: now_unix(),
+                workspace_id: ws_id,
+                from: from.to_string(),
+                to: clean.to_string(),
+                from_label,
+                to_label,
+                kind: "queued".to_string(),
+                summary,
+            },
+        );
+        Ok(())
     }
 
     fn ensure_board_loaded(&self, ws_id: Uuid, ws: &mut WorkspaceSwarmState) {
@@ -3087,89 +3122,28 @@ impl SwarmHub {
                     return IpcResponse::err(format!("工作区内未找到在线终端 @{clean}"));
                 };
 
-                let from_header = format_sender_header(&ws.terminals, &env.from_agent);
-                let from_label = format_actor_label(&ws.terminals, &env.from_agent);
-                let to_label = format_actor_label(&ws.terminals, &clean);
                 let target_desc = format_terminal_identity(&term);
-
-                if ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS {
-                    ws.circuit_broken = true;
-                    ws.inboxes
-                        .entry(clean.clone())
-                        .or_default()
-                        .push_back(PendingMessage {
-                            from: env.from_agent.clone(),
-                            from_header,
-                            from_label,
-                            content: message,
-                            is_auto_hop: true,
-                        });
-                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
-                    self.notify_ui();
-                    return IpcResponse::ok_msg(format!(
-                        "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），发往 {target_desc} 的消息已暂存队列等待人类确认"
-                    ));
+                let circuit_broken = ws.circuit_broken || ws.auto_hop_count >= MAX_AUTO_HOPS;
+                if let Err(error) = Self::deliver_or_enqueue_locked(
+                    &self.arbiter_home,
+                    env.workspace_id,
+                    ws,
+                    &clean,
+                    &env.from_agent,
+                    message,
+                    "delivered",
+                    true,
+                ) {
+                    return IpcResponse::err(format!("{error:#}"));
                 }
-
-                if term.agent_state() == AgentState::Idle
-                    && !term.is_in_user_typing_cooldown()
-                    && !term.is_in_stop_idle_grace()
-                {
-                    let text = format_injected_message(&env.from_agent, &from_header, &message);
-                    if let Err(e) = term.inject_bracketed_paste(text) {
-                        return IpcResponse::err(format!("粘贴注入终端失败: {e}"));
-                    }
-                    ws.auto_hop_count += 1;
-                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
-                    Self::append_timeline_disk(
-                        &self.arbiter_home,
-                        &mut ws.timeline,
-                        TimelineEvent {
-                            timestamp: now_unix(),
-                            workspace_id: env.workspace_id,
-                            from: env.from_agent,
-                            to: clean.clone(),
-                            from_label,
-                            to_label,
-                            kind: "delivered".to_string(),
-                            summary: summarize(&message),
-                        },
-                    );
-                    self.notify_ui();
-                    IpcResponse::ok_msg(format!("已即时投递并唤醒 {target_desc}"))
-                } else {
-                    if term.is_in_user_typing_cooldown() {
-                        term.set_waiting_cooldown(true);
-                    }
-                    ws.inboxes
-                        .entry(clean.clone())
-                        .or_default()
-                        .push_back(PendingMessage {
-                            from: env.from_agent.clone(),
-                            from_header,
-                            from_label: from_label.clone(),
-                            content: message.clone(),
-                            is_auto_hop: true,
-                        });
-                    Self::save_inboxes_disk_locked(&self.arbiter_home, env.workspace_id, ws);
-                    Self::append_timeline_disk(
-                        &self.arbiter_home,
-                        &mut ws.timeline,
-                        TimelineEvent {
-                            timestamp: now_unix(),
-                            workspace_id: env.workspace_id,
-                            from: env.from_agent,
-                            to: clean.clone(),
-                            from_label,
-                            to_label,
-                            kind: "queued".to_string(),
-                            summary: summarize(&message),
-                        },
-                    );
-                    self.notify_ui();
+                drop(map);
+                self.notify_ui();
+                if circuit_broken {
                     IpcResponse::ok_msg(format!(
-                        "{target_desc} 当前忙或用户正在输入，已入队等待空闲唤醒"
+                        "已触发连续自动唤醒熔断（>{MAX_AUTO_HOPS} 跳），发往 {target_desc} 的消息已暂存队列等待人类确认"
                     ))
+                } else {
+                    IpcResponse::ok_msg(format!("发往 {target_desc} 的消息已入队"))
                 }
             }
             IpcRequest::Broadcast { message } => {
@@ -4945,7 +4919,7 @@ impl SwarmHub {
             anyhow::bail!("目标空间已存在同名终端 @{agent_name}");
         }
 
-        let (moved_term, moved_inbox) = {
+        let (moved_term, moved_inbox, moved_delivery, moved_forced) = {
             let Some(from_state) = map.get_mut(&from_ws) else {
                 return Ok(None);
             };
@@ -4958,6 +4932,8 @@ impl SwarmHub {
             };
             let term = from_state.terminals.remove(pos);
             let inbox = from_state.inboxes.remove(agent_name);
+            let delivery = from_state.in_flight.remove(agent_name);
+            let forced = from_state.forced_deliveries.remove(agent_name);
             if !self.is_workspace_restored(from_ws) {
                 Self::remove_agent_from_saved_cache(
                     &self.arbiter_home,
@@ -4978,7 +4954,7 @@ impl SwarmHub {
             }
             self.save_terminals_disk(from_ws, from_state);
             Self::save_inboxes_disk_locked(&self.arbiter_home, from_ws, from_state);
-            (term, inbox)
+            (term, inbox, delivery, forced)
         };
 
         moved_term.set_workspace_id(to_ws);
@@ -4988,6 +4964,12 @@ impl SwarmHub {
             let to_state = map.entry(to_ws).or_default();
             if let Some(inbox) = moved_inbox {
                 to_state.inboxes.insert(agent_name.to_string(), inbox);
+            }
+            if let Some(delivery) = moved_delivery {
+                to_state.in_flight.insert(agent_name.to_string(), delivery);
+            }
+            if let Some(forced) = moved_forced {
+                to_state.forced_deliveries.insert(agent_name.to_string(), forced);
             }
             if provider_id != "shell"
                 && let Some(ref sid) = sid_opt
@@ -5129,14 +5111,21 @@ impl SwarmHub {
         storage_key: &str,
         overlay: &FlowRuntimeOverlay,
     ) {
-        let dir = arbiter_home
+        let _ = Self::write_overlay_disk(arbiter_home, ws_id, storage_key, overlay);
+    }
+
+    fn write_overlay_disk(
+        arbiter_home: &Path,
+        ws_id: Uuid,
+        storage_key: &str,
+        overlay: &FlowRuntimeOverlay,
+    ) -> Result<()> {
+        let path = arbiter_home
             .join("workspaces")
             .join(ws_id.to_string())
-            .join("flows");
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(raw) = serde_json::to_string_pretty(overlay) {
-            let _ = fs::write(dir.join(format!("{storage_key}.json")), raw);
-        }
+            .join("flows")
+            .join(format!("{storage_key}.json"));
+        arbiter_workspace::atomic_write_bytes(&path, &serde_json::to_vec_pretty(overlay)?, false)
     }
 
     fn mark_stop_hook_hint_locked(
@@ -7453,6 +7442,33 @@ impl SwarmHub {
         Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey).clone()
     }
 
+    pub fn flow_set_pending_amend_explore(
+        &self,
+        workspace_id: Uuid,
+        expected_change: &str,
+        pending: Option<crate::flow::PendingAmendExplore>,
+    ) -> Result<()> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Hub 锁异常: {error}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        anyhow::ensure!(
+            cfg.active_change.as_deref() == Some(expected_change),
+            "当前变更已切换，无法保存影响探索上下文"
+        );
+        let key = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &key);
+        let mut updated = overlay.clone();
+        updated.pending_amend_explore = pending;
+        Self::write_overlay_disk(&self.arbiter_home, workspace_id, &key, &updated)?;
+        *overlay = updated;
+        drop(map);
+        self.notify_ui();
+        Ok(())
+    }
+
     /// 持久化 Proposal 基线与正文快照
     pub fn flow_set_proposal_baseline(
         &self,
@@ -9505,7 +9521,7 @@ impl SwarmHub {
     // ==================== 辅助持久化 ====================
 
     fn append_timeline_disk(
-        arbiter_home: &PathBuf,
+        arbiter_home: &Path,
         timeline: &mut Vec<TimelineEvent>,
         ev: TimelineEvent,
     ) {
@@ -9535,28 +9551,33 @@ impl SwarmHub {
         arbiter_home: &Path,
         workspace_id: Uuid,
         ws_state: &WorkspaceSwarmState,
-    ) {
+    ) -> bool {
         let path = Self::inbox_file_path(arbiter_home, workspace_id);
-        let all_empty = ws_state.inboxes.values().all(VecDeque::is_empty);
+        let all_empty = ws_state.in_flight.is_empty() && ws_state.inboxes.values().all(VecDeque::is_empty);
         if all_empty && ws_state.auto_hop_count == 0 && !ws_state.circuit_broken {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            return match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                 Err(err) => {
                     eprintln!(
                         "[arbiter-swarm] 清理空 inboxes.json ({}) 失败: {err}",
                         path.display()
                     );
+                    false
                 }
-            }
-            return;
+            };
         }
-        let non_empty_inboxes: HashMap<String, VecDeque<PendingMessage>> = ws_state
+        let mut non_empty_inboxes: HashMap<String, VecDeque<PendingMessage>> = ws_state
             .inboxes
             .iter()
             .filter(|(_, q)| !q.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        for (name, in_flight) in &ws_state.in_flight {
+            let mut message = in_flight.message.clone();
+            message.submission_uncertain = true;
+            non_empty_inboxes.entry(name.clone()).or_default().push_front(message);
+        }
         let snapshot = PersistedWorkspaceInbox {
             inboxes: non_empty_inboxes,
             auto_hop_count: ws_state.auto_hop_count,
@@ -9564,16 +9585,19 @@ impl SwarmHub {
             updated_at_unix: now_unix().max(0) as u64,
         };
         match serde_json::to_vec_pretty(&snapshot) {
-            Ok(bytes) => {
-                if let Err(err) = arbiter_workspace::atomic_write_bytes(&path, &bytes, false) {
+            Ok(bytes) => match arbiter_workspace::atomic_write_bytes(&path, &bytes, false) {
+                Ok(()) => true,
+                Err(err) => {
                     eprintln!(
                         "[arbiter-swarm] 写入 inboxes.json ({}) 失败: {err:#}",
                         path.display()
                     );
+                    false
                 }
-            }
+            },
             Err(err) => {
                 eprintln!("[arbiter-swarm] 序列化 inboxes.json 失败: {err}");
+                false
             }
         }
     }
@@ -9676,8 +9700,13 @@ impl SwarmHub {
                 let raw_count = persisted.inboxes.len();
                 let mut dropped = false;
                 let mut filtered = HashMap::new();
-                for (agent, queue) in persisted.inboxes {
-                    if queue.is_empty() || !valid_agents.contains(&agent) {
+                for (agent, mut queue) in persisted.inboxes {
+                    if ws_state.in_flight.contains_key(&agent) {
+                        // 同进程失败重启恢复时，正在运行的 worker 仍拥有领取的消息。
+                        queue = ws_state.inboxes.remove(&agent).unwrap_or_default();
+                    }
+                    let needs_review = queue.front().is_some_and(|message| message.submission_uncertain);
+                    if queue.is_empty() || (!valid_agents.contains(&agent) && !needs_review) {
                         dropped = true;
                         continue;
                     }
@@ -9787,6 +9816,15 @@ impl SwarmHub {
                 .entry(ws_id)
                 .or_insert_with(|| self.load_saved_terminals(ws_id));
         }
+        let pending_explores: HashMap<_, _> = saved_by_ws
+            .keys()
+            .filter_map(|&ws_id| {
+                self.flow_get_overlay(ws_id)
+                    .pending_amend_explore
+                    .filter(|pending| !pending.ready)
+                    .map(|pending| (ws_id, pending))
+            })
+            .collect();
 
         let provider_patterns = self
             .provider_approval_patterns
@@ -9822,6 +9860,16 @@ impl SwarmHub {
                 let _ = client.kill_terminal(tid, Duration::from_millis(500));
                 continue;
             }
+
+            let native_session = info.meta.session_id.as_deref().or_else(|| {
+                matched_saved
+                    .filter(|saved| saved.host_terminal_id == Some(tid))
+                    .and_then(|saved| saved.session_id.as_deref())
+            });
+            let revalidate_amend_explore = info.meta.provider_id != "shell"
+                && pending_explores.get(&ws_id).is_some_and(|pending| {
+                    pending.matches_session(&agent_name, tid, native_session)
+                });
 
             let approval_patterns = if !info.meta.approval_patterns.is_empty() {
                 info.meta.approval_patterns.clone()
@@ -9872,6 +9920,7 @@ impl SwarmHub {
                 fallback_cwd,
                 approval_patterns,
                 has_stop_hook: attach_stop_hook,
+                revalidate_amend_explore,
                 scrollback_lines: crate::terminal::DEFAULT_SCROLLBACK_LINES,
                 palette: self.terminal_palette.read().ok().and_then(|palette| *palette),
                 on_wakeup: wakeup_cb.clone(),
@@ -10025,6 +10074,8 @@ impl SwarmHub {
             for (&ws_id, ws_state) in map.iter_mut() {
                 terms.extend(ws_state.terminals.iter().cloned());
                 ws_state.inboxes.clear();
+                ws_state.in_flight.clear();
+                ws_state.forced_deliveries.clear();
                 ws_state.auto_hop_count = 0;
                 ws_state.circuit_broken = false;
                 Self::save_inboxes_disk_locked(&self.arbiter_home, ws_id, ws_state);
@@ -15493,6 +15544,8 @@ mod tests {
                     from_label: None,
                     content: "blocked auto hop msg".to_string(),
                     is_auto_hop: true,
+                    delivery_kind: String::new(),
+                    submission_uncertain: false,
                 },
             );
             ws.inboxes.entry("coder-1".to_string()).or_default().push_back(
@@ -15502,6 +15555,8 @@ mod tests {
                     from_label: None,
                     content: "manual msg to coder-1".to_string(),
                     is_auto_hop: false,
+                    delivery_kind: String::new(),
+                    submission_uncertain: false,
                 },
             );
         }

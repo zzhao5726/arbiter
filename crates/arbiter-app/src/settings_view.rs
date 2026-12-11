@@ -116,10 +116,19 @@ impl ArbiterApp {
         if self.active_global_view.as_ref() == Some(&sync_settings) && view != sync_settings {
             self.sync_settings.release_preview();
         }
+        let update_settings = GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates);
+        let entering_update_settings = view == update_settings
+            && self.active_global_view.as_ref() != Some(&update_settings);
+        if self.active_global_view.as_ref() == Some(&update_settings) && view != update_settings {
+            self.clear_updater_feedback();
+        }
         if let GlobalCanvasView::Library(tab) = view {
             self.library_center.tab = tab;
         }
         self.active_global_view = Some(view);
+        if entering_update_settings {
+            self.observe_background_update_download();
+        }
         let next_library_tab = self.current_library_tab();
         if previous_library_tab.is_some() && next_library_tab.is_none() {
             self.library_center.release_snapshot();
@@ -199,6 +208,9 @@ impl ArbiterApp {
             if view == GlobalCanvasView::Settings(SettingsSection::SyncAndBackup) {
                 self.sync_settings.release_preview();
             }
+            if view == GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates) {
+                self.clear_updater_feedback();
+            }
             if library_tab == Some(LibraryTab::ProvidersAndGateway) {
                 self.gateway_settings.release();
             }
@@ -227,12 +239,13 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_global_canvas(
-            GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates),
-            window,
-            cx,
-        );
+        let view = GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates);
+        let entering = self.active_global_view.as_ref() != Some(&view);
+        self.open_global_canvas(view, window, cx);
         self.prepare_updater_settings(force_check, cx);
+        if entering {
+            self.observe_background_update_download();
+        }
     }
 
     pub(crate) fn commit_terminal_prefs(

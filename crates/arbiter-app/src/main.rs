@@ -602,7 +602,13 @@ impl Render for ArbiterApp {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if crate::modals::modal_primary_shortcut(event)
+                    && this.submit_board_modal_primary(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" {
                     if this.attachment_image_preview.is_some() {
                         this.attachment_image_preview = None;

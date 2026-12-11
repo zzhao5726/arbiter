@@ -1,10 +1,11 @@
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{collections::HashSet, fs};
 
-use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
+use arbiter_plugin::OpenSpecWorkspaceSnapshot;
 use arbiter_swarm::{
-    critic_version, BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay,
-    FlowTask, StageFlowKind, SwarmTaskStatus, WorkspaceFlowConfig,
+    BugRecord, CriticOutcome, FlowMode, FlowRuntimeOverlay, FlowTask, StageFlowKind, StageSlot,
+    SwarmTaskStatus, WorkspaceFlowConfig, critic_version, is_proposal_design_drifted,
+    is_task_blocked,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,8 +20,9 @@ use gpui_kit::*;
 
 use crate::board::subbar::render_board_session_selector_weak;
 use crate::state::{
-    is_critic_ok, is_manual_acceptance_task, same_normalized_path, ArbiterApp, BoardSubView,
-    NewRequirementMode, ReqSubTab,
+    ArbiterApp, BoardSessionChoice, BoardSubView, NewRequirementMode, ReqSubTab,
+    StageDispatchOverride, is_critic_ok, is_manual_acceptance_task,
+    is_orphan_doing_task, same_normalized_path,
 };
 use crate::ui_tokens;
 
@@ -505,6 +507,64 @@ fn render_change_picker_body(
         .into_any_element()
 }
 
+fn render_dispatch_target(
+    app: &ArbiterApp,
+    ws_id: uuid::Uuid,
+    slot: StageSlot,
+    sub_stage: &str,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let requirement = matches!(
+        sub_stage,
+        "proposal" | "discovery" | "amend_explore" | "amend"
+    );
+    let explicit = requirement.then(|| {
+        if sub_stage == "amend" {
+            app.amend_finalize_session_choice_for(ws_id)
+        } else if sub_stage == "amend_explore" {
+            app.amend_explore_session_choice_for(ws_id)
+        } else {
+            app.board_dispatch_session_for(ws_id)
+        }
+    });
+    let choice = app.resolve_dispatch_session_for_ui(ws_id, slot, sub_stage, explicit.as_ref());
+    let is_amend = matches!(sub_stage, "amend" | "amend_explore");
+    render_board_session_selector_weak(
+        "board-dispatch-target",
+        Size::XSmall,
+        app,
+        ws_id,
+        &choice,
+        move |this, choice, cx| {
+            if is_amend {
+                if this.active_workspace_id == Some(ws_id) {
+                    this.set_amend_explore_session_choice(choice, cx);
+                }
+            } else if requirement {
+                this.set_board_dispatch_session(ws_id, choice, cx);
+            } else {
+                let selection = match choice {
+                    BoardSessionChoice::Existing(agent_name) => {
+                        StageDispatchOverride::ExistingSession(agent_name)
+                    }
+                    BoardSessionChoice::NewSession {
+                        provider_id: Some(provider_id),
+                        model,
+                    } => StageDispatchOverride::TempProvider { provider_id, model },
+                    _ => {
+                        this.clear_stage_dispatch_override(ws_id, slot, cx);
+                        return;
+                    }
+                };
+                this.stage_dispatch_overrides
+                    .insert((ws_id, slot.as_tag()), selection);
+                cx.notify();
+            }
+        },
+        cx.weak_entity(),
+    )
+}
+
 pub fn render_board_view(
     app: &mut ArbiterApp,
     window: &mut Window,
@@ -555,18 +615,6 @@ pub fn render_board_view(
         .and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_default();
     let prop_exists_nonempty = !proposal_content.trim().is_empty();
-    let disk_ver = if prop_exists_nonempty {
-        parse_proposal_version_header(&proposal_content).version
-    } else {
-        0
-    };
-    let proposal_ver = if prop_exists_nonempty {
-        overlay.proposal_version.max(disk_ver).max(1)
-    } else {
-        overlay.proposal_version
-    };
-    let _ = proposal_ver;
-
     let ready_discovery_id = app.board_discovery_history.get(&ws_id).and_then(|list| {
         list.iter()
             .find(|r| r.promoted_change.is_none() && r.status == "ready")
@@ -589,13 +637,23 @@ pub fn render_board_view(
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
     let req_ds = app.active_board_req_dispatch_state();
     let req_active_phase = req_ds.and_then(|d| d.active_phase.as_deref());
+    let req_subtab = app
+        .board_req_subtab
+        .get(&ws_id)
+        .copied()
+        .unwrap_or_default();
+    let pending = overlay.pending_amend_explore.as_ref();
+    let (explore_running, explore_ready, explore_live) = pending
+        .map(|pending| app.amend_explore_status(ws_id, pending))
+        .unwrap_or_default();
     let apply_ds = app.active_board_apply_dispatch_state();
     let apply_active = apply_ds.is_some_and(|d| d.active_phase.as_deref() == Some("apply"));
 
     let cur_design_ver = critic_version(&overlay);
     let critic_ok = is_critic_ok(&overlay, cur_design_ver);
     let critic_running = active_phase == Some("critic");
-    let finalizing_proposal = req_active_phase == Some("proposal_finalize");
+    let req_processing =
+        explore_running || matches!(req_active_phase, Some("proposal_finalize" | "proposal"));
     let plan_generating = matches!(
         active_phase,
         Some(
@@ -614,6 +672,29 @@ pub fn render_board_view(
             .all(|t| t.status == SwarmTaskStatus::Done || is_manual_acceptance_task(t));
     let all_tasks_including_manual_done =
         !tasks.is_empty() && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done);
+    let may_deliver =
+        all_tasks_including_manual_done && overlay.bugs.iter().all(|bug| bug.closed_at.is_some());
+    let design_processing = critic_running
+        || plan_generating
+        || overlay.design_sync_in_progress
+        || app.auto_replan_in_flight.contains(&ws_id);
+    let design_blocked = !has_active_change || loading_snapshot || design_processing;
+    let drift = app.external_proposal_drift.as_ref().filter(|drift| {
+        cfg.active_change.as_deref() == Some(drift.change_slug.as_str())
+            && cfg.spec_root.as_ref() == Some(&drift.spec_root)
+    });
+    let remote_proposal_update = drift.is_some_and(|drift| {
+        drift.has_upstream_update() || drift.has_default_branch_update()
+    });
+    let design_drifted = has_active_change
+        && (is_proposal_design_drifted(&overlay)
+            || drift.is_some_and(|drift| drift.local_drifted)
+            || remote_proposal_update);
+    let is_cur_critic_block = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+        v.outcome == CriticOutcome::Block
+            && v.version == cur_design_ver
+            && (overlay.design_revision == 0 || v.design_revision == overlay.design_revision)
+    });
 
     let deliver_count = app.deliver_pending_repo_count();
     let already_archived = app.is_workspace_archive_completed(&overlay, &cfg);
@@ -632,7 +713,7 @@ pub fn render_board_view(
             "board-tab-req",
             "需求",
             match req_active_phase {
-                Some("amend_explore") => Some("探索中"),
+                _ if explore_running => Some("探索中"),
                 Some("proposal_finalize" | "proposal") => Some("定稿中"),
                 _ => None,
             },
@@ -777,160 +858,192 @@ pub fn render_board_view(
         }));
     tabs_row = tabs_row.child(deliver_tab);
 
-    // 右侧控件 1：[唯一主 CTA]
-    let primary_cta: AnyElement = match cur_sub_view {
+    let target = match cur_sub_view {
+        BoardSubView::Requirement => Some((
+            StageSlot::Planning,
+            if req_subtab == ReqSubTab::Discovery
+                || (!has_active_change && ready_discovery_id.is_none())
+            {
+                "discovery"
+            } else if explore_ready || explore_live {
+                "amend"
+            } else if !prop_exists_nonempty {
+                "proposal"
+            } else {
+                "amend_explore"
+            },
+        )),
+        BoardSubView::Design if design_drifted || !has_existing_plan || is_cur_critic_block => {
+            Some((StageSlot::Planning, "plan"))
+        }
+        BoardSubView::Design if !critic_ok => Some((StageSlot::Critic, "design")),
+        BoardSubView::Design => Some((StageSlot::Planning, "tasks")),
+        BoardSubView::Tasks => Some((StageSlot::Implement, "apply")),
+        BoardSubView::Bugs | BoardSubView::Deliver => None,
+    };
+    let target_capsule = target.map(|(slot, sub_stage)| {
+        render_dispatch_target(app, ws_id, slot, sub_stage, cx)
+    });
+
+    let primary_cta = match cur_sub_view {
         BoardSubView::Requirement => {
-            let req_subtab = app
-                .board_req_subtab
-                .get(&ws_id)
-                .copied()
-                .unwrap_or_default();
+            let button = Button::new("board-primary-req")
+                .primary()
+                .with_size(Size::XSmall);
             if req_subtab == ReqSubTab::Discovery {
-                Button::new("board-primary-req-incubate")
-                    .primary()
-                    .with_size(Size::XSmall)
+                button
                     .label("新建孵化")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
                     }))
-                    .into_any_element()
+            } else if req_processing {
+                button.label("处理中...").disabled(true)
             } else if !has_active_change {
-                let rid_opt = ready_discovery_id.clone();
-                Button::new("board-primary-req-finalize")
-                    .primary()
-                    .with_size(Size::XSmall)
+                button
                     .label("定稿需求")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(rid) = rid_opt.as_ref() {
-                            this.quick_promote_discovery_now(rid, window, cx);
+                        if let Some(id) = ready_discovery_id.as_deref() {
+                            this.quick_promote_discovery_now(id, window, cx);
                         } else {
                             this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
                         }
                     }))
-                    .into_any_element()
             } else if !prop_exists_nonempty {
-                Button::new("board-primary-req-finalize")
-                    .primary()
-                    .with_size(Size::XSmall)
+                button
                     .label("定稿需求")
-                    .disabled(loading_snapshot || finalizing_proposal)
+                    .disabled(loading_snapshot)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.finalize_discovery_to_proposal(None, window, cx);
                     }))
-                    .into_any_element()
             } else {
-                Button::new("board-primary-req-update")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .label("更新需求")
+                button
+                    .label(if explore_ready {
+                        "拍板更新"
+                    } else {
+                        "发起变更"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_amend_requirement_modal(window, cx);
                     }))
-                    .into_any_element()
             }
+            .into_any_element()
         }
         BoardSubView::Design => {
-            if !has_existing_plan {
-                Button::new("board-primary-design-gen-plan")
-                    .primary()
-                    .with_size(Size::XSmall)
+            let button = Button::new("board-primary-design")
+                .primary()
+                .with_size(Size::XSmall)
+                .disabled(design_blocked);
+            if design_drifted {
+                button
+                    .label("增量同步")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if remote_proposal_update {
+                            this.show_external_drift_diff_modal = true;
+                            cx.notify();
+                        } else {
+                            this.trigger_incremental_design_recompute(window, cx);
+                        }
+                    }))
+            } else if !has_existing_plan {
+                button
                     .label("生成方案")
-                    .disabled(!has_active_change || loading_snapshot || plan_generating)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.dispatch_openspec_plan_bundle(window, cx);
                     }))
-                    .into_any_element()
-            } else if !critic_ok {
-                let is_cur_block = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
-                    v.outcome == CriticOutcome::Block
-                        && v.version == cur_design_ver
-                        && (overlay.design_revision == 0
-                            || v.design_revision == overlay.design_revision)
-                });
-                let replan_in_flight = app.auto_replan_in_flight.contains(&ws_id);
-                if is_cur_block {
-                    Button::new("board-primary-design-revise")
-                        .primary()
-                        .with_size(Size::XSmall)
-                        .label("修订方案")
-                        .disabled(!has_active_change || critic_running || plan_generating || replan_in_flight)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dispatch_critic_block_revision(ws_id, false, Some(window), cx);
-                        }))
-                        .into_any_element()
-                } else {
-                    Button::new("board-primary-design-critic")
-                        .primary()
-                        .with_size(Size::XSmall)
-                        .label("方案挑刺")
-                        .disabled(!has_active_change || critic_running || plan_generating || replan_in_flight)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.board_dispatch_design_critic(window, cx);
-                        }))
-                        .into_any_element()
-                }
-            } else {
-                Button::new("board-primary-design-gen-tasks")
-                    .primary()
-                    .with_size(Size::XSmall)
-                    .label("生成开发")
-                    .disabled(!has_active_change || plan_generating)
+            } else if !critic_ok && is_cur_critic_block {
+                button
+                    .label("修订方案")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if !has_tasks_doc {
-                            this.dispatch_openspec_plan_bundle(window, cx);
-                        } else {
-                            this.record_stage_flow_event(
-                                "design",
-                                4,
-                                1,
-                                StageFlowKind::Advance,
-                                "方案已就绪，进入开发",
-                                cx,
-                            );
-                            this.set_active_board_sub_view(BoardSubView::Tasks);
-                            cx.notify();
-                        }
+                        this.dispatch_critic_block_revision(ws_id, false, Some(window), cx);
                     }))
-                    .into_any_element()
+            } else if !critic_ok {
+                button
+                    .label("方案挑刺")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.board_dispatch_design_critic(window, cx);
+                    }))
+            } else if !has_tasks_doc {
+                button
+                    .label("生成任务")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_openspec_phase_to_ai("tasks".to_string(), window, cx);
+                    }))
+            } else {
+                button
+                    .label("进入开发")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.record_stage_flow_event(
+                            "design",
+                            4,
+                            1,
+                            StageFlowKind::Advance,
+                            "方案已就绪，进入开发",
+                            cx,
+                        );
+                        this.set_active_board_sub_view(BoardSubView::Tasks);
+                        cx.notify();
+                    }))
             }
+            .into_any_element()
         }
         BoardSubView::Tasks => {
-            let needs_change_bind = cfg.mode != FlowMode::Scratch && cfg.active_change.is_none();
-            Button::new("board-primary-tasks-run")
+            let button = Button::new("board-primary-tasks-run")
                 .primary()
-                .with_size(Size::XSmall)
-                .label("开始执行")
-                .disabled(all_auto_tasks_done)
-                .tooltip(if all_tasks_including_manual_done {
-                    "全部任务已完成，可切至「交付」页归档收尾"
-                } else if all_auto_tasks_done {
-                    "研发任务已全部完成，尚有人工验收任务待手动确认"
-                } else {
-                    "按前置依赖自动并发调度就绪任务"
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if needs_change_bind {
-                        this.set_active_board_sub_view(BoardSubView::Requirement);
-                        cx.notify();
+                .with_size(Size::XSmall);
+            if may_deliver {
+                button
+                    .label("前往交付")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_deliver_board_view(archive_ready_hint, cx);
+                    }))
+            } else {
+                let alive_agents: HashSet<_> = app
+                    .hub
+                    .workspace_terminals(ws_id)
+                    .into_iter()
+                    .filter(|term| term.is_alive() && term.provider_id != "shell")
+                    .map(|term| term.agent_name.clone())
+                    .collect();
+                let ready = tasks
+                    .iter()
+                    .filter(|task| {
+                        (task.status == SwarmTaskStatus::Todo
+                            || is_orphan_doing_task(task, &alive_agents))
+                            && !is_manual_acceptance_task(task)
+                            && !is_task_blocked(task, &tasks)
+                    })
+                    .count();
+                button
+                    .label(if ready > 0 {
+                        format!("开始执行 ({ready})")
                     } else {
+                        "开始执行".to_string()
+                    })
+                    .disabled(!has_active_change || apply_active || ready == 0)
+                    .tooltip(if !has_active_change {
+                        "请先绑定 OpenSpec 变更"
+                    } else if apply_active {
+                        "并行开发正在执行"
+                    } else if all_tasks_including_manual_done {
+                        "请先关闭待处理的 BUG"
+                    } else if all_auto_tasks_done {
+                        "尚有人工验收任务待确认"
+                    } else if ready == 0 {
+                        "暂无可派发的就绪任务"
+                    } else {
+                        "按前置依赖并发派发就绪任务"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.board_dispatch_parallel_apply(window, cx);
-                    }
-                }))
-                .into_any_element()
+                    }))
+            }
+            .into_any_element()
         }
-        BoardSubView::Bugs => Button::new("board-primary-bugs-new")
-            .primary()
-            .with_size(Size::XSmall)
-            .label("提 Bug")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_bug_modal(window, cx);
-            }))
-            .into_any_element(),
+        BoardSubView::Bugs => bugs_view::render_bugs_primary_cta(app, ws_id, cx),
         BoardSubView::Deliver => Button::new("board-primary-deliver-refresh")
             .secondary()
             .with_size(Size::XSmall)
             .icon(LucideIcon::RefreshCw)
-            .label("刷新状态")
             .tooltip("刷新待交付变动与 OpenSpec 变更快照")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.refresh_diffs(cx);
@@ -991,22 +1104,9 @@ pub fn render_board_view(
                 .as_ref()
                 .filter(|_| app_ref.openspec_snapshot_ws_id == Some(ws_id))
                 .cloned();
-            let session_choice = app_ref.board_dispatch_session_for(ws_id);
             let ws_override = cfg_now.stage_agent_routes.is_some();
-            let effective_routes = app_ref.hub.effective_stage_agent_routes(ws_id);
             let history_expanded = app_ref.stage_history_expanded;
             let history_len = overlay_now.stage_history.len();
-            let session_selector_el = render_board_session_selector_weak(
-                "board-overflow-session-selector",
-                Size::XSmall,
-                app_ref,
-                ws_id,
-                &session_choice,
-                move |this, ch, cx| {
-                    this.set_board_dispatch_session(ws_id, ch, cx);
-                },
-                w_menu_act.clone(),
-            );
             let picker_input =
                 ChangePickerInput::from_app(app_ref, cfg_now.clone(), snap_now.as_ref());
 
@@ -1017,129 +1117,7 @@ pub fn render_board_view(
                 .overflow_y_scroll()
                 .gap_1p5();
 
-            // 1. 阶段路由与派发会话
-            let w_cli = w_menu_act.clone();
-            let w_reset = w_menu_act.clone();
-            col = col.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(if ws_override {
-                                        "阶段路由 (工作区覆写)"
-                                    } else {
-                                        "阶段路由 (跟随全局)"
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .when(ws_override, |el| {
-                                        el.child(
-                                            Button::new("board-overflow-route-reset")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("恢复全局")
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(ent) = w_reset.upgrade() {
-                                                        ent.update(cx, |this, cx| {
-                                                            this.reset_ws_stage_routes_to_global(
-                                                                ws_id, window, cx,
-                                                            );
-                                                        });
-                                                    }
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("board-overflow-route-settings")
-                                            .ghost()
-                                            .with_size(Size::XSmall)
-                                            .icon(LucideIcon::Settings)
-                                            .label("设置")
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(ent) = w_cli.upgrade() {
-                                                    ent.update(cx, |this, cx| {
-                                                        this.stage_action_menu_open = false;
-                                                        this.open_cli_settings(window, cx);
-                                                    });
-                                                }
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "规划: {} · 挑刺: {} · 实施: {}",
-                                effective_routes
-                                    .planning
-                                    .provider_id
-                                    .as_deref()
-                                    .unwrap_or("默认"),
-                                effective_routes
-                                    .critic
-                                    .provider_id
-                                    .as_deref()
-                                    .unwrap_or("默认"),
-                                effective_routes
-                                    .implement
-                                    .provider_id
-                                    .as_deref()
-                                    .unwrap_or("默认"),
-                            )),
-                    )
-                    .child(session_selector_el),
-            );
-
-            let w_ext = w_menu_act.clone();
-            col = col.child(
-                h_flex()
-                    .w_full()
-                    .px_1p5()
-                    .py_1()
-                    .justify_between()
-                    .items_center()
-                    .rounded(px(ui_tokens::RADIUS_SM))
-                    .child(
-                        Switch::new("board-overflow-external-code-review-switch")
-                            .with_size(Size::XSmall)
-                            .checked(cfg_now.external_code_review)
-                            .label("外部代码交叉互审")
-                            .on_change(move |_, _, cx| {
-                                if let Some(ent) = w_ext.upgrade() {
-                                    ent.update(cx, |this, cx| {
-                                        this.toggle_external_code_review(cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(if cfg_now.external_code_review {
-                                "开启"
-                            } else {
-                                "关闭"
-                            }),
-                    ),
-            );
-
-            // 2. 同工作空间改绑变更
             col = col
-                .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
                 .child(
                     v_flex()
                         .w_full()
@@ -1174,8 +1152,15 @@ pub fn render_board_view(
                         )),
                 );
 
-            // 3. 常用收口动作
-            col = col.child(div().h(px(1.)).bg(theme.border.opacity(0.6)));
+            col = col
+                .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                .child(
+                    div()
+                        .px_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("规范与回退"),
+                );
 
             let w_new = w_menu_act.clone();
             col = col.child(
@@ -1197,6 +1182,26 @@ pub fn render_board_view(
                     }
                 })),
             );
+
+            if cur_sub_view == BoardSubView::Bugs {
+                let w_bug = w_menu_act.clone();
+                col = col.child(
+                    menu_action_row(
+                        "board-overflow-new-bug",
+                        LucideIcon::Bug,
+                        "提 Bug",
+                        None,
+                        false,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        state.dismiss(window, cx);
+                        if let Some(ent) = w_bug.upgrade() {
+                            ent.update(cx, |this, cx| this.open_bug_modal(window, cx));
+                        }
+                    })),
+                );
+            }
 
             if has_active_change {
                 let w_val = w_menu_act.clone();
@@ -1300,6 +1305,114 @@ pub fn render_board_view(
                 );
             }
 
+            let w_cli = w_menu_act.clone();
+            col = col
+                .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                .child(
+                    div()
+                        .px_1p5()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("协同与流转"),
+                )
+                .child(
+                    menu_action_row(
+                        "board-overflow-route-settings",
+                        LucideIcon::Settings,
+                        "阶段路由设置",
+                        None,
+                        false,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        state.dismiss(window, cx);
+                        if let Some(ent) = w_cli.upgrade() {
+                            ent.update(cx, |this, cx| this.open_cli_settings(window, cx));
+                        }
+                    })),
+                );
+            if ws_override {
+                let w_reset = w_menu_act.clone();
+                col = col.child(
+                    menu_action_row(
+                        "board-overflow-route-reset",
+                        LucideIcon::Undo2,
+                        "恢复全局路由",
+                        None,
+                        false,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        state.dismiss(window, cx);
+                        if let Some(ent) = w_reset.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.reset_ws_stage_routes_to_global(ws_id, window, cx)
+                            });
+                        }
+                    })),
+                );
+            }
+            if let Some((slot, sub_stage)) = target {
+                let w_route = w_menu_act.clone();
+                col = col.child(
+                    menu_action_row(
+                        "board-overflow-follow-route",
+                        LucideIcon::Route,
+                        "跟随阶段路由",
+                        None,
+                        false,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        state.dismiss(window, cx);
+                        if let Some(ent) = w_route.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                if cur_sub_view == BoardSubView::Requirement {
+                                    if sub_stage == "amend" {
+                                        this.amend_explore_session_choices.remove(&ws_id);
+                                    } else {
+                                        this.board_dispatch_session.remove(&ws_id);
+                                    }
+                                }
+                                this.clear_stage_dispatch_override(ws_id, slot, cx);
+                                cx.notify();
+                            });
+                        }
+                    })),
+                );
+            }
+
+            let w_ext = w_menu_act.clone();
+            col = col.child(
+                h_flex()
+                    .w_full()
+                    .px_1p5()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(ui_tokens::RADIUS_SM))
+                    .child(
+                        Switch::new("board-overflow-external-code-review-switch")
+                            .with_size(Size::XSmall)
+                            .checked(cfg_now.external_code_review)
+                            .label("外部代码交叉互审")
+                            .on_change(move |_, _, cx| {
+                                if let Some(ent) = w_ext.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.toggle_external_code_review(cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        if cfg_now.external_code_review {
+                            "开启"
+                        } else {
+                            "关闭"
+                        },
+                    )),
+            );
+
             let w_hist = w_menu_act.clone();
             col = col.child(
                 menu_action_row(
@@ -1386,6 +1499,7 @@ pub fn render_board_view(
             h_flex()
                 .items_center()
                 .gap_2()
+                .children(target_capsule)
                 .child(primary_cta)
                 .child(overflow_menu),
         );

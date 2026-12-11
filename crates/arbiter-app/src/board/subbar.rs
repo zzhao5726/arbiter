@@ -36,6 +36,7 @@ pub(crate) struct SubbarItem {
     pub id: ElementId,
     pub label: SharedString,
     pub active: bool,
+    pub status_dot: Option<Hsla>,
     pub on_click: Box<dyn Fn(&mut ArbiterApp, &mut Window, &mut Context<ArbiterApp>) + 'static>,
 }
 
@@ -51,6 +52,7 @@ impl SubbarItem {
             id: id.into(),
             label: label.into(),
             active,
+            status_dot: None,
             on_click: Box::new(on_click),
         }
     }
@@ -97,7 +99,10 @@ pub(crate) fn render_board_subbar(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_click(this, window, cx);
                 }))
-                .child(item.label),
+                .child(item.label)
+                .when_some(item.status_dot, |el, color| {
+                    el.gap_1p5().child(div().size(px(5.0)).rounded_full().bg(color))
+                }),
         );
     }
 
@@ -623,7 +628,7 @@ pub(crate) fn render_board_session_selector(
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
-    choice: &BoardSessionChoice,
+    choice: &Result<BoardSessionChoice, String>,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
@@ -635,7 +640,7 @@ pub(crate) fn render_board_session_selector_weak(
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
-    choice: &BoardSessionChoice,
+    choice: &Result<BoardSessionChoice, String>,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     app_weak: WeakEntity<ArbiterApp>,
 ) -> AnyElement {
@@ -669,18 +674,7 @@ pub(crate) fn render_board_session_selector_weak(
         .or_else(|| ai_providers.first())
         .map(|(pid, _, _)| pid.clone());
 
-    let effective_choice = match choice {
-        BoardSessionChoice::FollowRole => BoardSessionChoice::NewSession {
-            provider_id: None,
-            model: None,
-        },
-        other => other.clone(),
-    };
-    let is_new_session = matches!(effective_choice, BoardSessionChoice::NewSession { .. });
-    let matched_existing = match &effective_choice {
-        BoardSessionChoice::Existing(name) => live_ai_terms.iter().find(|(n, _, _)| n == name),
-        BoardSessionChoice::FollowRole | BoardSessionChoice::NewSession { .. } => None,
-    };
+    let is_new_session = matches!(choice, Ok(BoardSessionChoice::NewSession { .. }));
 
     let (
         btn_icon,
@@ -690,9 +684,9 @@ pub(crate) fn render_board_session_selector_weak(
         active_new_model,
         active_new_supports_model,
         active_existing,
-    ) = match &effective_choice {
-        BoardSessionChoice::Existing(name) => {
-            if let Some((agent_name, _, display_title)) = matched_existing {
+    ) = match choice {
+        Ok(BoardSessionChoice::Existing(name)) => {
+            if let Some((agent_name, _, display_title)) = live_ai_terms.iter().find(|(n, _, _)| n == name) {
                 (
                     LucideIcon::Terminal,
                     format_session_button_title(agent_name, display_title),
@@ -720,14 +714,8 @@ pub(crate) fn render_board_session_selector_weak(
                 )
             }
         }
-        BoardSessionChoice::NewSession { .. } | BoardSessionChoice::FollowRole => {
-            let (pid_opt, model_opt) = match &effective_choice {
-                BoardSessionChoice::NewSession { provider_id, model } => {
-                    (provider_id.as_ref(), model.as_deref())
-                }
-                _ => (None, None),
-            };
-            let resolved_pid = pid_opt
+        Ok(BoardSessionChoice::NewSession { provider_id, model }) => {
+            let resolved_pid = provider_id.as_ref()
                 .filter(|pid| ai_providers.iter().any(|(id, _, _)| id == *pid))
                 .cloned()
                 .or_else(|| default_pid.clone());
@@ -737,7 +725,7 @@ pub(crate) fn render_board_session_selector_weak(
             let pname = resolved_entry.map(|(_, name, _)| name.as_str());
             let supports_model = resolved_entry.is_some_and(|(_, _, s)| *s);
             let resolved_model = if supports_model {
-                model_opt
+                model.as_deref()
                     .map(str::trim)
                     .filter(|m| !m.is_empty())
                     .map(str::to_string)
@@ -765,6 +753,18 @@ pub(crate) fn render_board_session_selector_weak(
                 None,
             )
         }
+        _ => (
+            LucideIcon::TriangleAlert,
+            "请选择派发目标 ▾".to_string(),
+            choice.as_ref().err().map_or_else(
+                || "当前还没有可用的派发目标".to_string(),
+                |message| message.clone(),
+            ),
+            default_pid.clone(),
+            None,
+            false,
+            None,
+        ),
     };
 
     let trigger_btn = Button::new(id)

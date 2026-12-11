@@ -115,6 +115,20 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
             "mcpServers",
         ),
         (
+            "agy",
+            home.join(crate::agents::AGY_IDE_CONFIG),
+            &[][..],
+            &["mcp_config.json"][..],
+            "mcpServers",
+        ),
+        (
+            "agy",
+            home.join(crate::agents::AGY_CLI_CONFIG),
+            &["AGENTS.md"][..],
+            &["mcp_config.json"][..],
+            "mcpServers",
+        ),
+        (
             "grok",
             home.join(".grok"),
             &["AGENTS.md", "GROK.md"][..],
@@ -136,7 +150,7 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
             }
         }
         scan.scan_dir(agent, &dir.join("skills"), LocalConfigKind::Skill);
-        if agent == "grok" {
+        if matches!(agent, "agy" | "grok") {
             scan.scan_dir(agent, &dir.join("rules"), LocalConfigKind::Instructions);
         }
         for config in configs {
@@ -148,10 +162,12 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
             match read_mcp(&path, namespace) {
                 Ok(found) => {
                     for (id, config) in found {
+                        // Antigravity CLI 和 IDE 分别读取自己的文件，不是同一配置的覆盖层。
+                        let key = (agent, id.clone(), (agent == "agy").then(|| path.clone()));
                         match to_server(agent, &id, config) {
                             Ok(Some(server)) => {
                                 servers.insert(
-                                    (agent, id.clone()),
+                                    key,
                                     LocalConfigItem {
                                         agent: agent.to_owned(),
                                         name: id,
@@ -162,7 +178,7 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
                                 );
                             }
                             Ok(None) => {
-                                servers.remove(&(agent, id));
+                                servers.remove(&key);
                             }
                             Err(error) => scan
                                 .warnings
@@ -271,6 +287,7 @@ enum NativeCommand {
 #[serde(default)]
 struct NativeServer {
     enabled: Option<bool>,
+    disabled: bool,
     #[serde(rename = "type")]
     transport: Option<String>,
     command: Option<NativeCommand>,
@@ -281,6 +298,8 @@ struct NativeServer {
     url: Option<String>,
     #[serde(rename = "httpUrl")]
     http_url: Option<String>,
+    #[serde(rename = "serverUrl")]
+    server_url: Option<String>,
     headers: BTreeMap<String, String>,
     http_headers: BTreeMap<String, String>,
     env_http_headers: BTreeMap<String, String>,
@@ -293,7 +312,7 @@ fn to_server(agent: &str, id: &str, config: Value) -> io::Result<Option<McpServe
         return Ok(None);
     }
     let mut config: NativeServer = serde_json::from_value(config).map_err(io::Error::other)?;
-    if config.enabled == Some(false) {
+    if config.enabled == Some(false) || config.disabled {
         return Ok(None);
     }
     let transport = if let Some(command) = config.command {
@@ -322,6 +341,7 @@ fn to_server(agent: &str, id: &str, config: Value) -> io::Result<Option<McpServe
             || (agent == "gemini" && config.http_url.is_none());
         let url = config
             .http_url
+            .or(config.server_url)
             .or(config.url)
             .ok_or_else(|| document::invalid("MCP 服务缺少命令或地址"))?;
         if config.bearer_token_file.is_some() {

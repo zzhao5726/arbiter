@@ -538,15 +538,13 @@ fn render_manual_complete_confirm(
 fn render_task_detail_header(
     ws_id: uuid::Uuid,
     task: &FlowTask,
+    target_alive: bool,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let tokens = UiTokens::from_theme(theme);
     let status_tone = task_status_tone(task.status, &tokens);
     let key = task.key.clone();
-    let key_edit = key.clone();
-    let key_del = key.clone();
-    let key_fb = key.clone();
     let key_adv = key.clone();
     let key_claim = key.clone();
     let key_manual = key.clone();
@@ -585,40 +583,8 @@ fn render_task_detail_header(
         left = left.child(ui_tokens::status_pill("待核对", &tokens.warning));
     }
 
-    let mut right = h_flex()
-        .flex_shrink_0()
-        .gap_1p5()
-        .items_center()
-        .child(
-            Button::new("task-detail-edit-btn")
-                .ghost()
-                .with_size(Size::XSmall)
-                .icon(LucideIcon::Pencil)
-                .tooltip("编辑任务")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.board_begin_edit_task(key_edit.clone(), title_edit.clone(), window, cx);
-                })),
-        )
-        .child(
-            Button::new("task-detail-delete-btn")
-                .ghost()
-                .with_size(Size::XSmall)
-                .icon(LucideIcon::Trash)
-                .tooltip("删除任务")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.board_delete_task(key_del.clone(), cx);
-                })),
-        )
-        .child(
-            Button::new("task-detail-feedback-design")
-                .secondary()
-                .with_size(Size::XSmall)
-                .label("反馈方案不足")
-                .tooltip("携带当前任务背景前往方案阶段修订")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.feedback_task_to_design(&key_fb, cx);
-                })),
-        );
+    let offline = should_show_offline_doing_banner(task, target_alive);
+    let mut right = h_flex().flex_shrink_0().gap_1p5().items_center();
 
     match task.status {
         SwarmTaskStatus::Todo => {
@@ -642,55 +608,23 @@ fn render_task_detail_header(
                         })),
                 );
             } else {
-                right = right
-                    .child(
-                        Button::new("task-detail-advance")
-                            .primary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Play)
-                            .label("推进状态")
-                            .tooltip("派发该任务给执行终端开始实施")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.board_dispatch_task(key_adv.clone(), None, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("task-detail-claim")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .label("认领")
-                            .tooltip("由当前人工直接认领进入进行中")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match this.hub.flow_claim_task(ws_id, &key_claim, "user") {
-                                    Ok(t) => this.set_notice(
-                                        false,
-                                        format!("已认领任务 {}", t.key),
-                                        cx,
-                                    ),
-                                    Err(e) => {
-                                        this.set_notice(true, format!("认领失败: {e:#}"), cx)
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    );
+                right = right.child(
+                    Button::new("task-detail-advance")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Play)
+                        .label("派发执行")
+                        .tooltip("派发该任务给执行终端开始实施")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.board_dispatch_task(key_adv.clone(), None, window, cx);
+                        })),
+                );
             }
-            right = right.child(
-                Button::new("task-detail-manual-done")
-                    .ghost()
-                    .with_size(Size::XSmall)
-                    .icon(LucideIcon::Check)
-                    .label("标记完成")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_manual_complete_task(key_manual.clone(), cx);
-                    })),
-            );
         }
         SwarmTaskStatus::Doing => {
             if is_manual {
                 let key_bug = key.clone();
                 let title_bug = task.title.clone();
-                let key_reopen = key.clone();
                 right = right
                     .child(
                         Button::new("task-detail-manual-accept")
@@ -728,30 +662,28 @@ fn render_task_detail_header(
                                     cx,
                                 );
                             })),
-                    )
-                    .child(
-                        Button::new("task-detail-manual-reopen")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::RotateCcw)
-                            .label("退回待办")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.board_reopen_task(key_reopen.clone(), cx);
-                            })),
                     );
             } else {
                 let key_reopen = key.clone();
+                let primary = Button::new("task-detail-advance")
+                    .primary()
+                    .with_size(Size::XSmall);
                 right = right
-                    .child(
-                        Button::new("task-detail-advance")
-                            .primary()
-                            .with_size(Size::XSmall)
+                    .child(if offline {
+                        primary
+                            .icon(LucideIcon::Play)
+                            .label("重新派发")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.board_dispatch_task(key_adv.clone(), None, window, cx);
+                            }))
+                    } else {
+                        primary
                             .icon(LucideIcon::SendHorizontal)
                             .label("提交审查")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.board_submit_task(key_adv.clone(), cx);
-                            })),
-                    )
+                            }))
+                    })
                     .child(
                         Button::new("task-detail-doing-reopen")
                             .secondary()
@@ -760,16 +692,6 @@ fn render_task_detail_header(
                             .label("退回待办")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.board_reopen_task(key_reopen.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("task-detail-manual-done")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Check)
-                            .label("标记完成")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_manual_complete_task(key_manual.clone(), cx);
                             })),
                     );
             }
@@ -780,7 +702,7 @@ fn render_task_detail_header(
                     .primary()
                     .with_size(Size::XSmall)
                     .icon(LucideIcon::Check)
-                    .label("通过勾选")
+                    .label("审查通过")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.board_approve_task(key_adv.clone(), cx);
                     })),
@@ -824,6 +746,85 @@ fn render_task_detail_header(
             );
         }
     }
+
+    #[derive(Clone, Copy)]
+    enum Action {
+        Edit,
+        Delete,
+        Feedback,
+        Claim,
+        Complete,
+        Reopen,
+        Submit,
+    }
+    let mut entries = vec![
+        ("编辑", Action::Edit),
+        ("删除", Action::Delete),
+        ("反馈方案不足", Action::Feedback),
+    ];
+    if task.status == SwarmTaskStatus::Todo && !is_manual {
+        entries.push(("认领", Action::Claim));
+    }
+    if task.status == SwarmTaskStatus::Todo || (task.status == SwarmTaskStatus::Doing && !is_manual)
+    {
+        entries.push(("标记完成", Action::Complete));
+    }
+    if task.status == SwarmTaskStatus::Doing && is_manual {
+        entries.push(("退回待办", Action::Reopen));
+    }
+    if offline {
+        entries.push(("提交审查", Action::Submit));
+    }
+    let w = cx.weak_entity();
+    right = right.child(
+        Button::new("task-detail-actions")
+            .ghost()
+            .with_size(Size::XSmall)
+            .icon(LucideIcon::Ellipsis)
+            .tooltip("任务操作")
+            .dropdown_menu(move |mut menu, _, _| {
+                for &(label, action) in &entries {
+                    let w = w.clone();
+                    let key = key.clone();
+                    let title = title_edit.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        if let Some(entity) = w.upgrade() {
+                            entity.update(cx, |this, cx| match action {
+                                Action::Edit => this.board_begin_edit_task(
+                                    key.clone(),
+                                    title.clone(),
+                                    window,
+                                    cx,
+                                ),
+                                Action::Delete => this.board_delete_task(key.clone(), cx),
+                                Action::Feedback => this.feedback_task_to_design(&key, cx),
+                                Action::Claim => {
+                                    match this.hub.flow_claim_task(ws_id, &key, "user") {
+                                        Ok(task) => this.set_notice(
+                                            false,
+                                            format!("已认领任务 {}", task.key),
+                                            cx,
+                                        ),
+                                        Err(error) => this.set_notice(
+                                            true,
+                                            format!("认领失败: {error:#}"),
+                                            cx,
+                                        ),
+                                    }
+                                    cx.notify();
+                                }
+                                Action::Complete => {
+                                    this.request_manual_complete_task(key.clone(), cx)
+                                }
+                                Action::Reopen => this.board_reopen_task(key.clone(), cx),
+                                Action::Submit => this.board_submit_task(key.clone(), cx),
+                            });
+                        }
+                    }));
+                }
+                menu
+            }),
+    );
 
     h_flex()
         .w_full()
@@ -1500,7 +1501,6 @@ fn render_task_detail_pane(
         let hint_msg = stop_hook_hint_message(&assign_name);
         let assign_focus = assign_name.clone();
         let focus_tooltip = format!("跳转并聚焦 @{assign_name} 终端");
-        let key_hint = key.clone();
         let key_dismiss = key.clone();
         body = body.child(
             h_flex()
@@ -1541,15 +1541,6 @@ fn render_task_detail_pane(
                                 })),
                         )
                         .child(
-                            Button::new("task-detail-stop-hint-submit")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .label("提交审查")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.board_submit_task(key_hint.clone(), cx);
-                                })),
-                        )
-                        .child(
                             Button::new("task-detail-stop-hint-dismiss")
                                 .ghost()
                                 .with_size(Size::XSmall)
@@ -1561,8 +1552,6 @@ fn render_task_detail_pane(
                 ),
         );
     } else if should_show_offline_doing_banner(task, target_alive) {
-        let key_offline_reopen = key.clone();
-        let key_offline_redispatch = key.clone();
         let offline_msg = offline_doing_banner_message(task.assignee.as_deref());
         body = body.child(
             h_flex()
@@ -1593,35 +1582,6 @@ fn render_task_detail_pane(
                                 .text_color(tokens.warning.fg)
                                 .child(offline_msg),
                         ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("task-detail-offline-reopen")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .label("退回待办")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.board_reopen_task(key_offline_reopen.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("task-detail-offline-redispatch")
-                                .primary()
-                                .with_size(Size::XSmall)
-                                .label("重新派发")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.board_dispatch_task(
-                                        key_offline_redispatch.clone(),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
                 ),
         );
     }
@@ -1647,7 +1607,9 @@ fn render_task_detail_pane(
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.warning.fg)
-                        .child("等待审查（未自动投递）· 请在右上角点击「通过勾选」或「派发独立审查」"),
+                        .child(
+                            "等待审查（未自动投递）· 请在右上角点击「审查通过」或「派发独立审查」",
+                        ),
                 ),
         );
     }
@@ -1891,7 +1853,13 @@ fn render_task_detail_pane(
     v_flex()
         .size_full()
         .overflow_hidden()
-        .child(render_task_detail_header(ws_id, task, theme, cx))
+        .child(render_task_detail_header(
+            ws_id,
+            task,
+            target_alive,
+            theme,
+            cx,
+        ))
         .child(body)
         .into_any_element()
 }
@@ -1940,7 +1908,9 @@ pub(crate) fn render_tasks_view(
     );
 
     let tokens = UiTokens::from_theme(&theme);
-    let drift_banner_el = if overlay.design_revision > overlay.tasks_synced_design_rev
+    let dispatch_bar_el = subbar::render_active_dispatch_bar(app, ws_id, &["apply"], &theme, cx);
+    let drift_banner_el = if dispatch_bar_el.is_none()
+        && overlay.design_revision > overlay.tasks_synced_design_rev
         && !tasks.is_empty()
     {
         Some(subbar::render_drift_banner(
@@ -1956,9 +1926,6 @@ pub(crate) fn render_tasks_view(
     } else {
         None
     };
-
-    let dispatch_bar_el =
-        subbar::render_active_dispatch_bar(app, ws_id, &["apply"], &theme, cx);
 
     let filtered: Vec<&FlowTask> = tasks
         .iter()

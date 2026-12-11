@@ -347,14 +347,16 @@ impl LibraryAssets {
 
     fn desired_rules(
         &self,
+        ctx: &PathCtx,
         scope: SyncScope,
         project_key: Option<&str>,
     ) -> io::Result<Vec<DesiredItem>> {
-        self.desired_rules_for(scope, project_key, &self.delivery_settings()?, false)
+        self.desired_rules_for(ctx, scope, project_key, &self.delivery_settings()?, false)
     }
 
     fn desired_rules_for(
         &self,
+        ctx: &PathCtx,
         scope: SyncScope,
         project_key: Option<&str>,
         delivery: &RuleDeliverySettings,
@@ -388,7 +390,7 @@ impl LibraryAssets {
                     name: item.metadata.id.to_string(),
                     kind: ManagedKind::Fence,
                     conflict_kind: ConflictKind::Fence,
-                    routes: rule_routes(scope, &item.metadata.targets),
+                    routes: rule_routes(ctx, scope, &item.metadata.targets),
                     targets: item.metadata.targets,
                     content: item.content.into_bytes(),
                     skip_session_for: item.metadata.skip_session_for,
@@ -399,17 +401,19 @@ impl LibraryAssets {
 
     fn desired(
         &self,
+        ctx: &PathCtx,
         scope: SyncScope,
         project_key: Option<&str>,
         skills: &[SkillDeployment],
     ) -> io::Result<Vec<DesiredItem>> {
-        let mut items = self.desired_rules(scope, project_key)?;
-        items.extend(self.desired_skills(scope, skills)?);
+        let mut items = self.desired_rules(ctx, scope, project_key)?;
+        items.extend(self.desired_skills(ctx, scope, skills)?);
         Ok(items)
     }
 
     fn desired_skills(
         &self,
+        ctx: &PathCtx,
         scope: SyncScope,
         skills: &[SkillDeployment],
     ) -> io::Result<Vec<DesiredItem>> {
@@ -428,6 +432,10 @@ impl LibraryAssets {
                     .entry(format!("{path:?}"))
                     .or_insert_with(|| WriteRoute {
                         path,
+                        additional_path: (agent == "agy"
+                            && scope == SyncScope::Global
+                            && ctx.home.join(crate::agents::AGY_IDE_CONFIG).is_dir())
+                        .then(|| crate::PathPattern::home(crate::agents::AGY_IDE_SKILLS)),
                         agents: BTreeSet::new(),
                         projection: None,
                     })
@@ -470,7 +478,7 @@ impl LibraryAssets {
         if managed.is_empty() {
             return Ok(None);
         }
-        let mut desired = self.desired_rules(scope, project_key)?;
+        let mut desired = self.desired_rules(ctx, scope, project_key)?;
         let desired_targets: BTreeMap<_, _> = desired
             .iter()
             .map(|item| (&item.id, &item.targets))
@@ -689,7 +697,7 @@ impl LibraryAssets {
             }
         }
         let prefix = format!("{ASSET_PREFIX}{}/", kind.dir());
-        let mut items = self.desired_rules_for(scope, project_key, &delivery, false)?;
+        let mut items = self.desired_rules_for(ctx, scope, project_key, &delivery, false)?;
         items.retain_mut(|item| {
             let selected_kind = item.id.starts_with(&prefix);
             if selected_kind && action != SyncAction::Rollback && agent.is_none() {
@@ -750,7 +758,7 @@ impl LibraryAssets {
                     && agent.is_none_or(|agent| skill.targets.contains(agent))
             });
         }
-        let mut items = self.desired_skills(scope, &deployments)?;
+        let mut items = self.desired_skills(ctx, scope, &deployments)?;
         if let Some(agent) = agent {
             for item in &mut items {
                 item.routes.retain(|route| route.agents.contains(agent));
@@ -780,7 +788,7 @@ impl LibraryAssets {
         project_key: Option<&str>,
         choices: &[ConflictChoice],
     ) -> io::Result<SyncReport> {
-        let items = self.desired_rules(scope, project_key)?;
+        let items = self.desired_rules(ctx, scope, project_key)?;
         SyncEngine::new(self.layout.clone(), NativeAdapter::for_context(ctx)?).reconcile_domain(
             &SyncRequest {
                 ctx,
@@ -802,7 +810,7 @@ impl LibraryAssets {
         skills: &[SkillDeployment],
         choices: &[ConflictChoice],
     ) -> io::Result<SyncReport> {
-        let items = self.desired(scope, project_key, skills)?;
+        let items = self.desired(ctx, scope, project_key, skills)?;
         SyncEngine::new(self.layout.clone(), NativeAdapter::for_context(ctx)?).reconcile_assets(
             &SyncRequest {
                 ctx,
@@ -821,7 +829,7 @@ impl LibraryAssets {
         skills: &[SkillDeployment],
         choices: &[ConflictChoice],
     ) -> io::Result<SyncReport> {
-        let items = self.desired(scope, project_key, skills)?;
+        let items = self.desired(ctx, scope, project_key, skills)?;
         SyncEngine::new(self.layout.clone(), NativeAdapter::for_context(ctx)?).preview_assets(
             &SyncRequest {
                 ctx,
@@ -868,6 +876,7 @@ impl LibraryAssets {
             }
         }
         let mut items = self.desired_rules_for(
+            ctx,
             scope,
             project_key,
             &self.delivery_settings()?,
@@ -885,7 +894,7 @@ impl LibraryAssets {
             }
             !item.targets.is_empty()
         });
-        items.extend(self.desired_skills(scope, skills)?);
+        items.extend(self.desired_skills(ctx, scope, skills)?);
         let request = SyncRequest {
             ctx,
             scope,
@@ -915,7 +924,7 @@ impl LibraryAssets {
             if scope == SyncScope::Project && key.is_none() {
                 continue;
             }
-            let items = self.desired_rules_for(scope, key, &delivery, false)?;
+            let items = self.desired_rules_for(ctx, scope, key, &delivery, false)?;
             if !items.iter().any(|item| item.targets.contains(agent_id)) {
                 continue;
             }

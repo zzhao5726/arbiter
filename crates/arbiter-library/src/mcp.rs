@@ -391,6 +391,13 @@ fn native(agent: &str, transport: &McpTransport) -> io::Result<Vec<u8>> {
                     ));
                 }
                 "codex" => json!({"url": url, "http_headers": headers}),
+                "agy" if sse => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Antigravity 需要 Streamable HTTP 或 stdio，SSE 上游请使用 Router",
+                    ));
+                }
+                "agy" => json!({"serverUrl": url, "headers": headers}),
                 "opencode" => {
                     json!({"type": "remote", "url": url, "headers": headers, "enabled": true})
                 }

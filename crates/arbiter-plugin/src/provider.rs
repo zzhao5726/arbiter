@@ -2,10 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use arbiter_workspace::env_probe::{has_non_empty_env, is_executable_file};
+pub use arbiter_workspace::env_probe::{
+    EnvProbeCache, collect_search_paths, collect_shell_env, init_or_load_env_probe,
+    refresh_env_probe_disk, resolve_executable_in_env,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -127,6 +132,10 @@ pub struct CliProvider {
     pub resume: Option<ResumeSpec>,
     #[serde(default)]
     pub approval_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_approve: bool,
+    #[serde(default)]
+    pub auto_approve_args: Vec<String>,
     #[serde(default)]
     pub pre_launch_cmd: Option<String>,
     #[serde(default)]
@@ -337,6 +346,18 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
                 ],
             },
         );
+        profiles.insert(
+            "hermes",
+            SideChatProfile {
+                side_chat_command: "/btw",
+                side_chat_min_version: Some("1.0.2"),
+                side_chat_max_version_exclusive: None,
+                side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
+                // Classic CLI 的旁聊确认独立成行，主输入回显不含此标题。
+                side_chat_confirm_patterns: &[r"(?m)^[ \t]*💬[ \t]+Side question:"],
+                side_chat_error_patterns: &[r"❌[ \t]+/btw failed:"],
+            },
+        );
         // test-plan.md 的 PTY 记录中，agy 的回执超时，Cursor 仅有回显。
         // Codex 新会话拒绝 /btw 并留下问题文本，当前 Idle 门禁无法区分该状态。
         // 其余档案须待实测专属消费回执后才可启用单帧提交。
@@ -349,7 +370,6 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
             "kiro",
             "droid",
             "mimo",
-            "hermes",
         ] {
             profiles.insert(id, pending.clone());
         }
@@ -493,6 +513,14 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 provider.approval_patterns = def.approval_patterns.clone();
                 dirty = true;
             }
+            if !table.contains_key("auto_approve") {
+                provider.auto_approve = def.auto_approve;
+                dirty = true;
+            }
+            if !table.contains_key("auto_approve_args") {
+                provider.auto_approve_args = def.auto_approve_args.clone();
+                dirty = true;
+            }
             if provider.extra_dir_args.is_empty() && !def.extra_dir_args.is_empty() {
                 provider.extra_dir_args = def.extra_dir_args.clone();
                 dirty = true;
@@ -507,9 +535,10 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 provider.session_config = def.session_config.clone();
                 dirty = true;
             }
-            if provider.id == "claude"
+            if matches!(provider.id.as_str(), "claude" | "gemini")
                 && let Some(sc) = provider.session_config.as_mut()
-                && merge_claude_user_prompt_submit_hook(&mut sc.template)
+                && let Some(builtin) = def.session_config.as_ref()
+                && migrate_builtin_session_hooks(&mut sc.template, &builtin.template)
             {
                 dirty = true;
             }
@@ -530,15 +559,24 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
         .any(|key| table.contains_key(*key));
         // 与旧自动落盘的完整 TOML 比较，保留自定义启动配置和旁聊配置。
         let legacy_default_side_chat = declared_side_chat
-            && matches!(provider.id.as_str(), "kimi" | "qwen")
+            && matches!(provider.id.as_str(), "hermes" | "kimi" | "qwen")
             && path.file_stem().and_then(|stem| stem.to_str()) == Some(provider.id.as_str())
             && builtin_defaults.get(&provider.id).is_some_and(|builtin| {
                 let mut legacy = builtin.clone();
                 legacy.side_chat_command = Some("/btw".to_string());
-                toml::Value::try_from(legacy)
-                    .is_ok_and(|baseline| baseline.as_table() == Some(&table))
+                toml::Table::try_from(legacy).is_ok_and(|mut baseline| {
+                    for key in ["auto_approve", "auto_approve_args"] {
+                        if !table.contains_key(key) {
+                            baseline.remove(key);
+                        }
+                    }
+                    baseline == table
+                })
             });
-        if (!declared_side_chat || legacy_default_side_chat)
+        // 旧 Hermes 短模板只声明了命令，可能尚未经过完整序列化。
+        let legacy_hermes_template = path.file_name().is_some_and(|name| name == "hermes.toml")
+            && raw.strip_suffix("side_chat_command = \"/btw\"\n") == Some(HERMES_PROVIDER_TOML);
+        if (!declared_side_chat || legacy_default_side_chat || legacy_hermes_template)
             && let Some(profile) = builtin_side_chat_profiles().get(provider.id.as_str())
         {
             provider.side_chat_command = Some(profile.side_chat_command.to_string());
@@ -572,36 +610,60 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
     Ok(providers)
 }
 
-fn merge_claude_user_prompt_submit_hook(template: &mut String) -> bool {
+fn migrate_builtin_session_hooks(template: &mut String, builtin: &str) -> bool {
+    const LEGACY_COMMANDS: &[&str] = &[
+        "arbiter-ctl notify-state busy",
+        "arbiter-ctl notify-state idle",
+        "arbiter-ctl notify-state waiting-approval",
+        "arbiter-ctl hook gemini-session-start",
+    ];
+    if !LEGACY_COMMANDS.iter().any(|command| template.contains(command)) {
+        return false;
+    }
     let Ok(mut root) = serde_json::from_str::<Value>(template) else {
         return false;
     };
-    let Some(root_obj) = root.as_object_mut() else {
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
         return false;
     };
-    let hooks_val = root_obj
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    let Some(hooks_obj) = hooks_val.as_object_mut() else {
+    let Ok(defaults) = serde_json::from_str::<Value>(builtin) else {
         return false;
     };
-    if hooks_obj.contains_key("UserPromptSubmit") {
+    let Some(default_hooks) = defaults["hooks"].as_object() else {
         return false;
+    };
+    let mut changed = false;
+    for (event, default_groups) in default_hooks {
+        let Some(groups) = hooks
+            .entry(event.clone())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+        else {
+            continue;
+        };
+        for group in groups.iter_mut() {
+            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                let prior_len = handlers.len();
+                handlers.retain(|handler| {
+                    !handler["command"]
+                        .as_str()
+                        .is_some_and(|command| LEGACY_COMMANDS.contains(&command))
+                });
+                changed |= prior_len != handlers.len();
+            }
+        }
+        groups.retain(|group| !group["hooks"].as_array().is_some_and(Vec::is_empty));
+        for default_group in default_groups.as_array().into_iter().flatten() {
+            if !groups.contains(default_group) {
+                groups.push(default_group.clone());
+                changed = true;
+            }
+        }
     }
-    hooks_obj.insert(
-        "UserPromptSubmit".to_string(),
-        serde_json::json!([{
-            "hooks": [{
-                "type": "command",
-                "command": "arbiter-ctl notify-state busy"
-            }]
-        }]),
-    );
-    let Ok(pretty) = serde_json::to_string_pretty(&root) else {
-        return false;
-    };
-    *template = format!("{pretty}\n");
-    true
+    if changed {
+        *template = format!("{root:#}\n");
+    }
+    changed
 }
 
 fn provider_sort_rank(id: &str) -> usize {
@@ -922,6 +984,53 @@ fn strip_model_args(default_args: &[String], flag: &str) -> Vec<String> {
     out
 }
 
+fn auto_approve_flag_key<'a>(provider_id: &str, arg: &'a str) -> &'a str {
+    let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
+    match (provider_id, flag) {
+        (
+            "codex",
+            "--ask-for-approval"
+            | "--full-auto"
+            | "--approve-for-me"
+            | "--not-so-yolo"
+            | "--dangerously-bypass-approvals-and-sandbox"
+            | "--yolo",
+        ) => "-a",
+        ("codex", flag) if flag.starts_with("-a") => "-a",
+        ("codex", flag) if flag == "--sandbox" || flag.starts_with("-s") => "-s",
+        ("agy" | "claude" | "grok", "--permission-mode") => "--permission-mode",
+        ("agy" | "claude", "--dangerously-skip-permissions") => "--permission-mode",
+        ("grok", "--always-approve") => "--permission-mode",
+        ("gemini", "-y" | "--yolo" | "--approval-mode") => "--approval-mode",
+        (_, "-m" | "--model") => "--model",
+        _ => flag,
+    }
+}
+
+fn inject_auto_approve_args(provider: &CliProvider, args: &mut Vec<String>, before: usize) {
+    if !provider.auto_approve || provider.auto_approve_args.is_empty() {
+        return;
+    }
+    let key = |arg| auto_approve_flag_key(&provider.id, arg);
+    let mut existing: HashSet<_> = args.iter().map(|arg| key(arg)).collect();
+    if provider.id == "codex" && existing.contains("-a") {
+        return;
+    }
+    let mut injected = Vec::new();
+    for group in provider.auto_approve_args.chunk_by(|_, next| {
+        !(next.starts_with('-')
+            && next
+                .as_bytes()
+                .get(1)
+                .is_some_and(|byte| *byte == b'-' || byte.is_ascii_alphabetic()))
+    }) {
+        if existing.insert(key(&group[0])) {
+            injected.extend_from_slice(group);
+        }
+    }
+    args.splice(before..before, injected);
+}
+
 /// 根据 Provider 插件构建最终 PTY 启动参数与临时配置文件
 pub fn build_launch_command(
     provider: &CliProvider,
@@ -1003,6 +1112,7 @@ pub fn build_launch_command_with_model(
         .or_else(|| default_resume_for_bin(&provider.bin));
     let clean_sid = resume_session_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_new_sid = new_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let before_resume = args.len();
     if let Some(res) = &effective_resume {
         if let Some(sid) = clean_sid {
             if !res.resume_id_args.is_empty() {
@@ -1154,8 +1264,27 @@ pub fn build_launch_command_with_model(
         fs::create_dir_all(session_tmp_dir)?;
         let ext = if sc.format == "json" { "json" } else { "toml" };
         let cfg_path = session_tmp_dir.join(format!("{}-{agent_name}.{ext}", provider.id));
-        let rendered = sc
-            .template
+        let mut template = sc.template.clone();
+        if template.contains("{{arbiter_ctl}}") {
+            let ctl_name = format!("arbiter-ctl{}", std::env::consts::EXE_SUFFIX);
+            let managed =
+                std::path::absolute(arbiter_workspace::arbiter_home().join("bin").join(&ctl_name))?;
+            let ctl_path = if is_executable_file(&managed) {
+                managed
+            } else {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join(&ctl_name)))
+                    .filter(|candidate| is_executable_file(candidate))
+                    .or_else(|| {
+                        resolve_executable_in_env(&ctl_name).filter(|path| path.is_absolute())
+                    })
+                    .unwrap_or(managed)
+            };
+            let quoted = serde_json::to_string(&shell_quote_arg(&ctl_path.to_string_lossy()))?;
+            template = template.replace("{{arbiter_ctl}}", &quoted[1..quoted.len() - 1]);
+        }
+        let rendered = template
             .replace("{{agent_name}}", agent_name)
             .replace("{{collab_prompt}}", prompt_json_inner);
         fs::write(&cfg_path, rendered)
@@ -1182,6 +1311,8 @@ pub fn build_launch_command_with_model(
         env.extend(out.env);
         args.extend(out.args);
     }
+
+    inject_auto_approve_args(provider, &mut args, before_resume);
 
     let terminal_instance_id = match configure_gateway_launch(
         provider,
@@ -1399,12 +1530,8 @@ pub fn build_terminal_resume_shell_cmd(
     extra_dirs: &[PathBuf],
     session_id: &str,
 ) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(shell_quote_arg(provider.bin.trim()));
-    for a in &provider.default_args {
-        parts.push(shell_quote_arg(a));
-    }
-
+    let mut args = provider.default_args.clone();
+    let before_resume = args.len();
     let mut extra_args: Vec<String> = Vec::new();
     if !provider.extra_dir_args.is_empty() {
         for dir in extra_dirs {
@@ -1435,21 +1562,18 @@ pub fn build_terminal_resume_shell_cmd(
     if let Some(first) = resume_args.first()
         && !first.starts_with('-')
     {
-        parts.push(shell_quote_arg(first));
-        for a in extra_args {
-            parts.push(shell_quote_arg(&a));
-        }
-        for a in resume_args.into_iter().skip(1) {
-            parts.push(shell_quote_arg(&a));
-        }
+        args.push(first.clone());
+        args.extend(extra_args);
+        args.extend(resume_args.into_iter().skip(1));
     } else {
-        for a in extra_args {
-            parts.push(shell_quote_arg(&a));
-        }
-        for a in resume_args {
-            parts.push(shell_quote_arg(&a));
-        }
+        args.extend(extra_args);
+        args.extend(resume_args);
     }
+    inject_auto_approve_args(provider, &mut args, before_resume);
+    let parts = std::iter::once(provider.bin.trim())
+        .chain(args.iter().map(String::as_str))
+        .map(shell_quote_arg)
+        .collect::<Vec<_>>();
 
     let cwd_quoted = shell_quote_arg(&cwd.to_string_lossy());
     #[cfg(target_os = "windows")]
@@ -1477,6 +1601,16 @@ fn run_pre_launch(cmd_str: &str) -> Result<PreLaunchOutput> {
     Ok(parsed)
 }
 
+const HERMES_PROVIDER_TOML: &str = r#"id = "hermes"
+name = "Nous Hermes Agent"
+bin = "hermes"
+description = "Nous Research 开源终端编码 Agent"
+install_cmd = "curl -fsSL https://hermes.nousresearch.com/install.sh | bash || pipx install hermes-agent"
+upgrade_cmd = "hermes update || pipx upgrade hermes-agent"
+uninstall_cmd = "pipx uninstall hermes-agent 2>/dev/null; rm -f \"$HOME/.local/bin/hermes\""
+model_flag = "--model"
+"#;
+
 fn builtin_provider_files() -> Vec<(&'static str, &'static str)> {
     vec![
         (
@@ -1490,6 +1624,9 @@ install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravit
 upgrade_cmd = "agy update"
 uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
+auto_approve = true
+auto_approve_args = ["--dangerously-skip-permissions"]
 
 [prompt_injection]
 mode = "agy_plugin"
@@ -1497,8 +1634,6 @@ mode = "agy_plugin"
 [resume]
 continue_args = ["-c"]
 resume_id_args = ["-r", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
 "#,
         ),
         (
@@ -1512,6 +1647,9 @@ install_cmd = "curl -fsSL https://claude.ai/install.sh | bash"
 upgrade_cmd = "claude update"
 uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Yes, allow"]
+auto_approve = true
+auto_approve_args = ["--dangerously-skip-permissions"]
 
 [prompt_injection]
 mode = "args"
@@ -1528,14 +1666,14 @@ format = "json"
 template = '''
 {
   "hooks": {
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state busy"}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state idle"}]}],
-    "Notification": [{"hooks": [{"type": "command", "command": "arbiter-ctl notify-state waiting-approval"}]}]
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook idle"}]}],
+    "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook notification"}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}]
   }
 }
 '''
-
-approval_patterns = ["Allow .*\\?", "Yes, allow"]
 "#,
         ),
         (
@@ -1549,6 +1687,9 @@ install_cmd = "brew install --cask codex"
 upgrade_cmd = "codex update"
 uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
 model_flag = "--model"
+approval_patterns = ["Approve\\?", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["-a", "never", "-s", "workspace-write"]
 
 [prompt_injection]
 mode = "args"
@@ -1558,8 +1699,6 @@ value_template = "developer_instructions={{prompt_json}}"
 [resume]
 continue_args = ["resume", "--last"]
 resume_id_args = ["resume", "{{session_id}}"]
-
-approval_patterns = ["Approve\\?", "\\[y/N\\]"]
 "#,
         ),
         (
@@ -1572,6 +1711,9 @@ install_cmd = "brew install gemini-cli"
 upgrade_cmd = "brew list --formula gemini-cli >/dev/null 2>&1 && brew upgrade gemini-cli || npm install -g @google/gemini-cli@latest"
 uninstall_cmd = "brew uninstall gemini-cli 2>/dev/null || npm uninstall -g @google/gemini-cli"
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["--yolo"]
 
 [prompt_injection]
 mode = "session_config"
@@ -1589,7 +1731,20 @@ template = '''
           {
             "name": "arbiter-context",
             "type": "command",
-            "command": "arbiter-ctl hook gemini-session-start",
+            "command": "{{arbiter_ctl}} hook gemini-session-start",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "ToolPermission",
+        "hooks": [
+          {
+            "name": "arbiter-permission-notification",
+            "type": "command",
+            "command": "{{arbiter_ctl}} hook notification",
             "timeout": 5000
           }
         ]
@@ -1602,8 +1757,6 @@ template = '''
 [resume]
 continue_args = ["--resume", "latest"]
 resume_id_args = ["--resume", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
 "#,
         ),
         (
@@ -1616,6 +1769,9 @@ install_cmd = "curl -fsSL https://x.ai/cli/install.sh | bash"
 upgrade_cmd = "grok update"
 uninstall_cmd = "npm uninstall -g @xai-official/grok 2>/dev/null; rm -f \"$HOME/.grok/bin/grok\" \"$HOME/.local/bin/grok\""
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["--always-approve"]
 
 [prompt_injection]
 mode = "args"
@@ -1625,8 +1781,6 @@ flag = "--rules"
 continue_args = ["-c"]
 resume_id_args = ["-r", "{{session_id}}"]
 new_session_id_args = ["-s", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Approve\\?", "\\[y/N\\]"]
 "#,
         ),
         (
@@ -1639,6 +1793,9 @@ install_cmd = "curl -fsSL https://opencode.ai/install | bash"
 upgrade_cmd = "opencode upgrade"
 uninstall_cmd = "npm uninstall -g opencode-ai 2>/dev/null; rm -f \"$HOME/.opencode/bin/opencode\" \"$HOME/.local/bin/opencode\""
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = []
 
 [prompt_injection]
 mode = "env"
@@ -1648,8 +1805,6 @@ value_template = "{\"instructions\":[{{prompt_file_json}}]}"
 [resume]
 continue_args = ["-c"]
 resume_id_args = ["-s", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
 "#,
         ),
         (
@@ -1663,6 +1818,9 @@ install_cmd = "curl https://cursor.com/install -fsS | bash"
 upgrade_cmd = "cursor-agent update || (curl https://cursor.com/install -fsS | bash)"
 uninstall_cmd = "rm -f \"$HOME/.local/bin/cursor-agent\""
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["--yolo", "--trust"]
 
 [prompt_injection]
 mode = "cursor_plugin"
@@ -1670,8 +1828,6 @@ mode = "cursor_plugin"
 [resume]
 continue_args = ["--continue"]
 resume_id_args = ["--resume", "{{session_id}}"]
-
-approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
 "#,
         ),
         (
@@ -1938,19 +2094,7 @@ model_flag = "--model"
 side_chat_command = "/btw"
 "#,
         ),
-        (
-            "hermes.toml",
-            r#"id = "hermes"
-name = "Nous Hermes Agent"
-bin = "hermes"
-description = "Nous Research 开源终端编码 Agent"
-install_cmd = "curl -fsSL https://hermes.nousresearch.com/install.sh | bash || pipx install hermes-agent"
-upgrade_cmd = "hermes update || pipx upgrade hermes-agent"
-uninstall_cmd = "pipx uninstall hermes-agent 2>/dev/null; rm -f \"$HOME/.local/bin/hermes\""
-model_flag = "--model"
-side_chat_command = "/btw"
-"#,
-        ),
+        ("hermes.toml", HERMES_PROVIDER_TOML),
     ]
 }
 
@@ -1984,6 +2128,8 @@ pub fn builtin_shell_provider() -> CliProvider {
         session_config: None,
         resume: None,
         approval_patterns: Vec::new(),
+        auto_approve: true,
+        auto_approve_args: Vec::new(),
         pre_launch_cmd: None,
         model_flag: None,
         models_cmd: None,
@@ -2107,459 +2253,6 @@ pub fn check_provider_available(provider: &CliProvider) -> Option<PathBuf> {
         }
     }
     resolve_executable_in_env(&provider.bin)
-}
-
-const ENV_PROBE_VERSION: u32 = 2;
-
-/// 本机 CLI / 外部工具与登录 Shell 环境探测缓存（落盘到 ~/.arbiter/cache/env_probe.json）
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EnvProbeCache {
-    #[serde(default)]
-    pub probe_version: u32,
-    #[serde(default)]
-    pub rc_fingerprint: String,
-    #[serde(default)]
-    pub search_paths: Vec<PathBuf>,
-    #[serde(default)]
-    pub shell_env: HashMap<String, String>,
-    #[serde(default)]
-    pub resolved_bins: HashMap<String, Option<PathBuf>>,
-}
-
-fn compute_shell_rc_fingerprint() -> String {
-    #[cfg(unix)]
-    {
-        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return String::new();
-        };
-        let mut parts = Vec::new();
-        for name in [
-            ".zshrc",
-            ".zprofile",
-            ".zshenv",
-            ".bashrc",
-            ".bash_profile",
-            ".profile",
-        ] {
-            if let Ok(meta) = fs::metadata(home.join(name)) {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                parts.push(format!("{name}:{}:{mtime}", meta.len()));
-            }
-        }
-        parts.join(";")
-    }
-    #[cfg(not(unix))]
-    {
-        String::new()
-    }
-}
-
-static ENV_CACHE: OnceLock<RwLock<Option<EnvProbeCache>>> = OnceLock::new();
-
-fn env_cache_store() -> &'static RwLock<Option<EnvProbeCache>> {
-    ENV_CACHE.get_or_init(|| RwLock::new(None))
-}
-
-fn ensure_env_cache_initialized() {
-    if let Ok(g) = env_cache_store().read()
-        && g.is_some()
-    {
-        return;
-    }
-    if let Ok(mut g) = env_cache_store().write()
-        && g.is_none()
-    {
-        let (search_paths, shell_env) = probe_shell_env_fresh();
-        *g = Some(EnvProbeCache {
-            probe_version: ENV_PROBE_VERSION,
-            rc_fingerprint: compute_shell_rc_fingerprint(),
-            search_paths,
-            shell_env,
-            resolved_bins: HashMap::new(),
-        });
-    }
-}
-
-fn normalize_bin_key(bin: &str) -> String {
-    let expanded = expand_tilde(bin.trim());
-    #[cfg(target_os = "windows")]
-    if matches!(expanded.as_str(), "zsh" | "bash" | "sh") {
-        return if find_in_search_paths_slice("pwsh.exe", &collect_search_paths()).is_some() {
-            "pwsh.exe".to_string()
-        } else {
-            "powershell.exe".to_string()
-        };
-    }
-    expanded
-}
-
-fn save_env_probe_file(cache_path: &Path, cache: &EnvProbeCache) {
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = serde_json::to_string_pretty(cache) {
-        let tmp = cache_path.with_extension("json.tmp");
-        if fs::write(&tmp, raw).is_ok() {
-            let _ = fs::rename(&tmp, cache_path);
-        }
-    }
-}
-
-/// 启动时加载本地缓存文件（存在且有效时直接读取，不启动 login shell 探测）
-pub fn init_or_load_env_probe(arbiter_home: &Path, bins: &[String]) {
-    let cache_path = arbiter_home.join("cache").join("env_probe.json");
-    if let Ok(raw) = fs::read_to_string(&cache_path)
-        && let Ok(mut loaded) = serde_json::from_str::<EnvProbeCache>(&raw)
-        && !loaded.search_paths.is_empty()
-        && loaded.probe_version == ENV_PROBE_VERSION
-        && loaded.rc_fingerprint == compute_shell_rc_fingerprint()
-    {
-        let mut updated = false;
-        for extra in collect_extra_toolchain_dirs() {
-            if !loaded.search_paths.contains(&extra) {
-                loaded.search_paths.push(extra);
-                updated = true;
-            }
-        }
-        for (key, val) in loaded.resolved_bins.iter_mut() {
-            if let Some(p) = val {
-                let in_search_paths = key.contains('/')
-                    || key.contains('\\')
-                    || p.parent()
-                        .is_some_and(|dir| loaded.search_paths.iter().any(|sd| sd == dir));
-                if !in_search_paths || !is_executable_file(p) {
-                    *val = None;
-                    updated = true;
-                }
-            }
-        }
-        for bin in bins
-            .iter()
-            .map(String::as_str)
-            .chain(["cursor", "code", "zed", "openspec"])
-        {
-            let key = normalize_bin_key(bin);
-            if !key.is_empty() {
-                let res = resolve_bin_with_paths(&key, &loaded.search_paths);
-                if loaded.resolved_bins.get(&key) != Some(&res) {
-                    loaded.resolved_bins.insert(key, res);
-                    updated = true;
-                }
-            }
-        }
-        if updated {
-            save_env_probe_file(&cache_path, &loaded);
-        }
-        if let Ok(mut g) = env_cache_store().write() {
-            *g = Some(loaded);
-        }
-        return;
-    }
-
-    refresh_env_probe_disk(arbiter_home, bins);
-}
-
-/// 重新执行本机环境探测并更新缓存文件 ~/.arbiter/cache/env_probe.json
-pub fn refresh_env_probe_disk(arbiter_home: &Path, bins: &[String]) {
-    let (search_paths, shell_env) = probe_shell_env_fresh();
-    let mut resolved_bins = HashMap::new();
-    for bin in bins
-        .iter()
-        .map(String::as_str)
-        .chain(["cursor", "code", "zed", "openspec"])
-    {
-        let key = normalize_bin_key(bin);
-        if !key.is_empty() && !resolved_bins.contains_key(&key) {
-            let res = resolve_bin_with_paths(&key, &search_paths);
-            resolved_bins.insert(key, res);
-        }
-    }
-    let cache = EnvProbeCache {
-        probe_version: ENV_PROBE_VERSION,
-        rc_fingerprint: compute_shell_rc_fingerprint(),
-        search_paths,
-        shell_env,
-        resolved_bins,
-    };
-    save_env_probe_file(&arbiter_home.join("cache").join("env_probe.json"), &cache);
-    if let Ok(mut g) = env_cache_store().write() {
-        *g = Some(cache);
-    }
-}
-
-fn has_non_empty_env(key: &str, extra_env: &HashMap<String, String>) -> bool {
-    if extra_env.get(key).is_some_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    ensure_env_cache_initialized();
-    env_cache_store()
-        .read()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .and_then(|c| c.shell_env.get(key))
-                .map(|v| !v.trim().is_empty())
-        })
-        .unwrap_or(false)
-}
-
-/// 返回内存缓存的完整搜索路径（来自 env_probe.json 或首次环境快照）
-pub fn collect_search_paths() -> Vec<PathBuf> {
-    ensure_env_cache_initialized();
-    env_cache_store()
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.search_paths.clone()))
-        .unwrap_or_default()
-}
-
-/// 返回内存缓存的交互式/登录 Shell 环境变量快照（供子终端基础环境继承）
-pub fn collect_shell_env() -> HashMap<String, String> {
-    ensure_env_cache_initialized();
-    env_cache_store()
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| c.shell_env.clone()))
-        .unwrap_or_default()
-}
-
-/// 按内存环境探测缓存解析可执行命令或文件路径（O(1) 命中，无重复磁盘 stat）
-pub fn resolve_executable_in_env(bin: &str) -> Option<PathBuf> {
-    let effective = normalize_bin_key(bin);
-    if effective.is_empty() {
-        return None;
-    }
-    if effective.contains('/') || effective.contains('\\') {
-        let p = PathBuf::from(&effective);
-        return is_executable_file(&p).then_some(p);
-    }
-
-    ensure_env_cache_initialized();
-    if let Ok(g) = env_cache_store().read()
-        && let Some(cache) = g.as_ref()
-        && let Some(hit) = cache.resolved_bins.get(&effective)
-    {
-        return hit.clone();
-    }
-
-    let search_paths = collect_search_paths();
-    let resolved = resolve_bin_with_paths(&effective, &search_paths);
-    if let Ok(mut g) = env_cache_store().write()
-        && let Some(cache) = g.as_mut()
-    {
-        cache.resolved_bins.insert(effective, resolved.clone());
-    }
-    resolved
-}
-
-fn resolve_bin_with_paths(effective: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {
-    if effective.is_empty() {
-        return None;
-    }
-    if effective.contains('/') || effective.contains('\\') {
-        let p = PathBuf::from(effective);
-        #[cfg(target_os = "windows")]
-        if p.extension().is_none() {
-            let exts = parse_windows_pathext(std::env::var("PATHEXT").ok().as_deref());
-            for ext in &exts {
-                let candidate = PathBuf::from(format!("{effective}{ext}"));
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        return is_executable_file(&p).then_some(p);
-    }
-    find_in_search_paths_slice(effective, search_paths)
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn parse_windows_pathext(raw: Option<&str>) -> Vec<String> {
-    let parsed: Vec<String> = raw
-        .unwrap_or(".EXE;.COM;.CMD;.BAT")
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.starts_with('.') {
-                s.to_string()
-            } else {
-                format!(".{s}")
-            }
-        })
-        .collect();
-    if parsed.is_empty() {
-        vec![
-            ".EXE".to_string(),
-            ".COM".to_string(),
-            ".CMD".to_string(),
-            ".BAT".to_string(),
-        ]
-    } else {
-        parsed
-    }
-}
-
-fn find_in_search_paths_slice(bin_name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let exts: Vec<String> = if Path::new(bin_name).extension().is_some() {
-        vec![String::new()]
-    } else {
-        parse_windows_pathext(std::env::var("PATHEXT").ok().as_deref())
-    };
-
-    for dir in dirs {
-        #[cfg(target_os = "windows")]
-        {
-            for ext in &exts {
-                let candidate = dir.join(format!("{bin_name}{ext}"));
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let candidate = dir.join(bin_name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn expand_tilde(raw: &str) -> String {
-    if raw == "~" {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(home).to_string_lossy().to_string();
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        return PathBuf::from(home).join(rest).to_string_lossy().to_string();
-    }
-    raw.to_string()
-}
-
-fn collect_extra_toolchain_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(unix)]
-    {
-        for common in ["/opt/homebrew/bin", "/usr/local/bin"] {
-            let p = PathBuf::from(common);
-            if p.is_dir() {
-                dirs.push(p);
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            for rel in [
-                ".local/bin",
-                ".grok/bin",
-                ".opencode/bin",
-                ".amp/bin",
-                ".cargo/bin",
-                "bin",
-            ] {
-                let p = home.join(rel);
-                if p.is_dir() {
-                    dirs.push(p);
-                }
-            }
-        }
-        // 兼容自定义 Node 安装目录（如 /Library/soft/node/24/bin）
-        let soft_node = Path::new("/Library/soft/node");
-        if let Ok(entries) = fs::read_dir(soft_node) {
-            let mut node_bins: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("bin"))
-                .filter(|b| b.is_dir())
-                .collect();
-            node_bins.sort();
-            node_bins.reverse();
-            dirs.extend(node_bins);
-        }
-    }
-    dirs
-}
-
-fn probe_shell_env_fresh() -> (Vec<PathBuf>, HashMap<String, String>) {
-    let mut raw_paths = Vec::new();
-    let mut env_map = HashMap::new();
-    if let Some(cur) = std::env::var_os("PATH") {
-        raw_paths.extend(std::env::split_paths(&cur));
-    }
-    #[cfg(unix)]
-    {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-        for flag in ["-lic", "-lc"] {
-            if let Ok(out) = Command::new(&shell)
-                .stdin(Stdio::null())
-                .args([
-                    flag,
-                    "printf '__ARBITER_ENV_START__\n'; env; printf '\n__ARBITER_ENV_END__\n'",
-                ])
-                .output()
-                && out.status.success()
-            {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if let Some(rest) = stdout.split("__ARBITER_ENV_START__").nth(1)
-                    && let Some(block) = rest.split("__ARBITER_ENV_END__").next()
-                {
-                    for line in block.lines() {
-                        if let Some((k, v)) = line.split_once('=')
-                            && !k.is_empty()
-                            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            env_map.insert(k.to_string(), v.to_string());
-                        }
-                    }
-                }
-            }
-            if !env_map.is_empty() {
-                break;
-            }
-        }
-        if let Some(raw_path) = env_map.get("PATH") {
-            raw_paths.extend(std::env::split_paths(raw_path));
-        }
-    }
-    raw_paths.extend(collect_extra_toolchain_dirs());
-    let mut paths = Vec::new();
-    let mut seen = HashSet::new();
-    for p in raw_paths {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            paths.push(p);
-        }
-    }
-    (paths, env_map)
 }
 
 /// 探测已安装 CLI 的版本号（取首行精简字符串，shell 返回 None）
@@ -3208,6 +2901,8 @@ mod tests {
             session_config: None,
             resume: None,
             approval_patterns: Vec::new(),
+            auto_approve: true,
+            auto_approve_args: Vec::new(),
             pre_launch_cmd: None,
             model_flag: model_flag.map(str::to_string),
             models_cmd: None,

@@ -1,5 +1,6 @@
 //! Arbiter 工作区模型与多子仓 Worktree 管理
 
+pub mod env_probe;
 #[cfg(feature = "gateway-credentials")]
 pub mod gateway_credentials;
 pub mod model;

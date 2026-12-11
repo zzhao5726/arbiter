@@ -16,18 +16,25 @@
 - **THEN** 列表严格按 `created_at_unix` 倒序稳定排列，活跃行非悬停右侧常驻弱化等宽 `@agent_name`，悬停时展示 `标题 (@agent_name · Provider · 模型)` Tooltip 首行
 
 ### Requirement: 主画布全量 9 项统一设置中心与直达路由及缓存释放
-系统 MUST 通过 `ArbiterApp.active_global_view: Option<GlobalCanvasView>` 在主内容区全画布承载统一「设置中心」（左侧全量 9 项分组：`通用与外观`、`终端与快捷键`、`资源库`、`用量`、`会话管理`、`Agent 与协同`、`LSP 语言服务`、`同步与备份`、`关于与更新`，与侧栏快捷图标共享同一渲染组件；「供应商与网关」迁出设置中心并入「资源库」第 6 页签；「通用与外观」提供 1+4 快捷栏勾选排序与恢复默认，仅保留应用内弹窗与提示音开关并移除不可跳转的系统通知开关）；切换全局视图时 MUST 保留当前工作区 `MainTab` 记忆，离开全画布全局视图时 MUST 主动释放重型视图快照缓存；`⌘,` / `Ctrl+,` MUST 直达 `SettingsSection::General`，macOS 菜单栏保留 `CLI / Agent 设置...`、`LSP 语言服务管理...`、`会话管理...` 等直达项。
+系统 MUST 通过 `ArbiterApp.active_global_view: Option<GlobalCanvasView>` 在主内容区全画布承载统一「设置中心」（左侧全量 9 项分组：`通用与外观`、`终端与快捷键`、`资源库`、`用量`、`会话管理`、`Agent 与协同`、`LSP 语言服务`、`同步与备份`、`关于与更新`，与侧栏快捷图标共享同一渲染组件；「供应商与网关」迁出设置中心并入「资源库」第 6 页签；「通用与外观」提供 1+4 快捷栏勾选排序与恢复默认，仅保留应用内弹窗与提示音开关并移除不可跳转的系统通知开关；「Agent 与协同」提供内置/自定义 Provider 免审批启动 `auto_approve` 总开关及 `auto_approve_args` 配置查看/编辑入口，并将阶段会话复用策略文案明确表达为「按子阶段复用（`<slot>:<sub_stage>`）」）；切换全局视图时 MUST 保留当前工作区 `MainTab` 记忆，离开全画布全局视图时 MUST 主动释放重型视图快照缓存；`⌘,` / `Ctrl+,` MUST 直达 `SettingsSection::General`，macOS 菜单栏保留 `CLI / Agent 设置...`、`LSP 语言服务管理...`、`会话管理...` 等直达项。
 
-#### Scenario: 按快捷键与菜单直达设置中心、全量 9 项切换并无损释放切回
-- **WHEN** 用户在看板「开发」Tab 下按下 `⌘,` 打开设置中心，在左侧导航切换浏览「通用与外观」「资源库」「会话管理」与「Agent 与协同」，再点击顶栏「看板」或侧栏当前工作区
-- **THEN** 按 `⌘,` 直接打开「设置中心 → 通用与外观」；左侧主列表完整呈现 9 项分组（不含「供应商与网关」）；切回工作区后完整恢复看板「开发」Tab 状态并释放全局视图缓存快照
+#### Scenario: 按快捷键与菜单直达设置中心、全量 9 项切换、免审批配置与无损释放切回
+- **WHEN** 用户在看板「开发」Tab 下按下 `⌘,` 打开设置中心，在左侧导航切换浏览「通用与外观」「资源库」「会话管理」与「Agent 与协同」（检视 `auto_approve` 开关与按子阶段复用选项文案），再点击顶栏「看板」或侧栏当前工作区
+- **THEN** 按 `⌘,` 直接打开「设置中心 → 通用与外观」；左侧主列表完整呈现 9 项分组（不含「供应商与网关」）；「Agent 与协同」清晰呈现免审批启动开关与按子阶段复用说明；切回工作区后完整恢复看板「开发」Tab 状态并释放全局视图缓存快照
 
 ### Requirement: 内置 Provider 扩展、grok Worktree 参数修复与存量回填
-`arbiter-plugin` MUST 新增内置 `mimo`（Xiaomi MiMo Code）与 `hermes`（Nous Hermes Agent）至 `is_builtin_provider_id` 及完整安装/升级/卸载命令；`CliProvider` 新增 `side_chat_command` 与 `side_chat_min_version`，`ensure_and_load_providers` MUST 按「TOML 显式非空覆写 > 显式 `""` 关闭 > 旧内置缺键自动回填 > `None`」加载；同时 MUST 从内置 `grok.toml` 移除 `extra_dir_args = ["--add-dir", "{{dir}}"]`，在加载存量用户 `grok.toml` 时自动清理遗留 `--add-dir` 参数并写回，`--self-check` MUST 断言 Worktree 下 `grok` 启动命令不含 `--add-dir`。
+`arbiter-plugin` MUST 新增内置 `mimo`（Xiaomi MiMo Code）与 `hermes`（Nous Hermes Agent）至 `is_builtin_provider_id` 及完整安装/升级/卸载命令；`CliProvider` 新增 `side_chat_command`、`side_chat_min_version`、`auto_approve`（默认 `true`）与 `auto_approve_args`，`ensure_and_load_providers` MUST 按「TOML 显式非空覆写 > 显式 `""` 关闭 > 旧内置缺键自动回填 > `None`」加载 `side_chat_command`，按内置档案缺键自动回填 `auto_approve`/`auto_approve_args`，并将 7 款内置 Provider（`agy`/`claude`/`codex`/`gemini`/`grok`/`opencode`/`cursor-agent`）移回顶层的 `approval_patterns` 及升级版 Claude/Gemini Hook 模板迁移至存量配置；同时 MUST 从内置 `grok.toml` 移除 `extra_dir_args = ["--add-dir", "{{dir}}"]`，在加载存量用户 `grok.toml` 时自动清理遗留 `--add-dir` 参数并写回，`--self-check` MUST 断言 Worktree 下 `grok` 启动命令不含 `--add-dir`。
 
 #### Scenario: Worktree 下 grok 移除 --add-dir、老配置自愈迁移及内置回填
-- **WHEN** 存量工作区加载旧版含 `extra_dir_args = ["--add-dir", "{{dir}}"]` 的用户 `grok.toml`（同时测 `mimo`/`hermes` 与 `side_chat_command` 显式关闭/覆写），并在 Worktree 工作区启动 `grok` 发送消息或运行 `--self-check`
-- **THEN** `ensure_and_load_providers` 自动清理遗留 `--add-dir` 配置写回 `grok.toml`，Worktree 启动 `grok` 不再传入 `--add-dir` 且会话可正常创建与回车发送，`--self-check` 断言通过；`mimo`/`hermes` 与 `side_chat_command` 优先级正确生效
+- **WHEN** 存量工作区加载旧版含 `extra_dir_args = ["--add-dir", "{{dir}}"]` 的用户 `grok.toml` 与把 `approval_patterns` 误置于子表或含旧 Hook 的存量 Provider 配置（同时测 `mimo`/`hermes` 与 `side_chat_command` 显式关闭/覆写），并在 Worktree 工作区启动 `grok` 发送消息或运行 `--self-check`
+- **THEN** `ensure_and_load_providers` 自动清理 `grok.toml` 遗留 `--add-dir` 并迁回顶层 `approval_patterns` 及最新 Hook 模板写回，Worktree 启动 `grok` 不再传入 `--add-dir` 且会话可正常创建与回车发送，`--self-check` 断言通过；`mimo`/`hermes` 与 `side_chat_command` 优先级正确生效
+
+### Requirement: 全应用行内与全局 Toast 单通道反馈规范及关于与更新告警消退
+当触发操作的设置页面、抽屉或弹窗当前处于可见打开态且自身已配备行内错误/状态容器时（涵盖「关于与更新」、选区旁聊抽屉 `side_chat_drawer.rs`、Git 批量删除远程分支弹窗与三方合并冲突解决器等），系统 MUST 仅在该行内容器显示 1 次结果/异常反馈并严禁同时弹出右下角全局 Toast（`set_notice`）；全局 Toast MUST 仅用于无独立反馈区的全局操作或无可见触发页面的后台静默事件（如后台自动检查更新或下载完成）。在「关于与更新」页面，点击「正式版」MUST 保留当前实时版本检查逻辑；切通道拒切提示（`updater_channel_switch_error`）、手动检查更新结果与测试版拉取异常（`updater_test_releases_error`）行内提示条 MUST 支持手动 `×` 关闭，并在约 `8s` 超时无操作、离开「关于与更新」页面或发起下一次操作时自动清空消退。
+
+#### Scenario: 关于与更新及同页签弹窗/抽屉行内反馈不重复弹全局 Toast 且可自动/手动消退
+- **WHEN** 用户在「关于与更新」点击「正式版」切换通道被拒、手动触发检查更新、或探测测试版清单失败；或在可见的旁聊抽屉、Git 批量删分支弹窗、三方合并冲突界面触发状态/错误反馈，随后点击 `×`、等待 8 秒、切离页面或发起下次检查
+- **THEN** 「正式版」触发实时版本检查且全部上述界面仅在对应行内提示容器渲染 1 次反馈，右下角不再重复叠加 `set_notice` Toast；行内提示支持点击 `×` 立即关闭，并在 ~8s 后、离页或发起下一次操作时自动清空；仅后台静默更新检查/下载完成事件在非本页上下文弹出全局 Toast
 
 ### Requirement: 设置中心内嵌会话管理跨项目检索与批量操作
 设置中心内嵌「会话管理」（及可选固定至侧栏底栏直达的 `GlobalCanvasView::Sessions`）MUST 承接原生会话发现与管理能力，支持按「全部项目 / 当前工作区」、Provider 类型、关键词与时间维度筛选，展示会话元数据摘要，并支持一键恢复打开（新建/激活终端接续上下文）、重命名（含 4 家原生双向重命名）与多选批量删除。

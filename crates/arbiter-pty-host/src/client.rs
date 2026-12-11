@@ -160,11 +160,78 @@ impl Write for TransportStream {
 struct OutgoingFrame {
     frame_type: u8,
     payload: Vec<u8>,
+    socket_ack: Option<mpsc::Sender<std::io::Result<()>>>,
 }
 
 enum PendingResult {
     Message(ServerMessage),
     Disconnected(String),
+}
+
+struct PendingRequest {
+    inner: Arc<ClientInner>,
+    req_id: u64,
+    rx: mpsc::Receiver<PendingResult>,
+}
+
+impl PendingRequest {
+    fn wait(self, timeout: Duration) -> anyhow::Result<ServerMessage> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(PendingResult::Message(response)) => Ok(response),
+            Ok(PendingResult::Disconnected(reason)) => {
+                anyhow::bail!("等待 PTY Host 响应期间连接断开: {reason}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                anyhow::bail!("等待 PTY Host 请求 (req_id={}) 响应超时", self.req_id);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("PTY Host 响应通道已关闭");
+            }
+        }
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.inner
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.req_id);
+    }
+}
+
+enum PtyWriteAcknowledgements {
+    Host(Vec<PendingRequest>),
+    Socket(Vec<mpsc::Receiver<std::io::Result<()>>>),
+}
+
+pub struct PtyWriteReceipt(PtyWriteAcknowledgements);
+
+impl PtyWriteReceipt {
+    pub fn wait(self) -> anyhow::Result<()> {
+        let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+        match self.0 {
+            PtyWriteAcknowledgements::Host(requests) => {
+                for pending in requests {
+                    match pending.wait(deadline.saturating_duration_since(Instant::now()))? {
+                        ServerMessage::PtyWriteAck { .. } => {}
+                        ServerMessage::Error { message, .. } => anyhow::bail!("{message}"),
+                        other => anyhow::bail!("PTY 写入收到非预期响应: {other:?}"),
+                    }
+                }
+            }
+            PtyWriteAcknowledgements::Socket(receipts) => {
+                for receipt in receipts {
+                    let result = receipt
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|error| anyhow::Error::new(error).context("等待旧版 PTY Host 的 Socket 写入结果失败"))?;
+                    result.map_err(|error| anyhow::Error::new(error).context("向旧版 PTY Host 的 Socket 写入失败"))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SubscriberEntry {
@@ -175,6 +242,7 @@ struct SubscriberEntry {
 struct ClientInner {
     host_pid: u32,
     host_version: String,
+    pty_write_ack: bool,
     connected: AtomicBool,
     closed_by_user: AtomicBool,
     disconnect_notified: AtomicBool,
@@ -267,13 +335,21 @@ impl ClientInner {
     }
 
     fn send_frame(&self, frame_type: u8, payload: Vec<u8>) -> anyhow::Result<()> {
+        self.enqueue_frame(OutgoingFrame {
+            frame_type,
+            payload,
+            socket_ack: None,
+        })
+    }
+
+    fn enqueue_frame(&self, frame: OutgoingFrame) -> anyhow::Result<()> {
         if !self.connected.load(Ordering::Acquire) {
             anyhow::bail!("PTY Host 连接已断开");
         }
-        if payload.len() > MAX_FRAME_PAYLOAD {
+        if frame.payload.len() > MAX_FRAME_PAYLOAD {
             anyhow::bail!(
                 "发送帧载荷长度 {} 超过最大限制 {}",
-                payload.len(),
+                frame.payload.len(),
                 MAX_FRAME_PAYLOAD
             );
         }
@@ -286,11 +362,8 @@ impl ClientInner {
         }
         .ok_or_else(|| anyhow::anyhow!("PTY Host 写通道已关闭"))?;
 
-        tx.send(OutgoingFrame {
-            frame_type,
-            payload,
-        })
-        .map_err(|_| anyhow::anyhow!("PTY Host 写线程已退出"))
+        tx.send(frame)
+            .map_err(|_| anyhow::anyhow!("PTY Host 写线程已退出"))
     }
 
     fn send_control(&self, msg: &ClientMessage) -> anyhow::Result<()> {
@@ -435,6 +508,7 @@ impl PtyHostClient {
             protocol_version,
             host_version,
             host_pid,
+            pty_write_ack,
         } = ack_msg
         else {
             return Ok(None);
@@ -453,6 +527,7 @@ impl PtyHostClient {
         let inner = Arc::new(ClientInner {
             host_pid,
             host_version,
+            pty_write_ack,
             connected: AtomicBool::new(true),
             closed_by_user: AtomicBool::new(false),
             disconnect_notified: AtomicBool::new(false),
@@ -470,7 +545,12 @@ impl PtyHostClient {
             .name("pty-host-client-writer".to_string())
             .spawn(move || {
                 while let Ok(frame) = write_rx.recv() {
-                    if write_frame(&mut writer_stream, frame.frame_type, &frame.payload).is_err() {
+                    let written = write_frame(&mut writer_stream, frame.frame_type, &frame.payload);
+                    let failed = written.is_err();
+                    if let Some(ack) = frame.socket_ack {
+                        let _ = ack.send(written);
+                    }
+                    if failed {
                         writer_inner.transport.shutdown_both();
                         break;
                     }
@@ -504,6 +584,7 @@ impl PtyHostClient {
                             match msg {
                                 ServerMessage::HelloAck { .. } => {}
                                 ServerMessage::Pong { req_id }
+                                | ServerMessage::PtyWriteAck { req_id }
                                 | ServerMessage::TerminalList { req_id, .. }
                                 | ServerMessage::CreateTerminalAck { req_id, .. }
                                 | ServerMessage::DetachAllAck { req_id }
@@ -692,6 +773,11 @@ impl PtyHostClient {
         msg: &ClientMessage,
         timeout: Duration,
     ) -> anyhow::Result<ServerMessage> {
+        let pending = self.start_rpc(req_id, msg)?;
+        pending.wait(timeout)
+    }
+
+    fn start_rpc(&self, req_id: u64, msg: &ClientMessage) -> anyhow::Result<PendingRequest> {
         let (tx, rx) = mpsc::channel();
         {
             let mut guard = self
@@ -702,40 +788,9 @@ impl PtyHostClient {
             guard.insert(req_id, tx);
         }
 
-        if let Err(err) = self.inner.send_control(msg) {
-            let mut guard = self
-                .inner
-                .pending_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&req_id);
-            return Err(err);
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(PendingResult::Message(resp)) => Ok(resp),
-            Ok(PendingResult::Disconnected(reason)) => {
-                anyhow::bail!("等待 PTY Host 响应期间连接断开: {reason}");
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = self
-                    .inner
-                    .pending_requests
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.remove(&req_id);
-                anyhow::bail!("等待 PTY Host 请求 (req_id={req_id}) 响应超时");
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let mut guard = self
-                    .inner
-                    .pending_requests
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.remove(&req_id);
-                anyhow::bail!("PTY Host 响应通道已关闭");
-            }
-        }
+        let pending = PendingRequest { inner: self.inner.clone(), req_id, rx };
+        self.inner.send_control(msg)?;
+        Ok(pending)
     }
 
     /// 返回当前客户端连接是否仍然存活
@@ -918,6 +973,37 @@ impl PtyHostClient {
             self.inner.send_frame(FRAME_TYPE_PTY_DATA, payload)?;
         }
         Ok(())
+    }
+
+    /// 排入 PTY 写入，持锁调用者可在放锁后等待新版 Host 回执或旧版 Socket 写入结果。
+    pub fn begin_pty_write(&self, terminal_id: Uuid, data: &[u8]) -> anyhow::Result<PtyWriteReceipt> {
+        if !self.supports_acknowledged_pty_writes() {
+            let mut receipts = Vec::new();
+            for chunk in data.chunks(PTY_DATA_CHUNK_MAX) {
+                let (tx, rx) = mpsc::channel();
+                self.inner.enqueue_frame(OutgoingFrame {
+                    frame_type: FRAME_TYPE_PTY_DATA,
+                    payload: encode_pty_data_payload(terminal_id, chunk),
+                    socket_ack: Some(tx),
+                })?;
+                receipts.push(rx);
+            }
+            return Ok(PtyWriteReceipt(PtyWriteAcknowledgements::Socket(receipts)));
+        }
+        let mut pending = Vec::new();
+        for chunk in data.chunks(PTY_DATA_CHUNK_MAX) {
+            let req_id = self.inner.next_req_id();
+            pending.push(self.start_rpc(req_id, &ClientMessage::WritePty {
+                req_id,
+                terminal_id,
+                data: chunk.to_vec(),
+            })?);
+        }
+        Ok(PtyWriteReceipt(PtyWriteAcknowledgements::Host(pending)))
+    }
+
+    pub fn supports_acknowledged_pty_writes(&self) -> bool {
+        self.inner.pty_write_ack
     }
 
     /// 通知 Host 调整指定托管终端尺寸（像素尺寸默认 0）

@@ -182,6 +182,7 @@ impl RtkStore {
             if agent == "agy" {
                 let plugin_dir = ".gemini/config/plugins/arbiter-rtk";
                 let hooks = ConfigTarget {
+                    additional_path: None,
                     path: PathPattern::home(format!("{plugin_dir}/hooks.json")),
                     format: ConfigFormat::Jsonc,
                     namespace: &[],
@@ -199,6 +200,7 @@ impl RtkStore {
                     ),
                 ));
                 let manifest = ConfigTarget {
+                    additional_path: None,
                     path: PathPattern::home(format!("{plugin_dir}/plugin.json")),
                     format: ConfigFormat::Jsonc,
                     namespace: &[],
