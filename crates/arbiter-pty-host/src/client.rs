@@ -789,8 +789,21 @@ impl PtyHostClient {
         }
     }
 
-    /// 在 Host 中创建并托管新终端
-    pub fn create_terminal(&self, mut req: CreateTerminalRequest) -> anyhow::Result<CreatedTerminalHandle> {
+    /// 在 Host 中创建并托管新终端（像素尺寸默认 0）
+    pub fn create_terminal(
+        &self,
+        req: CreateTerminalRequest,
+    ) -> anyhow::Result<CreatedTerminalHandle> {
+        self.create_terminal_with_pixels(req, 0, 0)
+    }
+
+    /// 在 Host 中创建并托管新终端，并携带像素尺寸透传至 `portable_pty::PtySize`
+    pub fn create_terminal_with_pixels(
+        &self,
+        mut req: CreateTerminalRequest,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> anyhow::Result<CreatedTerminalHandle> {
         let terminal_id = if req.meta.terminal_id.is_nil() {
             let id = Uuid::new_v4();
             req.meta.terminal_id = id;
@@ -812,6 +825,8 @@ impl PtyHostClient {
             env: req.env,
             cols,
             rows,
+            pixel_width,
+            pixel_height,
         };
 
         let resp = match self.send_rpc(req_id, &msg, DEFAULT_RPC_TIMEOUT) {
@@ -905,13 +920,27 @@ impl PtyHostClient {
         Ok(())
     }
 
-    /// 通知 Host 调整指定托管终端尺寸
+    /// 通知 Host 调整指定托管终端尺寸（像素尺寸默认 0）
     pub fn resize(&self, terminal_id: Uuid, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.resize_with_pixels(terminal_id, cols, rows, 0, 0)
+    }
+
+    /// 通知 Host 调整指定托管终端尺寸，并携带像素尺寸透传至 `portable_pty::PtySize`
+    pub fn resize_with_pixels(
+        &self,
+        terminal_id: Uuid,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> anyhow::Result<()> {
         let (cols, rows) = clamp_pty_size(cols, rows);
         self.inner.send_control(&ClientMessage::Resize {
             terminal_id,
             cols,
             rows,
+            pixel_width,
+            pixel_height,
         })
     }
 

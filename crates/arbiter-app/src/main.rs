@@ -6,20 +6,29 @@
 mod board;
 mod code_view;
 mod diff_view;
+mod gateway_inspector_view;
+mod gateway_settings;
 mod image_cache;
 mod inline_peek;
+mod library_view;
 mod light_index;
 mod lsp_ui;
 mod merge_resolver_modal;
 mod mermaid_plugin;
 mod modals;
 mod nav_providers;
+mod orca_overlays;
 mod plugin_view;
 mod search_replace;
 mod self_check;
+mod settings_view;
+mod sessions_view;
+mod side_chat_drawer;
+mod usage_view;
 mod state;
 mod swarm_view;
 mod symbol_nav;
+mod sync_settings;
 mod terminal_view;
 mod ui_tokens;
 mod updater;
@@ -35,7 +44,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tooltip::{Tooltip, TooltipDefaults};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, Size, Theme, ThemeMode, ThemeRegistry, TitleBar,
+    ActiveTheme as _, Icon, Sizable as _, Size, Theme, ThemeRegistry, TitleBar,
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,7 +55,9 @@ use crate::code_view::render_code_view;
 use crate::modals::render_box_resize_grip;
 use crate::plugin_view::render_plugin_panel_view;
 use crate::self_check::run_self_check;
-use crate::state::{ArbiterApp, BoardSubView, CodeSubMode, GlobalSearchTab, MainTab};
+use crate::state::{
+    ArbiterApp, BoardSubView, CodeSubMode, GlobalSearchTab, GlobalCanvasView, MainTab, SettingsSection,
+};
 use crate::swarm_view::render_swarm_view;
 use crate::workspace_rail::render_workspace_rail;
 
@@ -98,6 +109,7 @@ impl ArbiterApp {
 
 impl Render for ArbiterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_interface_size(window, cx);
         self.flush_pending_image_evictions(cx);
         crate::image_cache::flush_all_pending_image_drops(window, cx);
         let rail_spec_seq = self.hub.spec_change_seq();
@@ -122,7 +134,9 @@ impl Render for ArbiterApp {
             let events = self.hub.take_repo_topology_events();
             self.handle_repo_topology_events(events, cx);
         }
-        if let Some(restore_opt) = self.pending_ws_file_restore.take() {
+        if self.active_global_view.is_none()
+            && let Some(restore_opt) = self.pending_ws_file_restore.take()
+        {
             let weak_restore = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 if let Some(ent) = weak_restore.upgrade() {
@@ -133,7 +147,9 @@ impl Render for ArbiterApp {
                 }
             });
         }
-        if let Some((focus_ws_id, focus_agent)) = self.pending_ws_terminal_focus.take() {
+        if self.active_global_view.is_none()
+            && let Some((focus_ws_id, focus_agent)) = self.pending_ws_terminal_focus.take()
+        {
             let term_visible = self.active_tab == MainTab::Swarm
                 || (matches!(self.active_tab, MainTab::Code | MainTab::Diff)
                     && self.code_terminal_open);
@@ -145,7 +161,8 @@ impl Render for ArbiterApp {
                 window.defer(cx, move |window, cx| {
                     if let Some(ent) = weak_focus.upgrade() {
                         ent.update(cx, |this, cx| {
-                            if this.active_workspace_id == Some(focus_ws_id)
+                            if this.active_global_view.is_none()
+                                && this.active_workspace_id == Some(focus_ws_id)
                                 && this.active_terminal.as_deref() == Some(focus_agent.as_str())
                             {
                                 let fh = this.ensure_terminal_focus_handle(
@@ -160,7 +177,8 @@ impl Render for ArbiterApp {
                 });
             }
         }
-        if let Some(peek) = self.inline_peek.as_mut()
+        if self.active_global_view.is_none()
+            && let Some(peek) = self.inline_peek.as_mut()
             && peek.needs_focus
         {
             peek.needs_focus = false;
@@ -169,7 +187,9 @@ impl Render for ArbiterApp {
                 window.defer(cx, move |window, cx| {
                     if let Some(ent) = weak_peek_focus.upgrade() {
                         ent.update(cx, |this, cx| {
-                            if this.inline_peek.as_ref().is_some_and(|p| !p.collapsed) {
+                            if this.active_global_view.is_none()
+                                && this.inline_peek.as_ref().is_some_and(|p| !p.collapsed)
+                            {
                                 this.inline_peek_focus.focus(window, cx);
                             }
                         });
@@ -180,6 +200,7 @@ impl Render for ArbiterApp {
         let theme = cx.theme().clone();
         let tokens = ui_tokens::UiTokens::from_theme(&theme);
         let panels = self.plugin_host.panels();
+        let visible_tab = self.active_global_view.is_none().then_some(&self.active_tab);
 
         let (ws_proj_part, ws_leaf_part) = match (self.active_project(), self.active_workspace()) {
             (Some(p), Some(w)) => (Some(p.name), w.name),
@@ -238,6 +259,22 @@ impl Render for ArbiterApp {
                                             })),
                                     ),
                             )
+                            .when(self.sidebar_collapsed, |el| {
+                                el.child(
+                                    Button::new("header-open-settings")
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .icon(LucideIcon::Settings)
+                                        .tooltip("设置")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_section(
+                                                SettingsSection::General,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .id("header-active-ws-badge")
@@ -303,7 +340,7 @@ impl Render for ArbiterApp {
                             "看板".to_string(),
                             Some(LucideIcon::Kanban),
                             MainTab::Board,
-                            &self.active_tab,
+                            visible_tab,
                             &theme,
                             cx,
                         );
@@ -321,7 +358,7 @@ impl Render for ArbiterApp {
                                 "终端",
                                 Some(LucideIcon::SquareTerminal),
                                 MainTab::Swarm,
-                                &self.active_tab,
+                                visible_tab,
                                 &theme,
                                 cx,
                             ))
@@ -330,7 +367,7 @@ impl Render for ArbiterApp {
                                 "文件",
                                 Some(LucideIcon::FolderOpen),
                                 MainTab::Code,
-                                &self.active_tab,
+                                visible_tab,
                                 &theme,
                                 cx,
                             ));
@@ -343,7 +380,7 @@ impl Render for ArbiterApp {
                                 title,
                                 Some(LucideIcon::Sparkles),
                                 MainTab::Plugin(pid),
-                                &self.active_tab,
+                                visible_tab,
                                 &theme,
                                 cx,
                             ));
@@ -351,7 +388,6 @@ impl Render for ArbiterApp {
                         tab_bar
                     })
                     .child({
-                        let is_dark = theme.is_dark();
                         let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
                         if arbiter_workspace::is_test_flavor() {
                             let test_badge_label = match crate::updater::current_test_slug() {
@@ -379,8 +415,8 @@ impl Render for ArbiterApp {
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_updater_modal(false, cx);
+                                     .on_click(cx.listener(|this, _, window, cx| {
+                                         this.open_update_settings(false, window, cx);
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::Sparkles)
@@ -420,8 +456,8 @@ impl Render for ArbiterApp {
                                     .icon(upd_icon)
                                     .label(upd_label)
                                     .tooltip(upd_tip)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_updater_modal(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_update_settings(false, window, cx);
                                     })),
                             );
                         } else if let Some(prog) = &self.updater_download_progress {
@@ -444,8 +480,8 @@ impl Render for ArbiterApp {
                                     .icon(LucideIcon::Download)
                                     .label(lbl)
                                     .tooltip("点击查看下载进度与实时网速")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_updater_modal(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_update_settings(false, window, cx);
                                     })),
                             );
                         } else if let Some(Ok(rel)) = &self.updater_result
@@ -463,80 +499,13 @@ impl Render for ArbiterApp {
                                     .icon(LucideIcon::Download)
                                     .label(format!("新版本 {}", rel.latest_tag))
                                     .tooltip("查看发布说明并升级")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_updater_modal(false, cx);
-                                    })),
-                            );
-                        } else if !arbiter_workspace::is_test_flavor()
-                            && crate::updater::current_actual_channel()
-                                == crate::updater::ReleaseChannel::Preview
-                        {
-                            right_actions = right_actions.child(
-                                Button::new("header-check-update")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Sparkles)
-                                    .label("预览版")
-                                    .tooltip("当前运行预览版，点击查看版本与发布通道")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_updater_modal(false, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_update_settings(false, window, cx);
                                     })),
                             );
                         }
                         right_actions
-                            .child(
-                                Button::new("header-open-usage")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::ChartColumn)
-                                    .label("用量")
-                                    .tooltip("点击查看 AI 用量统计（按需查询）")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_usage_modal(cx);
-                                    })),
-                            )
-                            .child({
-                                let updatable_cnt = self.updatable_cli_count();
-                                let btn = Button::new("header-open-agents")
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Bot);
-                                let btn = if updatable_cnt > 0 {
-                                    btn.secondary()
-                                        .label(format!("Agent ({updatable_cnt}↑)"))
-                                        .tooltip(format!(
-                                            "检测到 {updatable_cnt} 个 Agent 有新版本，点击查看与升级"
-                                        ))
-                                } else {
-                                    btn.ghost()
-                                        .label("Agent")
-                                        .tooltip("管理 / 安装 / 升级 / 卸载 Agent CLI")
-                                };
-                                btn.on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_cli_settings(window, cx);
-                                }))
-                            })
-                            .child({
-                                let (lsp_active, lsp_has_err) = self.lsp_header_badge_summary();
-                                let btn = Button::new("header-open-lsp")
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::Cpu);
-                                let btn = if lsp_has_err {
-                                    let lbl = if lsp_active > 0 {
-                                        format!("LSP ({lsp_active})")
-                                    } else {
-                                        "LSP (!)".to_string()
-                                    };
-                                    btn.danger().label(lbl)
-                                } else if lsp_active > 0 {
-                                    btn.secondary().label(format!("LSP ({lsp_active})"))
-                                } else {
-                                    btn.ghost().label("LSP")
-                                };
-                                btn.tooltip("LSP 语言服务管理与一键安装 / 升级 / 卸载")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_lsp_settings(window, cx);
-                                    }))
-                            })
+                            .child(orca_overlays::render_header(self, cx))
                             .child(
                                 h_flex()
                                     .id("header-global-search")
@@ -574,29 +543,6 @@ impl Render for ArbiterApp {
                                     )
                                     .child(ui_tokens::kbd_badge("⌘P", &theme)),
                             )
-                            .child(
-                                Button::new("header-toggle-theme")
-                                    .ghost()
-                                    .with_size(Size::XSmall)
-                                    .icon(if is_dark {
-                                        LucideIcon::Sun
-                                    } else {
-                                        LucideIcon::Moon
-                                    })
-                                    .tooltip(if is_dark {
-                                        "切换至浅色模式"
-                                    } else {
-                                        "切换至深色模式"
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        let next = if is_dark {
-                                            ThemeMode::Light
-                                        } else {
-                                            ThemeMode::Dark
-                                        };
-                                        Theme::change(next, Some(window), cx);
-                                    }),
-                            )
                     }),
             );
 
@@ -606,16 +552,23 @@ impl Render for ArbiterApp {
         } else {
             render_workspace_rail(self, window, cx).into_any_element()
         };
-        let main_pane: AnyElement = match self.active_tab.clone() {
-            MainTab::Swarm => render_swarm_view(self, window, cx).into_any_element(),
-            MainTab::Board => render_board_view(self, window, cx).into_any_element(),
-            MainTab::Code | MainTab::Diff => render_code_view(self, window, cx).into_any_element(),
-            MainTab::Plugin(panel_id) => {
-                render_plugin_panel_view(self, &panel_id, window, cx).into_any_element()
+        let main_pane: AnyElement = if let Some(view) = self.active_global_view.clone() {
+            settings_view::render_global_canvas(self, view, window, cx)
+        } else {
+            match self.active_tab.clone() {
+                MainTab::Swarm => render_swarm_view(self, window, cx).into_any_element(),
+                MainTab::Board => render_board_view(self, window, cx).into_any_element(),
+                MainTab::Code | MainTab::Diff => {
+                    render_code_view(self, window, cx).into_any_element()
+                }
+                MainTab::Plugin(panel_id) => {
+                    render_plugin_panel_view(self, &panel_id, window, cx).into_any_element()
+                }
             }
         };
 
         let mut shell = v_flex()
+            .track_focus(&self.global_canvas_focus)
             .image_cache(self.image_cache.clone())
             .relative()
             .size_full()
@@ -681,6 +634,7 @@ impl Render for ArbiterApp {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                let workspace_canvas = this.active_global_view.is_none();
                 #[cfg(target_os = "macos")]
                 let primary_mod =
                     ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
@@ -720,7 +674,7 @@ impl Render for ArbiterApp {
                     }
                 }
 
-                if this.jump_chooser.is_some() {
+                if workspace_canvas && this.jump_chooser.is_some() {
                     if ks.key == "down" {
                         if let Some(chooser) = this.jump_chooser.as_mut()
                             && !chooser.candidates.is_empty()
@@ -753,7 +707,7 @@ impl Render for ArbiterApp {
                     }
                 }
 
-                if this.file_outline_open {
+                if workspace_canvas && this.file_outline_open {
                     let count = this.filtered_file_outline_items(cx).len();
                     if ks.key == "down" {
                         if count > 0 {
@@ -814,7 +768,7 @@ impl Render for ArbiterApp {
                         && ks.modifiers.shift
                         && ks.key.eq_ignore_ascii_case("f"));
 
-                if primary_mod && ks.key.eq_ignore_ascii_case("s") {
+                if workspace_canvas && primary_mod && ks.key.eq_ignore_ascii_case("s") {
                     if matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                         && this.current_file.is_some()
                     {
@@ -828,7 +782,8 @@ impl Render for ArbiterApp {
                 {
                     tv.update(cx, |v, cx| v.open_search_bar(window, cx));
                     cx.stop_propagation();
-                } else if primary_mod
+                } else if workspace_canvas
+                    && primary_mod
                     && ks.key.eq_ignore_ascii_case("f")
                     && !ks.modifiers.alt
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
@@ -881,7 +836,8 @@ impl Render for ArbiterApp {
                     }
                     cx.notify();
                     cx.stop_propagation();
-                } else if primary_mod
+                } else if workspace_canvas
+                    && primary_mod
                     && !ks.modifiers.shift
                     && ks.key.eq_ignore_ascii_case("d")
                     && this.active_tab == MainTab::Board
@@ -889,7 +845,8 @@ impl Render for ArbiterApp {
                 {
                     this.toggle_deliver_board_view(cx);
                     cx.stop_propagation();
-                } else if primary_mod
+                } else if workspace_canvas
+                    && primary_mod
                     && !ks.modifiers.shift
                     && ks.key.eq_ignore_ascii_case("n")
                 {
@@ -954,13 +911,10 @@ impl Render for ArbiterApp {
                     && !this.stage_action_menu_open
                     && !this.board_stage_routes_popover_open
                     && !this.show_create_task_modal
-                    && !this.show_cli_settings
-                    && !this.show_lsp_settings
+                    && this.active_global_view.is_none()
                     && !this.show_git_ops_modal
                     && !this.show_baseline_restore_confirm
                     && this.batch_merge_summary.is_none()
-                    && !this.show_updater_modal
-                    && !this.show_about_modal
                     && this.inline_create.is_none()
                     && !this.file_find_open
                     && (this.inline_peek_focus.is_focused(window)
@@ -987,17 +941,18 @@ impl Render for ArbiterApp {
                     this.switch_main_tab(MainTab::Code, false, cx);
                     cx.notify();
                     cx.stop_propagation();
-                } else if primary_mod && ks.key == "[" {
+                } else if workspace_canvas && primary_mod && ks.key == "[" {
                     if matches!(this.active_tab, MainTab::Code | MainTab::Diff) {
                         this.nav_back(window, cx);
                         cx.stop_propagation();
                     }
-                } else if primary_mod && ks.key == "]" {
+                } else if workspace_canvas && primary_mod && ks.key == "]" {
                     if matches!(this.active_tab, MainTab::Code | MainTab::Diff) {
                         this.nav_forward(window, cx);
                         cx.stop_propagation();
                     }
-                } else if ks.key.eq_ignore_ascii_case("f12")
+                } else if workspace_canvas
+                    && ks.key.eq_ignore_ascii_case("f12")
                     && !ks.modifiers.alt
                     && !ks.modifiers.shift
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
@@ -1013,7 +968,8 @@ impl Render for ArbiterApp {
                         );
                     }
                     cx.stop_propagation();
-                } else if ks.key.eq_ignore_ascii_case("f7")
+                } else if workspace_canvas
+                    && ks.key.eq_ignore_ascii_case("f7")
                     && ks.modifiers.alt
                     && !ks.modifiers.platform
                     && !ks.modifiers.control
@@ -1022,7 +978,8 @@ impl Render for ArbiterApp {
                 {
                     this.trigger_code_navigation(arbiter_index::NavAction::Usages, window, cx);
                     cx.stop_propagation();
-                } else if primary_mod
+                } else if workspace_canvas
+                    && primary_mod
                     && ks.key.eq_ignore_ascii_case("u")
                     && !ks.modifiers.shift
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
@@ -1064,6 +1021,7 @@ impl Render for ArbiterApp {
                     || !cfg!(target_os = "macos") && ks.modifiers.control)
                     && ks.modifiers.alt
                     && !ks.modifiers.shift
+                    && workspace_canvas
                     && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
                     && (ks.key == "left" || ks.key == "right")
                 {
@@ -1073,8 +1031,23 @@ impl Render for ArbiterApp {
                         this.nav_forward(window, cx);
                     }
                     cx.stop_propagation();
+                } else if ks.key.eq_ignore_ascii_case("l") && ks.modifiers.shift && !ks.modifiers.alt
+                    && (if cfg!(target_os = "macos") { ks.modifiers.platform } else { ks.modifiers.control })
+                    && workspace_canvas && !this.show_global_search
+                    && matches!(this.active_tab, MainTab::Code | MainTab::Diff)
+                {
+                    if this.code_editor.read(cx).focus_handle(cx).is_focused(window) {
+                        this.open_code_side_chat(window, cx);
+                        cx.stop_propagation();
+                    } else if this.active_tab == MainTab::Diff
+                        && let Some((selection, context)) = diff_view::diff_side_chat_text(this)
+                    {
+                        this.open_side_chat(this.active_side_chat_target(), selection, context, window, cx);
+                        cx.stop_propagation();
+                    }
                 } else if ks.key == "escape"
-                    && (this.attachment_image_preview.is_some()
+                    && (!workspace_canvas
+                        || this.attachment_image_preview.is_some()
                         || this.mermaid_lightbox.is_some()
                         || this
                             .merge_resolver
@@ -1100,17 +1073,16 @@ impl Render for ArbiterApp {
                         || this.show_full_regenerate_confirm_modal
                         || this.stage_action_menu_open
                         || this.board_stage_routes_popover_open
-                        || this.show_cli_settings
-                        || this.show_lsp_settings
                         || this.show_git_ops_modal
                         || this.show_baseline_restore_confirm
                         || this.batch_merge_summary.is_some()
-                        || this.show_updater_modal
-                        || this.show_about_modal
                         || this.symbol_search.is_some()
                         || this.lsp_toolbar_menu_open
                         || this.breadcrumbs.open_dropdown_idx.is_some()
                         || this.show_global_search
+                        || this.orca.overlay.is_some()
+                        || this.side_chat.visible
+                        || this.gateway_inspector.visible
                         || this.inline_create.is_some()
                         || this.file_find_open
                         || this.inline_peek.is_some()
@@ -1126,9 +1098,15 @@ impl Render for ArbiterApp {
                         this.close_symbol_search(cx);
                     } else if this.lsp_toolbar_menu_open {
                         this.lsp_toolbar_menu_open = false;
+                    } else if this.orca.overlay.is_some() {
+                        this.orca.close_overlay();
+                    } else if this.side_chat.visible {
+                        this.side_chat.visible = false;
+                    } else if this.gateway_inspector.visible {
+                        this.gateway_inspector.visible = false;
                     } else if this.breadcrumbs.open_dropdown_idx.is_some() {
                         this.close_breadcrumb_dropdown(cx);
-                    } else if this.close_active_ws_terminal_context_menu(cx) {
+                    } else if workspace_canvas && this.close_active_ws_terminal_context_menu(cx) {
                     } else if let Some(resolver) = this
                         .merge_resolver
                         .as_ref()
@@ -1144,7 +1122,10 @@ impl Render for ArbiterApp {
                         }
                     } else if this.show_cli_edit_modal {
                         this.show_cli_edit_modal = false;
-                    } else if this.show_lsp_settings && this.pending_uninstall_lsp.is_some() {
+                    } else if this.active_global_view
+                        == Some(GlobalCanvasView::Settings(SettingsSection::Lsp))
+                        && this.pending_uninstall_lsp.is_some()
+                    {
                         this.pending_uninstall_lsp = None;
                     } else if this.show_baseline_restore_confirm {
                         this.close_baseline_restore_confirm(cx);
@@ -1172,18 +1153,19 @@ impl Render for ArbiterApp {
                         || this.show_amend_modal
                         || this.show_external_drift_diff_modal
                         || this.show_full_regenerate_confirm_modal
-                        || this.show_cli_settings
-                        || this.show_lsp_settings
                         || this.show_git_ops_modal
                         || this.batch_merge_summary.is_some()
-                        || this.show_updater_modal
-                        || this.show_about_modal
                     {
                         this.close_all_modals();
                         this.cancel_pending_exit();
                         this.batch_merge_summary = None;
                         this.show_full_regenerate_confirm_modal = false;
                         this.show_global_search = false;
+                    } else if this.active_global_view.is_some() {
+                        if this.settings_edit.take().is_none() {
+                            this.leave_global_canvas();
+                        }
+                        this.global_canvas_focus.focus(window, cx);
                     } else if this.inline_create.is_some() {
                         this.cancel_inline_create(cx);
                     } else if this.file_find_open {
@@ -1223,6 +1205,16 @@ impl Render for ArbiterApp {
                 ),
             )
         };
+
+        if let Some(overlay) = orca_overlays::render_overlay(self, &theme, cx) {
+            shell = shell.child(overlay);
+        }
+        if let Some(drawer) = side_chat_drawer::render(self, &theme, cx) {
+            shell = shell.child(drawer);
+        }
+        if let Some(inspector) = gateway_inspector_view::render(self, cx) {
+            shell = shell.child(inspector);
+        }
 
         // 全局搜索 Spotlight 悬浮层（支持「文件与符号 / 全文搜索与替换」双切页及拖拽缩放）
         if self.show_global_search {
@@ -1712,7 +1704,7 @@ fn tab_btn(
     label: &'static str,
     icon: Option<LucideIcon>,
     target: MainTab,
-    current: &MainTab,
+    current: Option<&MainTab>,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
@@ -1732,11 +1724,11 @@ fn tab_btn_owned(
     label: String,
     icon: Option<LucideIcon>,
     target: MainTab,
-    current: &MainTab,
+    current: Option<&MainTab>,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<ArbiterApp>,
 ) -> Stateful<Div> {
-    let active = &target == current;
+    let active = current == Some(&target);
     let id = SharedString::from(format!("nav-tab-{key}"));
     let item = match icon {
         Some(ic) => ui_tokens::segmented_item_with_icon(id, ic, label, active, theme),
@@ -2118,7 +2110,17 @@ fn main() {
                 tb.traffic_light_position = Some(point(px(12.0), px(12.0)));
             }
             let (window_handle, app_entity) = gpui_kit::open_window(options, cx, |window, cx| {
-                let app = cx.new(|cx| ArbiterApp::new(initial_project, window, cx));
+                let app = cx.new(|cx| {
+                    let app = ArbiterApp::new(initial_project, window, cx);
+                    app.apply_app_appearance(window, cx);
+                    cx.observe_window_appearance(window, |app, window, cx| {
+                        if app.app_prefs.theme_mode == crate::state::AppThemeMode::FollowSystem {
+                            app.apply_app_appearance(window, cx);
+                        }
+                    })
+                    .detach();
+                    app
+                });
                 let app_for_close = app.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
                     app_for_close.update(cx, |state, cx| state.handle_window_should_close(cx))
@@ -2421,13 +2423,23 @@ fn register_app_menu_handlers(
     {
         let a = app.clone();
         cx.on_action(move |_: &AboutArbiter, cx| {
-            a.update(cx, |state, cx| state.open_about_modal(cx));
+            let _ = window_handle.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_global_canvas(
+                        GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates),
+                        window,
+                        cx,
+                    );
+                });
+            });
         });
     }
     {
         let a = app.clone();
         cx.on_action(move |_: &CheckForUpdates, cx| {
-            a.update(cx, |state, cx| state.open_updater_modal(true, cx));
+            let _ = window_handle.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| state.open_update_settings(true, window, cx));
+            });
         });
     }
     {
@@ -2435,7 +2447,9 @@ fn register_app_menu_handlers(
         let wh = window_handle;
         cx.on_action(move |_: &OpenCliSettings, cx| {
             let _ = wh.update(cx, |_, window, cx| {
-                a.update(cx, |state, cx| state.open_cli_settings(window, cx));
+                a.update(cx, |state, cx| {
+                    state.open_settings_section(SettingsSection::Agents, window, cx);
+                });
             });
         });
     }
@@ -2444,14 +2458,18 @@ fn register_app_menu_handlers(
         let wh = window_handle;
         cx.on_action(move |_: &OpenLspSettings, cx| {
             let _ = wh.update(cx, |_, window, cx| {
-                a.update(cx, |state, cx| state.open_lsp_settings(window, cx));
+                a.update(cx, |state, cx| {
+                    state.open_settings_section(SettingsSection::Lsp, window, cx);
+                });
             });
         });
     }
     {
         let a = app.clone();
         cx.on_action(move |_: &OpenUsageModal, cx| {
-            a.update(cx, |state, cx| state.open_usage_modal(cx));
+            let _ = window_handle.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| state.open_global_canvas(GlobalCanvasView::Usage, window, cx));
+            });
         });
     }
     {
@@ -2459,7 +2477,7 @@ fn register_app_menu_handlers(
         let wh = window_handle;
         cx.on_action(move |_: &OpenSessionsModal, cx| {
             let _ = wh.update(cx, |_, window, cx| {
-                a.update(cx, |state, cx| state.open_sessions_modal(window, cx));
+                a.update(cx, |state, cx| state.open_global_canvas(GlobalCanvasView::Sessions, window, cx));
             });
         });
     }
