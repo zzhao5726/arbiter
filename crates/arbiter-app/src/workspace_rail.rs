@@ -9,7 +9,10 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::state::{ArbiterApp, RailSessionEntry, RenameTarget};
+use crate::state::{
+    ArbiterApp, GlobalCanvasView, LibraryTab, LspSettingsTab, RailSessionEntry, RenameTarget,
+    SettingsSection,
+};
 use crate::ui_tokens;
 
 #[derive(Clone)]
@@ -229,6 +232,7 @@ pub fn render_workspace_rail(
     let mut tree = v_flex()
         .id("workspace-rail-scroll")
         .flex_1()
+        .min_h(px(0.))
         .overflow_y_scroll()
         .gap_2p5();
 
@@ -628,10 +632,96 @@ pub fn render_workspace_rail(
         );
     }
 
-    rail = rail.child(tree);
+    rail = rail.child(tree).child(render_global_footer(app, cx));
 
     let _ = RootProject::find_repo;
     rail
+}
+
+fn render_global_footer(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let (_, lsp_error) = app.lsp_header_badge_summary();
+    let update = app.updater_installed_app.is_some()
+        || app.updater_download_progress.is_some()
+        || app.updater_result.as_ref().is_some_and(|result| {
+            result.as_ref().is_ok_and(|rel| {
+                rel.has_update
+                    && rel.blocked_reason.is_none()
+                    && app.updater_config.dismissed_tag.as_deref() != Some(rel.latest_tag.as_str())
+                    && app.updater_session_dismissed_tag.as_deref() != Some(rel.latest_tag.as_str())
+            })
+        });
+    let entries = [
+        (
+            "资源库",
+            LucideIcon::Library,
+            GlobalCanvasView::Library(LibraryTab::InstructionsAndRules),
+        ),
+        ("用量", LucideIcon::ChartColumn, GlobalCanvasView::Usage),
+        ("会话", LucideIcon::SquareTerminal, GlobalCanvasView::Sessions),
+        (
+            "设置",
+            LucideIcon::Settings,
+            GlobalCanvasView::Settings(SettingsSection::General),
+        ),
+    ];
+    v_flex()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(theme.border)
+        .p_2()
+        .gap_0p5()
+        .children(entries.into_iter().enumerate().map(|(index, (label, icon, target))| {
+            let active = match (&app.active_global_view, &target) {
+                (Some(GlobalCanvasView::Settings(_)), GlobalCanvasView::Settings(_))
+                | (Some(GlobalCanvasView::Library(_)), GlobalCanvasView::Library(_)) => true,
+                (active, target) => active.as_ref() == Some(target),
+            };
+            h_flex()
+                .id(("rail-global-entry", index))
+                .w_full()
+                .px_2()
+                .h(px(25.))
+                .gap_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(theme.accent))
+                .when(active, |el| el.bg(theme.accent))
+                .child(Icon::new(icon).size(px(13.)).text_color(theme.muted_foreground))
+                .child(div().flex_1().text_xs().child(label))
+                .when(index == 3 && lsp_error, |el| {
+                    el.child(
+                        h_flex()
+                            .id("rail-lsp-error-dot")
+                            .size(px(14.))
+                            .justify_center()
+                            .child(div().size(px(6.)).rounded_full().bg(ui_tokens::semantic_danger(&theme)))
+                            .tooltip(|window, cx| Tooltip::new("LSP 运行异常 · 点击管理").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.lsp_settings_tab = LspSettingsTab::Diagnostics;
+                                this.open_settings_section(SettingsSection::Lsp, window, cx);
+                            })),
+                    )
+                })
+                .when(index == 3 && update, |el| {
+                    el.child(
+                        h_flex()
+                            .id("rail-app-update-dot")
+                            .size(px(14.))
+                            .justify_center()
+                            .child(div().size(px(6.)).rounded_full().bg(theme.primary))
+                            .tooltip(|window, cx| Tooltip::new("应用更新 · 点击查看").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_settings_section(SettingsSection::AboutAndUpdates, window, cx);
+                            })),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_global_canvas(target.clone(), window, cx);
+                }))
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1409,6 +1499,7 @@ fn render_rail_session_row(
             }
         }))
         .h(px(26.))
+        .relative()
         .flex_shrink_0()
         .pl_1p5()
         .pr_0p5()
@@ -1662,5 +1753,17 @@ fn render_rail_session_row(
                 ),
             )
         })
+        .children(entry.progress.filter(|progress| progress.state != arbiter_swarm::terminal::ProgressState::Hidden)
+            .map(|progress| {
+                use arbiter_swarm::terminal::ProgressState;
+                let color = match progress.state {
+                    ProgressState::Error => theme.danger,
+                    ProgressState::Paused => ui_tokens::semantic_warning(theme),
+                    _ => theme.primary,
+                };
+                let fraction = if progress.state == ProgressState::Indeterminate { 0.3 } else { f32::from(progress.percent) / 100. };
+                div().absolute().bottom_0().left_1().right_1().h(px(1.5))
+                    .child(div().w(gpui::relative(fraction)).h_full().bg(color))
+            }))
         .into_any_element()
 }

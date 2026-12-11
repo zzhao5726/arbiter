@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+
+use regex::Regex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +15,10 @@ use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{ClipboardType, Config as TermConfig, Osc52, TermMode, point_to_viewport};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{
+    ClipboardType, Config as TermConfig, Osc52, TermMode, point_to_viewport,
+};
 use alacritty_terminal::vte::ansi::{
     self, Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
     KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, NamedPrivateMode,
@@ -43,7 +48,6 @@ use arbiter_pty_host::{
     clamp_pty_size,
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use regex::Regex;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use uuid::Uuid;
 
@@ -149,12 +153,111 @@ impl Drop for WriteQueueGuard {
 
 use crate::protocol::AgentState;
 
+#[cfg(unix)]
+mod shell_integration;
+mod side_chat;
+mod stream;
+mod triggers;
+pub use side_chat::SideChatDelivery;
+use stream::TerminalStream;
+pub use stream::local_file_uri_path;
+pub use triggers::{TerminalTriggerRule, TriggerAction};
+use triggers::{TriggerEngine, screen_lines};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalCursorShape {
     Block,
     Beam,
     Underline,
     Hidden,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseTrackingMode {
+    #[default]
+    None,
+    Click,
+    Drag,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressState {
+    Hidden,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalProgress {
+    pub state: ProgressState,
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMarkKind {
+    PromptStart,
+    CommandStart,
+    OutputStart,
+    CommandEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptMark {
+    /// 与选区/搜索同一坐标：evicted_lines + history_size + 光标行。
+    pub abs_line: usize,
+    pub kind: PromptMarkKind,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalNotification {
+    Bell,
+    Trigger {
+        title: String,
+        body: String,
+    },
+    Osc {
+        code: u16,
+        title: Option<String>,
+        body: String,
+    },
+}
+
+/// 主题 RGB（0xRRGGBB）。PTY 的 OSC 颜色覆盖优先于主题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPalette {
+    pub fg: u32,
+    pub bg: u32,
+    pub cursor: u32,
+    pub ansi: [u32; 16],
+}
+
+impl Default for TerminalPalette {
+    fn default() -> Self {
+        Self {
+            fg: 0xe6edf3,
+            bg: 0x14171f,
+            cursor: 0x60a5fa,
+            ansi: [
+                0x1a1d24, 0xe07070, 0x5dba80, 0xd4a44a, 0x6a9de0, 0xb07ad0, 0x4aabb8, 0xd4d8e0,
+                0x646a78, 0xe89090, 0x7ecf9a, 0xe0be6e, 0x8ab4e8, 0xc49ae0, 0x6ec2cc, 0xf4f6f9,
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +271,9 @@ pub struct TerminalSpan {
     pub dim: bool,
     pub italic: bool,
     pub underline: bool,
+    pub underline_style: UnderlineStyle,
+    pub underline_color: Option<u32>,
+    pub hyperlink: Option<String>,
     pub strikethrough: bool,
     pub hidden: bool,
 }
@@ -177,6 +283,25 @@ pub struct TerminalRow {
     pub spans: Vec<TerminalSpan>,
     /// 逐列原始字符与列宽（1=半角，2=全角首列，0=全角占位格）
     pub cells: Vec<(char, u8)>,
+    /// 零宽后缀按物理首列索引；与 `cells[col].0` 拼接得到该格完整文本。
+    pub cell_suffixes: Vec<(usize, String)>,
+}
+
+impl TerminalRow {
+    pub fn cell_text(&self, col: usize) -> Option<String> {
+        let &(base, width) = self.cells.get(col)?;
+        if width == 0 {
+            return None;
+        }
+        let mut text = base.to_string();
+        if let Ok(idx) = self
+            .cell_suffixes
+            .binary_search_by_key(&col, |&(col, _)| col)
+        {
+            text.push_str(&self.cell_suffixes[idx].1);
+        }
+        Some(text)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +323,13 @@ pub struct TerminalSnapshot {
     pub mouse_mode: bool,
     pub sgr_mouse: bool,
     pub alternate_scroll: bool,
+    pub kitty_keyboard_flags: u8,
+    pub focus_reporting: bool,
+    pub mouse_tracking: MouseTrackingMode,
+    pub synchronized_output: bool,
+    pub dynamic_cwd: Option<PathBuf>,
+    pub progress: Option<TerminalProgress>,
+    pub prompt_marks: Vec<PromptMark>,
     pub state: AgentState,
     pub is_focused: bool,
     pub waiting_user_cooldown: bool,
@@ -239,7 +371,15 @@ struct PtyEventListener {
     pending_clipboard: Arc<Mutex<Option<String>>>,
     replaying: Arc<AtomicBool>,
     suppress_title_events: Arc<AtomicBool>,
+    shared: Arc<Mutex<PtyEventState>>,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct PtyEventState {
+    /// None 时保留旧调用方自身绘制的默认前景和背景。
+    palette: Option<TerminalPalette>,
+    notifications: VecDeque<TerminalNotification>,
 }
 
 impl PtyEventListener {
@@ -248,6 +388,41 @@ impl PtyEventListener {
             && let Some(tx) = guard.as_ref()
         {
             let _ = tx.try_send(bytes);
+        }
+    }
+
+    fn notify(&self, notification: TerminalNotification) {
+        if !self.replaying.load(Ordering::Acquire)
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            const MAX_PENDING_NOTIFICATIONS: usize = 64;
+            if shared.notifications.len() == MAX_PENDING_NOTIFICATIONS {
+                shared.notifications.pop_front();
+            }
+            shared.notifications.push_back(notification);
+        }
+    }
+
+    fn palette(&self) -> Option<TerminalPalette> {
+        self.shared.lock().ok().and_then(|shared| shared.palette)
+    }
+
+    fn reply_color(
+        &self,
+        index: usize,
+        override_rgb: Option<Rgb>,
+        fmt: impl FnOnce(Rgb) -> String,
+    ) {
+        if !self.replaying.load(Ordering::Acquire) {
+            let rgb = override_rgb.unwrap_or_else(|| {
+                let value = self.palette().unwrap_or_default().color_at(index);
+                Rgb {
+                    r: (value >> 16) as u8,
+                    g: (value >> 8) as u8,
+                    b: value as u8,
+                }
+            });
+            self.try_send_pty(fmt(rgb).into_bytes());
         }
     }
 }
@@ -289,23 +464,9 @@ impl EventListener for PtyEventListener {
                 self.try_send_pty(text.into_bytes());
             }
             TermEvent::ColorRequest(idx, fmt) => {
-                if is_replaying {
-                    return;
-                }
-                let rgb_u32 = match idx {
-                    256 => 0xe6edf3,
-                    257 => 0x14171f,
-                    258 => 0x60a5fa,
-                    0..=255 => ansi_256_fallback(idx as u8),
-                    _ => 0xe6edf3,
-                };
-                let rgb = Rgb {
-                    r: ((rgb_u32 >> 16) & 0xff) as u8,
-                    g: ((rgb_u32 >> 8) & 0xff) as u8,
-                    b: (rgb_u32 & 0xff) as u8,
-                };
-                self.try_send_pty(fmt(rgb).into_bytes());
+                self.reply_color(idx, None, |rgb| fmt(rgb));
             }
+            TermEvent::Bell => self.notify(TerminalNotification::Bell),
             TermEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
                 if is_replaying {
                     return;
@@ -314,8 +475,8 @@ impl EventListener for PtyEventListener {
                     if let Ok(mut g) = self.pending_clipboard.lock() {
                         *g = Some(text);
                     }
-                    if let Some(cb) = &self.on_wakeup {
-                        cb();
+                    if let Some(wakeup) = &self.on_wakeup {
+                        wakeup();
                     }
                 }
             }
@@ -399,6 +560,11 @@ fn normalize_osc_title(raw: &str) -> Option<String> {
 
 struct TermState {
     term: Term<PtyEventListener>,
+    events: PtyEventListener,
+    osc: stream::OscState,
+    synchronized_output: bool,
+    pixel_width: u16,
+    pixel_height: u16,
     cols: usize,
     rows: usize,
     max_scrollback: usize,
@@ -411,6 +577,10 @@ struct TermState {
     is_focused: bool,
     last_unsubmitted_keystroke_at: Option<Instant>,
     waiting_user_cooldown: bool,
+    pty_io_revision: u64,
+    side_chat_receipt: Option<side_chat::Receipt>,
+    triggers: TriggerEngine,
+    reset_epoch: u64,
     first_message_sent: bool,
     has_stop_hook: bool,
     explicit_ready: bool,
@@ -422,6 +592,7 @@ fn term_config_with_scrollback(max_scrollback: usize) -> TermConfig {
     TermConfig {
         scrolling_history: max_scrollback,
         osc52: Osc52::OnlyCopy,
+        kitty_keyboard: true,
         ..Default::default()
     }
 }
@@ -433,6 +604,10 @@ fn default_term_config() -> TermConfig {
 
 struct EvictionTrackingHandler<'a> {
     term: &'a mut Term<PtyEventListener>,
+    events: &'a PtyEventListener,
+    pixel_width: u16,
+    pixel_height: u16,
+    prompt_marks: &'a mut VecDeque<PromptMark>,
     max_scrollback: usize,
     evicted_lines: &'a mut u64,
     scroll_region: &'a mut std::ops::Range<usize>,
@@ -790,7 +965,14 @@ impl Handler for EvictionTrackingHandler<'_> {
 
     #[inline]
     fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
-        self.term.dynamic_color_sequence(prefix, index, terminator);
+        // 查询发生在解析线程，直接取同一位置的覆盖值，无需重新锁终端。
+        self.events
+            .reply_color(index, self.term.colors()[index], |rgb| {
+                let Rgb { r, g, b } = rgb;
+                format!(
+                    "\x1b]{prefix};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}"
+                )
+            });
     }
 
     #[inline]
@@ -862,6 +1044,10 @@ impl Handler for EvictionTrackingHandler<'_> {
             before_hist
         };
         self.term.reset_state();
+        for index in 0..alacritty_terminal::term::color::COUNT {
+            self.term.reset_color(index);
+        }
+        self.prompt_marks.clear();
         *self.evicted_lines += cleared as u64;
         *self.primary_history_before_alt = 0;
         *self.scroll_region = 0..self.term.screen_lines();
@@ -983,7 +1169,9 @@ impl Handler for EvictionTrackingHandler<'_> {
 
     #[inline]
     fn text_area_size_pixels(&mut self) {
-        self.term.text_area_size_pixels();
+        let (width, height) = (self.pixel_width, self.pixel_height);
+        self.events
+            .send_event(TermEvent::PtyWrite(format!("\x1b[4;{height};{width}t")));
     }
 
     #[inline]
@@ -992,13 +1180,17 @@ impl Handler for EvictionTrackingHandler<'_> {
     }
 }
 
-fn feed_bytes(
+fn feed_bytes<T: ansi::Timeout>(
     state: &mut TermState,
-    processor: &mut ansi::Processor<ansi::StdSyncHandler>,
+    processor: &mut ansi::Processor<T>,
     chunk: &[u8],
 ) {
     let mut handler = EvictionTrackingHandler {
         term: &mut state.term,
+        events: &state.events,
+        pixel_width: state.pixel_width,
+        pixel_height: state.pixel_height,
+        prompt_marks: &mut state.osc.prompt_marks,
         max_scrollback: state.max_scrollback,
         evicted_lines: &mut state.evicted_lines,
         scroll_region: &mut state.scroll_region,
@@ -1046,6 +1238,7 @@ enum TerminalBackend {
     Hosted {
         host_terminal_id: Uuid,
         client: Arc<PtyHostClient>,
+        exit_code: Arc<Mutex<Option<i32>>>,
     },
 }
 
@@ -1108,12 +1301,24 @@ fn resolve_launch_params(cfg: &TerminalSpawnConfig) -> ResolvedLaunch {
         env.insert(k.clone(), v.clone());
     }
 
-    ResolvedLaunch {
+    let launch = ResolvedLaunch {
         bin: resolved_bin,
         args: resolved_args,
         cwd: clean_cwd,
         env,
-    }
+    };
+    #[cfg(unix)]
+    let launch = {
+        let mut launch = launch;
+        if cfg.provider_id == "shell"
+            && cfg.shell_integration
+            && let Err(error) = shell_integration::apply(&mut launch)
+        {
+            eprintln!("[arbiter-swarm] 配置 Shell Integration 失败: {error:#}");
+        }
+        launch
+    };
+    launch
 }
 
 fn clean_optional_text(val: Option<String>) -> Option<String> {
@@ -1142,50 +1347,62 @@ fn spawn_pty_writeback_thread(
     })
 }
 
-fn process_live_pty_chunk(
-    state_ref: &Arc<Mutex<TermState>>,
-    processor: &mut ansi::Processor<ansi::StdSyncHandler>,
-    chunk: &[u8],
-    approval_regexes: &[Regex],
+fn process_live_pty_batch(
+    state_ref: &Mutex<TermState>,
+    stream: &mut TerminalStream,
+    bytes: &[u8],
+    finish: bool,
     last_approval_check: &mut Instant,
-    rev_ref: &Arc<AtomicU64>,
-    on_wakeup: Option<&Arc<dyn Fn() + Send + Sync>>,
-) {
-    if let Ok(mut guard) = state_ref.lock() {
-        feed_bytes(&mut guard, processor, chunk);
-        let visible_change = has_visible_text_change(chunk);
-        if visible_change {
-            guard.last_output_at = Instant::now();
+    revision: &AtomicU64,
+) -> bool {
+    let Ok(mut guard) = state_ref.lock() else {
+        return false;
+    };
+    let was_synchronized = guard.synchronized_output;
+    let output = stream.advance(&mut guard, bytes, finish);
+    if let Some(mut receipt) = guard.side_chat_receipt.take() {
+        if finish {
+            receipt.fail("终端已退出或断开".into());
+        } else {
+            receipt.observe_bytes(bytes);
+            if output.changed {
+                receipt.observe(&guard.term);
+            }
         }
-        let should_check_approval = !approval_regexes.is_empty()
-            && (last_approval_check.elapsed() >= Duration::from_millis(120)
-                || chunk
-                    .iter()
-                    .any(|&b| matches!(b, b'?' | b']' | b':' | b'\n')));
-        let has_stop_hook = guard.has_stop_hook;
+        guard.side_chat_receipt = Some(receipt);
+    }
+    if output.visible {
+        guard.last_output_at = Instant::now();
+    }
+    if output.changed && !finish {
+        let should_check_approval =
+            last_approval_check.elapsed() >= Duration::from_millis(120) || output.approval_hint;
         if should_check_approval {
             *last_approval_check = Instant::now();
-            if matches_screen_approval(&guard.term, approval_regexes) {
-                guard.state = AgentState::WaitingApproval;
-            } else if !has_stop_hook
-                && guard.state != AgentState::WaitingApproval
-                && guard.state != AgentState::Starting
-                && visible_change
-            {
-                guard.state = AgentState::Busy;
+        }
+        let mut approval = false;
+        if guard.triggers.needs_screen(should_check_approval) {
+            let lines = screen_lines(&guard.term);
+            approval = should_check_approval && guard.triggers.approval_matches(&lines);
+            for notice in guard.triggers.notices(&lines) {
+                guard.events.notify(notice);
             }
-        } else if !has_stop_hook
+        }
+        if approval {
+            guard.state = AgentState::WaitingApproval;
+        } else if !guard.has_stop_hook
             && guard.state != AgentState::WaitingApproval
             && guard.state != AgentState::Starting
-            && visible_change
+            && output.visible
         {
             guard.state = AgentState::Busy;
         }
     }
-    rev_ref.fetch_add(1, Ordering::Relaxed);
-    if let Some(cb) = on_wakeup {
-        cb();
+    let changed = output.changed || was_synchronized != guard.synchronized_output;
+    if changed {
+        revision.fetch_add(1, Ordering::Relaxed);
     }
+    changed && !guard.synchronized_output
 }
 
 fn finalize_terminal_exit(
@@ -1208,56 +1425,129 @@ fn finalize_terminal_exit(
     }
 }
 
+const READ_BATCH_WINDOW: Duration = Duration::from_millis(4);
+const READ_BATCH_MAX: usize = 64 * 1024;
+
+// Local 的阻塞读取与 Host 的事件接收都进入这条可按截止时间唤醒的路径。
+// 有剩余输入时仍会检查时间，避免持续有数据导致窗口不断延后。
+fn recv_pty<T>(
+    rx: &mpsc::Receiver<T>,
+    deadline: Option<Instant>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    match deadline {
+        Some(deadline) if Instant::now() >= deadline => Err(mpsc::RecvTimeoutError::Timeout),
+        Some(deadline) => rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_hosted_event_loop(
-    events: mpsc::Receiver<TerminalStreamEvent>,
-    mut processor: ansi::Processor<ansi::StdSyncHandler>,
+fn spawn_pty_output_loop(
+    mut recv: impl FnMut(Option<Instant>) -> Result<Option<Vec<u8>>, mpsc::RecvTimeoutError>
+    + Send
+    + 'static,
+    mut stream: TerminalStream,
     state_ref: Arc<Mutex<TermState>>,
     alive_ref: Arc<AtomicBool>,
     detached_ref: Arc<AtomicBool>,
     rev_ref: Arc<AtomicU64>,
     pty_write_tx_ref: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
-    approval_regexes: Vec<Regex>,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     thread::spawn(move || {
         let mut last_approval_check = Instant::now() - Duration::from_secs(1);
+        let mut batch = Vec::with_capacity(READ_BATCH_MAX);
+        let mut batch_deadline = None;
+        while !detached_ref.load(Ordering::SeqCst) {
+            let deadline = match (batch_deadline, stream.deadline()) {
+                (Some(batch), Some(sync)) => Some(std::cmp::min(batch, sync)),
+                (batch, sync) => batch.or(sync),
+            };
+            let finish = match recv(deadline) {
+                Ok(Some(bytes)) => {
+                    if let Ok(mut state) = state_ref.lock() {
+                        state.pty_io_revision = state.pty_io_revision.wrapping_add(1);
+                    }
+                    batch.extend_from_slice(&bytes);
+                    if batch.len() < READ_BATCH_MAX {
+                        batch_deadline.get_or_insert_with(|| Instant::now() + READ_BATCH_WINDOW);
+                        continue;
+                    }
+                    false
+                }
+                Ok(None) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            };
+            if detached_ref.load(Ordering::SeqCst) {
+                break;
+            }
+            let wake = process_live_pty_batch(
+                &state_ref,
+                &mut stream,
+                &batch,
+                finish,
+                &mut last_approval_check,
+                &rev_ref,
+            );
+            if finish {
+                finalize_terminal_exit(
+                    &alive_ref,
+                    &pty_write_tx_ref,
+                    &state_ref,
+                    &rev_ref,
+                    on_wakeup.as_ref(),
+                );
+                break;
+            }
+            if wake && let Some(cb) = &on_wakeup {
+                cb();
+            }
+            batch.clear();
+            batch_deadline = None;
+        }
+    });
+}
+
+fn host_pty_receiver(
+    events: mpsc::Receiver<TerminalStreamEvent>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+) -> impl FnMut(Option<Instant>) -> Result<Option<Vec<u8>>, mpsc::RecvTimeoutError> {
+    move |deadline| match recv_pty(&events, deadline)? {
+        TerminalStreamEvent::LiveData(bytes) => Ok(Some(bytes)),
+        TerminalStreamEvent::Exited { exit_code: code } => {
+            if let Ok(mut status) = exit_code.lock() {
+                *status = code;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        }
+        TerminalStreamEvent::Disconnected { .. } => Err(mpsc::RecvTimeoutError::Disconnected),
+        TerminalStreamEvent::AttachBegin { .. }
+        | TerminalStreamEvent::ReplayData { .. }
+        | TerminalStreamEvent::AttachReady { .. } => Ok(None),
+    }
+}
+
+fn local_pty_receiver(
+    mut reader: Box<dyn Read + Send>,
+) -> impl FnMut(Option<Instant>) -> Result<Option<Vec<u8>>, mpsc::RecvTimeoutError> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
         loop {
-            match events.recv() {
-                Ok(TerminalStreamEvent::LiveData(bytes)) => {
-                    if detached_ref.load(Ordering::SeqCst) {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
                         break;
                     }
-                    process_live_pty_chunk(
-                        &state_ref,
-                        &mut processor,
-                        &bytes,
-                        &approval_regexes,
-                        &mut last_approval_check,
-                        &rev_ref,
-                        on_wakeup.as_ref(),
-                    );
                 }
-                Ok(TerminalStreamEvent::Exited { .. })
-                | Ok(TerminalStreamEvent::Disconnected { .. })
-                | Err(_) => {
-                    if !detached_ref.load(Ordering::SeqCst) {
-                        finalize_terminal_exit(
-                            &alive_ref,
-                            &pty_write_tx_ref,
-                            &state_ref,
-                            &rev_ref,
-                            on_wakeup.as_ref(),
-                        );
-                    }
-                    break;
-                }
-                Ok(TerminalStreamEvent::AttachBegin { .. })
-                | Ok(TerminalStreamEvent::ReplayData { .. })
-                | Ok(TerminalStreamEvent::AttachReady { .. }) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     });
+    move |deadline| recv_pty(&rx, deadline).map(Some)
 }
 
 /// 附着已托管终端的参数配置
@@ -1269,12 +1559,14 @@ pub struct HostedAttachConfig {
     pub approval_patterns: Vec<String>,
     pub has_stop_hook: bool,
     pub scrollback_lines: usize,
+    pub palette: Option<TerminalPalette>,
     pub on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TerminalSpawnConfig {
     pub workspace_id: Uuid,
+    pub terminal_instance_id: Option<Uuid>,
     pub agent_name: String,
     pub role: String,
     pub provider_id: String,
@@ -1292,6 +1584,8 @@ pub struct TerminalSpawnConfig {
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub approval_patterns: Vec<String>,
+    pub shell_integration: bool,
+    pub palette: Option<TerminalPalette>,
     pub use_first_message_hint: bool,
     pub first_message_hint: String,
     pub initial_first_message_sent: bool,
@@ -1314,8 +1608,7 @@ struct TermRuntimeInit {
 
 #[allow(clippy::too_many_arguments)]
 fn build_term_runtime(
-    cols: u16,
-    rows: u16,
+    size: PtySize,
     max_scrollback: usize,
     session_title: Option<String>,
     custom_title: Option<String>,
@@ -1323,8 +1616,15 @@ fn build_term_runtime(
     first_message_sent: bool,
     has_stop_hook: bool,
     replaying: Arc<AtomicBool>,
+    palette: Option<TerminalPalette>,
     on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> TermRuntimeInit {
+    let PtySize {
+        cols,
+        rows,
+        pixel_width,
+        pixel_height,
+    } = size;
     let dims = PtyDimensions {
         cols: cols as usize,
         rows: rows as usize,
@@ -1346,12 +1646,25 @@ fn build_term_runtime(
         pty_write_tx: pty_write_tx.clone(),
         pending_clipboard: pending_clipboard.clone(),
         replaying,
+        shared: Arc::new(Mutex::new(PtyEventState {
+            palette,
+            ..Default::default()
+        })),
         suppress_title_events: suppress_title_events.clone(),
         on_wakeup,
     };
-    let term = Term::new(term_config_with_scrollback(max_scrollback), &dims, listener);
+    let term = Term::new(
+        term_config_with_scrollback(max_scrollback),
+        &dims,
+        listener.clone(),
+    );
     let state = Arc::new(Mutex::new(TermState {
         term,
+        events: listener,
+        osc: Default::default(),
+        synchronized_output: false,
+        pixel_width,
+        pixel_height,
         cols: cols as usize,
         rows: rows as usize,
         max_scrollback,
@@ -1364,6 +1677,10 @@ fn build_term_runtime(
         is_focused: false,
         last_unsubmitted_keystroke_at: None,
         waiting_user_cooldown: false,
+        pty_io_revision: 0,
+        side_chat_receipt: None,
+        triggers: TriggerEngine::default(),
+        reset_epoch: 0,
         first_message_sent,
         has_stop_hook,
         explicit_ready: false,
@@ -1384,10 +1701,12 @@ fn build_term_runtime(
 /// 托管原生交互式 CLI 终端实例（Local portable-pty 或 Hosted arbiter-pty-host + alacritty_terminal）
 pub struct ManagedTerminal {
     workspace_id: Mutex<Uuid>,
+    terminal_instance_id: Uuid,
     pub agent_name: String,
     pub role: String,
     pub provider_id: String,
     pub provider_name: String,
+    cli_version_at_spawn: OnceLock<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     phase_tag: Mutex<Option<String>>,
@@ -1411,6 +1730,7 @@ pub struct ManagedTerminal {
     cached_snapshot: Mutex<Option<Arc<TerminalSnapshot>>>,
     alive: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
+    selected: AtomicBool,
     revision: Arc<AtomicU64>,
     suppress_title_events: Arc<AtomicBool>,
     cold_start_timed_out: Arc<AtomicBool>,
@@ -1422,7 +1742,7 @@ pub struct ManagedTerminal {
     active_paste_commit: Arc<Mutex<Option<PasteCommitToken>>>,
     paste_submitting: Arc<AtomicBool>,
     marker_observed_in_grid: Arc<AtomicBool>,
-    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool, bool)>>>,
     draft_dirty_needs_manual_check: Arc<AtomicBool>,
     last_inject_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -1432,17 +1752,23 @@ impl ManagedTerminal {
         cfg: TerminalSpawnConfig,
         on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Arc<Self>> {
+        Self::spawn_with_pixels(cfg, 0, 0, on_wakeup)
+    }
+
+    pub fn spawn_with_pixels(
+        cfg: TerminalSpawnConfig,
+        pixel_width: u16,
+        pixel_height: u16,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Arc<Self>> {
         let pty_system = native_pty_system();
-        let cols = cfg.cols.max(40);
-        let rows = cfg.rows.max(12);
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .context("打开本地 PTY 失败")?;
+        let size = PtySize {
+            cols: cfg.cols.max(40),
+            rows: cfg.rows.max(12),
+            pixel_width,
+            pixel_height,
+        };
+        let pair = pty_system.openpty(size).context("打开本地 PTY 失败")?;
 
         let launch = resolve_launch_params(&cfg);
 
@@ -1472,8 +1798,7 @@ impl ManagedTerminal {
         let replaying = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
         let rt = build_term_runtime(
-            cols,
-            rows,
+            size,
             DEFAULT_SCROLLBACK_LINES,
             cfg.session_title,
             cfg.custom_title,
@@ -1481,6 +1806,7 @@ impl ManagedTerminal {
             cfg.initial_first_message_sent,
             cfg.has_stop_hook,
             replaying,
+            cfg.palette,
             on_wakeup.clone(),
         );
 
@@ -1492,45 +1818,20 @@ impl ManagedTerminal {
         let spawned_at = Instant::now();
         let prompts_dir = resolve_prompts_dir(&cfg.env, cfg.workspace_id, None);
 
-        let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
-
-        // 后台读线程：消费 PTY 输出并驱动 alacritty_terminal 网格 + 审批提示检测
-        {
-            let state_ref = rt.state.clone();
-            let alive_ref = alive.clone();
-            let rev_ref = rt.revision.clone();
-            let pty_write_tx_ref = rt.pty_write_tx.clone();
-            thread::spawn(move || {
-                let mut reader = reader;
-                let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
-                let mut buf = [0u8; 8192];
-                let mut last_approval_check = Instant::now() - Duration::from_secs(1);
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            process_live_pty_chunk(
-                                &state_ref,
-                                &mut processor,
-                                &buf[..n],
-                                &approval_regexes,
-                                &mut last_approval_check,
-                                &rev_ref,
-                                on_wakeup.as_ref(),
-                            );
-                        }
-                        Err(_) => break,
-                    }
-                }
-                finalize_terminal_exit(
-                    &alive_ref,
-                    &pty_write_tx_ref,
-                    &state_ref,
-                    &rev_ref,
-                    on_wakeup.as_ref(),
-                );
-            });
+        if let Ok(mut state) = rt.state.lock() {
+            state.triggers = TriggerEngine::new(&cfg.approval_patterns, &[]);
         }
+
+        spawn_pty_output_loop(
+            local_pty_receiver(reader),
+            TerminalStream::default(),
+            rt.state.clone(),
+            alive.clone(),
+            detached.clone(),
+            rt.revision.clone(),
+            rt.pty_write_tx.clone(),
+            on_wakeup,
+        );
 
         let clean_provider_name =
             clean_provider_display_name(&cfg.provider_id, &cfg.provider_name);
@@ -1541,10 +1842,12 @@ impl ManagedTerminal {
 
         Ok(Arc::new(Self {
             workspace_id: Mutex::new(cfg.workspace_id),
+            terminal_instance_id: cfg.terminal_instance_id.unwrap_or_else(Uuid::new_v4),
             agent_name: cfg.agent_name,
             role: cfg.role,
             provider_id: cfg.provider_id,
             provider_name: clean_provider_name,
+            cli_version_at_spawn: OnceLock::new(),
             model: clean_model,
             effort: clean_effort,
             phase_tag: Mutex::new(clean_phase_tag),
@@ -1574,6 +1877,7 @@ impl ManagedTerminal {
             cached_snapshot: Mutex::new(None),
             alive,
             detached,
+            selected: AtomicBool::new(false),
             revision: rt.revision,
             suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
@@ -1595,6 +1899,16 @@ impl ManagedTerminal {
     pub fn spawn_hosted(
         cfg: TerminalSpawnConfig,
         client: Arc<PtyHostClient>,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Arc<Self>> {
+        Self::spawn_hosted_with_pixels(cfg, client, 0, 0, on_wakeup)
+    }
+
+    pub fn spawn_hosted_with_pixels(
+        cfg: TerminalSpawnConfig,
+        client: Arc<PtyHostClient>,
+        pixel_width: u16,
+        pixel_height: u16,
         on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Arc<Self>> {
         let (cols, rows) = clamp_pty_size(cfg.cols, cfg.rows);
@@ -1619,12 +1933,13 @@ impl ManagedTerminal {
         };
 
         let meta = HostTerminalMeta {
-            terminal_id: Uuid::new_v4(),
+            terminal_id: cfg.terminal_instance_id.unwrap_or_else(Uuid::new_v4),
             workspace_id: cfg.workspace_id,
             agent_name: cfg.agent_name.clone(),
             role: cfg.role.clone(),
             provider_id: cfg.provider_id.clone(),
             provider_name: clean_provider_name.clone(),
+            cli_version_at_spawn: None,
             cwd: launch.cwd.to_string_lossy().to_string(),
             model: clean_model.clone(),
             phase_tag: clean_phase_tag.clone(),
@@ -1640,15 +1955,19 @@ impl ManagedTerminal {
             spawned_unix: now_unix,
         };
 
-        let handle = client.create_terminal(CreateTerminalRequest {
-            meta,
-            bin: launch.bin,
-            args: launch.args,
-            cwd: launch.cwd.to_string_lossy().to_string(),
-            env: launch.env,
-            cols,
-            rows,
-        })?;
+        let handle = client.create_terminal_with_pixels(
+            CreateTerminalRequest {
+                meta,
+                bin: launch.bin,
+                args: launch.args,
+                cwd: launch.cwd.to_string_lossy().to_string(),
+                env: launch.env,
+                cols,
+                rows,
+            },
+            pixel_width,
+            pixel_height,
+        )?;
         let host_terminal_id = handle.terminal_id;
         let spawned_unix = if handle.spawned_unix == 0 {
             now_unix
@@ -1665,8 +1984,12 @@ impl ManagedTerminal {
         let replaying = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
         let rt = build_term_runtime(
-            cols,
-            rows,
+            PtySize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            },
             DEFAULT_SCROLLBACK_LINES,
             clean_session_title,
             clean_custom_title,
@@ -1674,6 +1997,7 @@ impl ManagedTerminal {
             cfg.initial_first_message_sent,
             cfg.has_stop_hook,
             replaying,
+            cfg.palette,
             on_wakeup.clone(),
         );
 
@@ -1683,26 +2007,30 @@ impl ManagedTerminal {
         };
         let _writeback_thread =
             spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
-        let approval_regexes = build_approval_regexes(&cfg.approval_patterns);
+        if let Ok(mut state) = rt.state.lock() {
+            state.triggers = TriggerEngine::new(&cfg.approval_patterns, &[]);
+        }
 
-        spawn_hosted_event_loop(
-            handle.events,
-            ansi::Processor::new(),
+        let exit_code = Arc::new(Mutex::new(None));
+        spawn_pty_output_loop(
+            host_pty_receiver(handle.events, exit_code.clone()),
+            TerminalStream::default(),
             rt.state.clone(),
             alive.clone(),
             detached.clone(),
             rt.revision.clone(),
             rt.pty_write_tx.clone(),
-            approval_regexes,
             on_wakeup,
         );
 
         Ok(Arc::new(Self {
             workspace_id: Mutex::new(cfg.workspace_id),
+            terminal_instance_id: host_terminal_id,
             agent_name: cfg.agent_name,
             role: cfg.role,
             provider_id: cfg.provider_id,
             provider_name: clean_provider_name,
+            cli_version_at_spawn: OnceLock::new(),
             model: clean_model,
             effort: clean_effort,
             phase_tag: Mutex::new(clean_phase_tag),
@@ -1719,6 +2047,7 @@ impl ManagedTerminal {
             backend: TerminalBackend::Hosted {
                 host_terminal_id,
                 client,
+                exit_code,
             },
             writer: terminal_writer,
             child_pid: handle.child_pid,
@@ -1728,6 +2057,7 @@ impl ManagedTerminal {
             cached_snapshot: Mutex::new(None),
             alive,
             detached,
+            selected: AtomicBool::new(false),
             revision: rt.revision,
             suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
@@ -1776,8 +2106,12 @@ impl ManagedTerminal {
         let replaying = Arc::new(AtomicBool::new(true));
         let detached = Arc::new(AtomicBool::new(false));
         let rt = build_term_runtime(
-            cols,
-            rows,
+            PtySize {
+                cols,
+                rows,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
             max_scrollback,
             meta.session_title,
             meta.custom_title,
@@ -1785,37 +2119,40 @@ impl ManagedTerminal {
             meta.first_message_sent,
             cfg.has_stop_hook,
             replaying.clone(),
+            cfg.palette,
             cfg.on_wakeup.clone(),
         );
 
-        let mut processor: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
+        let mut stream = TerminalStream::default();
         let mut saw_exited = false;
+        let mut replayed_exit_code = None;
         let ready = loop {
             match events.recv_timeout(Duration::from_secs(10)) {
                 Ok(TerminalStreamEvent::ReplayData { data, .. }) => {
                     if !data.is_empty()
                         && let Ok(mut guard) = rt.state.lock()
                     {
-                        feed_bytes(&mut guard, &mut processor, &data);
+                        stream.advance(&mut guard, &data, false);
                     }
                 }
                 Ok(TerminalStreamEvent::AttachReady {
                     child_pid,
                     alive,
-                    exit_code: _,
+                    exit_code,
                     last_output_age_ms,
                     ..
                 }) => {
-                    break (child_pid, alive, last_output_age_ms);
+                    break (child_pid, alive, last_output_age_ms, exit_code);
                 }
-                Ok(TerminalStreamEvent::Exited { .. }) => {
+                Ok(TerminalStreamEvent::Exited { exit_code }) => {
                     saw_exited = true;
+                    replayed_exit_code = exit_code;
                 }
                 Ok(TerminalStreamEvent::LiveData(data)) => {
                     if !data.is_empty()
                         && let Ok(mut guard) = rt.state.lock()
                     {
-                        feed_bytes(&mut guard, &mut processor, &data);
+                        stream.advance(&mut guard, &data, false);
                     }
                 }
                 Ok(TerminalStreamEvent::AttachBegin { .. }) => {}
@@ -1829,16 +2166,19 @@ impl ManagedTerminal {
             }
         };
 
-        replaying.store(false, Ordering::Release);
-
-        let (ready_child_pid, ready_alive, last_output_age_ms) = ready;
+        let (ready_child_pid, ready_alive, last_output_age_ms, ready_exit_code) = ready;
+        let exit_code = Arc::new(Mutex::new(replayed_exit_code.or(ready_exit_code)));
         let effective_alive = ready_alive && !saw_exited;
+        // 静默阶段的同步尾部应在解除 replaying 之前提交，避免重放历史铃响/写回。
+        if let Ok(mut guard) = rt.state.lock() {
+            stream.advance(&mut guard, &[], true);
+        }
+        replaying.store(false, Ordering::Release);
         let effective_approval_patterns = if cfg.approval_patterns.is_empty() {
             meta.approval_patterns
         } else {
             cfg.approval_patterns
         };
-        let approval_regexes = build_approval_regexes(&effective_approval_patterns);
 
         {
             let now = Instant::now();
@@ -1846,11 +2186,12 @@ impl ManagedTerminal {
                 .checked_sub(Duration::from_millis(last_output_age_ms))
                 .unwrap_or(now);
             if let Ok(mut guard) = rt.state.lock() {
+                guard.triggers = TriggerEngine::new(&effective_approval_patterns, &[]);
                 guard.last_output_at = restored_last_output_at;
                 guard.explicit_ready = effective_alive;
                 guard.state = if !effective_alive {
                     AgentState::Exited
-                } else if matches_screen_approval(&guard.term, &approval_regexes) {
+                } else if guard.triggers.approval_matches(&screen_lines(&guard.term)) {
                     AgentState::WaitingApproval
                 } else if meta.provider_id == "shell" {
                     // shell 初始保持 Busy，由后台巡检线程按子进程树精确结算 Idle
@@ -1872,15 +2213,14 @@ impl ManagedTerminal {
         if effective_alive {
             let _writeback_thread =
                 spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
-            spawn_hosted_event_loop(
-                events,
-                processor,
+            spawn_pty_output_loop(
+                host_pty_receiver(events, exit_code.clone()),
+                stream,
                 rt.state.clone(),
                 alive.clone(),
                 detached.clone(),
                 rt.revision.clone(),
                 rt.pty_write_tx.clone(),
-                approval_regexes,
                 cfg.on_wakeup,
             );
         } else if let Ok(mut tx) = rt.pty_write_tx.lock() {
@@ -1918,10 +2258,15 @@ impl ManagedTerminal {
 
         Ok(Arc::new(Self {
             workspace_id: Mutex::new(meta.workspace_id),
+            terminal_instance_id: host_terminal_id,
             agent_name: meta.agent_name,
             role: meta.role,
             provider_id: meta.provider_id,
             provider_name: clean_provider_name,
+            cli_version_at_spawn: meta
+                .cli_version_at_spawn
+                .map(OnceLock::from)
+                .unwrap_or_default(),
             model: clean_model,
             effort: None,
             phase_tag: Mutex::new(clean_phase_tag),
@@ -1938,6 +2283,7 @@ impl ManagedTerminal {
             backend: TerminalBackend::Hosted {
                 host_terminal_id,
                 client,
+                exit_code,
             },
             writer: terminal_writer,
             child_pid: ready_child_pid.or(cfg.info.child_pid),
@@ -1947,6 +2293,7 @@ impl ManagedTerminal {
             cached_snapshot: Mutex::new(None),
             alive,
             detached,
+            selected: AtomicBool::new(false),
             revision: rt.revision,
             suppress_title_events: rt.suppress_title_events,
             cold_start_timed_out: Arc::new(AtomicBool::new(false)),
@@ -1993,6 +2340,10 @@ impl ManagedTerminal {
         }
     }
 
+    pub fn terminal_instance_id(&self) -> Uuid {
+        self.terminal_instance_id
+    }
+
     pub fn host_terminal_id(&self) -> Option<Uuid> {
         match &self.backend {
             TerminalBackend::Hosted {
@@ -2024,6 +2375,16 @@ impl ManagedTerminal {
         &self.approval_patterns
     }
 
+    pub fn cli_version_at_spawn(&self) -> Option<&str> {
+        self.cli_version_at_spawn.get().map(String::as_str)
+    }
+
+    pub(crate) fn record_cli_version_at_spawn(&self, version: String) {
+        if self.cli_version_at_spawn.set(version).is_ok() && self.is_alive() {
+            self.sync_host_meta();
+        }
+    }
+
     pub fn to_host_meta(&self) -> Option<HostTerminalMeta> {
         let terminal_id = self.host_terminal_id()?;
         let (session_title, custom_title, auto_titled) = self
@@ -2044,6 +2405,7 @@ impl ManagedTerminal {
             role: self.role.clone(),
             provider_id: self.provider_id.clone(),
             provider_name: self.provider_name.clone(),
+            cli_version_at_spawn: self.cli_version_at_spawn.get().cloned(),
             cwd: self.cwd.to_string_lossy().to_string(),
             model: self.model.clone(),
             phase_tag: self.phase_tag(),
@@ -2064,6 +2426,7 @@ impl ManagedTerminal {
         if let TerminalBackend::Hosted {
             host_terminal_id,
             client,
+            ..
         } = &self.backend
             && let Some(meta) = self.to_host_meta()
         {
@@ -2402,12 +2765,34 @@ impl ManagedTerminal {
         self.state.lock().map(|g| g.is_focused).unwrap_or(false)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.selected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        self.selected.store(selected, Ordering::Relaxed);
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Relaxed)
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        if self.is_alive() {
+            return None;
+        }
+        match &self.backend {
+            TerminalBackend::Local { child, .. } => {
+                let mut child = child.lock().ok()?;
+                let status = child.as_mut()?.try_wait().ok()??;
+                i32::try_from(status.exit_code()).ok()
+            }
+            TerminalBackend::Hosted { exit_code, .. } => *exit_code.lock().ok()?,
+        }
     }
 
     pub fn agent_state(&self) -> AgentState {
@@ -2500,6 +2885,13 @@ impl ManagedTerminal {
             if !focused {
                 guard.waiting_user_cooldown = false;
             }
+            if guard.term.mode().contains(TermMode::FOCUS_IN_OUT)
+                && self.is_alive()
+                && !self.detached.load(Ordering::Acquire)
+            {
+                let report = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                guard.events.try_send_pty(report.to_vec());
+            }
             changed = true;
         }
         if changed {
@@ -2588,7 +2980,7 @@ impl ManagedTerminal {
         false
     }
 
-    fn has_active_children(&self, sys: &System) -> bool {
+    pub fn has_active_children(&self, sys: &System) -> bool {
         let Some(root_pid) = self.child_pid else {
             return false;
         };
@@ -2606,6 +2998,15 @@ impl ManagedTerminal {
 
     /// 人类手动键盘输入（显式区分是否为提交回车，避免换行插入误清 10 秒防抢占冷却；临界窗内仅显式取消输入中止提交，其余暂存延迟回放；普通按键严禁自动清脏草稿锁）
     pub fn write_user_input_ex(&self, bytes: &[u8], is_submit: bool) -> Result<bool> {
+        self.write_user_input_with_scroll(bytes, is_submit, true)
+    }
+
+    pub fn write_user_input_with_scroll(
+        &self,
+        bytes: &[u8],
+        is_submit: bool,
+        scroll: bool,
+    ) -> Result<bool> {
         if self.paste_submitting.load(Ordering::Acquire) {
             if is_explicit_cancel_input(bytes) {
                 if bytes == b"\x03"
@@ -2619,11 +3020,11 @@ impl ManagedTerminal {
             if let Ok(mut q) = self.deferred_user_inputs.lock()
                 && self.paste_submitting.load(Ordering::Acquire)
             {
-                q.push((bytes.to_vec(), is_submit));
+                q.push((bytes.to_vec(), is_submit, scroll));
                 return Ok(false);
             }
         }
-        apply_user_input_inner(&self.state, &self.writer, &self.revision, bytes, is_submit)
+        apply_user_input_inner(&self.state, &self.writer, &self.revision, bytes, is_submit, scroll)
     }
 
     /// 人类手动键盘输入（返回 true 表示本次输入包含普通提交回车，可用于重置自动跳数）
@@ -2649,10 +3050,12 @@ impl ManagedTerminal {
 
     /// 向底层 PTY 直接写入原始字节序列（用于滚轮鼠标回报/控制序列透传，不触发用户输入滚动复位或冷却）
     pub fn write_pty_raw(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
+        if !bytes.is_empty()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.pty_io_revision = guard.pty_io_revision.wrapping_add(1);
+            let _ = self.writer.write_bytes(bytes);
         }
-        let _ = self.writer.write_bytes(bytes);
     }
 
     /// 鼠标滚轮回滚或下翻终端历史缓冲区
@@ -2742,6 +3145,22 @@ impl ManagedTerminal {
         }
         self.writer.write_bytes(b"\x0c")?;
         Ok(())
+    }
+
+    /// RIS 是发给终端模拟器的指令；送给 Shell 反而会变成用户输入。
+    pub fn reset_terminal(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.reset_epoch = state.reset_epoch.wrapping_add(1);
+            state.layout_epoch = state.layout_epoch.wrapping_add(1);
+            state.synchronized_output = false;
+            state.osc = Default::default();
+            feed_bytes(
+                &mut state,
+                &mut ansi::Processor::<ansi::StdSyncHandler>::new(),
+                b"\x1bc",
+            );
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// 消费最近一次 OSC 52 单向剪贴板写入请求
@@ -3200,7 +3619,27 @@ impl ManagedTerminal {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.resize_with_pixels(cols, rows, 0, 0)
+    }
+
+    /// 像素尺寸可以独立于行列变化，例如 DPI、字号或窗格边界改动。
+    pub fn resize_with_pixels(
+        &self,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> Result<()> {
         let (cols, rows) = clamp_pty_size(cols, rows);
+        // 在发出 SIGWINCH 前更新模拟器网格/像素，避免 TUI 立即查询到旧尺寸。
+        if let Ok(mut guard) = self.state.lock() {
+            if (guard.cols, guard.rows) != (cols as usize, rows as usize) {
+                resize_term_state(&mut guard, cols as usize, rows as usize);
+            }
+            guard.pixel_width = pixel_width;
+            guard.pixel_height = pixel_height;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
         let backend_res = match &self.backend {
             TerminalBackend::Local { master, .. } => {
                 if let Ok(master_guard) = master.lock()
@@ -3209,8 +3648,8 @@ impl ManagedTerminal {
                     m.resize(PtySize {
                         rows,
                         cols,
-                        pixel_width: 0,
-                        pixel_height: 0,
+                        pixel_width,
+                        pixel_height,
                     })
                 } else {
                     Ok(())
@@ -3219,19 +3658,56 @@ impl ManagedTerminal {
             TerminalBackend::Hosted {
                 host_terminal_id,
                 client,
+                ..
             } => {
                 if self.is_alive() {
-                    client.resize(*host_terminal_id, cols, rows)
+                    client.resize_with_pixels(
+                        *host_terminal_id,
+                        cols,
+                        rows,
+                        pixel_width,
+                        pixel_height,
+                    )
                 } else {
                     Ok(())
                 }
             }
         };
-        if let Ok(mut guard) = self.state.lock() {
-            resize_term_state(&mut guard, cols as usize, rows as usize);
-        }
-        self.revision.fetch_add(1, Ordering::Relaxed);
         backend_res
+    }
+
+    /// 绑定当前终端主题；影响后续快照与 OSC 颜色查询，不清除 PTY 的颜色覆盖。
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        if let Ok(state) = self.state.lock()
+            && let Ok(mut shared) = state.events.shared.lock()
+            && shared.palette != Some(palette)
+        {
+            shared.palette = Some(palette);
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 由调用方在 UI 线程排空。队列保留最近 64 条，Host 历史回放不入队。
+    pub fn take_pending_notifications(&self) -> Vec<TerminalNotification> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut shared) = state.events.shared.lock() else {
+            return Vec::new();
+        };
+        shared.notifications.drain(..).collect()
+    }
+
+    pub fn progress(&self) -> Option<TerminalProgress> {
+        self.state.lock().ok()?.osc.progress
+    }
+
+    pub fn set_trigger_rules(&self, rules: &[TerminalTriggerRule]) {
+        let triggers = TriggerEngine::new(&self.approval_patterns, rules);
+        if let Ok(mut state) = self.state.lock() {
+            state.triggers = triggers;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// 提取当前终端可见屏幕共享渲染快照（按 revision 命中缓存，零重复分配）
@@ -3277,13 +3753,20 @@ impl ManagedTerminal {
                 mouse_mode: false,
                 sgr_mouse: false,
                 alternate_scroll: false,
+                kitty_keyboard_flags: 0,
+                focus_reporting: false,
+                mouse_tracking: MouseTrackingMode::None,
+                synchronized_output: false,
+                dynamic_cwd: None,
+                progress: None,
+                prompt_marks: Vec::new(),
                 state: AgentState::Exited,
                 is_focused: false,
                 waiting_user_cooldown: false,
             };
         };
 
-        let (cursor_shape, display_offset, app_cursor, bracketed_paste, alt_screen, mouse_mode, sgr_mouse, alternate_scroll) = {
+        let (cursor_shape, display_offset, mode) = {
             let content = guard.term.renderable_content();
             let cursor_shape = match content.cursor.shape {
                 CursorShape::Beam => TerminalCursorShape::Beam,
@@ -3291,20 +3774,38 @@ impl ManagedTerminal {
                 CursorShape::Hidden => TerminalCursorShape::Hidden,
                 _ => TerminalCursorShape::Block,
             };
-            (
-                cursor_shape,
-                content.display_offset,
-                content.mode.contains(TermMode::APP_CURSOR),
-                content.mode.contains(TermMode::BRACKETED_PASTE),
-                content.mode.contains(TermMode::ALT_SCREEN),
-                content.mode.intersects(TermMode::MOUSE_MODE),
-                content.mode.contains(TermMode::SGR_MOUSE),
-                content.mode.contains(TermMode::ALTERNATE_SCROLL),
-            )
+            (cursor_shape, content.display_offset, content.mode)
         };
 
-        let (lines, (cursor_row, cursor_col), history_size) =
-            extract_snapshot_rows(&guard.term, guard.cols, guard.rows);
+        let (mut lines, (cursor_row, cursor_col), history_size) =
+            extract_snapshot_rows(&guard.term, guard.cols, guard.rows, guard.events.palette());
+        guard.triggers.highlight(&mut lines);
+        let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+        let mouse_tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseTrackingMode::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseTrackingMode::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseTrackingMode::Click
+        } else {
+            MouseTrackingMode::None
+        };
+        let kitty_keyboard_flags = (mode.intersection(TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
+            >> TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros())
+            as u8;
+        let prompt_marks = if alt_screen {
+            Vec::new()
+        } else {
+            let first = guard.evicted_lines as usize;
+            let end = first + history_size + guard.rows;
+            guard
+                .osc
+                .prompt_marks
+                .iter()
+                .copied()
+                .filter(|mark| (first..end).contains(&mark.abs_line))
+                .collect()
+        };
 
         TerminalSnapshot {
             revision: rev,
@@ -3318,12 +3819,19 @@ impl ManagedTerminal {
             history_size,
             evicted_lines: guard.evicted_lines,
             layout_epoch: guard.layout_epoch,
-            app_cursor,
-            bracketed_paste,
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
             alt_screen,
-            mouse_mode,
-            sgr_mouse,
-            alternate_scroll,
+            mouse_mode: mouse_tracking != MouseTrackingMode::None,
+            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+            alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+            kitty_keyboard_flags,
+            focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
+            mouse_tracking,
+            synchronized_output: guard.synchronized_output,
+            dynamic_cwd: guard.osc.dynamic_cwd.clone(),
+            progress: guard.osc.progress,
+            prompt_marks,
             state: guard.state,
             is_focused: guard.is_focused,
             waiting_user_cooldown: guard.waiting_user_cooldown,
@@ -3404,6 +3912,7 @@ impl ManagedTerminal {
             TerminalBackend::Hosted {
                 host_terminal_id,
                 client,
+                ..
             } => {
                 // 无论本地 alive 为 true 还是 false（覆盖 60s HostExitedRetained 保留期），无条件请求 Host 销毁
                 let _ = client.kill_terminal(*host_terminal_id, Duration::from_millis(500));
@@ -3800,37 +4309,19 @@ fn resolve_windows_launch(
     }
 }
 
-fn build_approval_regexes(custom: &[String]) -> Vec<Regex> {
-    let defaults = [
-        r"\[Y/n\]",
-        r"\[y/N\]",
-        r"Yes,\s*allow",
-        r"Enter to confirm",
-        r"Do you want to proceed",
-        r"Allow .*\?",
-    ];
-    let mut regs = Vec::new();
-    for pat in defaults
-        .iter()
-        .copied()
-        .chain(custom.iter().map(String::as_str))
-    {
-        if let Ok(r) = Regex::new(pat) {
-            regs.push(r);
-        }
-    }
-    regs
-}
-
 fn apply_user_input_inner(
     state: &Arc<Mutex<TermState>>,
     writer: &TerminalWriter,
     revision: &Arc<AtomicU64>,
     bytes: &[u8],
     is_submit: bool,
+    scroll: bool,
 ) -> Result<bool> {
     if let Ok(mut guard) = state.lock() {
-        guard.term.scroll_display(Scroll::Bottom);
+        guard.pty_io_revision = guard.pty_io_revision.wrapping_add(1);
+        if scroll {
+            guard.term.scroll_display(Scroll::Bottom);
+        }
         if bytes.contains(&0x03) {
             guard.ctrl_c_interrupt_at = Some(Instant::now());
         }
@@ -3855,7 +4346,7 @@ struct PasteSubmittingGuard {
     submitting: Arc<AtomicBool>,
     last_inject_at: Arc<Mutex<Option<Instant>>>,
     revision: Arc<AtomicU64>,
-    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    deferred_user_inputs: Arc<Mutex<Vec<(Vec<u8>, bool, bool)>>>,
     active_paste_commit: Option<Arc<Mutex<Option<PasteCommitToken>>>>,
     armed: bool,
 }
@@ -3892,7 +4383,7 @@ fn finish_paste_critical_state(
     state_ref: &Arc<Mutex<TermState>>,
     writer_ref: &TerminalWriter,
     rev_ref: &Arc<AtomicU64>,
-    deferred_ref: &Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
+    deferred_ref: &Arc<Mutex<Vec<(Vec<u8>, bool, bool)>>>,
     submitting_ref: &Arc<AtomicBool>,
     active_commit_ref: Option<&Arc<Mutex<Option<PasteCommitToken>>>>,
     last_inject_ref: &Arc<Mutex<Option<Instant>>>,
@@ -3928,8 +4419,8 @@ fn finish_paste_critical_state(
             }
             std::mem::take(&mut *q)
         };
-        for (bytes, is_submit) in batch {
-            let _ = apply_user_input_inner(state_ref, writer_ref, rev_ref, &bytes, is_submit);
+        for (bytes, is_submit, scroll) in batch {
+            let _ = apply_user_input_inner(state_ref, writer_ref, rev_ref, &bytes, is_submit, scroll);
         }
     }
 }
@@ -4039,10 +4530,6 @@ fn capture_tail_logical_lines<T>(term: &Term<T>, max_lines: usize) -> Vec<String
     logical_lines.split_off(keep_from)
 }
 
-fn matches_screen_approval<T: EventListener>(term: &Term<T>, regexes: &[Regex]) -> bool {
-    matches_screen_tail_patterns(term, regexes)
-}
-
 fn matches_screen_tail_patterns<T: EventListener>(term: &Term<T>, regexes: &[Regex]) -> bool {
     if regexes.is_empty() {
         return false;
@@ -4082,6 +4569,7 @@ fn clear_primary_scrollback_and_viewport(state: &mut TermState) -> bool {
         state.term.grid_mut()[Line(row as i32)].reset(&empty_cell);
     }
     state.term.grid_mut().clear_history();
+    state.osc.prompt_marks.clear();
     state.term.scroll_display(Scroll::Bottom);
     true
 }
@@ -4100,6 +4588,8 @@ fn resize_term_state(guard: &mut TermState, cols: usize, rows: usize) {
 
     if old_cols != guard.cols {
         guard.layout_epoch += 1;
+        // alacritty 重排后旧物理行坐标不再可靠。
+        guard.osc.prompt_marks.clear();
     } else if guard.rows < old_rows && !was_alt {
         let required_scrolling = (before_cursor_line + 1).saturating_sub(guard.rows);
         guard.evicted_lines +=
@@ -4203,6 +4693,7 @@ fn extract_snapshot_rows(
     term: &Term<PtyEventListener>,
     cols: usize,
     rows: usize,
+    palette: Option<TerminalPalette>,
 ) -> (Vec<TerminalRow>, (usize, usize), usize) {
     let content = term.renderable_content();
     let cursor_vp = point_to_viewport(content.display_offset, content.cursor.point);
@@ -4213,17 +4704,19 @@ fn extract_snapshot_rows(
         .map(|_| TerminalRow {
             spans: Vec::new(),
             cells: vec![(' ', 1); cols],
+            cell_suffixes: Vec::new(),
         })
         .collect();
 
-    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    #[derive(PartialEq, Eq, Default)]
     struct SpanStyle {
         fg: Option<u32>,
         bg: Option<u32>,
         bold: bool,
         dim: bool,
         italic: bool,
-        underline: bool,
+        underline_style: UnderlineStyle,
+        underline_color: Option<u32>,
         strikethrough: bool,
         hidden: bool,
     }
@@ -4233,45 +4726,48 @@ fn extract_snapshot_rows(
     let mut cur_col_len = 0usize;
     let mut cur_text = String::new();
     let mut cur_style = SpanStyle::default();
-    let mut cur_is_ascii = true;
+    let mut cur_hyperlink = None::<alacritty_terminal::term::cell::Hyperlink>;
 
-    let flush_span = |row_idx: usize,
-                      lines: &mut Vec<TerminalRow>,
-                      start_col: usize,
-                      col_len: &mut usize,
-                      text: &mut String,
-                      style: SpanStyle| {
-        if !text.is_empty() && row_idx < lines.len() {
-            lines[row_idx].spans.push(TerminalSpan {
-                start_col,
-                col_len: *col_len,
-                text: std::mem::take(text),
-                fg: style.fg,
-                bg: style.bg,
-                bold: style.bold,
-                dim: style.dim,
-                italic: style.italic,
-                underline: style.underline,
-                strikethrough: style.strikethrough,
-                hidden: style.hidden,
-            });
-        }
-        *col_len = 0;
-    };
+    let flush_span =
+        |row_idx: usize,
+         lines: &mut Vec<TerminalRow>,
+         start_col: usize,
+         col_len: &mut usize,
+         text: &mut String,
+         style: &SpanStyle,
+         hyperlink: &Option<alacritty_terminal::term::cell::Hyperlink>| {
+            if !text.is_empty() && row_idx < lines.len() {
+                lines[row_idx].spans.push(TerminalSpan {
+                    start_col,
+                    col_len: *col_len,
+                    text: std::mem::take(text),
+                    fg: style.fg,
+                    bg: style.bg,
+                    bold: style.bold,
+                    dim: style.dim,
+                    italic: style.italic,
+                    underline: style.underline_style != UnderlineStyle::None,
+                    underline_style: style.underline_style,
+                    underline_color: style.underline_color,
+                    hyperlink: hyperlink.as_ref().map(|link| link.uri().to_owned()),
+                    strikethrough: style.strikethrough,
+                    hidden: style.hidden,
+                });
+            }
+            *col_len = 0;
+        };
 
     for indexed in content.display_iter {
         let Some(vp) = point_to_viewport(display_offset, indexed.point) else {
             continue;
         };
-        if vp.line >= rows {
+        let col = indexed.point.column.0;
+        if vp.line >= rows || col >= cols {
             continue;
         }
-        let col = indexed.point.column.0;
         let flags = indexed.cell.flags;
         if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            if col < cols {
-                lines[vp.line].cells[col] = (' ', 0);
-            }
+            lines[vp.line].cells[col] = (' ', 0);
             continue;
         }
 
@@ -4280,9 +4776,7 @@ fn extract_snapshot_rows(
         } else {
             1usize
         };
-        if col < cols {
-            lines[vp.line].cells[col] = (indexed.cell.c, char_cols as u8);
-        }
+        lines[vp.line].cells[col] = (indexed.cell.c, char_cols as u8);
 
         if vp.line != current_row_idx {
             flush_span(
@@ -4291,40 +4785,54 @@ fn extract_snapshot_rows(
                 cur_start_col,
                 &mut cur_col_len,
                 &mut cur_text,
-                cur_style,
+                &cur_style,
+                &cur_hyperlink,
             );
             current_row_idx = vp.line;
         }
 
-        let mut fg = color_to_rgb(indexed.cell.fg, content.colors);
-        let mut bg = bg_color_to_rgb(indexed.cell.bg, content.colors);
+        let mut fg = color_to_rgb(indexed.cell.fg, content.colors, palette.as_ref());
+        let mut bg = color_to_rgb(indexed.cell.bg, content.colors, palette.as_ref());
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
-            if fg.is_none() {
-                fg = Some(0x18181b);
-            }
-            if bg.is_none() {
-                bg = Some(0xe4e4e7);
-            }
+            let defaults = palette.unwrap_or_default();
+            fg = fg.or(Some(defaults.bg));
+            bg = bg.or(Some(defaults.fg));
         }
+        let underline_style = if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            UnderlineStyle::Double
+        } else if flags.contains(Flags::UNDERCURL) {
+            UnderlineStyle::Curly
+        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+            UnderlineStyle::Dotted
+        } else if flags.contains(Flags::DASHED_UNDERLINE) {
+            UnderlineStyle::Dashed
+        } else if flags.contains(Flags::UNDERLINE) {
+            UnderlineStyle::Single
+        } else {
+            UnderlineStyle::None
+        };
         let style = SpanStyle {
             fg,
             bg,
             bold: flags.contains(Flags::BOLD),
             dim: flags.contains(Flags::DIM) || is_dim_named_color(indexed.cell.fg),
             italic: flags.contains(Flags::ITALIC),
-            underline: flags.intersects(Flags::ALL_UNDERLINES),
+            underline_style,
+            underline_color: indexed
+                .cell
+                .underline_color()
+                .and_then(|color| color_to_rgb(color, content.colors, palette.as_ref())),
             strikethrough: flags.contains(Flags::STRIKEOUT),
             hidden: flags.contains(Flags::HIDDEN),
         };
 
-        let ch = indexed.cell.c;
-        let ch_ascii = ch.is_ascii();
+        let hyperlink = indexed.cell.hyperlink();
         let can_merge = !cur_text.is_empty()
-            && cur_is_ascii
-            && ch_ascii
             && col == cur_start_col + cur_col_len
-            && style == cur_style;
+            && style == cur_style
+            && hyperlink.as_ref().map(|link| link.uri())
+                == cur_hyperlink.as_ref().map(|link| link.uri());
 
         if !can_merge {
             flush_span(
@@ -4333,15 +4841,22 @@ fn extract_snapshot_rows(
                 cur_start_col,
                 &mut cur_col_len,
                 &mut cur_text,
-                cur_style,
+                &cur_style,
+                &cur_hyperlink,
             );
             cur_start_col = col;
             cur_col_len = 0;
             cur_style = style;
-            cur_is_ascii = ch_ascii;
+            cur_hyperlink = hyperlink;
         }
         cur_col_len += char_cols;
-        cur_text.push(ch);
+        cur_text.push(indexed.cell.c);
+        if let Some(suffix) = indexed.cell.zerowidth().filter(|suffix| !suffix.is_empty()) {
+            cur_text.extend(suffix.iter().copied());
+            lines[vp.line]
+                .cell_suffixes
+                .push((col, suffix.iter().collect()));
+        }
     }
     flush_span(
         current_row_idx,
@@ -4349,7 +4864,8 @@ fn extract_snapshot_rows(
         cur_start_col,
         &mut cur_col_len,
         &mut cur_text,
-        cur_style,
+        &cur_style,
+        &cur_hyperlink,
     );
 
     let cursor_rc = match cursor_vp {
@@ -4359,81 +4875,80 @@ fn extract_snapshot_rows(
     (lines, cursor_rc, history_size)
 }
 
-fn color_to_rgb(color: Color, colors: &alacritty_terminal::term::color::Colors) -> Option<u32> {
-    match color {
-        Color::Spec(rgb) => Some(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32),
-        Color::Indexed(idx) => {
-            if let Some(rgb) = colors[idx as usize] {
-                Some(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32)
-            } else {
-                Some(ansi_256_fallback(idx))
-            }
+fn color_to_rgb(color: Color, colors: &Colors, palette: Option<&TerminalPalette>) -> Option<u32> {
+    let pack = |rgb: Rgb| ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32;
+    let idx = match color {
+        Color::Spec(rgb) => return Some(pack(rgb)),
+        Color::Indexed(idx) => idx as usize,
+        Color::Named(named) => named as usize,
+    };
+    if let Some(rgb) = colors[idx] {
+        return Some(pack(rgb));
+    }
+    // DimForeground/BrightForeground 回退到 OSC 10 覆盖或主题前景色。
+    if matches!(
+        color,
+        Color::Named(NamedColor::DimForeground | NamedColor::BrightForeground)
+    ) && let Some(rgb) = colors[NamedColor::Foreground]
+    {
+        return Some(pack(rgb));
+    }
+    let dim_black = NamedColor::DimBlack as usize;
+    if (dim_black..=NamedColor::DimWhite as usize).contains(&idx)
+        && let Some(rgb) = colors[idx - dim_black]
+    {
+        return Some(pack(rgb));
+    }
+    if palette.is_none()
+        && matches!(
+            color,
+            Color::Named(
+                NamedColor::Foreground
+                    | NamedColor::Background
+                    | NamedColor::BrightForeground
+                    | NamedColor::DimForeground
+            )
+        )
+    {
+        return None;
+    }
+    Some(palette.copied().unwrap_or_default().color_at(idx))
+}
+
+impl TerminalPalette {
+    fn color_at(&self, idx: usize) -> u32 {
+        const FG: usize = NamedColor::Foreground as usize;
+        const BG: usize = NamedColor::Background as usize;
+        const CURSOR: usize = NamedColor::Cursor as usize;
+        const DIM_BLACK: usize = NamedColor::DimBlack as usize;
+        const DIM_WHITE: usize = NamedColor::DimWhite as usize;
+        match idx {
+            0..=15 => self.ansi[idx],
+            16..=255 => extended_ansi_color(idx as u8),
+            FG => self.fg,
+            BG => self.bg,
+            CURSOR => self.cursor,
+            DIM_BLACK..=DIM_WHITE => self.ansi[idx - DIM_BLACK],
+            _ => self.fg,
         }
-        Color::Named(
-            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground,
-        ) => None,
-        Color::Named(named) => Some(named_color_rgb(named)),
     }
 }
 
-fn bg_color_to_rgb(color: Color, colors: &alacritty_terminal::term::color::Colors) -> Option<u32> {
-    match color {
-        Color::Named(NamedColor::Background) => None,
-        other => color_to_rgb(other, colors),
-    }
-}
-
-fn named_color_rgb(named: NamedColor) -> u32 {
-    match named {
-        NamedColor::Black | NamedColor::DimBlack => 0x1a1d24,
-        NamedColor::Red | NamedColor::DimRed => 0xe07070,
-        NamedColor::Green | NamedColor::DimGreen => 0x5dba80,
-        NamedColor::Yellow | NamedColor::DimYellow => 0xd4a44a,
-        NamedColor::Blue | NamedColor::DimBlue => 0x6a9de0,
-        NamedColor::Magenta | NamedColor::DimMagenta => 0xb07ad0,
-        NamedColor::Cyan | NamedColor::DimCyan => 0x4aabb8,
-        NamedColor::White | NamedColor::DimWhite => 0xd4d8e0,
-        NamedColor::BrightBlack => 0x646a78,
-        NamedColor::BrightRed => 0xe89090,
-        NamedColor::BrightGreen => 0x7ecf9a,
-        NamedColor::BrightYellow => 0xe0be6e,
-        NamedColor::BrightBlue => 0x8ab4e8,
-        NamedColor::BrightMagenta => 0xc49ae0,
-        NamedColor::BrightCyan => 0x6ec2cc,
-        NamedColor::BrightWhite => 0xf4f6f9,
-        _ => 0xd4d8e0,
-    }
-}
-
-fn ansi_256_fallback(idx: u8) -> u32 {
+fn extended_ansi_color(idx: u8) -> u32 {
     match idx {
-        0 => 0x1a1d24,
-        1 => 0xe07070,
-        2 => 0x5dba80,
-        3 => 0xd4a44a,
-        4 => 0x6a9de0,
-        5 => 0xb07ad0,
-        6 => 0x4aabb8,
-        7 => 0xd4d8e0,
-        8 => 0x646a78,
-        9 => 0xe89090,
-        10 => 0x7ecf9a,
-        11 => 0xe0be6e,
-        12 => 0x8ab4e8,
-        13 => 0xc49ae0,
-        14 => 0x6ec2cc,
-        15 => 0xf4f6f9,
         16..=231 => {
             let n = idx - 16;
-            let r = (n / 36) * 51;
-            let g = ((n % 36) / 6) * 51;
-            let b = (n % 6) * 51;
+            let levels = [0u8, 95, 135, 175, 215, 255];
+            let r = levels[(n / 36) as usize];
+            let g = levels[((n % 36) / 6) as usize];
+            let b = levels[(n % 6) as usize];
             ((r as u32) << 16) | ((g as u32) << 8) | b as u32
         }
         232..=255 => {
             let v = (idx - 232) * 10 + 8;
             ((v as u32) << 16) | ((v as u32) << 8) | v as u32
         }
+        _ => unreachable!(),
     }
 }
 
@@ -4860,6 +5375,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: Arc::new(Mutex::new(None)),
             replaying: Arc::new(AtomicBool::new(false)),
+            shared: Default::default(),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
@@ -4868,9 +5384,14 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             osc52: Osc52::OnlyCopy,
             ..Default::default()
         };
-        let term = Term::new(cfg, &PtyDimensions { cols, rows }, listener);
+        let term = Term::new(cfg, &PtyDimensions { cols, rows }, listener.clone());
         TermState {
             term,
+            events: listener,
+            osc: Default::default(),
+            synchronized_output: false,
+            pixel_width: 0,
+            pixel_height: 0,
             cols,
             rows,
             max_scrollback,
@@ -4883,6 +5404,10 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             is_focused: false,
             last_unsubmitted_keystroke_at: None,
             waiting_user_cooldown: false,
+            pty_io_revision: 0,
+            side_chat_receipt: None,
+            triggers: TriggerEngine::default(),
+            reset_epoch: 0,
             first_message_sent: false,
             has_stop_hook: false,
             explicit_ready: false,
@@ -4933,7 +5458,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         let mut term = make_test_term(40, 2);
         let mut proc: ansi::Processor<ansi::StdSyncHandler> = ansi::Processor::new();
         proc.advance(&mut term, b"\x1b[2m\xe6\x8a\x8a\xe8\xbf\x99\xe4\xb8\x89\xe5\xa4\x84\xe4\xbf\xae\xe4\xb8\x80\xe4\xb8\x8b\x1b[0m OK");
-        let (rows, _, _) = extract_snapshot_rows(&term, 40, 2);
+        let (rows, _, _) = extract_snapshot_rows(&term, 40, 2, None);
         let line0 = &rows[0].spans;
         let dim_spans: Vec<_> = line0.iter().filter(|s| s.dim).collect();
         assert!(!dim_spans.is_empty(), "expected dim spans for SGR 2 text");
@@ -4961,6 +5486,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: Arc::new(Mutex::new(Some(tx))),
             pending_clipboard: pending_clipboard.clone(),
             replaying: Arc::new(AtomicBool::new(false)),
+            shared: Default::default(),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: None,
         };
@@ -5229,13 +5755,6 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         }));
         let revision = Arc::new(AtomicU64::new(0));
         let pending_clipboard = Arc::new(Mutex::new(None));
-        let wakeups = Arc::new(AtomicU64::new(0));
-        let wake_cb: Arc<dyn Fn() + Send + Sync> = {
-            let wakeups = wakeups.clone();
-            Arc::new(move || {
-                wakeups.fetch_add(1, Ordering::Relaxed);
-            })
-        };
 
         let listener = PtyEventListener {
             title_state: title_state.clone(),
@@ -5243,6 +5762,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pty_write_tx: pty_write_tx.clone(),
             pending_clipboard: pending_clipboard.clone(),
             replaying: Arc::new(AtomicBool::new(false)),
+            shared: Default::default(),
             suppress_title_events: Arc::new(AtomicBool::new(false)),
             on_wakeup: Some(wake_cb),
         };
@@ -5299,7 +5819,6 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             pending_clipboard.lock().unwrap().take().as_deref(),
             Some("copied-text")
         );
-        assert_eq!(wakeups.load(Ordering::Relaxed), 1);
 
         // 通道写回线程在发送端释放后立刻退出，不泄漏 OS 线程
         let sink: Box<dyn Write + Send> = Box::new(Vec::<u8>::new());
@@ -5319,6 +5838,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         let term = ManagedTerminal::spawn(
             TerminalSpawnConfig {
                 workspace_id: Uuid::new_v4(),
+                terminal_instance_id: None,
                 agent_name: "test".to_string(),
                 role: "test".to_string(),
                 provider_id: "shell".to_string(),
@@ -5339,6 +5859,8 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
                 cwd: std::env::temp_dir(),
                 env: HashMap::new(),
                 approval_patterns: Vec::new(),
+                shell_integration: false,
+                palette: None,
                 use_first_message_hint: false,
                 first_message_hint: String::new(),
                 initial_first_message_sent: true,
@@ -5431,7 +5953,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         assert_eq!(state.term.grid().history_size(), 0);
         assert_eq!(state.evicted_lines, 3);
 
-        let (rows, _, hist) = extract_snapshot_rows(&state.term, state.cols, state.rows);
+        let (rows, _, hist) = extract_snapshot_rows(&state.term, state.cols, state.rows, None);
         assert_eq!(hist, 0);
         let row0_text: String = rows[0].spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(row0_text.trim_end(), "$");

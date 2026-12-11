@@ -140,6 +140,37 @@ pub enum MainTab {
     Plugin(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum LibraryTab {
+    InstructionsAndRules,
+    Skills,
+    Mcp,
+    Memories,
+    Rtk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum GlobalCanvasView {
+    Library(LibraryTab),
+    Usage,
+    Sessions,
+    Settings(SettingsSection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SettingsSection {
+    General,
+    Terminal,
+    Agents,
+    ProvidersAndGateway,
+    Lsp,
+    SyncAndBackup,
+    AboutAndUpdates,
+}
+
 pub const RAIL_SESSIONS_DEFAULT_LIMIT: usize = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1210,6 +1241,7 @@ pub struct RailSessionEntry {
     pub session_id: Option<String>,
     pub live_agent_name: Option<String>,
     pub live_state: Option<AgentState>,
+    pub progress: Option<arbiter_swarm::terminal::TerminalProgress>,
     pub has_custom_title: bool,
     pub title: String,
     pub model: Option<String>,
@@ -1565,20 +1597,109 @@ pub const DEFAULT_TERMINAL_FONT_SIZE: f32 = 13.0;
 pub const MIN_TERMINAL_FONT_SIZE: f32 = 9.0;
 pub const MAX_TERMINAL_FONT_SIZE: f32 = 28.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum TerminalCursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum OptionAsMeta {
+    #[default]
+    None,
+    Left,
+    Both,
+}
+
+pub use arbiter_swarm::terminal::{TerminalTriggerRule, TriggerAction};
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TerminalPrefsConfig {
     #[serde(default = "default_terminal_font_size")]
     pub font_size: f32,
+    #[serde(default)]
+    pub font_family: String,
+    #[serde(default)]
+    pub fallback_fonts: Vec<String>,
+    #[serde(default = "default_terminal_line_height_scale")]
+    pub line_height_scale: f32,
+    #[serde(default)]
+    pub ligatures: bool,
+    #[serde(default = "default_terminal_theme_id")]
+    pub theme_id: String,
+    #[serde(default = "default_true")]
+    pub min_contrast_enabled: bool,
+    #[serde(default = "default_terminal_min_contrast")]
+    pub min_contrast: f32,
+    #[serde(default)]
+    pub cursor_style: TerminalCursorStyle,
+    #[serde(default = "default_true")]
+    pub cursor_blink: bool,
+    #[serde(default)]
+    pub option_as_meta: OptionAsMeta,
+    #[serde(default)]
+    pub copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub scroll_on_keystroke: bool,
+    #[serde(default = "default_true")]
+    pub shell_integration: bool,
+    #[serde(default = "default_true")]
+    pub confirm_close_active: bool,
+    #[serde(default)]
+    pub dim_inactive_panes: bool,
+    #[serde(default)]
+    pub word_separators: String,
+    #[serde(default)]
+    pub triggers: Vec<TerminalTriggerRule>,
 }
 
 fn default_terminal_font_size() -> f32 {
     DEFAULT_TERMINAL_FONT_SIZE
 }
 
+fn default_terminal_line_height_scale() -> f32 {
+    1.45
+}
+
+fn default_terminal_theme_id() -> String {
+    "system-auto".to_string()
+}
+
+fn default_terminal_min_contrast() -> f32 {
+    3.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for TerminalPrefsConfig {
     fn default() -> Self {
         Self {
-            font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            font_size: default_terminal_font_size(),
+            font_family: String::new(),
+            fallback_fonts: Vec::new(),
+            line_height_scale: default_terminal_line_height_scale(),
+            ligatures: false,
+            theme_id: default_terminal_theme_id(),
+            min_contrast_enabled: true,
+            min_contrast: default_terminal_min_contrast(),
+            cursor_style: TerminalCursorStyle::Block,
+            cursor_blink: true,
+            option_as_meta: OptionAsMeta::None,
+            copy_on_select: false,
+            scroll_on_keystroke: true,
+            shell_integration: true,
+            confirm_close_active: true,
+            dim_inactive_panes: false,
+            word_separators: String::new(),
+            triggers: Vec::new(),
         }
     }
 }
@@ -1604,24 +1725,241 @@ pub fn load_terminal_prefs_from(path: &Path) -> TerminalPrefsConfig {
     cfg
 }
 
-pub fn save_terminal_prefs_to(path: &Path, cfg: &TerminalPrefsConfig) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let normalized = TerminalPrefsConfig {
-        font_size: clamp_terminal_font_size(cfg.font_size),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&normalized) {
-        let _ = fs::write(path, json);
-    }
+pub fn save_terminal_prefs_to(path: &Path, cfg: &TerminalPrefsConfig) -> anyhow::Result<()> {
+    let mut normalized = cfg.clone();
+    normalized.font_size = clamp_terminal_font_size(cfg.font_size);
+    arbiter_workspace::atomic_write_bytes(path, &serde_json::to_vec_pretty(&normalized)?, false)
 }
 
 pub fn load_terminal_prefs() -> TerminalPrefsConfig {
     load_terminal_prefs_from(&terminal_prefs_path())
 }
 
-pub fn save_terminal_prefs(cfg: &TerminalPrefsConfig) {
-    save_terminal_prefs_to(&terminal_prefs_path(), cfg);
+pub fn save_terminal_prefs(cfg: &TerminalPrefsConfig) -> anyhow::Result<()> {
+    save_terminal_prefs_to(&terminal_prefs_path(), cfg)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum AppThemeMode {
+    #[default]
+    FollowSystem,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct AppPrefsConfig {
+    #[serde(default)]
+    pub theme_mode: AppThemeMode,
+    #[serde(default)]
+    pub interface_font_size: Option<f32>,
+    #[serde(default = "default_true")]
+    pub notification_popup: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound: bool,
+    #[serde(default = "default_true")]
+    pub system_notifications: bool,
+    #[serde(default)]
+    pub decision_queue_hotkey: String,
+}
+
+impl Default for AppPrefsConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: AppThemeMode::FollowSystem,
+            interface_font_size: None,
+            notification_popup: true,
+            notification_sound: true,
+            system_notifications: true,
+            decision_queue_hotkey: String::new(),
+        }
+    }
+}
+
+pub fn app_prefs_path() -> PathBuf {
+    arbiter_home().join("app-prefs.json")
+}
+
+#[allow(dead_code)]
+pub fn load_app_prefs_from(path: &Path) -> AppPrefsConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppPrefsConfig::default();
+    };
+    serde_json::from_str::<AppPrefsConfig>(&raw).unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn save_app_prefs_to(path: &Path, cfg: &AppPrefsConfig) -> anyhow::Result<()> {
+    arbiter_workspace::atomic_write_bytes(path, &serde_json::to_vec_pretty(cfg)?, false)
+}
+
+#[allow(dead_code)]
+pub fn load_app_prefs() -> AppPrefsConfig {
+    load_app_prefs_from(&app_prefs_path())
+}
+
+#[allow(dead_code)]
+pub fn save_app_prefs(cfg: &AppPrefsConfig) -> anyhow::Result<()> {
+    save_app_prefs_to(&app_prefs_path(), cfg)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ModelPricingEntry {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub input_usd_per_1m: f64,
+    #[serde(default)]
+    pub cache_usd_per_1m: f64,
+    #[serde(default)]
+    pub output_usd_per_1m: f64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelPricingConfig {
+    #[serde(default)]
+    pub entries: Vec<ModelPricingEntry>,
+}
+
+pub fn model_pricing_path() -> PathBuf {
+    arbiter_home().join("model-pricing.json")
+}
+
+pub fn load_model_pricing_from(path: &Path) -> anyhow::Result<ModelPricingConfig> {
+    match fs::read(path) {
+        Ok(raw) => Ok(serde_json::from_slice(&raw)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ModelPricingConfig::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn save_model_pricing_to(path: &Path, cfg: &ModelPricingConfig) -> anyhow::Result<()> {
+    arbiter_workspace::atomic_write_bytes(path, &serde_json::to_vec_pretty(cfg)?, false)
+}
+
+pub fn load_model_pricing() -> anyhow::Result<ModelPricingConfig> {
+    load_model_pricing_from(&model_pricing_path())
+}
+
+pub fn save_model_pricing(cfg: &ModelPricingConfig) -> anyhow::Result<()> {
+    save_model_pricing_to(&model_pricing_path(), cfg)
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct DecisionQueueItem {
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub agent_name: String,
+    pub provider_id: String,
+    pub state: AgentState,
+    pub summary_line: String,
+    pub waiting_since_unix: u64,
+    #[serde(default)]
+    pub priority: u8,
+    #[serde(default)]
+    pub terminal_instance: Option<crate::orca_overlays::TerminalInstance>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct InlineReviewDraft {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub repo: String,
+    pub rel_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub snippet: String,
+    pub comment: String,
+    pub created_at_unix: u64,
+    /// 源码/工作树使用默认值；Diff 保留新旧侧及历史提交身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_origin: Option<crate::orca_overlays::DiffReviewOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum NotificationKind {
+    AgentCompleted,
+    ApprovalRequired,
+    TerminalBell,
+    TerminalOscNotify,
+    ProcessExited,
+    GatewayFailover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum NotificationSeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct AppNotification {
+    pub id: Uuid,
+    pub kind: NotificationKind,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    pub created_at_unix: u64,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub severity: NotificationSeverity,
+    #[serde(default)]
+    pub terminal_instance: Option<crate::orca_overlays::TerminalInstance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_terminal_instance_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum SideChatRole {
+    #[default]
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct SideChatMessage {
+    #[serde(default)]
+    pub role: SideChatRole,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub ts: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct SideChatSession {
+    pub id: Uuid,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub source_agent: Option<String>,
+    pub selected_text: String,
+    pub context_excerpt: String,
+    pub messages: Vec<SideChatMessage>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub streaming: bool,
 }
 
 pub fn format_project_import_recovery_command(exe: Option<&std::path::Path>) -> String {
@@ -2479,6 +2817,20 @@ pub struct ArbiterApp {
     pub active_project_id: Option<ProjectId>,
     pub active_workspace_id: Option<WorkspaceId>,
     pub active_tab: MainTab,
+    pub active_global_view: Option<GlobalCanvasView>,
+    pub global_canvas_focus: FocusHandle,
+    pub app_prefs: AppPrefsConfig,
+    pub(crate) orca: crate::orca_overlays::OrcaState,
+    pub(crate) side_chat: crate::side_chat_drawer::SideChatDrawer,
+    pub(crate) gateway_inspector: crate::gateway_inspector_view::GatewayInspector,
+    pub(crate) gateway_settings: crate::gateway_settings::GatewaySettings,
+    pub(crate) library_center: crate::library_view::LibraryCenter,
+    pub(crate) sync_settings: crate::sync_settings::SyncSettingsView,
+    pub settings_edit: Option<crate::settings_view::SettingsEdit>,
+    pub side_chat_endpoint: Result<crate::settings_view::SideChatEndpoint, String>,
+    pub library_sync_summary: Result<crate::settings_view::LibrarySyncSummary, String>,
+    pub sessions_center: crate::sessions_view::SessionsCenter,
+    pub usage_center: crate::usage_view::UsageCenter,
     pub sidebar_collapsed: bool,
     pub code_tree_collapsed: bool,
     pub code_terminal_open: bool,
@@ -2549,7 +2901,6 @@ pub struct ArbiterApp {
     pub openspec_registry_input: Entity<InputState>,
 
     // Java 语义引擎（jdtls + JDK）与独立 LSP 服务管理中心
-    pub show_lsp_settings: bool,
     pub lsp_settings_tab: LspSettingsTab,
     pub lsp_selected_lang: LspLangId,
     pub lsp_selected_diag_key: Option<LspKey>,
@@ -2584,7 +2935,6 @@ pub struct ArbiterApp {
     pub rail_spec_scanning: bool,
 
     // CLI 配置管理弹窗
-    pub show_cli_settings: bool,
     pub show_cli_edit_modal: bool,
     pub cli_editing_id: Option<String>,
     pub cli_id_input: Entity<InputState>,
@@ -2635,7 +2985,7 @@ pub struct ArbiterApp {
     pub collab_pair_names: Option<(String, String)>,
     pub terminal_focus_handles: HashMap<(WorkspaceId, String), FocusHandle>,
     pub terminal_views: HashMap<(WorkspaceId, String), Entity<TerminalView>>,
-    pub terminal_font_size: f32,
+    pub terminal_prefs: TerminalPrefsConfig,
     pub last_seen_spec_seq: u64,
     pub last_seen_repo_seq: u64,
     pub busy_repo_ops: HashSet<(WorkspaceId, String)>,
@@ -2816,7 +3166,7 @@ pub struct ArbiterApp {
     pub busy_delete_ws: HashSet<WorkspaceId>,
     pub busy_validate_ws: HashSet<WorkspaceId>,
     pub busy_merge_ops: bool,
-    pub diff_reject_task_key: Option<String>,
+    inline_review_tasks: HashMap<WorkspaceId, String>,
 
     // Code 阅读与 AST 跳转状态
     pub code_sub_mode: CodeSubMode,
@@ -2968,13 +3318,11 @@ pub struct ArbiterApp {
     pub session_filter_input: Entity<InputState>,
     pub session_manual_id_input: Entity<InputState>,
     pub session_manual_provider_id: String,
-    pub show_about_modal: bool,
     pub show_import_standard_modal: bool,
     pub import_standard_preview: Option<arbiter_workspace::StandardImportScanResult>,
     pub import_standard_selected: HashSet<Uuid>,
     pub import_standard_error: Option<String>,
     pub import_standard_busy: bool,
-    pub show_updater_modal: bool,
     pub updater_config: UpdaterConfig,
     pub updater_session_dismissed_tag: Option<String>,
     pub updater_last_check_at: Option<Instant>,
@@ -3102,6 +3450,17 @@ impl ArbiterApp {
                 );
             }
         }
+        let app_prefs = load_app_prefs();
+        let terminal_prefs = load_terminal_prefs();
+        let dark = match app_prefs.theme_mode {
+            AppThemeMode::Light => false,
+            AppThemeMode::Dark => true,
+            AppThemeMode::FollowSystem => matches!(
+                window.appearance(),
+                gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+            ),
+        };
+        hub.set_terminal_palette(crate::ui_tokens::terminal_theme_palette(&terminal_prefs.theme_id, dark));
         hub.attach_all_live_host_terminals();
 
         let ipc = IpcServer::start(&home, hub.clone()).expect("启动 Arbiter 本地 IPC 服务失败");
@@ -3445,7 +3804,6 @@ impl ArbiterApp {
         }
         let editor_auto_save = load_editor_auto_save(&home);
         let deliver_ai_commit_auto = load_deliver_ai_commit_auto(&home);
-        let terminal_font_size = load_terminal_prefs().font_size;
 
         let code_editor = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
@@ -4003,6 +4361,20 @@ impl ArbiterApp {
             active_project_id,
             active_workspace_id,
             active_tab: MainTab::Swarm,
+            active_global_view: None,
+            global_canvas_focus: cx.focus_handle(),
+            side_chat_endpoint: Ok(Default::default()),
+            library_sync_summary: Ok(Default::default()),
+            sessions_center: Default::default(),
+            usage_center: Default::default(),
+            app_prefs,
+            orca: crate::orca_overlays::OrcaState::default(),
+            side_chat: Default::default(),
+            gateway_inspector: Default::default(),
+            gateway_settings: Default::default(),
+            library_center: Default::default(),
+            sync_settings: Default::default(),
+            settings_edit: None,
             sidebar_collapsed: false,
             code_tree_collapsed: false,
             code_terminal_open: true,
@@ -4062,7 +4434,6 @@ impl ArbiterApp {
             openspec_upgrade_cmd_input,
             openspec_uninstall_cmd_input,
             openspec_registry_input,
-            show_lsp_settings: false,
             lsp_settings_tab: LspSettingsTab::default(),
             lsp_selected_lang: LspLangId::Java,
             lsp_selected_diag_key: None,
@@ -4093,7 +4464,6 @@ impl ArbiterApp {
             pending_specs_modal_project_id: None,
             rail_worktree_spec_units: HashMap::new(),
             rail_spec_scanning: false,
-            show_cli_settings: false,
             show_cli_edit_modal: false,
             cli_editing_id: None,
             cli_id_input,
@@ -4139,7 +4509,7 @@ impl ArbiterApp {
             collab_pair_names: None,
             terminal_focus_handles: HashMap::new(),
             terminal_views: HashMap::new(),
-            terminal_font_size,
+            terminal_prefs,
             last_seen_spec_seq: hub.spec_change_seq(),
             last_seen_repo_seq: hub.repo_change_seq(),
             busy_repo_ops: HashSet::new(),
@@ -4309,7 +4679,7 @@ impl ArbiterApp {
             busy_delete_ws: HashSet::new(),
             busy_validate_ws: HashSet::new(),
             busy_merge_ops: false,
-            diff_reject_task_key: None,
+            inline_review_tasks: HashMap::new(),
             code_sub_mode: CodeSubMode::Files,
             doc_view_mode: DocViewMode::Preview,
             review_target: None,
@@ -4451,13 +4821,11 @@ impl ArbiterApp {
             session_filter_input,
             session_manual_id_input,
             session_manual_provider_id,
-            show_about_modal: false,
             show_import_standard_modal: false,
             import_standard_preview: None,
             import_standard_selected: HashSet::new(),
             import_standard_error: None,
             import_standard_busy: false,
-            show_updater_modal: false,
             updater_config,
             updater_session_dismissed_tag: None,
             updater_last_check_at: None,
@@ -4497,6 +4865,11 @@ impl ArbiterApp {
         };
 
         app.install_editor_definition_provider(window, cx);
+        app.hub.set_terminal_shell_integration(app.terminal_prefs.shell_integration);
+        app.hub.set_terminal_trigger_rules(&app.terminal_prefs.triggers);
+        app.prepare_gateway(cx);
+        app.schedule_library_refresh(cx);
+        app.load_sync_schedule();
         app.schedule_background_refresh(cx);
         app.schedule_auto_update_checker(cx);
         app.migrate_native_sessions_to_workspaces_once(cx);
@@ -4631,6 +5004,10 @@ impl ArbiterApp {
                             app.last_seen_spec_seq = cur_spec_seq;
                         }
                         app.process_pending_code_reviews(cx);
+                        app.refresh_gateway_inspector(cx);
+                        app.refresh_orca(cx);
+                        app.refresh_supplemental_usage(cx);
+                        app.poll_sync_schedule(cx);
                         if last_ws_id != app.active_workspace_id {
                             last_ws_id = app.active_workspace_id;
                             last_term_revs.clear();
@@ -5393,6 +5770,10 @@ impl ArbiterApp {
                     cx.quit();
                 }
                 Some(ExitTerminalPolicy::KillAll) => {
+                    if !self.stop_gateway_for_exit(cx) {
+                        self.cancel_pending_exit();
+                        return;
+                    }
                     self.cleanup_active_merge_lease();
                     self.hub.kill_all();
                     self.lsp.shutdown_all_detached();
@@ -5401,6 +5782,10 @@ impl ArbiterApp {
                 }
                 None => {
                     if self.hub.busy_terminals_summary().is_empty() {
+                        if !self.stop_gateway_for_exit(cx) {
+                            self.cancel_pending_exit();
+                            return;
+                        }
                         self.cleanup_active_merge_lease();
                         self.hub.kill_all();
                         self.lsp.shutdown_all_detached();
@@ -5428,7 +5813,7 @@ impl ArbiterApp {
         self.exit_finalized
     }
 
-    /// 统一切换并持久化工作区当前激活终端焦点（并更新跨工作区记忆缓存）
+    /// 统一切换并持久化工作区当前选中的终端（并更新跨工作区记忆缓存）
     pub fn activate_workspace_terminal(&mut self, ws_id: WorkspaceId, agent_name: Option<String>) {
         if self.active_workspace_id == Some(ws_id) {
             self.active_terminal = agent_name.clone();
@@ -5439,7 +5824,7 @@ impl ArbiterApp {
             self.ws_active_terminal_cache.remove(&ws_id);
         }
         for t in self.hub.workspace_terminals(ws_id) {
-            t.set_focused(agent_name.as_deref() == Some(t.agent_name.as_str()));
+            t.set_selected(agent_name.as_deref() == Some(t.agent_name.as_str()));
         }
         self.hub.persist_workspace_terminals(ws_id);
     }
@@ -5452,9 +5837,19 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_active_workspace_id(Some(ws_id));
-        self.active_tab = MainTab::Swarm;
+        let Some(ws) = self.workspace_by_id(ws_id) else {
+            return;
+        };
+        if self.active_workspace_id != Some(ws_id) {
+            self.select_workspace(ws.project_id, ws_id, cx);
+        }
+        self.switch_main_tab(MainTab::Swarm, false, cx);
         self.activate_workspace_terminal(ws_id, Some(agent_name.to_string()));
+        if !self.active_ws_visible_terminal_names(ws_id).iter().any(|n| n == agent_name) {
+            // 保留原协同分屏配置；只在目标不在所选双窗格时改为单窗格。
+            self.terminal_layout = TerminalLayout::Single;
+        }
+        self.pending_ws_terminal_focus = Some((ws_id, agent_name.to_string()));
         let fh = self.ensure_terminal_focus_handle(ws_id, agent_name, cx);
         fh.focus(window, cx);
         cx.notify();
@@ -5466,7 +5861,17 @@ impl ArbiterApp {
         workspace_id: WorkspaceId,
         cx: &mut Context<Self>,
     ) {
+        let returning_to_same_workspace = self.active_global_view.is_some()
+            && self.active_workspace_id == Some(workspace_id);
+        self.leave_global_canvas();
+        if returning_to_same_workspace {
+            cx.notify();
+            return;
+        }
         let ws_changed = self.active_workspace_id != Some(workspace_id);
+        if ws_changed {
+            self.orca.close_review();
+        }
         let (closing_paths_for_lsp, old_roots_for_lsp) = if ws_changed {
             let paths: Vec<PathBuf> = self
                 .open_files
@@ -5480,6 +5885,9 @@ impl ArbiterApp {
             (Vec::new(), Vec::new())
         };
         if ws_changed && let Some(prev_ws) = self.active_workspace_id {
+            for term in self.hub.workspace_terminals(prev_ws) {
+                term.set_focused(false);
+            }
             if let Some(prev_term) = self.active_terminal.clone() {
                 self.ws_active_terminal_cache.insert(prev_ws, prev_term);
             }
@@ -5549,7 +5957,7 @@ impl ArbiterApp {
             .or_else(|| {
                 terms
                     .iter()
-                    .find(|t| t.is_focused())
+                    .find(|t| t.is_selected())
                     .map(|t| t.agent_name.clone())
             })
             .or_else(|| terms.first().map(|t| t.agent_name.clone()));
@@ -5617,7 +6025,6 @@ impl ArbiterApp {
             self.show_full_regenerate_confirm_modal = false;
             self.show_design_repo_adjust_popover = false;
             self.board_tasks_group_dropdown_open = false;
-            self.diff_reject_task_key = None;
             self.git_ops_repo_name = None;
             self.git_ops_branch_catalog = None;
             self.git_ops_selected_remote = None;
@@ -5783,7 +6190,7 @@ impl ArbiterApp {
         let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
         let app_weak = cx.weak_entity();
         let key = (ws_id, term.agent_name.clone());
-        let font_size = self.terminal_font_size;
+        let font_size = self.terminal_prefs.font_size;
         if let Some(existing) = self.terminal_views.get(&key).cloned() {
             if !Arc::ptr_eq(&existing.read(cx).term, term) {
                 existing.update(cx, |tv, cx| {
@@ -5806,17 +6213,16 @@ impl ArbiterApp {
 
     fn apply_terminal_font_size(&mut self, next: f32, cx: &mut Context<Self>) {
         let next = clamp_terminal_font_size(next);
-        self.terminal_font_size = next;
-        save_terminal_prefs(&TerminalPrefsConfig { font_size: next });
-        for tv in self.terminal_views.values() {
-            tv.update(cx, |v, cx| v.set_font_size(next, cx));
+        let mut prefs = self.terminal_prefs.clone();
+        prefs.font_size = next;
+        match self.commit_terminal_prefs(prefs, cx) {
+            Ok(()) => self.set_notice(false, format!("终端字号 {:.0}px", next), cx),
+            Err(error) => self.set_notice(true, format!("终端偏好保存失败：{error:#}"), cx),
         }
-        self.set_notice(false, format!("终端字号 {:.0}px", next), cx);
-        cx.notify();
     }
 
     pub fn adjust_terminal_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.apply_terminal_font_size(self.terminal_font_size + delta, cx);
+        self.apply_terminal_font_size(self.terminal_prefs.font_size + delta, cx);
     }
 
     pub fn reset_terminal_font_size(&mut self, cx: &mut Context<Self>) {
@@ -5992,13 +6398,10 @@ impl ArbiterApp {
             || self.show_external_drift_diff_modal
             || self.show_full_regenerate_confirm_modal
             || self.stage_action_menu_open
-            || self.show_cli_settings
-            || self.show_lsp_settings
+            || self.active_global_view.is_some()
             || self.show_git_ops_modal
             || self.show_baseline_restore_confirm
             || self.batch_merge_summary.is_some()
-            || self.show_updater_modal
-            || self.show_about_modal
             || self.show_import_standard_modal
             || self.show_project_spec_settings
             || self.attachment_image_preview.is_some()
@@ -6239,6 +6642,7 @@ impl ArbiterApp {
             } => {
                 match rename_native_session(&provider_id, &session_id, cwd.as_deref(), &new_name) {
                     Ok(native_updated) => {
+                        self.sessions_center.update_title(&provider_id, &session_id, &new_name);
                         for s in &mut self.discovered_sessions {
                             if s.provider_id == provider_id && s.session_id == session_id {
                                 s.title = new_name.clone();
@@ -8533,6 +8937,8 @@ impl ArbiterApp {
         };
         let shell_prov = builtin_shell_provider();
         let existing = self.hub.workspace_terminals(ws_id);
+        let cwd = self.active_terminal.as_ref().and_then(|name| existing.iter()
+            .find(|term| &term.agent_name == name)).and_then(|term| term.snapshot_arc().dynamic_cwd.clone());
         let mut idx = 1usize;
         let agent_name = loop {
             let candidate = format!("shell-{idx}");
@@ -8544,12 +8950,11 @@ impl ArbiterApp {
             }
             idx += 1;
         };
-        match self.hub.spawn_terminal_with_role(
+        match self.hub.spawn_shell_with_cwd(
             ws_id,
             agent_name,
-            "worker".to_string(),
             &shell_prov,
-            false,
+            cwd,
             120,
             36,
         ) {
@@ -9273,6 +9678,35 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.terminal_prefs.confirm_close_active
+            && let Some(term) = self.hub.workspace_terminals(ws_id).into_iter()
+                .find(|term| term.agent_name == agent_name && term.is_alive())
+        {
+            let mut system = None;
+            arbiter_swarm::terminal::refresh_process_tree(&mut system);
+            if matches!(term.agent_state(), AgentState::Busy | AgentState::WaitingApproval)
+                || system.as_ref().is_some_and(|system| term.has_active_children(system))
+            {
+                let detail = format!("@{agent_name} 仍有活动进程。");
+                let reply = window.prompt(PromptLevel::Warning, "关闭终端", Some(&detail), &["取消", "关闭终端"], cx);
+                let window = window.window_handle();
+                cx.spawn(async move |app, cx| {
+                    if reply.await.ok() != Some(1) { return; }
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = app.update(cx, |app, cx| {
+                            if app.hub.workspace_terminals(ws_id).iter().any(|live| Arc::ptr_eq(live, &term)) {
+                                app.close_terminal_confirmed(ws_id, agent_name, window, cx);
+                            }
+                        });
+                    });
+                }).detach();
+                return;
+            }
+        }
+        self.close_terminal_confirmed(ws_id, agent_name, window, cx);
+    }
+
+    fn close_terminal_confirmed(&mut self, ws_id: WorkspaceId, agent_name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.hub.close_terminal(ws_id, &agent_name);
         if self
             .board_req_dispatch_state
@@ -9344,6 +9778,7 @@ impl ArbiterApp {
     }
 
     pub fn close_all_modals(&mut self) {
+        self.orca.close_overlay();
         if should_discard_draft_dir(
             self.discovery_draft_has_text,
             self.board_discovery_attachments.is_empty(),
@@ -9396,11 +9831,9 @@ impl ArbiterApp {
             crate::mermaid_plugin::clear_mermaid_lightbox_cache();
         }
         self.rename_target = None;
-        self.show_cli_settings = false;
         self.show_cli_edit_modal = false;
         self.provider_models_editor = None;
         self.pending_uninstall_cli = None;
-        self.show_lsp_settings = false;
         self.pending_uninstall_lsp = None;
         self.show_sessions_modal = false;
         self.pending_delete_session = None;
@@ -9408,8 +9841,6 @@ impl ArbiterApp {
         self.show_usage_modal = false;
         self.show_git_ops_modal = false;
         self.git_ops_pending_delete = None;
-        self.show_updater_modal = false;
-        self.show_about_modal = false;
         self.show_import_standard_modal = false;
         self.import_standard_busy = false;
         self.show_unsaved_exit_modal = false;
@@ -9574,8 +10005,7 @@ impl ArbiterApp {
     }
 
     pub fn open_cli_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_all_modals();
-        self.show_cli_settings = true;
+        self.open_global_canvas(GlobalCanvasView::Settings(SettingsSection::Agents), window, cx);
         self.global_stage_routes = self.hub.global_stage_agent_routes();
         self.sync_global_stage_model_inputs(window, cx);
         self.reset_cli_form(window, cx);
@@ -9585,8 +10015,7 @@ impl ArbiterApp {
     }
 
     pub fn open_lsp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_all_modals();
-        self.show_lsp_settings = true;
+        self.open_global_canvas(GlobalCanvasView::Settings(SettingsSection::Lsp), window, cx);
         let cached = load_cached_lsp_version_statuses(&arbiter_home());
         if self.lsp_tasks_busy.is_empty() {
             self.lsp_version_statuses = cached;
@@ -10676,7 +11105,7 @@ impl ArbiterApp {
         Some(probed)
     }
 
-    /// 统计头部 LSP 按钮徽章所需的活跃会话数（非 Idle 且非 Error）与是否存在 Error 会话
+    /// 统计 LSP 活跃会话数（非 Idle 且非 Error）与设置入口是否需要告警角标。
     pub fn lsp_header_badge_summary(&self) -> (usize, bool) {
         let mut active_count = 0usize;
         let mut has_error = false;
@@ -11670,6 +12099,11 @@ impl ArbiterApp {
                 models_probe: None,
                 model_source_mode: ModelSourceMode::default(),
                 models: Vec::new(),
+                side_chat_command: None,
+                side_chat_min_version: None,
+                side_chat_submit_mode: Default::default(),
+                side_chat_confirm_patterns: Vec::new(),
+                side_chat_error_patterns: Vec::new(),
                 compact_cmd: None,
             });
         let install_cmd_raw = self
@@ -12271,15 +12705,6 @@ impl ArbiterApp {
             .collect();
     }
 
-    /// 打开 AI 用量统计弹窗：余量页签秒出不自动查询；用量（本地 Token）保持自动扫描统计
-    pub fn open_usage_modal(&mut self, cx: &mut Context<Self>) {
-        self.close_all_modals();
-        self.sync_agent_quota_cards();
-        self.show_usage_modal = true;
-        self.refresh_usage_snapshot(cx);
-        cx.notify();
-    }
-
     /// 刷新本地 Token 消耗统计（仅统计本地会话 Token，不触发 Agent 套餐余量查询）
     pub fn refresh_usage_snapshot(&mut self, cx: &mut Context<Self>) {
         if self.usage_loading {
@@ -12396,7 +12821,7 @@ impl ArbiterApp {
         Some((ws, proj, ws_cwd, mounted, root_dir))
     }
 
-    fn active_workspace_ctx_paths(&self) -> Option<(PathBuf, Vec<PathBuf>, PathBuf)> {
+    pub(crate) fn active_workspace_ctx_paths(&self) -> Option<(PathBuf, Vec<PathBuf>, PathBuf)> {
         let ws_id = self.active_workspace_id?;
         let (_, _, ws_cwd, mounted, root_dir) = self.workspace_ctx_paths_for(ws_id)?;
         Some((ws_cwd, mounted, root_dir))
@@ -12742,6 +13167,17 @@ impl ArbiterApp {
     }
 
     /// 打开文件并立即进入可编辑源码状态（兼容普通文件与 Markdown/HTML，支持历史变更一键编辑）
+    pub(crate) fn open_terminal_capture(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let path = arbiter_home().join("run/terminal-captures").join(format!("终端摘录-{}.txt", Uuid::new_v4()));
+        if let Err(error) = arbiter_workspace::atomic_write_bytes(&path, text.as_bytes(), true) {
+            self.set_notice(true, format!("无法创建终端摘录：{error:#}"), cx);
+            return;
+        }
+        self.code_sub_mode = CodeSubMode::Files;
+        self.switch_main_tab(MainTab::Code, false, cx);
+        self.open_file_at(&path, 0, 0, true, true, window, cx);
+    }
+
     pub fn open_file_for_editing(
         &mut self,
         path: &Path,
@@ -14071,6 +14507,14 @@ impl ArbiterApp {
             self.hub.mark_workspace_restored(ws_id);
             return;
         }
+        // Defer this workspace instead of discarding saved terminals while a native delete is in flight.
+        if saved.iter().any(|entry| {
+            entry.session_id.as_deref().is_some_and(|sid| {
+                self.sessions_center.is_deleting(&entry.provider_id, sid)
+            })
+        }) {
+            return;
+        }
         let existing_terms = self.hub.workspace_terminals(ws_id);
         let all_ws_ids = self.all_workspace_ids();
         let claimed_owners = self.hub.all_claimed_session_owners(&all_ws_ids);
@@ -14152,11 +14596,7 @@ impl ArbiterApp {
         if self.active_workspace_id == Some(ws_id) {
             self.activate_workspace_terminal(ws_id, chosen);
         } else if let Some(name) = chosen {
-            self.ws_active_terminal_cache.insert(ws_id, name.clone());
-            for t in &terms {
-                t.set_focused(t.agent_name == name);
-            }
-            self.hub.persist_workspace_terminals(ws_id);
+            self.activate_workspace_terminal(ws_id, Some(name));
         }
         if !silent && ok_count > 0 {
             self.set_notice(false, format!("已自动打开 {ok_count} 个上次未关闭终端"), cx);
@@ -14179,6 +14619,12 @@ impl ArbiterApp {
         else {
             return;
         };
+        if existing.session_id().as_deref().is_some_and(|sid| {
+            self.sessions_center.is_deleting(&existing.provider_id, sid)
+        }) {
+            self.set_notice(true, "此会话正在删除，暂不能恢复", cx);
+            return;
+        }
         let Some(provider) = self.plugin_host.find_provider(&existing.provider_id) else {
             self.set_notice(
                 true,
@@ -14277,6 +14723,10 @@ impl ArbiterApp {
             return;
         };
         let sid = session_id.trim().to_string();
+        if self.sessions_center.is_deleting(&provider_id, &sid) {
+            self.set_notice(true, "此会话正在删除，暂不能恢复", cx);
+            return;
+        }
         if sid.is_empty() {
             self.set_notice(true, "请输入有效会话 ID", cx);
             return;
@@ -14806,7 +15256,7 @@ impl ArbiterApp {
         .detach();
     }
 
-    fn workspace_effective_paths(
+    pub(crate) fn workspace_effective_paths(
         proj: &RootProject,
         ws: &Workspace,
     ) -> (PathBuf, Vec<PathBuf>, Vec<PathBuf>) {
@@ -14870,6 +15320,7 @@ impl ArbiterApp {
                     t.custom_title().is_some().hash(&mut hasher);
                     t.model().hash(&mut hasher);
                     t.phase_tag().hash(&mut hasher);
+                    t.progress().map(|progress| (progress.state as u8, progress.percent)).hash(&mut hasher);
                 }
 
                 records.len().hash(&mut hasher);
@@ -14939,6 +15390,7 @@ impl ArbiterApp {
                     session_id: sid_opt,
                     live_agent_name: Some(term.agent_name.clone()),
                     live_state: Some(term.agent_state()),
+                    progress: term.progress(),
                     has_custom_title: term.custom_title().is_some(),
                     title: term.display_title(),
                     model: term.model(),
@@ -14987,6 +15439,7 @@ impl ArbiterApp {
                     session_id: Some(rec.session_id.clone()),
                     live_agent_name: None,
                     live_state: None,
+                    progress: None,
                     has_custom_title: rec.custom_title.is_some(),
                     title,
                     model: None,
@@ -15031,6 +15484,7 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_global_canvas();
         if self.active_workspace_id != Some(entry.ws_id) {
             self.select_workspace(entry.project_id, entry.ws_id, cx);
         }
@@ -15197,6 +15651,7 @@ impl ArbiterApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_global_canvas();
         let key = entry.selection_key();
         let multi_active = self.rail_multiselect_ws == Some(entry.ws_id);
         let toggle_mod = if cfg!(target_os = "macos") {
@@ -27841,6 +28296,11 @@ impl ArbiterApp {
         _force_collapse_code_tree: bool,
         cx: &mut Context<Self>,
     ) {
+        let was_global = self.active_global_view.is_some();
+        self.leave_global_canvas();
+        if was_global && next == self.active_tab {
+            return;
+        }
         if matches!(next, MainTab::Code | MainTab::Diff) {
             self.ensure_active_index_loaded_if_needed(cx);
             match self.code_sub_mode {
@@ -31843,12 +32303,6 @@ impl ArbiterApp {
             .set_offset(point(px(0.), px(-(right_y - 40.0).max(0.0))));
     }
 
-    pub fn open_about_modal(&mut self, cx: &mut Context<Self>) {
-        self.close_all_modals();
-        self.show_about_modal = true;
-        cx.notify();
-    }
-
     pub fn open_import_standard_modal(&mut self, cx: &mut Context<Self>) {
         if !is_test_flavor() {
             return;
@@ -32023,9 +32477,7 @@ impl ArbiterApp {
         }
     }
 
-    pub fn open_updater_modal(&mut self, force_check: bool, cx: &mut Context<Self>) {
-        self.close_all_modals();
-        self.show_updater_modal = true;
+    pub fn prepare_updater_settings(&mut self, force_check: bool, cx: &mut Context<Self>) {
         if force_check || (self.updater_result.is_none() && self.updater_busy.is_none()) {
             self.check_github_update_async(!force_check, cx);
         } else {
@@ -32904,7 +33356,12 @@ impl ArbiterApp {
                                     );
                                     app.updater_channel_switch_error = Some(msg.clone());
                                     app.set_notice(true, msg, cx);
-                                } else if !silent_bg || app.show_updater_modal {
+                                } else if !silent_bg
+                                    || app.active_global_view
+                                        == Some(GlobalCanvasView::Settings(
+                                            SettingsSection::AboutAndUpdates,
+                                        ))
+                                {
                                     app.set_notice(true, format!("下载安装失败: {e:#}"), cx);
                                 }
                             }
@@ -33102,6 +33559,193 @@ impl ArbiterApp {
         self.continue_pending_exit(cx);
     }
 
+    pub(crate) fn set_inline_review_task(
+        &mut self,
+        workspace: WorkspaceId,
+        task: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_workspace_id != Some(workspace) {
+            return;
+        }
+        if let Some(task) = task {
+            self.inline_review_tasks.insert(workspace, task);
+        } else {
+            self.inline_review_tasks.remove(&workspace);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn inline_review_task(&self, workspace: WorkspaceId) -> Option<&str> {
+        self.inline_review_tasks.get(&workspace).map(String::as_str)
+    }
+
+    pub(crate) fn open_inline_reviews(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::orca_overlays::{OrcaOverlay, ReviewPool};
+        let Some(ws) = self.active_workspace_id else { return false };
+        if self.orca.review.as_ref().is_none_or(|pool| pool.workspace != ws) {
+            let pool = if let Some(pool) = self.orca.parked_reviews.remove(&ws) {
+                pool
+            } else {
+                let drafts = match load_inline_reviews(ws) {
+                    Ok(drafts) => drafts,
+                    Err(err) => {
+                        self.set_notice(true, format!("无法读取评审草稿：{err:#}"), cx);
+                        return false;
+                    }
+                };
+                let terms = self.hub.workspace_terminals(ws);
+                let target = self.review_target.iter().chain(self.active_terminal.iter())
+                    .find(|name| terms.iter().any(|t| t.agent_name == **name && t.is_alive() && t.provider_id != "shell")).cloned()
+                    .or_else(|| terms.iter().find(|t| t.is_alive() && t.provider_id != "shell").map(|t| t.agent_name.clone()));
+                ReviewPool {
+                    workspace: ws, drafts, editing: None,
+                    input: cx.new(|cx| InputState::new(window, cx).placeholder("输入该行的评审意见")),
+                    target, cleanup_pending: false,
+                }
+            };
+            if let Some(prev) = self.orca.review.replace(pool) {
+                self.orca.parked_reviews.insert(prev.workspace, prev);
+            }
+        }
+        self.orca.overlay = Some(OrcaOverlay::Review);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn begin_inline_review(&mut self, draft: InlineReviewDraft, initial: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_workspace_id != Some(draft.workspace_id) || !self.open_inline_reviews(window, cx) {
+            return;
+        }
+        let pool = self.orca.review.as_mut().unwrap();
+        if pool.editing.is_some() {
+            self.set_notice(true, "请先保存或取消当前批注编辑", cx);
+            return;
+        }
+        if pool.cleanup_pending { return; }
+        pool.editing = Some(draft);
+        pool.input.update(cx, |input, cx| { input.set_value(initial, window, cx); input.focus(window, cx); });
+        cx.notify();
+    }
+
+    pub(crate) fn edit_inline_review(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.orca.review.as_ref().and_then(|p| p.drafts.iter().find(|d| d.id == id)).cloned() {
+            let comment = draft.comment.clone();
+            self.begin_inline_review(draft, &comment, window, cx);
+        }
+    }
+
+    pub(crate) fn save_inline_review(&mut self, cx: &mut Context<Self>) {
+        let Some(pool) = self.orca.review.as_mut().filter(|p| Some(p.workspace) == self.active_workspace_id && !p.cleanup_pending) else { return };
+        let Some(mut draft) = pool.editing.clone() else { return };
+        draft.comment = pool.input.read(cx).value().trim().to_string();
+        if draft.comment.is_empty() {
+            self.set_notice(true, "请填写评审意见", cx);
+            return;
+        }
+        let mut next = pool.drafts.clone();
+        if let Some(existing) = next.iter_mut().find(|d| d.id == draft.id) { *existing = draft; } else { next.push(draft); }
+        match persist_inline_reviews(pool.workspace, &next) {
+            Ok(()) => { pool.drafts = next; pool.editing = None; cx.notify(); }
+            Err(err) => self.set_notice(true, format!("保存评审草稿失败：{err:#}"), cx),
+        }
+    }
+
+    pub(crate) fn delete_inline_review(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(pool) = self.orca.review.as_mut().filter(|p| Some(p.workspace) == self.active_workspace_id && !p.cleanup_pending) else { return };
+        let mut next = pool.drafts.clone();
+        next.retain(|d| d.id != id);
+        match persist_inline_reviews(pool.workspace, &next) {
+            Ok(()) => {
+                pool.drafts = next;
+                if pool.editing.as_ref().is_some_and(|d| d.id == id) { pool.editing = None; }
+                cx.notify();
+            }
+            Err(err) => self.set_notice(true, format!("删除评审草稿失败：{err:#}"), cx),
+        }
+    }
+
+    pub(crate) fn retry_inline_review_cleanup(&mut self, cx: &mut Context<Self>) {
+        let Some(pool) = self.orca.review.as_mut().filter(|p| Some(p.workspace) == self.active_workspace_id && p.cleanup_pending) else { return };
+        match persist_inline_reviews(pool.workspace, &pool.drafts) {
+            Ok(()) => { pool.cleanup_pending = false; cx.notify(); }
+            Err(err) => self.set_notice(true, format!("已移交、但清理草稿文件失败：{err:#}"), cx),
+        }
+    }
+
+    pub(crate) fn send_inline_reviews(&mut self, cx: &mut Context<Self>) {
+        let Some(pool) = self.orca.review.as_ref().filter(|p| Some(p.workspace) == self.active_workspace_id && !p.cleanup_pending && !p.drafts.is_empty()) else { return };
+        if pool.editing.is_some() {
+            self.set_notice(true, "请先保存或取消正在编辑的批注", cx);
+            return;
+        }
+        let ws = pool.workspace;
+        let task_key = self.inline_review_task(ws).map(str::to_owned);
+        let terms = self.hub.workspace_terminals(ws);
+        let target = if let Some(key) = &task_key {
+            let Some(task) = self.active_flow_tasks(ws).into_iter().find(|t| &t.key == key && t.status == SwarmTaskStatus::Review) else {
+                self.set_notice(true, "所选任务已不在评审中；草稿已保留", cx);
+                return;
+            };
+            // Same route as flow_reject_task_with_findings: online Implement assignee, then stage fallback.
+            task.assignee.as_deref().map(|a| a.trim().trim_start_matches('@')).filter(|name| terms.iter().any(|t| {
+                t.agent_name == *name && t.is_alive() && t.provider_id != "shell" && *name != "user"
+                    && t.phase_tag().as_deref().and_then(StageSlot::from_tag) == Some(StageSlot::Implement)
+            })).map(str::to_string).or_else(|| self.hub.resolve_stage_agent_in_workspace(ws, StageSlot::Implement, Some("user")))
+        } else { pool.target.clone() };
+        let Some(term) = terms.iter().find(|t| Some(&t.agent_name) == target.as_ref() && t.is_alive() && t.provider_id != "shell") else {
+            self.set_notice(true, "请选定在线 Agent（打回时使用看板返工路由）；草稿已保留", cx);
+            return;
+        };
+        if term.agent_state() != AgentState::Idle || term.is_waiting_cooldown() || term.is_in_user_typing_cooldown()
+            || term.is_in_stop_idle_grace() || !term.is_bracketed_paste_enabled() || term.snapshot_arc().alt_screen
+        {
+            self.set_notice(true, format!("@{} 尚不适合接收批注：需处于空闲、非全屏且可用 Bracketed Paste；草稿已保留", term.agent_name), cx);
+            return;
+        }
+        let mut message = String::from("# 行级代码评审\n");
+        for (idx, draft) in pool.drafts.iter().enumerate() {
+            use std::fmt::Write as _;
+            let location = safe_review_pty_text(&crate::orca_overlays::draft_location(draft));
+            let snippet = safe_review_pty_text(&draft.snippet);
+            let comment = safe_review_pty_text(&draft.comment);
+            let ticks = snippet.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(3.max(ticks + 1));
+            let _ = write!(message, "\n## {}. {location}\n\n{fence}\n{snippet}\n{fence}\n\n评审意见：{comment}\n", idx + 1);
+        }
+        let count = pool.drafts.len();
+        let result = if let Some(key) = &task_key {
+            let findings = pool.drafts.iter().map(|d| ReviewFinding {
+                id: format!("UI-{}", d.id), severity: "major".into(), repo: d.repo.clone(), file: d.rel_path.clone(),
+                line: u32::try_from(d.start_line).unwrap_or(u32::MAX), comment: format!("{}\n{}", safe_review_pty_text(&crate::orca_overlays::draft_location(d)), safe_review_pty_text(&d.comment)),
+                author: "user".into(), resolved: false,
+            }).collect();
+            // The workflow owns the rework dispatch; a second direct send would duplicate it.
+            self.hub.flow_reject_task_with_findings(ws, key, "user", message, findings).map(|_| ())
+        } else {
+            self.hub.dispatch_human_message(ws, &term.agent_name, message)
+        };
+        if let Err(err) = result {
+            self.set_notice(true, format!("评审回流未确认，草稿已保留；重试前请核查终端：{err:#}"), cx);
+            return;
+        }
+        let pool = self.orca.review.as_mut().unwrap();
+        pool.drafts.clear();
+        let cleanup = persist_inline_reviews(ws, &pool.drafts);
+        pool.cleanup_pending = cleanup.is_err();
+        if task_key.is_some() {
+            self.set_inline_review_task(ws, None, cx);
+            self.refresh_openspec_snapshot(cx);
+        }
+        match cleanup {
+            Err(err) => self.set_notice(true, format!("批注已移交，但草稿文件清理失败；请重试保存已发送状态，勿重复投递：{err:#}"), cx),
+            Ok(()) => self.set_notice(false, match task_key {
+                Some(key) => format!("{count} 条批注已记录并打回 #{key}，已交看板返工路由"),
+                None => format!("已通过终端投递链路移交 {count} 条批注给 @{}", term.agent_name),
+            }, cx),
+        }
+    }
+
     pub fn send_diff_review_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
@@ -33139,7 +33783,7 @@ impl ArbiterApp {
             })
             .unwrap_or_default();
         let msg = format_review_comment(&repo_name, &rel_path, s, e, &snippet, &comment);
-        if let Some(task_key) = self.diff_reject_task_key.clone() {
+        if let Some(task_key) = self.inline_review_task(ws_id).map(str::to_owned) {
             let finding = ReviewFinding {
                 id: format!("UI-{s}"),
                 severity: "major".to_string(),
@@ -33158,7 +33802,7 @@ impl ArbiterApp {
                 vec![finding],
             ) {
                 Ok(t) => {
-                    self.diff_reject_task_key = None;
+                    self.set_inline_review_task(ws_id, None, cx);
                     self.diff_comment_input
                         .update(cx, |i, cx| i.set_value("", window, cx));
                     self.refresh_openspec_snapshot(cx);
@@ -33934,6 +34578,30 @@ fn now_unix_i64() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+pub(crate) fn orca_now() -> u64 {
+    now_unix_i64() as u64
+}
+
+fn inline_review_path(ws: WorkspaceId) -> PathBuf {
+    arbiter_home().join("workspaces").join(ws.to_string()).join("inline-review-drafts.json")
+}
+
+fn load_inline_reviews(ws: WorkspaceId) -> anyhow::Result<Vec<InlineReviewDraft>> {
+    match fs::read(inline_review_path(ws)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn persist_inline_reviews(ws: WorkspaceId, drafts: &[InlineReviewDraft]) -> anyhow::Result<()> {
+    arbiter_workspace::atomic_write_bytes(&inline_review_path(ws), &serde_json::to_vec_pretty(drafts)?, true)
+}
+
+fn safe_review_pty_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).collect()
 }
 
 /// 判定非人工、非人类认领的 `Doing` 任务执行终端是否已离线/不存在（孤儿 `Doing`）
@@ -36099,9 +36767,21 @@ mod tests {
         assert_eq!(load_terminal_prefs_from(&path).font_size, 13.0);
 
         // 4. 往返保存读取（含越界保存时夹紧）
-        save_terminal_prefs_to(&path, &TerminalPrefsConfig { font_size: 16.5 });
+        save_terminal_prefs_to(
+            &path,
+            &TerminalPrefsConfig {
+                font_size: 16.5,
+                ..Default::default()
+            },
+        );
         assert_eq!(load_terminal_prefs_from(&path).font_size, 16.5);
-        save_terminal_prefs_to(&path, &TerminalPrefsConfig { font_size: 40.0 });
+        save_terminal_prefs_to(
+            &path,
+            &TerminalPrefsConfig {
+                font_size: 40.0,
+                ..Default::default()
+            },
+        );
         assert_eq!(load_terminal_prefs_from(&path).font_size, 28.0);
 
         let _ = fs::remove_dir_all(&base);
