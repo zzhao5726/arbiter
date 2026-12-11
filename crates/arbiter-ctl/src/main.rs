@@ -8,6 +8,8 @@ use arbiter_swarm::{
 };
 use uuid::Uuid;
 
+mod library;
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("错误: {err:#}");
@@ -25,8 +27,19 @@ fn run() -> Result<()> {
         println!("arbiter-ctl {}", arbiter_workspace::CURRENT_VERSION);
         return Ok(());
     }
+    if args[0] == "library" && args.get(1).is_none_or(|arg| matches!(arg.as_str(), "--help" | "-h" | "help")) {
+        library::print_help();
+        return Ok(());
+    }
 
     arbiter_workspace::check_startup_schema_guard(false)?;
+
+    match args[0].as_str() {
+        "library" => return library::run(&args[1..]),
+        "memory-mcp" => return library::serve_memory(&args[1..]),
+        "gateway" => return run_gateway(&args[1..]),
+        _ => {}
+    }
 
     if args[0] == "hook" {
         run_hook(args.get(1).map(String::as_str).unwrap_or(""));
@@ -139,6 +152,99 @@ fn run() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&data)?);
     }
     Ok(())
+}
+
+fn run_gateway(args: &[String]) -> Result<()> {
+    use arbiter_gateway::{AppFlavor, Gateway, GatewayOptions};
+    use std::process::{Command, Stdio};
+
+    if args.first().is_none_or(|action| action != "serve") {
+        bail!(
+            "用法: arbiter-ctl gateway serve [--daemon] [--home <目录>] [--flavor standard|test]"
+        );
+    }
+    let mut options = GatewayOptions::default();
+    let mut args = args[1..].iter();
+    let mut daemon = false;
+    let mut override_flavor = false;
+    let mut override_home = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--daemon" => daemon = true,
+            "--home" => {
+                options.home = std::path::absolute(args.next().context("--home 缺少目录")?)?;
+                override_home = true;
+            }
+            "--flavor" => {
+                options.flavor = match args.next().map(String::as_str) {
+                    Some("standard") => AppFlavor::Standard,
+                    Some("test") => AppFlavor::Test,
+                    _ => bail!("--flavor 必须是 standard 或 test"),
+                };
+                override_flavor = true;
+            }
+            _ => bail!("未知网关参数 {flag}"),
+        }
+    }
+    if override_flavor && !override_home {
+        bail!("指定 --flavor 时必须同时指定 --home");
+    }
+    if daemon {
+        if arbiter_gateway::GatewayControl::attach(&options.home)?.is_some() {
+            return Ok(());
+        }
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args(["gateway", "serve", "--home"])
+            .arg(&options.home)
+            .args([
+                "--flavor",
+                if options.flavor == AppFlavor::Test {
+                    "test"
+                } else {
+                    "standard"
+                },
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            child.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            child.creation_flags(0x0000_0008 | 0x0000_0200);
+        }
+        let mut child = child.spawn()?;
+        let mut exit = None;
+        for _ in 0..30 {
+            if let Ok(Some(_)) = arbiter_gateway::GatewayControl::attach(&options.home) {
+                return Ok(());
+            }
+            if exit.is_none() {
+                exit = child.try_wait()?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(status) = exit {
+            bail!("网关宿主启动退出 {status}");
+        }
+        bail!("网关宿主启动后未通过健康检查");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            Gateway::bind(options)
+                .await?
+                .serve(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+        })
 }
 
 fn parse_task(args: &[String]) -> Result<IpcRequest> {
@@ -1223,6 +1329,9 @@ fn print_help() {
 通用选项:
   -V, --version                                          显示版本信息
   -h, --help                                             显示此帮助信息
+  library --help                                         查看资源库管理命令
+  memory-mcp                                             通过标准输入输出提供记忆 MCP
+  gateway serve [--daemon]                               启动本地路由网关
 
 推荐 Spec 协同命令:
   arbiter-ctl spec status                                查看当前变更、阶段与任务归属

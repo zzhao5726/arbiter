@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{ArbiterApp, MainTab, RenameTarget, TerminalLayout};
+use crate::terminal_view::TerminalBroadcast;
 use crate::ui_tokens;
 
 static SWARM_LAUNCH_MODELS: OnceLock<Mutex<HashMap<(uuid::Uuid, String), Option<String>>>> =
@@ -79,6 +80,22 @@ pub fn render_swarm_view(
         && let Some(first) = terminals.first()
     {
         app.activate_workspace_terminal(ws_id, Some(first.agent_name.clone()));
+    }
+    let visible_terms = select_visible_terminals(
+        &terminals,
+        app.active_terminal.as_deref(),
+        app.terminal_layout,
+        app.collab_pair_names.as_ref(),
+    );
+    let broadcasting = cx
+        .try_global::<TerminalBroadcast>()
+        .is_some_and(|state| state.matches(&visible_terms));
+    if !broadcasting
+        && cx
+            .try_global::<TerminalBroadcast>()
+            .is_some_and(|state| !state.targets.is_empty())
+    {
+        cx.set_global(TerminalBroadcast::default());
     }
 
     let available_providers = app.plugin_host.available_providers();
@@ -715,9 +732,51 @@ pub fn render_swarm_view(
                     .child(split_btn.on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_dual_terminal_layout(window, cx);
                     })))
-            }),
+            })
+            .when(
+                visible_terms.len() > 1 && visible_terms.iter().all(|term| term.is_alive()),
+                |el| {
+                    let targets = visible_terms.iter().map(Arc::downgrade).collect::<Vec<_>>();
+                    let button = Button::new("terminal-broadcast")
+                        .with_size(Size::XSmall)
+                        .label(if broadcasting {
+                            "停止广播输入"
+                        } else {
+                            "广播输入"
+                        });
+                    el.child(
+                        if broadcasting {
+                            button.secondary()
+                        } else {
+                            button.ghost()
+                        }
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.set_global(TerminalBroadcast {
+                                targets: if broadcasting {
+                                    Vec::new()
+                                } else {
+                                    targets.clone()
+                                },
+                            });
+                            cx.notify();
+                        })),
+                    )
+                },
+            ),
     );
     root = root.child(top_bar);
+    if broadcasting {
+        let danger = ui_tokens::semantic_danger(&theme);
+        root = root.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(danger)
+                .bg(danger.opacity(0.12))
+                .child("广播输入中 · 键盘输入将同步到两个终端"),
+        );
+    }
 
     // 6 跳熔断横幅（语义柔和底色，明暗双模式高可读）
     if is_broken {
@@ -879,13 +938,6 @@ pub fn render_swarm_view(
     }
 
     // 中部：全宽终端工作区
-    let visible_terms = select_visible_terminals(
-        &terminals,
-        app.active_terminal.as_deref(),
-        app.terminal_layout,
-        app.collab_pair_names.as_ref(),
-    );
-
     let grid = if visible_terms.is_empty() {
         v_flex()
             .size_full()
@@ -939,8 +991,16 @@ pub fn render_swarm_view(
     } else {
         match app.terminal_layout {
             TerminalLayout::Single => {
-                let pane =
-                    render_terminal_pane(app, &visible_terms[0], ws_id, false, &theme, window, cx);
+                let pane = render_terminal_pane(
+                    app,
+                    &visible_terms[0],
+                    ws_id,
+                    false,
+                    false,
+                    &theme,
+                    window,
+                    cx,
+                );
                 if tokens.is_dark {
                     pane.into_any_element()
                 } else {
@@ -963,7 +1023,8 @@ pub fn render_swarm_view(
             TerminalLayout::Dual => {
                 let mut split = h_resizable("swarm-dual-grid");
                 for t in visible_terms.iter().take(2) {
-                    let pane = render_terminal_pane(app, t, ws_id, true, &theme, window, cx);
+                    let pane =
+                        render_terminal_pane(app, t, ws_id, true, broadcasting, &theme, window, cx);
                     split = split.child(
                         resizable_panel()
                             .size_range(px(220.)..Pixels::MAX)
@@ -990,6 +1051,7 @@ fn render_terminal_pane(
     term: &Arc<ManagedTerminal>,
     ws_id: uuid::Uuid,
     show_pane_header: bool,
+    broadcasting: bool,
     theme: &gpui_kit::component::Theme,
     window: &mut Window,
     cx: &mut Context<ArbiterApp>,
@@ -1001,11 +1063,12 @@ fn render_terminal_pane(
     let term_state = term.agent_state();
     let term_view = app.ensure_terminal_view(ws_id, term, cx);
     let fh = term_view.read(cx).focus_handle.clone();
-    let has_kb_focus = fh.is_focused(window);
-    term.set_focused(has_kb_focus);
+    let has_kb_focus = window.is_window_active() && fh.is_focused(window);
 
     let tokens = ui_tokens::UiTokens::from_theme(theme);
-    let term_pal = tokens.terminal;
+    let palette = ui_tokens::terminal_theme_palette(&app.terminal_prefs.theme_id, tokens.is_dark);
+    let term_pal = tokens.terminal.with_terminal_theme(palette);
+    let dim_pane = app.terminal_prefs.dim_inactive_panes && show_pane_header && !has_kb_focus;
     let agent_click = agent_name.clone();
     let agent_copy = agent_name.clone();
     let agent_rename = agent_name.clone();
@@ -1027,6 +1090,9 @@ fn render_terminal_pane(
                 } else {
                     term_pal.pane_border
                 })
+        })
+        .when(broadcasting, |el| {
+            el.border_2().border_color(tokens.danger.fg)
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -1164,7 +1230,16 @@ fn render_terminal_pane(
         );
     }
 
-    pane.child(div().flex_1().overflow_hidden().child(term_view))
+    pane.child(
+        div()
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .child(term_view)
+            .when(dim_pane, |el| {
+                el.child(div().absolute().inset_0().bg(rgb(0x000000).opacity(0.12)))
+            }),
+    )
 }
 
 fn select_visible_terminals(

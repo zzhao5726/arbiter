@@ -200,6 +200,20 @@ pub fn discover_native_sessions(
     mounted_repos: &[PathBuf],
     root_dir: &Path,
 ) -> Vec<NativeCliSession> {
+    discover_sessions(workspace_cwd, mounted_repos, root_dir, false)
+}
+
+/// 全局会话中心按需扫描完整索引；不扩大侧栏和既有弹窗的扫描开销。
+pub fn discover_session_catalog() -> Vec<NativeCliSession> {
+    discover_sessions(Path::new(""), &[], Path::new(""), true)
+}
+
+fn discover_sessions(
+    workspace_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+    full: bool,
+) -> Vec<NativeCliSession> {
     let mut out = Vec::new();
     let Some(home) = user_home_dir() else {
         return out;
@@ -210,18 +224,21 @@ pub fn discover_native_sessions(
         workspace_cwd,
         mounted_repos,
         root_dir,
+        full,
     ));
     out.extend(scan_claude_sessions(
         &home,
         workspace_cwd,
         mounted_repos,
         root_dir,
+        full,
     ));
     out.extend(scan_codex_sessions(
         &home,
         workspace_cwd,
         mounted_repos,
         root_dir,
+        full,
     ));
     out.extend(scan_grok_sessions(
         &home,
@@ -246,6 +263,7 @@ pub fn discover_native_sessions(
         workspace_cwd,
         mounted_repos,
         root_dir,
+        full,
     ));
 
     out.sort_by(|a, b| {
@@ -346,6 +364,87 @@ pub fn query_session_title(
     }
 }
 
+/// 读取受支持原生会话最后一条助手正文，供显式开启的会话蒸馏使用。
+pub fn read_native_assistant_summary(
+    provider_id: &str,
+    session_id: &str,
+    cwd: &Path,
+) -> std::io::Result<Option<String>> {
+    use std::io;
+    const MAX_TAIL: u64 = 2 * 1024 * 1024;
+    const MAX_SUMMARY: usize = 8000;
+
+    if !is_safe_native_session_id(session_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "原生会话 ID 无效"));
+    }
+    let Some(home) = user_home_dir() else { return Ok(None); };
+    let path = match provider_id {
+        "claude" => find_claude_session_file(&home, session_id, Some(cwd)),
+        "codex" => find_codex_rollout(&home.join(".codex/sessions"), session_id, 5),
+        _ => None,
+    };
+    let Some(path) = path else { return Ok(None); };
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Ok(None);
+    }
+    let mut file = fs::File::open(path)?;
+    let offset = file.metadata()?.len().saturating_sub(MAX_TAIL);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut contents = Vec::new();
+    file.take(MAX_TAIL).read_to_end(&mut contents)?;
+    let mut lines = contents.split(|byte| *byte == b'\n');
+    if offset != 0 {
+        lines.next();
+    }
+    for line in lines.rev() {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else { continue; };
+        let content = match provider_id {
+            "claude" if event["type"] == "assistant" && event["message"]["role"] == "assistant" => {
+                event["message"]["content"].as_array()
+            }
+            "codex" if event["type"] == "response_item" && event["payload"]["type"] == "message"
+                && event["payload"]["role"] == "assistant" => {
+                event["payload"]["content"].as_array()
+            }
+            _ => None,
+        };
+        let Some(content) = content else { continue; };
+        let text = content.iter().filter_map(|block| {
+            if matches!(block["type"].as_str(), Some("text" | "output_text")) {
+                block["text"].as_str()
+            } else {
+                None
+            }
+        }).collect::<Vec<_>>().join("\n");
+        let text = text.trim();
+        if !text.is_empty() {
+            return Ok(Some(text[..text.floor_char_boundary(MAX_SUMMARY)].to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub fn supports_native_session_rename(provider_id: &str) -> bool {
+    matches!(provider_id, "agy" | "claude" | "codex" | "opencode")
+}
+
+pub fn supports_native_session_delete(provider_id: &str) -> bool {
+    matches!(provider_id, "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "gemini" | "opencode")
+}
+
+pub fn is_safe_native_session_id(sid: &str) -> bool {
+    sid.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn verify_session_storage_path(path: &Path, root: &Path) -> Result<()> {
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(root.canonicalize()?) || path.symlink_metadata()?.is_symlink() {
+        bail!("会话路径不在预期存储目录内");
+    }
+    Ok(())
+}
+
 /// 同步修改底层原生 CLI 会话标题；若该 Agent 暂不支持原生改名则返回 Ok(false)，由调用方仅保存 Arbiter 本地名称
 pub fn rename_native_session(
     provider_id: &str,
@@ -355,8 +454,8 @@ pub fn rename_native_session(
 ) -> Result<bool> {
     let sid = session_id.trim();
     let title = new_title.trim();
-    if sid.is_empty() {
-        bail!("会话 ID 不能为空");
+    if !is_safe_native_session_id(sid) {
+        bail!("无效会话 ID");
     }
     if title.is_empty() {
         bail!("会话名称不能为空");
@@ -414,7 +513,7 @@ pub fn native_session_exists(provider_id: &str, session_id: &str) -> bool {
                     };
                 }
             }
-            find_file_containing_name(&codex_dir.join("sessions"), sid, "jsonl", 5).is_some()
+            find_codex_rollout(&codex_dir.join("sessions"), sid, 5).is_some()
         }
         "grok" => find_grok_session_dir(&home, sid).is_some(),
         "cursor-agent" => find_cursor_session_dir(&home, sid).is_some(),
@@ -427,8 +526,8 @@ pub fn native_session_exists(provider_id: &str, session_id: &str) -> bool {
 /// 通过 CLI 原生能力或本地会话存储删除指定会话；暂不支持原生删除的 Agent 返回 Ok(false)
 pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool> {
     let sid = session_id.trim();
-    if sid.is_empty() {
-        bail!("会话 ID 不能为空");
+    if !is_safe_native_session_id(sid) {
+        bail!("无效会话 ID");
     }
     match provider_id {
         "agy" => {
@@ -437,8 +536,14 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
             };
             let home = user_home_dir().context("无法定位用户主目录")?;
             let agy_dir = home.join(".gemini").join("antigravity-cli");
+            if !is_valid_top_level_agy_session(&home, sid) {
+                bail!("未找到可删除的 Antigravity 顶层会话");
+            }
             let ann_path = agy_dir.join("annotations").join(format!("{sid}.pbtxt"));
             let db_path = agy_dir.join("conversation_summaries.db");
+            if ann_path.is_file() {
+                verify_session_storage_path(&ann_path, &agy_dir)?;
+            }
 
             let mut cmd = Command::new(bin);
             if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
@@ -465,7 +570,7 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
             let conv_dir = agy_dir.join("conversations");
             let conv_db = conv_dir.join(format!("{sid}.db"));
             let conv_pb = conv_dir.join(format!("{sid}.pb"));
-            if out.status.success() && (conv_db.is_file() || conv_pb.is_file()) {
+            if conv_db.is_file() || conv_pb.is_file() {
                 bail!("agy 会话文件未能删除，可能仍被占用");
             }
 
@@ -491,16 +596,15 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
             };
             let target_name = format!("{sid}.jsonl");
             let proj_root = home.join(".claude").join("projects");
-            if let Ok(dirs) = fs::read_dir(&proj_root) {
-                for dir in dirs.flatten() {
-                    let p = dir.path().join(&target_name);
-                    if p.is_file() {
-                        fs::remove_file(p)?;
-                        return Ok(true);
-                    }
-                }
+            let mut matches = fs::read_dir(&proj_root)?.flatten()
+                .map(|dir| dir.path().join(&target_name)).filter(|path| path.is_file());
+            let target = matches.next().context("未找到对应 Claude 会话文件")?;
+            if matches.next().is_some() {
+                bail!("找到多个同 ID 的 Claude 文件，已取消删除");
             }
-            bail!("未找到对应 Claude 会话文件");
+            verify_session_storage_path(&target, &proj_root)?;
+            fs::remove_file(target)?;
+            Ok(true)
         }
         "codex" => {
             let Some(home) = user_home_dir() else {
@@ -513,27 +617,30 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
 
             let mut had_db_row = false;
             let mut removed_file = false;
-            if db_path.is_file()
-                && let Some(rows) = run_sqlite_json(
-                    &db_path,
-                    &format!("SELECT rollout_path FROM threads WHERE id = '{escaped}' LIMIT 1;"),
-                )
-                && let Some(row) = rows.first()
-            {
+            let rows = if db_path.is_file() {
+                run_sqlite_json(&db_path, &format!("SELECT rollout_path FROM threads WHERE id = '{escaped}' LIMIT 1;"))
+                    .context("无法核对 Codex 本地索引，已取消删除")?
+            } else { Vec::new() };
+            if let Some(row) = rows.first() {
                 had_db_row = true;
                 if let Some(rp) = row.get("rollout_path").and_then(|v| v.as_str()) {
                     let trimmed = rp.trim();
                     if !trimmed.is_empty() {
                         let p = Path::new(trimmed);
                         if p.is_file() {
+                            verify_session_storage_path(p, &root)?;
+                            if !codex_rollout_matches_id(p, sid) {
+                                bail!("Codex 会话文件与指定 ID 不一致");
+                            }
                             fs::remove_file(p)?;
                             removed_file = true;
                         }
                     }
                 }
             }
-            if !removed_file && let Some(found) = find_file_containing_name(&root, sid, "jsonl", 5)
+            if !removed_file && let Some(found) = find_codex_rollout(&root, sid, 5)
             {
+                verify_session_storage_path(&found, &root)?;
                 fs::remove_file(found)?;
                 removed_file = true;
             }
@@ -541,9 +648,9 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
                 run_sqlite_exec(
                     &db_path,
                     &format!(
-                        "PRAGMA foreign_keys = ON;\n\
+                        "PRAGMA foreign_keys = ON;\nBEGIN IMMEDIATE;\n\
                          DELETE FROM thread_dynamic_tools WHERE thread_id = '{escaped}';\n\
-                         DELETE FROM threads WHERE id = '{escaped}';"
+                         DELETE FROM threads WHERE id = '{escaped}';\nCOMMIT;"
                     ),
                 )?;
             }
@@ -561,16 +668,18 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
                 if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
                     cmd.env("PATH", joined);
                 }
-                if let Ok(out) = cmd.args(["sessions", "delete", sid]).output()
-                    && out.status.success()
-                {
-                    if let Some(dir) = find_grok_session_dir(&home, sid) {
-                        let _ = fs::remove_dir_all(dir);
-                    }
-                    return Ok(true);
+                let out = cmd.args(["sessions", "delete", sid]).output()?;
+                if !out.status.success() {
+                    bail!("Grok CLI 未确认删除：{}", String::from_utf8_lossy(&out.stderr).trim());
                 }
+                if let Some(dir) = find_grok_session_dir(&home, sid) {
+                    verify_session_storage_path(&dir, &grok_sessions_root(&home))?;
+                    fs::remove_dir_all(dir)?;
+                }
+                return Ok(true);
             }
             if let Some(dir) = find_grok_session_dir(&home, sid) {
+                verify_session_storage_path(&dir, &grok_sessions_root(&home))?;
                 fs::remove_dir_all(dir)?;
                 return Ok(true);
             }
@@ -581,6 +690,7 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
                 bail!("无法定位用户主目录");
             };
             if let Some(dir) = find_cursor_session_dir(&home, sid) {
+                verify_session_storage_path(&dir, &home.join(".cursor/chats"))?;
                 fs::remove_dir_all(dir)?;
                 return Ok(true);
             }
@@ -591,6 +701,7 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
                 bail!("无法定位用户主目录");
             };
             if let Some(file) = find_gemini_session_file(&home, sid) {
+                verify_session_storage_path(&file, &home.join(".gemini/tmp"))?;
                 fs::remove_file(file)?;
                 return Ok(true);
             }
@@ -612,6 +723,7 @@ fn scan_agy_sessions(
     workspace_cwd: &Path,
     mounted_repos: &[PathBuf],
     root_dir: &Path,
+    full: bool,
 ) -> Vec<NativeCliSession> {
     let agy_dir = home.join(".gemini").join("antigravity-cli");
     let history_cwds = load_agy_history_cwds(&agy_dir.join("history.jsonl"));
@@ -620,12 +732,12 @@ fn scan_agy_sessions(
     if db_path.is_file()
         && let Some(rows) = run_sqlite_json(
             &db_path,
-            "SELECT conversation_id, title, preview, workspace_uris, \
+            &format!("SELECT conversation_id, title, preview, workspace_uris, \
              CAST(strftime('%s', last_modified_time) AS INTEGER) AS ts \
              FROM conversation_summaries \
              WHERE parent_conversation_id = '' AND killed = 0 \
              AND NOT (step_count = 0 AND last_modified_time LIKE '0001-01-01%') \
-             ORDER BY last_modified_time DESC LIMIT 300;",
+             ORDER BY last_modified_time DESC{};", scan_limit(full)),
         )
     {
         let mut sessions = Vec::new();
@@ -808,7 +920,7 @@ fn scan_agy_sessions_cli_fallback(
     sessions
 }
 
-fn load_agy_history_cwds(history_path: &Path) -> HashMap<String, PathBuf> {
+pub(crate) fn load_agy_history_cwds(history_path: &Path) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     for line in read_tail_lines(history_path, 262_144) {
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -824,7 +936,7 @@ fn load_agy_history_cwds(history_path: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
-fn parse_workspace_uri_paths(raw_json: &str) -> Vec<PathBuf> {
+pub(crate) fn parse_workspace_uri_paths(raw_json: &str) -> Vec<PathBuf> {
     let Ok(arr) = serde_json::from_str::<Vec<String>>(raw_json) else {
         return Vec::new();
     };
@@ -989,6 +1101,7 @@ fn scan_claude_sessions(
     workspace_cwd: &Path,
     mounted_repos: &[PathBuf],
     root_dir: &Path,
+    full: bool,
 ) -> Vec<NativeCliSession> {
     let proj_root = home.join(".claude").join("projects");
     let Ok(project_dirs) = fs::read_dir(&proj_root) else {
@@ -1048,7 +1161,9 @@ fn scan_claude_sessions(
     }
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    candidates.truncate(200);
+    if !full {
+        candidates.truncate(200);
+    }
 
     let mut sessions = Vec::with_capacity(candidates.len());
     for (enc_matches, sort_ts, path, stem, encoded_name) in candidates {
@@ -1073,7 +1188,9 @@ fn scan_claude_sessions(
     }
 
     sessions.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts));
-    sessions.truncate(160);
+    if !full {
+        sessions.truncate(160);
+    }
     sessions
 }
 
@@ -1198,6 +1315,7 @@ fn scan_codex_sessions(
     workspace_cwd: &Path,
     mounted_repos: &[PathBuf],
     root_dir: &Path,
+    full: bool,
 ) -> Vec<NativeCliSession> {
     let codex_dir = home.join(".codex");
     let index_titles = load_codex_index_titles(&codex_dir.join("session_index.jsonl"));
@@ -1206,9 +1324,9 @@ fn scan_codex_sessions(
     if db_path.is_file()
         && let Some(rows) = run_sqlite_json(
             &db_path,
-            "SELECT id, cwd, rollout_path, \
+            &format!("SELECT id, cwd, rollout_path, \
              COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message) AS title, \
-             updated_at FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 300;",
+             updated_at FROM threads WHERE archived = 0 ORDER BY updated_at DESC{};", scan_limit(full)),
         )
     {
         let mut sessions = Vec::new();
@@ -1268,7 +1386,9 @@ fn scan_codex_sessions(
     let mut jsonl_files = Vec::new();
     collect_recent_jsonl(&root, 4, &mut jsonl_files);
     jsonl_files.sort_by(|a, b| file_mtime_secs(b).cmp(&file_mtime_secs(a)));
-    jsonl_files.truncate(60);
+    if !full {
+        jsonl_files.truncate(60);
+    }
 
     let mut sessions = Vec::new();
     for path in jsonl_files {
@@ -1719,7 +1839,16 @@ fn collect_recent_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn find_file_containing_name(dir: &Path, needle: &str, ext: &str, depth: usize) -> Option<PathBuf> {
+fn codex_rollout_matches_id(path: &Path, sid: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        name.strip_prefix("rollout-")
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .and_then(|name| name.strip_suffix(sid))
+            .is_some_and(|prefix| prefix.len() == 20 && prefix.ends_with('-'))
+    })
+}
+
+fn find_codex_rollout(dir: &Path, sid: &str, depth: usize) -> Option<PathBuf> {
     if depth == 0 {
         return None;
     }
@@ -1727,14 +1856,10 @@ fn find_file_containing_name(dir: &Path, needle: &str, ext: &str, depth: usize) 
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            if let Some(hit) = find_file_containing_name(&p, needle, ext, depth - 1) {
+            if let Some(hit) = find_codex_rollout(&p, sid, depth - 1) {
                 return Some(hit);
             }
-        } else if p.extension().and_then(|s| s.to_str()) == Some(ext)
-            && p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.contains(needle))
-        {
+        } else if codex_rollout_matches_id(&p, sid) {
             return Some(p);
         }
     }
@@ -1781,7 +1906,7 @@ fn normalize_unix_ts(raw: u64) -> u64 {
     }
 }
 
-fn json_ts_secs(v: Option<&Value>) -> u64 {
+pub(crate) fn json_ts_secs(v: Option<&Value>) -> u64 {
     let Some(val) = v else {
         return 0;
     };
@@ -2251,7 +2376,7 @@ fn read_gemini_session_meta(
     Some((sid, title, proj_cwd, ts))
 }
 
-fn read_gemini_proj_cwd(proj_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn read_gemini_proj_cwd(proj_dir: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(proj_dir.join(".project_root")).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
@@ -2271,9 +2396,6 @@ fn find_gemini_session_file(home: &Path, sid: &str) -> Option<PathBuf> {
             let fp = f.path();
             if fp.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
-            }
-            if fp.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.contains(sid)) {
-                return Some(fp);
             }
             if let Some((parsed_sid, _, _, _)) = read_gemini_session_meta(&fp, None)
                 && parsed_sid == sid
@@ -2375,7 +2497,7 @@ fn query_gemini_title(home: &Path, sid: &str) -> Option<String> {
     read_gemini_session_meta(&file, None).map(|(_, t, _, _)| t)
 }
 
-fn opencode_db_path(home: &Path) -> PathBuf {
+pub(crate) fn opencode_db_path(home: &Path) -> PathBuf {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -2388,6 +2510,7 @@ fn scan_opencode_sessions(
     workspace_cwd: &Path,
     mounted_repos: &[PathBuf],
     root_dir: &Path,
+    full: bool,
 ) -> Vec<NativeCliSession> {
     let db_path = opencode_db_path(home);
     if !db_path.is_file() {
@@ -2395,7 +2518,7 @@ fn scan_opencode_sessions(
     }
     let Some(rows) = run_sqlite_json(
         &db_path,
-        "SELECT id, directory, title, time_updated FROM session ORDER BY time_updated DESC LIMIT 300;",
+        &format!("SELECT id, directory, title, time_updated FROM session ORDER BY time_updated DESC{};", scan_limit(full)),
     ) else {
         return Vec::new();
     };
@@ -2432,6 +2555,10 @@ fn scan_opencode_sessions(
         ));
     }
     out
+}
+
+fn scan_limit(full: bool) -> &'static str {
+    if full { "" } else { " LIMIT 300" }
 }
 
 fn detect_opencode_session(

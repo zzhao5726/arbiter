@@ -69,6 +69,128 @@ pub struct TerminalPalette {
     pub context_menu_border: Hsla,
 }
 
+pub fn terminal_theme_palette(id: &str, dark: bool) -> arbiter_swarm::terminal::TerminalPalette {
+    use arbiter_swarm::terminal::TerminalPalette as Palette;
+    let id = if id == "system-auto" {
+        if dark { "arbiter-dark" } else { "github-light" }
+    } else {
+        id
+    };
+    let (fg, bg, cursor, ansi) = match id {
+        "catppuccin-mocha" => (
+            0xcdd6f4,
+            0x1e1e2e,
+            0xf5e0dc,
+            [
+                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
+            ],
+        ),
+        "catppuccin-latte" => (
+            0x4c4f69,
+            0xeff1f5,
+            0xdc8a78,
+            [
+                0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be,
+                0x6c6f85, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xbcc0cc,
+            ],
+        ),
+        "tokyo-night" => (
+            0xc0caf5,
+            0x1a1b26,
+            0xc0caf5,
+            [
+                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+            ],
+        ),
+        "one-dark" => (
+            0xabb2bf,
+            0x282c34,
+            0x528bff,
+            [
+                0x282c34, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
+            ],
+        ),
+        "github-light" => (
+            0x24292f,
+            0xffffff,
+            0x0969da,
+            [
+                0x24292f, 0xcf222e, 0x116329, 0x4d2d00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
+                0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
+            ],
+        ),
+        _ => return Palette::default(),
+    };
+    Palette {
+        fg,
+        bg,
+        cursor,
+        ansi,
+    }
+}
+
+impl TerminalPalette {
+    pub fn with_terminal_theme(
+        mut self,
+        palette: arbiter_swarm::terminal::TerminalPalette,
+    ) -> Self {
+        self.canvas_bg = rgb(palette.bg).into();
+        self.fg_primary = rgb(palette.fg).into();
+        self.fg_secondary = self.fg_primary.opacity(0.8);
+        self.fg_muted = self.fg_primary.opacity(0.58);
+        self.cursor_bg = rgb(palette.cursor).into();
+        self.pane_header_bg = self.canvas_bg;
+        self
+    }
+}
+
+pub fn terminal_contrast(fg: u32, bg: u32, threshold: f32) -> u32 {
+    if threshold <= 1.0 || fg == bg {
+        return fg;
+    }
+    let channels = |color: u32| [(color >> 16) & 255, (color >> 8) & 255, color & 255];
+    let linear = |value: u32| {
+        let v = value as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let brightness = |color| {
+        let [r, g, b] = channels(color).map(linear);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let background = brightness(bg);
+    let contrast = |color| {
+        let fg = brightness(color);
+        (fg.max(background) + 0.05) / (fg.min(background) + 0.05)
+    };
+    if contrast(fg) >= threshold {
+        return fg;
+    }
+    let lighten = contrast(0xffffff) >= contrast(0);
+    let target = if lighten { 255.0 } else { 0.0 };
+    let blend = |ratio: f32| {
+        let [r, g, b] =
+            channels(fg).map(|v| (v as f32 + (target - v as f32) * ratio).round() as u32);
+        (r << 16) | (g << 8) | b
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..10 {
+        let mid = (low + high) / 2.0;
+        if contrast(blend(mid)) >= threshold {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    blend(high)
+}
+
 #[derive(Clone, Copy)]
 pub struct UiTokens {
     pub is_dark: bool,

@@ -445,6 +445,7 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
             role: "coder".to_string(),
             provider_id: "shell".to_string(),
             provider_name: "Shell".to_string(),
+            cli_version_at_spawn: None,
             cwd: pty_cwd.clone(),
             model: None,
             phase_tag: None,
