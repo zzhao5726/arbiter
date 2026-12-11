@@ -1,10 +1,16 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arbiter_swarm::terminal::{
+    MouseTrackingMode, ProgressState, PromptMarkKind, TerminalRow, UnderlineStyle as TerminalUnderline,
+    local_file_uri_path,
+};
 use arbiter_swarm::{
     ManagedTerminal, SwarmHub, TerminalCursorShape, TerminalSearchMatch, TerminalSearchOptions,
     TerminalSnapshot,
@@ -19,7 +25,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, Theme, h_flex, v
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::state::ArbiterApp;
+use crate::state::{ArbiterApp, OptionAsMeta, TerminalCursorStyle, TerminalPrefsConfig};
 use crate::ui_tokens;
 
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
@@ -59,11 +65,33 @@ const INNER_EDGE_BAND_PX: f32 = 8.0;
 const SCROLLBAR_GUTTER_W: f32 = 10.0;
 const SCROLLBAR_MIN_THUMB_H: f32 = 24.0;
 const CONTEXT_MENU_W: f32 = 184.0;
-const CONTEXT_MENU_H: f32 = 220.0;
+const CONTEXT_MENU_H: f32 = 330.0;
+
+#[derive(Default)]
+pub(crate) struct TerminalBroadcast {
+    pub(crate) targets: Vec<Weak<ManagedTerminal>>,
+}
+
+impl Global for TerminalBroadcast {}
+
+impl TerminalBroadcast {
+    pub(crate) fn matches(&self, terminals: &[Arc<ManagedTerminal>]) -> bool {
+        terminals.len() > 1
+            && self.targets.len() == terminals.len()
+            && terminals.iter().all(|terminal| {
+                terminal.is_alive()
+                    && self
+                        .targets
+                        .iter()
+                        .any(|target| target.ptr_eq(&Arc::downgrade(terminal)))
+            })
+    }
+}
 
 struct TerminalPrepaint {
     snap: Arc<TerminalSnapshot>,
     selection: Option<((isize, usize), (isize, usize))>,
+    column_selection: bool,
     search_matches: Vec<TerminalSearchMatch>,
     search_current_match: Option<TerminalSearchMatch>,
     cell_w: f32,
@@ -72,6 +100,48 @@ struct TerminalPrepaint {
     pad_y: f32,
     base_font: Font,
     font_size: Pixels,
+    shaped_rows: Vec<Arc<Vec<PreparedSpan>>>,
+}
+
+struct PreparedSpan {
+    start: usize,
+    width: usize,
+    fg: Hsla,
+    underline: TerminalUnderline,
+    underline_color: Hsla,
+    text: Vec<(usize, ShapedLine)>,
+    graphics: Vec<(usize, char)>,
+}
+
+#[derive(Default)]
+struct TerminalLineCache {
+    rows: HashMap<u64, (u64, Arc<Vec<PreparedSpan>>)>,
+    access_order: BTreeMap<u64, u64>,
+    generation: u64,
+}
+
+impl TerminalLineCache {
+    fn get_or_shape(
+        &mut self,
+        key: u64,
+        shape: impl FnOnce() -> Vec<PreparedSpan>,
+    ) -> Arc<Vec<PreparedSpan>> {
+        self.generation += 1;
+        let entry = self
+            .rows
+            .entry(key)
+            .or_insert_with(|| (self.generation, Arc::new(shape())));
+        self.access_order.remove(&entry.0);
+        entry.0 = self.generation;
+        let result = entry.1.clone();
+        self.access_order.insert(self.generation, key);
+        if self.rows.len() > 2048
+            && let Some((_, oldest)) = self.access_order.pop_first()
+        {
+            self.rows.remove(&oldest);
+        }
+        result
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,15 +175,21 @@ pub struct TerminalView {
     pub hub: Arc<SwarmHub>,
     pub focus_handle: FocusHandle,
     pub app: WeakEntity<ArbiterApp>,
+    focus_subscriptions: Option<[Subscription; 2]>,
     ime_preedit: Option<String>,
     ime_selected_utf16: Range<usize>,
     ime_cursor_bounds: Option<Bounds<Pixels>>,
+    blink_visible: bool,
+    blink_task: Option<Task<()>>,
     last_pty_size: (u16, u16),
+    last_pty_pixels: (u16, u16),
+    line_cache: TerminalLineCache,
     cell_metrics: (f32, f32, f32, f32),
     last_bounds: Option<Bounds<Pixels>>,
     sel_anchor: Option<(isize, usize)>,
     sel_head: Option<(isize, usize)>,
     selection_active: bool,
+    column_selection: bool,
     is_selecting: bool,
     drag_start_y: Option<f32>,
     last_drag_pos: Option<Point<Pixels>>,
@@ -125,6 +201,10 @@ pub struct TerminalView {
     last_hover_probe: Option<(usize, usize, u64)>,
     last_mouse_pos: Option<Point<Pixels>>,
     link_modifier_held: bool,
+    reported_mouse: Option<(usize, usize, u8)>,
+    kitty_pressed: HashMap<String, Keystroke>,
+    last_modifiers: Modifiers,
+    caps_lock: bool,
     scroll_pixel_remainder: f32,
     font_size: f32,
     multi_click_guard: bool,
@@ -159,15 +239,21 @@ impl TerminalView {
             hub,
             focus_handle,
             app,
+            focus_subscriptions: None,
             ime_preedit: None,
             ime_selected_utf16: 0..0,
             ime_cursor_bounds: None,
+            blink_visible: true,
+            blink_task: None,
             last_pty_size: initial_pty_size,
+            last_pty_pixels: (0, 0),
+            line_cache: Default::default(),
             cell_metrics: (7.8, TERMINAL_LINE_HEIGHT, TERMINAL_PAD_X, TERMINAL_PAD_Y),
             last_bounds: None,
             sel_anchor: None,
             sel_head: None,
             selection_active: false,
+            column_selection: false,
             is_selecting: false,
             drag_start_y: None,
             last_drag_pos: None,
@@ -179,6 +265,10 @@ impl TerminalView {
             last_hover_probe: None,
             last_mouse_pos: None,
             link_modifier_held: false,
+            reported_mouse: None,
+            kitty_pressed: Default::default(),
+            last_modifiers: Modifiers::default(),
+            caps_lock: false,
             scroll_pixel_remainder: 0.0,
             font_size: TERMINAL_FONT_SIZE,
             multi_click_guard: false,
@@ -198,10 +288,12 @@ impl TerminalView {
 
     /// 替换为新的托管终端实例，重置尺寸与布局纪元并清理旧终端交互状态
     pub fn rebind_terminal(&mut self, term: Arc<ManagedTerminal>, cx: &mut Context<Self>) {
+        self.term.set_focused(false);
         self.agent_name = term.agent_name.clone();
         self.term = term;
         // 重置尺寸与布局纪元，强制下一帧 prepaint 向 Host 补发 ResizeTerminal
         self.last_pty_size = (0, 0);
+        self.last_pty_pixels = (0, 0);
         self.last_layout_epoch = 0;
         self.search_last_layout_epoch = 0;
         // 清理旧终端残留的选区、悬停、搜索与右键菜单状态
@@ -225,6 +317,31 @@ impl TerminalView {
             self.font_size = next;
             cx.notify();
         }
+    }
+
+    fn cursor_blink_visible(&mut self, blink: bool, cx: &mut Context<Self>) -> bool {
+        if !blink {
+            self.blink_task = None;
+            self.blink_visible = true;
+        } else if self.blink_task.is_none() {
+            self.blink_task = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(530))
+                        .await;
+                    if view
+                        .update(cx, |this, cx| {
+                            this.blink_visible = !this.blink_visible;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.blink_visible
     }
 
     pub fn open_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -390,6 +507,7 @@ impl TerminalView {
         self.sel_anchor = None;
         self.sel_head = None;
         self.selection_active = false;
+        self.column_selection = false;
         self.is_selecting = false;
         self.drag_start_y = None;
         self.last_drag_pos = None;
@@ -538,6 +656,58 @@ impl TerminalView {
             vp_top_abs + vp_row.min(snap.rows - 1) as isize,
             col.min(snap.cols - 1),
         ))
+    }
+
+    fn smart_word_range(
+        &self,
+        pos: Point<Pixels>,
+        snap: &TerminalSnapshot,
+        cx: &App,
+    ) -> Option<((isize, usize), (isize, usize))> {
+        let (row, col) = self.point_to_cell(pos)?;
+        let viewport_top =
+            snap.evicted_lines as isize + snap.history_size as isize - snap.display_offset as isize;
+        if let Some(link) = self.detect_link_at_cell(row, col, snap, cx)
+            && let (Some((first_row, first)), Some((last_row, last))) =
+                (link.segments.first(), link.segments.last())
+        {
+            return Some((
+                (viewport_top + *first_row as isize, first.start),
+                (viewport_top + *last_row as isize, last.end - 1),
+            ));
+        }
+        let row_data = snap.lines.get(row)?;
+        let custom = self
+            .app
+            .upgrade()
+            .map(|app| app.read(cx).terminal_prefs.word_separators.clone())
+            .unwrap_or_default();
+        let separators = if custom.is_empty() {
+            "\"'`<>(){}[]|,;"
+        } else {
+            &custom
+        };
+        let is_boundary = |value: char| value.is_whitespace() || separators.contains(value);
+        let (ch, _) = *row_data.cells.get(col)?;
+        if !is_boundary(ch) {
+            let mut left = col;
+            let mut right = col;
+            while left > 0
+                && (row_data.cells[left - 1].1 == 0 || !is_boundary(row_data.cells[left - 1].0))
+            {
+                left -= 1;
+            }
+            while right + 1 < row_data.cells.len()
+                && (row_data.cells[right + 1].1 == 0 || !is_boundary(row_data.cells[right + 1].0))
+            {
+                right += 1;
+            }
+            return Some((
+                (viewport_top + row as isize, left),
+                (viewport_top + row as isize, right),
+            ));
+        }
+        self.term.word_range_at(viewport_top + row as isize, col)
     }
 
     fn auto_scroll_delta(&self, pos: Point<Pixels>) -> i32 {
@@ -707,7 +877,101 @@ impl TerminalView {
 
     fn selected_text(&self) -> Option<String> {
         let ((r0, c0), (r1, c1)) = self.normalized_selection()?;
+        if self.column_selection {
+            let (c0, c1) = (c0.min(c1), c0.max(c1));
+            return Some(
+                (r0..=r1)
+                    .map(|row| {
+                        self.term
+                            .extract_grid_text(row, c0, row, c1)
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
         self.term.extract_grid_text(r0, c0, r1, c1)
+    }
+
+    fn copy_on_select(&self, cx: &mut Context<Self>) {
+        if self
+            .app
+            .upgrade()
+            .is_some_and(|app| app.read(cx).terminal_prefs.copy_on_select)
+            && let Some(text) = self.selected_text()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn send_selection_to_agent(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.selected_text() else {
+            return;
+        };
+        let targets = self
+            .hub
+            .workspace_terminals(self.ws_id)
+            .into_iter()
+            .filter(|term| term.provider_id != "shell" && term.is_alive())
+            .map(|term| term.agent_name.clone())
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            let _ = self.app.update(cx, |app, cx| {
+                app.set_notice(true, "当前工作区没有在线 Agent", cx)
+            });
+            return;
+        }
+        let buttons = std::iter::once(PromptButton::Cancel("取消".into()))
+            .chain(
+                targets
+                    .iter()
+                    .map(|name| PromptButton::Ok(format!("@{name}").into())),
+            )
+            .collect::<Vec<_>>();
+        let reply = window.prompt(PromptLevel::Info, "投递终端选区", None, &buttons, cx);
+        let hub = self.hub.clone();
+        let ws = self.ws_id;
+        let app = self.app.clone();
+        cx.spawn(async move |_, cx| {
+            if let Some(target) = reply
+                .await
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| targets.get(index))
+            {
+                let result = hub.dispatch_human_message(ws, target, text);
+                let _ = app.update(cx, |app, cx| match result {
+                    Ok(()) => app.set_notice(false, format!("选区已交给 @{target} 的投递队列"), cx),
+                    Err(error) => app.set_notice(true, format!("投递失败: {error:#}"), cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_selection_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selected_text() else {
+            return;
+        };
+        let Some(((start, _), (end, _))) = self.normalized_selection() else {
+            return;
+        };
+        let snapshot = self.term.snapshot_arc();
+        let first = snapshot.evicted_lines as isize;
+        let last = first + snapshot.history_size as isize + snapshot.rows as isize - 1;
+        let context = self
+            .term
+            .extract_grid_text(
+                (start - 20).max(first),
+                0,
+                (end + 20).min(last),
+                snapshot.cols.saturating_sub(1),
+            )
+            .unwrap_or_default();
+        let terminal = self.term.clone();
+        let _ = self.app.update(cx, |app, cx| {
+            app.open_side_chat(Some(terminal), selection, context, window, cx)
+        });
     }
 
     /// 根据光标单元格探测终端内文件超链接（支持跨行软换行、表格列折行、`~/` 与 `:line:col`）
@@ -718,6 +982,35 @@ impl TerminalView {
         snap: &TerminalSnapshot,
         cx: &App,
     ) -> Option<HoveredTermLink> {
+        if let Some(span) = snap.lines.get(row)?.spans.iter().find(|span| {
+            span.hyperlink.is_some()
+                && (span.start_col..span.start_col + span.col_len).contains(&col)
+        }) && let Some(url) = &span.hyperlink
+        {
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("mailto:")
+            {
+                return Some(HoveredTermLink {
+                    target: TermLinkTarget::Url(url.clone()),
+                    segments: vec![(row, span.start_col..span.start_col + span.col_len)],
+                });
+            }
+            if let Some(path) = local_file_uri_path(url)
+                && path.is_file()
+            {
+                return Some(HoveredTermLink {
+                    target: TermLinkTarget::File {
+                        path,
+                        line: None,
+                        col: None,
+                    },
+                    segments: vec![(row, span.start_col..span.start_col + span.col_len)],
+                });
+            }
+            return None;
+        }
         match detect_link_candidate_in_snapshot(row, col, snap)? {
             DetectedLinkCandidate::Url { url, segments } => Some(HoveredTermLink {
                 target: TermLinkTarget::Url(url),
@@ -729,11 +1022,12 @@ impl TerminalView {
                 col: col_num,
                 segments,
             } => {
+                let cwd = snap.dynamic_cwd.as_ref().unwrap_or(&self.term.cwd);
                 let search_roots = self
                     .app
                     .upgrade()
-                    .map(|ent| ent.read(cx).terminal_link_search_roots(&self.term.cwd))
-                    .unwrap_or_else(|| vec![self.term.cwd.clone()]);
+                    .map(|ent| ent.read(cx).terminal_link_search_roots(cwd))
+                    .unwrap_or_else(|| vec![cwd.clone()]);
                 let resolved = resolve_terminal_path(&raw_path, &search_roots)?;
 
                 Some(HoveredTermLink {
@@ -748,7 +1042,7 @@ impl TerminalView {
         }
     }
 
-    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+    fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rail_close_modal_open(cx) {
             return;
         }
@@ -796,8 +1090,80 @@ impl TerminalView {
             return;
         }
 
+        self.paste_terminal_text(payload, window, cx);
+    }
+
+    fn paste_terminal_text(
+        &mut self,
+        payload: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bracketed = self.term.is_bracketed_paste_enabled();
+        if !bracketed && payload.contains(['\r', '\n']) {
+            let preview: String = payload.chars().take(1600).collect();
+            let reply = window.prompt(
+                PromptLevel::Warning,
+                "粘贴多行文本可能直接执行命令",
+                Some(&preview),
+                &[
+                    PromptButton::Cancel("取消".into()),
+                    PromptButton::Ok("粘贴".into()),
+                ],
+                cx,
+            );
+            let terminal = self.term.clone();
+            cx.spawn(async move |view, cx| {
+                if reply.await.ok() == Some(1) {
+                    let _ = view.update(cx, |this, cx| {
+                        if Arc::ptr_eq(&this.term, &terminal) {
+                            this.write_terminal_bytes(payload.as_bytes(), false, false, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        } else if bracketed {
+            let text = payload.replace('\u{1b}', "");
+            self.write_terminal_bytes(
+                format!("\x1b[200~{text}\x1b[201~").as_bytes(),
+                false,
+                false,
+                cx,
+            );
+        } else {
+            self.write_terminal_bytes(payload.as_bytes(), false, false, cx);
+        }
+    }
+
+    fn send_bytes_with_submit(&mut self, bytes: &[u8], is_submit: bool, cx: &mut Context<Self>) {
+        self.write_terminal_bytes(bytes, is_submit, true, cx);
+    }
+
+    fn write_terminal_bytes(
+        &mut self,
+        bytes: &[u8],
+        is_submit: bool,
+        broadcast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
         self.clear_selection();
-        if let Ok(submitted) = self.term.paste_user_text(&payload) {
+        let scroll = self
+            .app
+            .upgrade()
+            .is_none_or(|app| app.read(cx).terminal_prefs.scroll_on_keystroke);
+        if let Ok(submitted) = self
+            .term
+            .write_user_input_with_scroll(bytes, is_submit, scroll)
+        {
+            if broadcast {
+                for peer in self.broadcast_peers(cx) {
+                    let _ = peer.write_user_input_with_scroll(bytes, is_submit, scroll);
+                }
+            }
             if submitted {
                 self.hub.record_human_submit(self.ws_id);
             }
@@ -805,16 +1171,114 @@ impl TerminalView {
         }
     }
 
-    fn send_bytes_with_submit(&mut self, bytes: &[u8], is_submit: bool, cx: &mut Context<Self>) {
-        if bytes.is_empty() {
+    fn broadcast_peers(&self, cx: &App) -> Vec<Arc<ManagedTerminal>> {
+        let Some(broadcast) = cx.try_global::<TerminalBroadcast>() else {
+            return Vec::new();
+        };
+        let active = Arc::downgrade(&self.term);
+        if !broadcast
+            .targets
+            .iter()
+            .any(|target| target.ptr_eq(&active))
+        {
+            return Vec::new();
+        }
+        let mode = self.term.snapshot_arc();
+        broadcast
+            .targets
+            .iter()
+            .filter(|target| !target.ptr_eq(&active))
+            .filter_map(Weak::upgrade)
+            .filter(|peer| {
+                let snapshot = peer.snapshot_arc();
+                peer.is_alive()
+                    && peer.workspace_id() == self.ws_id
+                    && !snapshot.waiting_user_cooldown
+                    && !peer.is_in_user_typing_cooldown()
+                    && snapshot.state != arbiter_swarm::AgentState::WaitingApproval
+                    && snapshot.kitty_keyboard_flags == mode.kitty_keyboard_flags
+                    && snapshot.bracketed_paste == mode.bracketed_paste
+                    && snapshot.app_cursor == mode.app_cursor
+            })
+            .collect()
+    }
+
+    fn report_mouse(
+        &self,
+        snap: &TerminalSnapshot,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        button: u8,
+        release: bool,
+    ) -> bool {
+        if modifiers.shift || snap.mouse_tracking == MouseTrackingMode::None {
+            return false;
+        }
+        let Some((row, col)) = self.point_to_cell(pos) else {
+            return false;
+        };
+        let col = col.min(snap.cols.saturating_sub(1)) + 1;
+        let row = row.min(snap.rows.saturating_sub(1)) + 1;
+        let modifiers = (u8::from(modifiers.alt) * 8) | (u8::from(modifiers.control) * 16);
+        let code = button | modifiers;
+        if snap.sgr_mouse {
+            let suffix = if release { 'm' } else { 'M' };
+            self.term
+                .write_pty_raw(format!("\x1b[<{code};{col};{row}{suffix}").as_bytes());
+        } else if col <= 223 && row <= 223 {
+            let code = if release { 3 | modifiers } else { code };
+            self.term
+                .write_pty_raw(&[0x1b, b'[', b'M', 32 + code, 32 + col as u8, 32 + row as u8]);
+        }
+        true
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.kitty_pressed.remove(&event.keystroke.key)
+            && self.focus_handle.is_focused(window)
+            && let Some(seq) = kitty_key(
+                &key,
+                self.term.snapshot_arc().kitty_keyboard_flags,
+                3,
+                self.caps_lock,
+            )
+        {
+            self.term.write_pty_raw(seq.as_bytes());
+            for peer in self.broadcast_peers(cx) {
+                peer.write_pty_raw(seq.as_bytes());
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn report_modifier_changes(&mut self, ev: &ModifiersChangedEvent, window: &Window, cx: &App) {
+        let previous = std::mem::replace(&mut self.last_modifiers, ev.modifiers);
+        self.caps_lock = ev.capslock.on;
+        let flags = self.term.snapshot_arc().kitty_keyboard_flags;
+        if flags & 8 == 0 || !self.focus_handle.is_focused(window) {
             return;
         }
-        self.clear_selection();
-        if let Ok(submitted) = self.term.write_user_input_ex(bytes, is_submit) {
-            if submitted {
-                self.hub.record_human_submit(self.ws_id);
+        for (name, was_down, is_down) in [
+            ("shift", previous.shift, ev.modifiers.shift),
+            ("control", previous.control, ev.modifiers.control),
+            ("alt", previous.alt, ev.modifiers.alt),
+            ("super", previous.platform, ev.modifiers.platform),
+        ] {
+            if was_down != is_down {
+                let key = Keystroke {
+                    key: name.to_owned(),
+                    modifiers: ev.modifiers,
+                    key_char: None,
+                };
+                if let Some(sequence) =
+                    kitty_key(&key, flags, if is_down { 1 } else { 3 }, self.caps_lock)
+                {
+                    self.term.write_pty_raw(sequence.as_bytes());
+                    for peer in self.broadcast_peers(cx) {
+                        peer.write_pty_raw(sequence.as_bytes());
+                    }
+                }
             }
-            cx.notify();
         }
     }
 
@@ -829,7 +1293,49 @@ impl TerminalView {
             return;
         }
 
-        let ks = &event.keystroke;
+        let raw_key = &event.keystroke;
+        let mac_option_text = cfg!(target_os = "macos")
+            && raw_key.modifiers.alt
+            && !raw_key.modifiers.control
+            && !raw_key.modifiers.platform
+            && raw_key
+                .key_char
+                .as_deref()
+                .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| !ch.is_control()))
+            && !option_as_meta(
+                self.app
+                    .upgrade()
+                    .map(|app| app.read(cx).terminal_prefs.option_as_meta)
+                    .unwrap_or_default(),
+            );
+        let key_without_option;
+        let ks = if mac_option_text {
+            key_without_option = Keystroke {
+                modifiers: Modifiers {
+                    alt: false,
+                    ..raw_key.modifiers
+                },
+                ..raw_key.clone()
+            };
+            &key_without_option
+        } else {
+            raw_key
+        };
+
+        if ks.key.eq_ignore_ascii_case("l")
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && if cfg!(target_os = "macos") {
+                ks.modifiers.platform
+            } else {
+                ks.modifiers.control
+            }
+            && self.ime_preedit.is_none()
+        {
+            self.open_selection_side_chat(window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         // 输入法拼写期间：仅拦截 Escape 用于取消本地预编辑，其余交由系统输入法处理
         if self.ime_preedit.is_some() {
@@ -883,7 +1389,7 @@ impl TerminalView {
                 && !ks.modifiers.platform
                 && ks.key == "insert");
         if is_paste {
-            self.paste_from_clipboard(cx);
+            self.paste_from_clipboard(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -922,6 +1428,36 @@ impl TerminalView {
                 return;
             }
             let snap = self.term.snapshot_arc();
+            if !snap.alt_screen
+                && matches!(ks.key.as_str(), "up" | "down")
+                && !snap.prompt_marks.is_empty()
+            {
+                let top = snap.evicted_lines as usize + snap.history_size - snap.display_offset;
+                let iter = snap
+                    .prompt_marks
+                    .iter()
+                    .filter(|mark| mark.kind == PromptMarkKind::PromptStart);
+                let target = if ks.key == "up" {
+                    iter.rev().find(|mark| {
+                        mark.abs_line
+                            < top.saturating_add(if snap.display_offset == 0 {
+                                snap.cursor_row
+                            } else {
+                                0
+                            })
+                    })
+                } else {
+                    iter.into_iter().find(|mark| mark.abs_line > top)
+                };
+                if let Some(mark) = target {
+                    let screen_top = snap.evicted_lines as usize + snap.history_size;
+                    self.term
+                        .scroll_to_display_offset(screen_top.saturating_sub(mark.abs_line));
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if snap.alt_screen || snap.mouse_mode {
                 let seq: Option<Vec<u8>> = match ks.key.as_str() {
                     "pageup" => Some(b"\x1b[5~".to_vec()),
@@ -1043,6 +1579,27 @@ impl TerminalView {
             }
         }
 
+        #[cfg(not(target_os = "macos"))]
+        if should_passthrough_non_macos_ctrl_shortcut(ks) {
+            return;
+        }
+
+        let flags = self.term.snapshot_arc().kitty_keyboard_flags;
+        if let Some(sequence) =
+            kitty_key(ks, flags, if event.is_held { 2 } else { 1 }, self.caps_lock)
+        {
+            if flags & 2 != 0 {
+                self.kitty_pressed.insert(ks.key.clone(), ks.clone());
+            }
+            let is_submit = ks.key == "enter" && !ks.modifiers.modified();
+            self.send_bytes_with_submit(sequence.as_bytes(), is_submit, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if mac_option_text {
+            return;
+        }
+
         // Tab 全组合兼容（优先于 Ctrl/Alt 分支处理，防止被通用分支截走）
         if ks.key == "tab" {
             let seq: &[u8] = if ks.modifiers.control && ks.modifiers.shift {
@@ -1082,12 +1639,6 @@ impl TerminalView {
             }
             self.send_bytes_with_submit(b"\r", true, cx);
             cx.stop_propagation();
-            return;
-        }
-
-        // 非 macOS 下放行 Ctrl+Shift+F 与 Ctrl+=/-/+/0 到全局快捷键路由
-        #[cfg(not(target_os = "macos"))]
-        if should_passthrough_non_macos_ctrl_shortcut(ks) {
             return;
         }
 
@@ -1319,14 +1870,7 @@ impl EntityInputHandler for TerminalView {
         }
         self.ime_preedit = None;
         self.ime_selected_utf16 = 0..0;
-        self.clear_selection();
-        if !text.is_empty()
-            && let Ok(submitted) = self.term.write_user_input(text.as_bytes())
-            && submitted
-        {
-            self.hub.record_human_submit(self.ws_id);
-        }
-        cx.notify();
+        self.send_bytes_with_submit(text.as_bytes(), matches!(text, "\r" | "\n"), cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1670,14 +2214,54 @@ impl TerminalView {
                 cx,
             ))
             .child(self.render_context_menu_item(
+                "terminal-ctx-side-chat",
+                "选区旁聊",
+                "",
+                !has_selection,
+                tokens,
+                |this, window, cx| {
+                    this.close_context_menu(cx);
+                    this.open_selection_side_chat(window, cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
                 "terminal-ctx-paste",
                 "粘贴",
                 paste_sc,
                 false,
                 tokens,
-                |this, _, cx| {
+                |this, window, cx| {
                     this.close_context_menu(cx);
-                    this.paste_from_clipboard(cx);
+                    this.paste_from_clipboard(window, cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-dispatch",
+                "投递给 Agent",
+                "",
+                !has_selection,
+                tokens,
+                |this, window, cx| {
+                    this.close_context_menu(cx);
+                    this.send_selection_to_agent(window, cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-export",
+                "在只读编辑器打开选区",
+                "",
+                !has_selection,
+                tokens,
+                |this, window, cx| {
+                    this.close_context_menu(cx);
+                    if let Some(text) = this.selected_text() {
+                        let _ = this
+                            .app
+                            .update(cx, |app, cx| app.open_terminal_capture(&text, window, cx));
+                    }
                 },
                 cx,
             ))
@@ -1731,6 +2315,20 @@ impl TerminalView {
                 },
                 cx,
             ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-ris",
+                "重置终端状态",
+                "",
+                false,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.clear_selection();
+                    this.term.reset_terminal();
+                    cx.notify();
+                },
+                cx,
+            ))
             .into_any_element()
     }
 }
@@ -1739,10 +2337,39 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view_entity = cx.entity();
         let focus_handle = self.focus_handle.clone();
-        let focused = focus_handle.is_focused(window);
+        if self.focus_subscriptions.is_none() {
+            let focus = cx.on_focus(&focus_handle, window, |this, _, _| {
+                this.term.set_focused(true);
+            });
+            let blur = cx.on_blur(&focus_handle, window, |this, _, _| {
+                this.term.set_focused(false);
+                this.kitty_pressed.clear();
+                this.last_modifiers = Modifiers::default();
+            });
+            self.focus_subscriptions = Some([focus, blur]);
+        }
+        let focused = window.is_window_active() && focus_handle.is_focused(window);
+        self.term.set_focused(focused);
+        if !focused {
+            self.kitty_pressed.clear();
+        }
         let theme = cx.theme().clone();
         let tokens = ui_tokens::UiTokens::from_theme(&theme);
-        let term_pal = tokens.terminal;
+        let prefs = self
+            .app
+            .upgrade()
+            .map(|app| app.read(cx).terminal_prefs.clone())
+            .unwrap_or_default();
+        let palette = ui_tokens::terminal_theme_palette(&prefs.theme_id, tokens.is_dark);
+        self.term.set_palette(palette);
+        let term_pal = tokens.terminal.with_terminal_theme(palette);
+        let contrast = if prefs.min_contrast_enabled {
+            prefs.min_contrast
+        } else {
+            1.0
+        };
+        let cursor_style = prefs.cursor_style;
+        let cursor_visible = self.cursor_blink_visible(prefs.cursor_blink && focused, cx);
         let primary_color: Hsla = term_pal.cursor_bg;
         let link_color: Hsla = tokens.info.fg;
         if self.ime_preedit.is_some() && self.rail_close_modal_open(cx) {
@@ -1798,7 +2425,8 @@ impl Render for TerminalView {
                     }
                 }
             }))
-            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                this.report_modifier_changes(ev, window, cx);
                 let active = is_link_modifier_active(&ev.modifiers);
                 if this.link_modifier_held != active {
                     this.link_modifier_held = active;
@@ -1824,16 +2452,13 @@ impl Render for TerminalView {
                 if formatted.is_empty() {
                     return;
                 }
-                this.clear_selection();
-                if let Ok(submitted) = this.term.paste_user_text(&formatted) {
-                    if submitted {
-                        this.hub.record_human_submit(this.ws_id);
-                    }
-                    cx.notify();
-                }
+                this.paste_terminal_text(formatted, window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                this.handle_key_up(event, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
@@ -1843,8 +2468,8 @@ impl Render for TerminalView {
                 }),
             )
             .on_action(
-                cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
-                    this.paste_from_clipboard(cx);
+                cx.listener(|this, _: &gpui_kit::component::input::Paste, window, cx| {
+                    this.paste_from_clipboard(window, cx);
                 }),
             )
             .on_action(
@@ -1860,7 +2485,18 @@ impl Render for TerminalView {
                     fh_mouse.focus(window, cx);
                     this.context_menu_pos = None;
                     let snap = this.term.snapshot_arc();
+                    let local_link = is_link_modifier_active(&ev.modifiers)
+                        && this.point_to_cell(ev.position).is_some_and(|(row, col)| {
+                            this.detect_link_at_cell(row, col, &snap, cx).is_some()
+                        });
+                    if !local_link && this.report_mouse(&snap, ev.position, ev.modifiers, 0, false) {
+                        this.clear_selection();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if let Some(cell) = this.point_to_abs_cell(ev.position, &snap) {
+                        this.column_selection = ev.modifiers.alt && ev.click_count == 1;
                         if ev.click_count >= 3 {
                             if let Some((start, end)) = this.term.logical_line_range_at(cell.0) {
                                 this.sel_anchor = Some(start);
@@ -1876,11 +2512,14 @@ impl Render for TerminalView {
                             this.drag_start_y = None;
                             this.last_drag_pos = None;
                             this.auto_scroll_task = None;
+                            this.copy_on_select(cx);
                             cx.notify();
                             return;
                         }
                         if ev.click_count == 2 {
-                            if let Some((start, end)) = this.term.word_range_at(cell.0, cell.1) {
+                            if let Some((start, end)) =
+                                this.smart_word_range(ev.position, &snap, cx)
+                            {
                                 this.sel_anchor = Some(start);
                                 this.sel_head = Some(end);
                                 this.selection_active = true;
@@ -1894,6 +2533,7 @@ impl Render for TerminalView {
                             this.drag_start_y = None;
                             this.last_drag_pos = None;
                             this.auto_scroll_task = None;
+                            this.copy_on_select(cx);
                             cx.notify();
                             return;
                         }
@@ -1921,10 +2561,35 @@ impl Render for TerminalView {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     fh_right.focus(window, cx);
+                    if this.report_mouse(
+                        &this.term.snapshot_arc(),
+                        ev.position,
+                        ev.modifiers,
+                        2,
+                        false,
+                    ) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let clamped = clamp_context_menu_pos(ev.position, this.last_bounds);
                     this.context_menu_pos = Some(clamped);
                     cx.stop_propagation();
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    if this.report_mouse(
+                        &this.term.snapshot_arc(),
+                        ev.position,
+                        ev.modifiers,
+                        1,
+                        false,
+                    ) {
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -1937,6 +2602,28 @@ impl Render for TerminalView {
                         this.handle_window_mouse_up(cx);
                     }
                 } else {
+                    let snap = this.term.snapshot_arc();
+                    let button = ev.pressed_button.and_then(terminal_mouse_button);
+                    if this.link_modifier_held && button.is_none() {
+                        this.refresh_hovered_link(cx);
+                        if this.hovered_link.is_some() {
+                            return;
+                        }
+                    }
+                    if !ev.modifiers.shift
+                        && (snap.mouse_tracking == MouseTrackingMode::Motion
+                            || (snap.mouse_tracking == MouseTrackingMode::Drag && button.is_some()))
+                        && let Some((row, col)) = this.point_to_cell(ev.position)
+                    {
+                        let code = 32 | button.unwrap_or(3);
+                        let cell = (row, col, code);
+                        if this.reported_mouse != Some(cell) {
+                            this.reported_mouse = Some(cell);
+                            this.report_mouse(&snap, ev.position, ev.modifiers, code, false);
+                        }
+                        return;
+                    }
+                    this.reported_mouse = None;
                     this.refresh_hovered_link(cx);
                 }
             }))
@@ -1945,6 +2632,14 @@ impl Render for TerminalView {
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                     if this.is_dragging_scrollbar {
                         this.handle_window_mouse_up(cx);
+                        return;
+                    }
+                    this.reported_mouse = None;
+                    let snap = this.term.snapshot_arc();
+                    if !this.is_selecting
+                        && !this.multi_click_guard
+                        && this.report_mouse(&snap, ev.position, ev.modifiers, 0, true)
+                    {
                         return;
                     }
                     if this.multi_click_guard {
@@ -1969,10 +2664,8 @@ impl Render for TerminalView {
                         this.last_drag_pos = None;
                         this.auto_scroll_task = None;
                         if is_click && is_link_modifier_active(&ev.modifiers) {
-                            let link = this.hovered_link.clone().or_else(|| {
-                                this.point_to_cell(ev.position)
-                                    .and_then(|(r, c)| this.detect_link_at_cell(r, c, &snap, cx))
-                            });
+                            let link = this.point_to_cell(ev.position)
+                                .and_then(|(r, c)| this.detect_link_at_cell(r, c, &snap, cx));
                             if let Some(link) = link {
                                 this.clear_selection();
                                 match link.target {
@@ -1991,11 +2684,43 @@ impl Render for TerminalView {
                                         }
                                     }
                                 }
+                                cx.stop_propagation();
                                 cx.notify();
                                 return;
                             }
                         }
+                        this.copy_on_select(cx);
                         cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.reported_mouse = None;
+                    if this.report_mouse(
+                        &this.term.snapshot_arc(),
+                        ev.position,
+                        ev.modifiers,
+                        1,
+                        true,
+                    ) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.reported_mouse = None;
+                    if this.report_mouse(
+                        &this.term.snapshot_arc(),
+                        ev.position,
+                        ev.modifiers,
+                        2,
+                        true,
+                    ) {
+                        cx.stop_propagation();
                     }
                 }),
             )
@@ -2032,7 +2757,7 @@ impl Render for TerminalView {
                     this.term.write_pty_raw(&buf);
                     return;
                 }
-                if snap.alt_screen && !event.modifiers.shift {
+                if snap.alt_screen && snap.alternate_scroll && !event.modifiers.shift {
                     let step = if lines > 0 {
                         if snap.app_cursor {
                             b"\x1bOA".as_slice()
@@ -2065,13 +2790,21 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let base_font = font(TERMINAL_FONT_FAMILY);
+                        let base_font = terminal_font(&prefs);
                         let font_size = px(font_size_f);
                         let text_sys = window.text_system();
                         let font_id = text_sys.resolve_font(&base_font);
                         let cell_w =
                             f32::from(text_sys.layout_width(font_id, font_size, 'M')).max(6.0);
-                        let line_h = compute_terminal_line_height(font_size_f);
+                        let line_h = if prefs.line_height_scale
+                            == TerminalPrefsConfig::default().line_height_scale
+                        {
+                            compute_terminal_line_height(font_size_f)
+                        } else {
+                            (font_size_f * prefs.line_height_scale)
+                                .round()
+                                .max(font_size_f)
+                        };
                         let pad_x = TERMINAL_PAD_X;
                         let pad_y = TERMINAL_PAD_Y;
 
@@ -2084,51 +2817,100 @@ impl Render for TerminalView {
                         let target_cols = (inner_w / cell_w).floor().clamp(20.0, 400.0) as u16;
                         let target_rows = (inner_h / line_h).floor().clamp(6.0, 160.0) as u16;
 
+                        let scale = window.scale_factor();
+                        let pixels = (
+                            (inner_w * scale).round() as u16,
+                            (inner_h * scale).round() as u16,
+                        );
                         let need_resize = view_prepaint.update(cx, |this, _| {
                             this.cell_metrics = (cell_w, line_h, pad_x, pad_y);
                             this.last_bounds = Some(bounds);
-                            // 注入临界窗口及注入后 300ms 冷却窗内跳过 SIGWINCH，避免破坏回显检测与快照比对；保持 last_pty_size 待冷却结束后同步
-                            if this.last_pty_size != (target_cols, target_rows)
-                                && !this.term.is_paste_submitting()
-                                && this.term.last_inject_elapsed_ms().is_none_or(|ms| ms > 300)
-                            {
+                                // 提交冷却后再补发 resize；字符尺寸和像素尺寸都要稳定。
+                                if (this.last_pty_size != (target_cols, target_rows)
+                                    || this.last_pty_pixels != pixels)
+                                    && !this.term.is_paste_submitting()
+                                    && this.term.last_inject_elapsed_ms().is_none_or(|ms| ms > 300)
+                                {
                                 this.last_pty_size = (target_cols, target_rows);
+                                this.last_pty_pixels = pixels;
                                 true
                             } else {
                                 false
                             }
                         });
                         if need_resize {
-                            let _ = term_prepaint.resize(target_cols, target_rows);
+                            let _ = term_prepaint.resize_with_pixels(
+                                target_cols,
+                                target_rows,
+                                pixels.0,
+                                pixels.1,
+                            );
                         }
 
                         let snap = term_prepaint.snapshot_arc();
-                        let (selection, search_matches, search_current_match) =
-                            view_prepaint.update(cx, |this, cx| {
-                                this.sync_layout_epoch(snap.layout_epoch);
-                                if this.search_open
-                                    && (snap.revision != this.search_last_revision
-                                        || snap.layout_epoch != this.search_last_layout_epoch)
-                                {
-                                    this.refresh_search_matches_for_snap(&snap, false, cx);
-                                    cx.notify();
-                                }
-                                let current = if this.search_open {
-                                    this.search_matches.get(this.search_current_idx).copied()
-                                } else {
-                                    None
-                                };
-                                let matches = if this.search_open {
-                                    this.search_matches.clone()
-                                } else {
-                                    Vec::new()
-                                };
-                                (this.normalized_selection(), matches, current)
-                            });
+                        let (
+                            selection,
+                            column_selection,
+                            search_matches,
+                            search_current_match,
+                            shaped_rows,
+                        ) = view_prepaint.update(cx, |this, cx| {
+                            this.sync_layout_epoch(snap.layout_epoch);
+                            if this.search_open
+                                && (snap.revision != this.search_last_revision
+                                    || snap.layout_epoch != this.search_last_layout_epoch)
+                            {
+                                this.refresh_search_matches_for_snap(&snap, false, cx);
+                                cx.notify();
+                            }
+                            let current = if this.search_open {
+                                this.search_matches.get(this.search_current_idx).copied()
+                            } else {
+                                None
+                            };
+                            let matches = if this.search_open {
+                                this.search_matches.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut style = DefaultHasher::new();
+                            base_font.hash(&mut style);
+                            font_size_f.to_bits().hash(&mut style);
+                            line_h.to_bits().hash(&mut style);
+                            scale.to_bits().hash(&mut style);
+                            palette.fg.hash(&mut style);
+                            palette.bg.hash(&mut style);
+                            prefs.theme_id.hash(&mut style);
+                            contrast.to_bits().hash(&mut style);
+                            let style = style.finish();
+                            let shaped = snap
+                                .lines
+                                .iter()
+                                .map(|row| {
+                                    this.line_cache.get_or_shape(
+                                        terminal_row_hash(row, style),
+                                        || {
+                                            prepare_row(
+                                                row, &base_font, font_size, palette.fg, palette.bg,
+                                                contrast, window,
+                                            )
+                                        },
+                                    )
+                                })
+                                .collect();
+                            (
+                                this.normalized_selection(),
+                                this.column_selection,
+                                matches,
+                                current,
+                                shaped,
+                            )
+                        });
 
                         TerminalPrepaint {
                             snap,
                             selection,
+                            column_selection,
                             search_matches,
                             search_current_match,
                             cell_w,
@@ -2137,6 +2919,7 @@ impl Render for TerminalView {
                             pad_y,
                             base_font,
                             font_size,
+                            shaped_rows,
                         }
                     },
                     move |bounds, prepaint, window, cx| {
@@ -2242,11 +3025,17 @@ impl Render for TerminalView {
                                 && abs_row >= r0
                                 && abs_row <= r1
                             {
-                                let sc = if abs_row == r0 { c0 } else { 0 };
-                                let ec = if abs_row == r1 {
-                                    c1.min(max_cols - 1)
+                                let (sc, ec) = if prepaint.column_selection {
+                                    (c0.min(c1), c0.max(c1).min(max_cols - 1))
                                 } else {
-                                    max_cols - 1
+                                    (
+                                        if abs_row == r0 { c0 } else { 0 },
+                                        if abs_row == r1 {
+                                            c1.min(max_cols - 1)
+                                        } else {
+                                            max_cols - 1
+                                        },
+                                    )
                                 };
                                 if ec >= sc {
                                     let sel_bounds = Bounds::new(
@@ -2279,66 +3068,88 @@ impl Render for TerminalView {
                             }
                         }
 
-                        // 3. 绘制文本与下划线
-                        let default_fg: Hsla = term_pal.fg_primary;
+                        // 每行的字形布局随内容和渲染参数缓存。
+                        if let Some(progress) = snap
+                            .progress
+                            .filter(|progress| progress.state != ProgressState::Hidden)
+                        {
+                            let (color, fraction) = match progress.state {
+                                ProgressState::Error => {
+                                    (tokens.danger.fg, f32::from(progress.percent) / 100.0)
+                                }
+                                ProgressState::Paused => {
+                                    (tokens.warning.fg, f32::from(progress.percent) / 100.0)
+                                }
+                                ProgressState::Indeterminate => (tokens.info.fg, 0.25),
+                                _ => (tokens.info.fg, f32::from(progress.percent) / 100.0),
+                            };
+                            let width = (f32::from(bounds.size.width) * fraction).max(2.0);
+                            window.paint_quad(fill(
+                                Bounds::new(bounds.origin, size(px(width), px(2.0))),
+                                color,
+                            ));
+                        }
+                        let mut command_start = None;
+                        for mark in &snap.prompt_marks {
+                            if mark.kind == PromptMarkKind::PromptStart {
+                                command_start = Some(mark.abs_line as isize);
+                            } else if mark.kind == PromptMarkKind::CommandEnd
+                                && let Some(start) = command_start.take()
+                            {
+                                let row = start - vp_top_abs;
+                                if (0..snap.rows as isize).contains(&row) {
+                                    let color = if mark.exit_code.is_some_and(|exit| exit != 0) {
+                                        tokens.danger.fg
+                                    } else {
+                                        tokens.success.fg
+                                    };
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(
+                                                bounds.origin.x + px(2.0),
+                                                origin_y + px(row as f32 * line_h),
+                                            ),
+                                            size(px(2.0), px(line_h)),
+                                        ),
+                                        color,
+                                    ));
+                                }
+                            }
+                        }
                         let line_height_px = px(line_h);
-                        for (row_idx, row) in snap.lines.iter().enumerate() {
+                        for (row_idx, row) in prepaint.shaped_rows.iter().enumerate() {
                             let row_y = origin_y + px(row_idx as f32 * line_h);
-                            for span in &row.spans {
-                                if span.text.bytes().all(|b| b == b' ')
-                                    && !span.underline
-                                    && !span.strikethrough
-                                {
-                                    continue;
+                            for span in row.iter() {
+                                for (col, shaped) in &span.text {
+                                    let pos = point(origin_x + px(*col as f32 * cell_w), row_y);
+                                    let _ = shaped.paint(
+                                        pos,
+                                        line_height_px,
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
                                 }
-                                let mut fg_color: Hsla =
-                                    span.fg.map(|hex| rgb(hex).into()).unwrap_or(default_fg);
-                                if span.hidden {
-                                    fg_color = fg_color.opacity(0.0);
-                                } else if span.dim {
-                                    fg_color = fg_color.opacity(0.45);
+                                for (col, ch) in &span.graphics {
+                                    paint_cell_graphic(
+                                        window,
+                                        point(origin_x + px(*col as f32 * cell_w), row_y),
+                                        cell_w,
+                                        line_h,
+                                        *ch,
+                                        span.fg,
+                                    );
                                 }
-                                let mut span_font = if span.bold {
-                                    prepaint.base_font.clone().bold()
-                                } else {
-                                    prepaint.base_font.clone()
-                                };
-                                if span.italic {
-                                    span_font = span_font.italic();
-                                }
-                                let underline = (!span.hidden && span.underline).then(|| UnderlineStyle {
-                                    thickness: px(1.0),
-                                    color: Some(fg_color),
-                                    wavy: false,
-                                });
-                                let strikethrough =
-                                    (!span.hidden && span.strikethrough).then(|| StrikethroughStyle {
-                                        thickness: px(1.0),
-                                        color: Some(fg_color),
-                                    });
-                                let run = TextRun {
-                                    len: span.text.len(),
-                                    font: span_font,
-                                    color: fg_color,
-                                    background_color: None,
-                                    underline,
-                                    strikethrough,
-                                };
-                                let shaped = window.text_system().shape_line(
-                                    SharedString::from(span.text.clone()),
-                                    prepaint.font_size,
-                                    &[run],
-                                    None,
-                                );
-                                let pos =
-                                    point(origin_x + px(span.start_col as f32 * cell_w), row_y);
-                                let _ = shaped.paint(
-                                    pos,
-                                    line_height_px,
-                                    TextAlign::Left,
-                                    None,
+                                paint_terminal_underlines(
                                     window,
-                                    cx,
+                                    point(
+                                        origin_x + px(span.start as f32 * cell_w),
+                                        row_y + px(line_h - 2.0),
+                                    ),
+                                    span.width as f32 * cell_w,
+                                    span.underline,
+                                    span.underline_color,
                                 );
                             }
                         }
@@ -2402,6 +3213,7 @@ impl Render for TerminalView {
                                 cx,
                             );
                         } else if snap.display_offset == 0
+                            && cursor_visible
                             && snap.cursor_shape != TerminalCursorShape::Hidden
                         {
                             let cell_bounds = Bounds::new(
@@ -2409,12 +3221,51 @@ impl Render for TerminalView {
                                 size(px(cell_w), px(line_h)),
                             );
                             if focused {
-                                match snap.cursor_shape {
+                                let cursor_shape = match cursor_style {
+                                    TerminalCursorStyle::Block => snap.cursor_shape,
+                                    TerminalCursorStyle::Beam => TerminalCursorShape::Beam,
+                                    TerminalCursorStyle::Underline => {
+                                        TerminalCursorShape::Underline
+                                    }
+                                };
+                                match cursor_shape {
                                     TerminalCursorShape::Block => {
-                                        window.paint_quad(fill(
-                                            cell_bounds,
-                                            primary_color.opacity(0.45),
-                                        ));
+                                        let row = snap.lines.get(snap.cursor_row);
+                                        let cells = row
+                                            .and_then(|row| row.cells.get(snap.cursor_col))
+                                            .map_or(1, |cell| cell.1.max(1));
+                                        let bounds = Bounds::new(
+                                            cell_bounds.origin,
+                                            size(px(cell_w * f32::from(cells)), px(line_h)),
+                                        );
+                                        window.paint_quad(fill(bounds, primary_color));
+                                        if let Some(text) = row
+                                            .and_then(|row| row.cell_text(snap.cursor_col))
+                                            .filter(|text| !text.trim().is_empty())
+                                        {
+                                            let run = TextRun {
+                                                len: text.len(),
+                                                font: prepaint.base_font.clone(),
+                                                color: term_pal.canvas_bg,
+                                                background_color: None,
+                                                underline: None,
+                                                strikethrough: None,
+                                            };
+                                            let shaped = window.text_system().shape_line(
+                                                text.into(),
+                                                prepaint.font_size,
+                                                &[run],
+                                                None,
+                                            );
+                                            let _ = shaped.paint(
+                                                bounds.origin,
+                                                line_height_px,
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     }
                                     TerminalCursorShape::Beam => {
                                         let beam = Bounds::new(
@@ -2541,6 +3392,29 @@ impl Render for TerminalView {
             .when(search_open, |root| {
                 root.child(self.render_search_bar(&theme, term_pal, cx))
             })
+            .when(
+                has_selection && context_menu_pos.is_none() && !search_open && !self.is_selecting,
+                |root| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .right(px(22.0))
+                            .bottom(px(8.0))
+                            .id("terminal-selection-actions")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new("terminal-selection-side-chat")
+                                    .secondary()
+                                    .with_size(Size::XSmall)
+                                    .label("旁聊")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_selection_side_chat(window, cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when_some(context_menu_pos, |root, menu_pos| {
                 root.child(self.render_context_menu(
                     menu_pos,
@@ -2566,6 +3440,504 @@ fn compute_terminal_line_height(font_size: f32) -> f32 {
     (clamped * (TERMINAL_LINE_HEIGHT / TERMINAL_FONT_SIZE))
         .round()
         .max(clamped + 4.0)
+}
+
+fn terminal_font(prefs: &TerminalPrefsConfig) -> Font {
+    let mut result = font(if prefs.font_family.trim().is_empty() {
+        SharedString::from(TERMINAL_FONT_FAMILY)
+    } else {
+        SharedString::from(prefs.font_family.clone())
+    });
+    result.features = FontFeatures(Arc::new(
+        ["liga", "calt"]
+            .map(|tag| (tag.to_owned(), u32::from(prefs.ligatures)))
+            .to_vec(),
+    ));
+    if !prefs.fallback_fonts.is_empty() {
+        result.fallbacks = Some(FontFallbacks(Arc::new(prefs.fallback_fonts.clone())));
+    }
+    result
+}
+
+// Unicode U+2500..U+257F 各方向用两个位存储：0 无，1 细，2 粗，3 双线。
+const BOX_STROKES: [u8; 128] = [
+    0x44, 0x88, 0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x14, 0x18, 0x24, 0x28,
+    0x50, 0x90, 0x60, 0xa0, 0x05, 0x09, 0x06, 0x0a, 0x41, 0x81, 0x42, 0x82, 0x15, 0x19, 0x16, 0x25,
+    0x26, 0x1a, 0x29, 0x2a, 0x51, 0x91, 0x52, 0x61, 0x62, 0x92, 0xa1, 0xa2, 0x54, 0x94, 0x58, 0x98,
+    0x64, 0xa4, 0x68, 0xa8, 0x45, 0x85, 0x49, 0x89, 0x46, 0x86, 0x4a, 0x8a, 0x55, 0x95, 0x59, 0x99,
+    0x56, 0x65, 0x66, 0x96, 0x5a, 0xa5, 0x69, 0x9a, 0xa9, 0xa6, 0x6a, 0xaa, 0x44, 0x88, 0x11, 0x22,
+    0xcc, 0x33, 0x1c, 0x34, 0x3c, 0xd0, 0x70, 0xf0, 0x0d, 0x07, 0x0f, 0xc1, 0x43, 0xc3, 0x1d, 0x37,
+    0x3f, 0xd1, 0x73, 0xf3, 0xdc, 0x74, 0xfc, 0xcd, 0x47, 0xcf, 0xdd, 0x77, 0xff, 0x14, 0x50, 0x41,
+    0x05, 0x44, 0x44, 0x00, 0x40, 0x01, 0x04, 0x10, 0x80, 0x02, 0x08, 0x20, 0x48, 0x21, 0x84, 0x12,
+];
+
+fn is_cell_graphic(ch: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&ch)
+}
+
+fn paint_cell_graphic(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    width: f32,
+    height: f32,
+    ch: char,
+    fg: Hsla,
+) {
+    let scale = window.scale_factor();
+    let x = |ratio: f32| px(((f32::from(origin.x) + width * ratio) * scale).round() / scale);
+    let y = |ratio: f32| px(((f32::from(origin.y) + height * ratio) * scale).round() / scale);
+    let mut rect = |left: f32, top: f32, right: f32, bottom: f32, color: Hsla| {
+        let bounds = Bounds::new(
+            point(x(left), y(top)),
+            size(x(right) - x(left), y(bottom) - y(top)),
+        );
+        window.paint_quad(fill(bounds, color));
+    };
+    let code = ch as u32;
+    match code {
+        0x2580 => rect(0.0, 0.0, 1.0, 0.5, fg),
+        0x2581..=0x2588 => rect(0.0, (0x2588 - code) as f32 / 8.0, 1.0, 1.0, fg),
+        0x2589..=0x258f => rect(0.0, 0.0, (0x2590 - code) as f32 / 8.0, 1.0, fg),
+        0x2590 => rect(0.5, 0.0, 1.0, 1.0, fg),
+        0x2591..=0x2593 => rect(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            fg.opacity((code - 0x2590) as f32 * 0.25),
+        ),
+        0x2594 => rect(0.0, 0.0, 1.0, 0.125, fg),
+        0x2595 => rect(0.875, 0.0, 1.0, 1.0, fg),
+        0x2596..=0x259f => {
+            let masks = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14];
+            let mask = masks[(code - 0x2596) as usize];
+            for i in 0..4 {
+                if mask & (1 << i) != 0 {
+                    let left = (i % 2) as f32 / 2.0;
+                    let top = (i / 2) as f32 / 2.0;
+                    rect(left, top, left + 0.5, top + 0.5, fg);
+                }
+            }
+        }
+        0x2571..=0x2573 => {
+            let mut path = PathBuilder::stroke(px(1.0 / scale));
+            if code != 0x2572 {
+                path.move_to(point(x(0.0), y(1.0)));
+                path.line_to(point(x(1.0), y(0.0)));
+            }
+            if code != 0x2571 {
+                path.move_to(point(x(0.0), y(0.0)));
+                path.line_to(point(x(1.0), y(1.0)));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, fg);
+            }
+        }
+        0x2504..=0x250b | 0x254c..=0x254f => {
+            let vertical = matches!(code, 0x2506 | 0x2507 | 0x250a | 0x250b | 0x254e | 0x254f);
+            let count = if code >= 0x254c {
+                2
+            } else if code >= 0x2508 {
+                4
+            } else {
+                3
+            };
+            let thickness = if code % 2 == 0 { 1.0 } else { 2.0 } / scale;
+            for i in 0..count {
+                let a = (i as f32 + 0.16) / count as f32;
+                let b = (i as f32 + 0.84) / count as f32;
+                if vertical {
+                    rect(
+                        0.5 - thickness / (2.0 * width),
+                        a,
+                        0.5 + thickness / (2.0 * width),
+                        b,
+                        fg,
+                    );
+                } else {
+                    rect(
+                        a,
+                        0.5 - thickness / (2.0 * height),
+                        b,
+                        0.5 + thickness / (2.0 * height),
+                        fg,
+                    );
+                }
+            }
+        }
+        _ => {
+            let mask = BOX_STROKES[(code - 0x2500) as usize];
+            for i in 0..4 {
+                let stroke = (mask >> (i * 2)) & 3;
+                if stroke == 0 {
+                    continue;
+                }
+                let vertical = i % 2 == 0;
+                let thickness = if stroke == 2 { 2.0 } else { 1.0 } / scale;
+                let across = if vertical { width } else { height };
+                let sides: &[f32] = if stroke == 3 { &[-1.0, 1.0] } else { &[0.0] };
+                for offset in sides {
+                    let center = 0.5 + offset / (scale * across);
+                    let start = center - thickness / (2.0 * across);
+                    let end = center + thickness / (2.0 * across);
+                    let end_run = 0.5 + 1.0 / (scale * if vertical { height } else { width });
+                    match i {
+                        0 => rect(start, 0.0, end, end_run, fg),
+                        1 => rect(1.0 - end_run, start, 1.0, end, fg),
+                        2 => rect(start, 1.0 - end_run, end, 1.0, fg),
+                        _ => rect(0.0, start, end_run, end, fg),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn paint_terminal_underlines(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    width: f32,
+    style: TerminalUnderline,
+    color: Hsla,
+) {
+    let draw = |window: &mut Window, dx: f32, dy: f32, width: f32| {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(origin.x + px(dx), origin.y + px(dy)),
+                size(px(width), px(1.0)),
+            ),
+            color,
+        ));
+    };
+    match style {
+        TerminalUnderline::None => {}
+        TerminalUnderline::Single => draw(window, 0.0, 0.0, width),
+        TerminalUnderline::Double => {
+            draw(window, 0.0, 0.0, width);
+            draw(window, 0.0, -2.0, width);
+        }
+        TerminalUnderline::Curly => {
+            let mut path = PathBuilder::stroke(px(1.0));
+            path.move_to(origin);
+            for step in 1..=width.ceil() as usize {
+                let x = (step as f32).min(width);
+                path.line_to(point(
+                    origin.x + px(x),
+                    origin.y + px((x * std::f32::consts::FRAC_PI_2).sin()),
+                ));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }
+        TerminalUnderline::Dotted | TerminalUnderline::Dashed => {
+            let dash = if style == TerminalUnderline::Dotted {
+                1
+            } else {
+                4
+            };
+            for start in (0..width.ceil() as usize).step_by(dash + 2) {
+                draw(
+                    window,
+                    start as f32,
+                    0.0,
+                    (dash as f32).min(width - start as f32),
+                );
+            }
+        }
+    }
+}
+
+fn terminal_row_hash(row: &TerminalRow, style: u64) -> u64 {
+    let mut hash = DefaultHasher::new();
+    style.hash(&mut hash);
+    for span in &row.spans {
+        span.start_col.hash(&mut hash);
+        span.col_len.hash(&mut hash);
+        span.text.hash(&mut hash);
+        span.fg.hash(&mut hash);
+        span.bg.hash(&mut hash);
+        (span.underline_style as u8).hash(&mut hash);
+        span.underline_color.hash(&mut hash);
+        span.bold.hash(&mut hash);
+        span.italic.hash(&mut hash);
+        span.dim.hash(&mut hash);
+        span.hidden.hash(&mut hash);
+        span.strikethrough.hash(&mut hash);
+    }
+    hash.finish()
+}
+
+fn prepare_row(
+    row: &TerminalRow,
+    base_font: &Font,
+    font_size: Pixels,
+    default_fg: u32,
+    default_bg: u32,
+    contrast: f32,
+    window: &Window,
+) -> Vec<PreparedSpan> {
+    let mut prepared = Vec::new();
+    for span in &row.spans {
+        if span.hidden
+            || (span.text.trim().is_empty()
+                && span.underline_style == TerminalUnderline::None
+                && !span.strikethrough)
+        {
+            continue;
+        }
+        let fg_raw = span.fg.unwrap_or(default_fg);
+        let bg_raw = span.bg.unwrap_or(default_bg);
+        let fg: Hsla = rgb(ui_tokens::terminal_contrast(fg_raw, bg_raw, contrast)).into();
+        let fg = if span.dim && contrast <= 1.0 {
+            fg.opacity(0.45)
+        } else {
+            fg
+        };
+        let mut span_font = base_font.clone();
+        if span.bold {
+            span_font = span_font.bold();
+        }
+        if span.italic {
+            span_font = span_font.italic();
+        }
+        let shape = |text: String| {
+            let run = TextRun {
+                len: text.len(),
+                font: span_font.clone(),
+                color: fg,
+                background_color: None,
+                underline: None,
+                strikethrough: span.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                }),
+            };
+            window
+                .text_system()
+                .shape_line(SharedString::from(text), font_size, &[run], None)
+        };
+        let mut text = Vec::new();
+        let mut graphics = Vec::new();
+        if span.text.chars().any(is_cell_graphic) {
+            let mut run_start = span.start_col;
+            let mut run = String::new();
+            for col in span.start_col..(span.start_col + span.col_len).min(row.cells.len()) {
+                let (ch, width) = row.cells[col];
+                if width == 0 {
+                    continue;
+                }
+                if is_cell_graphic(ch) {
+                    if !run.is_empty() {
+                        text.push((run_start, shape(std::mem::take(&mut run))));
+                    }
+                    graphics.push((col, ch));
+                } else if let Some(cell) = row.cell_text(col) {
+                    if run.is_empty() {
+                        run_start = col;
+                    }
+                    run.push_str(&cell);
+                }
+            }
+            if !run.is_empty() {
+                text.push((run_start, shape(run)));
+            }
+        } else {
+            text.push((span.start_col, shape(span.text.clone())));
+        }
+        prepared.push(PreparedSpan {
+            start: span.start_col,
+            width: span.col_len,
+            fg,
+            underline: span.underline_style,
+            underline_color: span
+                .underline_color
+                .map(|value| rgb(value).into())
+                .unwrap_or(fg),
+            text,
+            graphics,
+        });
+    }
+    prepared
+}
+
+fn kitty_key(key: &Keystroke, flags: u8, event: u8, caps_lock: bool) -> Option<String> {
+    let report_events = flags & 2 != 0;
+    let all_keys = flags & 8 != 0;
+    if flags & 0b1111 == 0 || (event == 3 && !report_events) {
+        return None;
+    }
+    let m = key.modifiers;
+    let mods = 1
+        + u8::from(m.shift)
+        + 2 * u8::from(m.alt)
+        + 4 * u8::from(m.control)
+        + 8 * u8::from(m.platform)
+        + 64 * u8::from(caps_lock && all_keys);
+    let modifiers = if report_events {
+        format!(";{mods}:{event}")
+    } else if mods > 1 {
+        format!(";{mods}")
+    } else {
+        String::new()
+    };
+    let (functional, suffix) = match key.key.as_str() {
+        "up" => (1, 'A'),
+        "down" => (1, 'B'),
+        "right" => (1, 'C'),
+        "left" => (1, 'D'),
+        "home" => (1, 'H'),
+        "end" => (1, 'F'),
+        "f1" => (1, 'P'),
+        "f2" => (1, 'Q'),
+        "f3" => (13, '~'),
+        "f4" => (1, 'S'),
+        "insert" => (2, '~'),
+        "delete" => (3, '~'),
+        "pageup" => (5, '~'),
+        "pagedown" => (6, '~'),
+        "f5" => (15, '~'),
+        "f6" => (17, '~'),
+        "f7" => (18, '~'),
+        "f8" => (19, '~'),
+        "f9" => (20, '~'),
+        "f10" => (21, '~'),
+        "f11" => (23, '~'),
+        "f12" => (24, '~'),
+        _ => (0, 'u'),
+    };
+    if functional != 0 {
+        return Some(if functional == 1 && modifiers.is_empty() {
+            format!("\x1b[{suffix}")
+        } else {
+            format!("\x1b[{functional}{modifiers}{suffix}")
+        });
+    }
+
+    let text = key
+        .key_char
+        .as_deref()
+        .filter(|s| s.chars().all(|c| !c.is_control()));
+    let base = match key.key.as_str() {
+        "escape" => 27,
+        "enter" | "return" => 13,
+        "tab" => 9,
+        "backspace" => 127,
+        "space" => 32,
+        "capslock" => 57358,
+        "scrolllock" => 57359,
+        "numlock" => 57360,
+        "printscreen" => 57361,
+        "pause" => 57362,
+        "menu" => 57363,
+        "shift" | "left-shift" if all_keys => 57441,
+        "control" | "left-control" if all_keys => 57442,
+        "alt" | "left-alt" if all_keys => 57443,
+        "super" | "left-super" if all_keys => 57444,
+        "right-shift" if all_keys => 57447,
+        "right-control" if all_keys => 57448,
+        "right-alt" if all_keys => 57449,
+        "right-super" if all_keys => 57450,
+        raw => {
+            if let Some(f) = raw
+                .strip_prefix('f')
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|f| (13..=35).contains(f))
+            {
+                57376 + f - 13
+            } else {
+                let mut chars = raw.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                ch.to_ascii_lowercase() as u32
+            }
+        }
+    };
+    if !all_keys {
+        let control = matches!(base, 9 | 13 | 127);
+        let disambiguated =
+            flags & 1 != 0 && (base == 27 || m.alt || m.control || (control && m.shift));
+        if (control && mods == 1) || (!disambiguated && base < 57344) {
+            return None;
+        }
+    }
+
+    let text_code = text.and_then(|s| {
+        let mut chars = s.chars();
+        let first = chars.next()?;
+        chars.next().is_none().then_some(first)
+    });
+    let unicode = if base < 128
+        && !m.alt
+        && !m.control
+        && let Some(value) = text_code.filter(|ch| !ch.is_ascii())
+    {
+        value.to_lowercase().next().unwrap_or(value) as u32
+    } else {
+        base
+    };
+    let mut code = unicode.to_string();
+    if flags & 4 != 0 {
+        let shifted = text_code
+            .map(|ch| ch as u32)
+            .filter(|ch| m.shift && *ch != unicode);
+        if shifted.is_some() || unicode != base {
+            code.push(':');
+            if let Some(shifted) = shifted {
+                code.push_str(&shifted.to_string());
+            }
+            if unicode != base {
+                code.push_str(&format!(":{base}"));
+            }
+        }
+    }
+    let associated = if all_keys
+        && flags & 16 != 0
+        && event != 3
+        && let Some(text) = text.filter(|text| !text.is_empty())
+    {
+        let text = text
+            .chars()
+            .map(|ch| (ch as u32).to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        let separator = if modifiers.is_empty() { ";;" } else { ";" };
+        format!("{separator}{text}")
+    } else {
+        String::new()
+    };
+    Some(format!("\x1b[{code}{modifiers}{associated}u"))
+}
+
+fn terminal_mouse_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+fn option_as_meta(preference: OptionAsMeta) -> bool {
+    match preference {
+        OptionAsMeta::None => false,
+        OptionAsMeta::Both => true,
+        OptionAsMeta::Left => {
+            #[cfg(target_os = "macos")]
+            {
+                #[link(name = "CoreGraphics", kind = "framework")]
+                unsafe extern "C" {
+                    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+                }
+                // kCGEventSourceStateCombinedSessionState 与 kVK_Option（左侧）。
+                unsafe { CGEventSourceKeyState(0, 0x3a) }
+            }
+            #[cfg(not(target_os = "macos"))]
+            false
+        }
+    }
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -2633,6 +4005,9 @@ fn compute_auto_scroll_delta(
 }
 
 fn is_link_modifier_active_for_os(is_macos: bool, modifiers: &Modifiers) -> bool {
+    if modifiers.shift {
+        return false;
+    }
     if is_macos {
         modifiers.platform && !modifiers.control && !modifiers.alt
     } else {
@@ -3483,6 +4858,7 @@ mod tests {
                 TerminalRow {
                     spans: Vec::new(),
                     cells,
+                    cell_suffixes: Vec::new(),
                 }
             })
             .collect();
@@ -3505,6 +4881,13 @@ mod tests {
             mouse_mode: false,
             sgr_mouse: false,
             alternate_scroll: false,
+            kitty_keyboard_flags: 0,
+            focus_reporting: false,
+            mouse_tracking: MouseTrackingMode::None,
+            synchronized_output: false,
+            dynamic_cwd: None,
+            progress: None,
+            prompt_marks: Vec::new(),
             state: AgentState::Idle,
             is_focused: true,
             waiting_user_cooldown: false,

@@ -198,6 +198,8 @@ pub struct HostTerminalMeta {
     #[serde(default)]
     pub provider_name: String,
     #[serde(default)]
+    pub cli_version_at_spawn: Option<String>,
+    #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -266,6 +268,10 @@ pub enum ClientMessage {
         env: HashMap<String, String>,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        pixel_width: u16,
+        #[serde(default)]
+        pixel_height: u16,
     },
     Attach {
         req_id: u64,
@@ -281,6 +287,10 @@ pub enum ClientMessage {
         terminal_id: Uuid,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        pixel_width: u16,
+        #[serde(default)]
+        pixel_height: u16,
     },
     KillTerminal {
         req_id: u64,

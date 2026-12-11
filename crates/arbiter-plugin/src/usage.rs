@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock, mpsc};
@@ -12,7 +12,8 @@ use crate::models::{is_valid_cli_model_id, load_model_cache};
 use crate::provider::{collect_search_paths, resolve_executable_in_env};
 use crate::sessions::{
     encode_claude_dir, filter_most_specific_paths, is_uuid_like, matches_strict_workspace,
-    run_sqlite_json, sql_escape, user_home_dir,
+    json_ts_secs, load_agy_history_cwds, opencode_db_path, read_gemini_proj_cwd, run_sqlite_json,
+    user_home_dir,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,8 +125,71 @@ pub struct UsageSnapshot {
     pub total_steps: u64,
     pub by_provider: Vec<ProviderUsageRow>,
     pub by_model: Vec<ModelUsageRow>,
+    pub cost_buckets: Vec<UsageCostBucket>,
     pub agent_quotas: Vec<AgentQuotaCard>,
     pub scanned_at_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageCostBucket {
+    pub model: String,
+    pub cwd: Option<PathBuf>,
+    /// Unix day in UTC+08:00, matching `UsageRange::Today`. None means no event timestamp.
+    pub day: Option<u64>,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub has_token_breakdown: bool,
+}
+
+#[derive(Default)]
+struct UsageAccumulator {
+    models: HashMap<(String, String), ModelUsageRow>,
+    buckets: HashMap<(String, Option<PathBuf>, Option<u64>, bool), UsageCostBucket>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Tokens {
+    input: u64,
+    cached: u64,
+    output: u64,
+    total: u64,
+}
+
+impl Tokens {
+    fn split(input: u64, cached: u64, output: u64) -> Self {
+        Self { input, cached, output, total: input.saturating_add(cached).saturating_add(output) }
+    }
+}
+
+impl UsageAccumulator {
+    fn record(&mut self, row: &mut ProviderUsageRow, model: &str, cwd: Option<&Path>, ts: u64, t: Tokens, has_breakdown: bool) {
+        if t.total == 0 { return; }
+        row.steps += 1;
+        row.input_tokens = row.input_tokens.saturating_add(t.input);
+        row.cached_tokens = row.cached_tokens.saturating_add(t.cached);
+        row.output_tokens = row.output_tokens.saturating_add(t.output);
+        row.total_tokens = row.total_tokens.saturating_add(t.total);
+        let entry = self.models.entry((row.provider_name.clone(), model.to_owned())).or_insert_with(|| ModelUsageRow {
+            model: model.to_owned(), provider_name: row.provider_name.clone(), ..Default::default()
+        });
+        entry.input_tokens = entry.input_tokens.saturating_add(t.input);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(t.cached);
+        entry.output_tokens = entry.output_tokens.saturating_add(t.output);
+        entry.total_tokens = entry.total_tokens.saturating_add(t.total);
+        entry.calls += 1;
+        let cwd = cwd.filter(|p| p.is_absolute());
+        let day = (ts != 0).then(|| ts.saturating_add(8 * 3600) / 86_400);
+        let bucket = self.buckets.entry((model.to_owned(), cwd.map(Path::to_path_buf), day, has_breakdown)).or_insert_with(|| UsageCostBucket {
+            model: model.to_owned(), cwd: cwd.map(Path::to_path_buf), day, has_token_breakdown: has_breakdown,
+            input_tokens: 0, cached_tokens: 0, output_tokens: 0, total_tokens: 0,
+        });
+        bucket.input_tokens = bucket.input_tokens.saturating_add(t.input);
+        bucket.cached_tokens = bucket.cached_tokens.saturating_add(t.cached);
+        bucket.output_tokens = bucket.output_tokens.saturating_add(t.output);
+        bucket.total_tokens = bucket.total_tokens.saturating_add(t.total);
+    }
 }
 
 pub fn format_tokens_human(n: u64) -> String {
@@ -158,28 +222,34 @@ pub fn collect_local_token_usage(
 
     let is_enabled = |id: &str| enabled_agents.is_none_or(|set| set.contains(id));
     let mut providers: Vec<ProviderUsageRow> = Vec::new();
-    let mut model_map: HashMap<(String, String), ModelUsageRow> = HashMap::new();
+    let mut usage = UsageAccumulator::default();
 
     if is_enabled("agy")
-        && let Some(agy_row) = collect_agy_usage(&home, cutoff, ws_filter, &mut model_map)
+        && let Some(agy_row) = collect_agy_usage(&home, cutoff, ws_filter, &mut usage)
     {
         providers.push(agy_row);
     }
     if is_enabled("claude")
-        && let Some(claude_row) = collect_claude_usage(&home, cutoff, ws_filter, &mut model_map)
+        && let Some(claude_row) = collect_claude_usage(&home, cutoff, ws_filter, &mut usage)
     {
         providers.push(claude_row);
     }
     if is_enabled("codex")
-        && let Some(codex_row) = collect_codex_usage(&home, cutoff, ws_filter, &mut model_map)
+        && let Some(codex_row) = collect_codex_usage(&home, cutoff, ws_filter, &mut usage)
     {
         providers.push(codex_row);
     }
     if is_enabled("cursor-agent")
         && ws_filter.is_none()
-        && let Some(cursor_row) = collect_cursor_usage(&home, cutoff, &mut model_map)
+        && let Some(cursor_row) = collect_cursor_usage(&home, cutoff, &mut usage.models)
     {
         providers.push(cursor_row);
+    }
+    if is_enabled("gemini") && let Some(row) = collect_gemini_usage(&home, cutoff, ws_filter, &mut usage) {
+        providers.push(row);
+    }
+    if is_enabled("opencode") && let Some(row) = collect_opencode_usage(&home, cutoff, ws_filter, &mut usage) {
+        providers.push(row);
     }
 
     providers.sort_by(|a, b| {
@@ -187,7 +257,7 @@ pub fn collect_local_token_usage(
             .cmp(&a.total_tokens)
             .then_with(|| b.sessions.cmp(&a.sessions))
     });
-    let mut by_model: Vec<ModelUsageRow> = model_map.into_values().collect();
+    let mut by_model: Vec<ModelUsageRow> = usage.models.into_values().collect();
     by_model.sort_by(|a, b| {
         b.total_tokens
             .cmp(&a.total_tokens)
@@ -195,10 +265,10 @@ pub fn collect_local_token_usage(
     });
     by_model.truncate(30);
 
-    let total_tokens = providers.iter().map(|p| p.total_tokens).sum();
-    let input_tokens = providers.iter().map(|p| p.input_tokens).sum();
-    let cached_tokens = providers.iter().map(|p| p.cached_tokens).sum();
-    let output_tokens = providers.iter().map(|p| p.output_tokens).sum();
+    let total_tokens = providers.iter().map(|p| p.total_tokens).fold(0, u64::saturating_add);
+    let input_tokens = providers.iter().map(|p| p.input_tokens).fold(0, u64::saturating_add);
+    let cached_tokens = providers.iter().map(|p| p.cached_tokens).fold(0, u64::saturating_add);
+    let output_tokens = providers.iter().map(|p| p.output_tokens).fold(0, u64::saturating_add);
     let total_sessions = providers.iter().map(|p| p.sessions).sum();
     let total_steps = providers.iter().map(|p| p.steps).sum();
 
@@ -211,6 +281,7 @@ pub fn collect_local_token_usage(
         total_steps,
         by_provider: providers,
         by_model,
+        cost_buckets: usage.buckets.into_values().collect(),
         agent_quotas: Vec::new(),
         scanned_at_label: "刚刚更新".to_string(),
     }
@@ -232,7 +303,7 @@ fn collect_agy_usage(
     home: &Path,
     cutoff: u64,
     ws_filter: Option<(&Path, &[PathBuf], &Path)>,
-    model_map: &mut HashMap<(String, String), ModelUsageRow>,
+    usage: &mut UsageAccumulator,
 ) -> Option<ProviderUsageRow> {
     let agy_dir = home.join(".gemini").join("antigravity-cli");
     if !agy_dir.is_dir() {
@@ -244,6 +315,7 @@ fn collect_agy_usage(
     let mut subagent_ids: HashSet<String> = HashSet::new();
     let mut parent_map: HashMap<String, String> = HashMap::new();
     let mut matched_ids: HashSet<String> = HashSet::new();
+    let mut cwds = load_agy_history_cwds(&agy_dir.join("history.jsonl"));
 
     if db_path.is_file() {
         let sql = "SELECT conversation_id, workspace_uris, parent_conversation_id, killed FROM conversation_summaries;";
@@ -274,23 +346,22 @@ fn collect_agy_usage(
                     subagent_ids.insert(sid.to_string());
                     parent_map.insert(sid.to_string(), pid.to_string());
                 }
-                if let Some((ws_cwd, mounted, root_dir)) = ws_filter {
+                {
                     let uris = row
                         .get("workspace_uris")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let raw_paths: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(uris)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|u| u.strip_prefix("file://").map(PathBuf::from))
-                        .collect();
+                    let raw_paths = crate::sessions::parse_workspace_uri_paths(uris);
                     let specific = filter_most_specific_paths(&raw_paths);
                     let candidates = if specific.is_empty() {
                         &raw_paths
                     } else {
                         &specific
                     };
-                    if candidates
+                    if let Some(cwd) = candidates.first() {
+                        cwds.entry(sid.to_owned()).or_insert_with(|| cwd.clone());
+                    }
+                    if let Some((ws_cwd, mounted, root_dir)) = ws_filter && candidates
                         .iter()
                         .any(|p| matches_strict_workspace(p, ws_cwd, mounted, root_dir))
                     {
@@ -299,6 +370,22 @@ fn collect_agy_usage(
                 }
             }
         }
+    }
+
+    if let Some((path, mounted, root)) = ws_filter {
+        matched_ids.extend(cwds.iter().filter(|(_, cwd)| matches_strict_workspace(cwd, path, mounted, root))
+            .map(|(id, _)| id.clone()));
+    }
+    // 子 Agent 未记录路径时继承父会话归属。
+    loop {
+        let mut changed = false;
+        for (child, parent) in &parent_map {
+            if !cwds.contains_key(child) && let Some(cwd) = cwds.get(parent).cloned() {
+                cwds.insert(child.clone(), cwd);
+                changed = true;
+            }
+        }
+        if !changed { break; }
     }
 
     let allowed_ids: Option<HashSet<String>> = ws_filter.map(|_| {
@@ -352,23 +439,20 @@ fn collect_agy_usage(
         }
         transcripts.sort_by(|a, b| b.0.cmp(&a.0));
 
-        for (_, sid, path) in transcripts {
+        for (mtime, sid, path) in transcripts {
             let Ok(file) = File::open(&path) else {
                 continue;
             };
             let mut hit_in_file = false;
-            for line in BufReader::new(file).lines().flatten() {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if !line.contains("input_tokens") && !line.contains("output_tokens") {
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if cutoff > 0
-                    && let Some(ts_str) = val.get("created_at").and_then(|v| v.as_str())
-                    && let Some(ts) = parse_rfc3339_unix(ts_str)
-                    && ts < cutoff
-                {
+                let ts = json_ts_secs(val.get("created_at"));
+                if !in_usage_range(ts, mtime, cutoff) {
                     continue;
                 }
                 let inp = val
@@ -391,15 +475,8 @@ fn collect_agy_usage(
                     .get("model")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("antigravity")
-                    .to_string();
-                let tot = inp + cached + outp;
-                row_out.input_tokens += inp;
-                row_out.cached_tokens += cached;
-                row_out.output_tokens += outp;
-                row_out.total_tokens += tot;
-                row_out.steps += 1;
-                accumulate_model(model_map, model, "Antigravity CLI", inp, cached, outp, tot);
+                    .unwrap_or("antigravity");
+                usage.record(&mut row_out, model, cwds.get(&sid).map(PathBuf::as_path), ts, Tokens::split(inp, cached, outp), true);
             }
             if hit_in_file && !subagent_ids.contains(&sid) {
                 row_out.sessions += 1;
@@ -421,7 +498,7 @@ fn collect_claude_usage(
     home: &Path,
     cutoff: u64,
     ws_filter: Option<(&Path, &[PathBuf], &Path)>,
-    model_map: &mut HashMap<(String, String), ModelUsageRow>,
+    accumulator: &mut UsageAccumulator,
 ) -> Option<ProviderUsageRow> {
     let proj_root = home.join(".claude").join("projects");
     let entries = fs::read_dir(&proj_root).ok()?;
@@ -479,18 +556,19 @@ fn collect_claude_usage(
                 continue;
             };
             let mut counted_session = false;
-            for line in BufReader::new(file).lines().flatten() {
-                if !line.contains("\"usage\"") {
-                    continue;
-                }
+            let mut cwd = None;
+            let mtime = file_mtime(&path);
+            let mut messages = HashMap::new();
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if !line.contains("\"usage\"") && !line.contains("\"cwd\"") { continue; }
                 let Ok(val) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if cutoff > 0
-                    && let Some(ts_str) = val.get("timestamp").and_then(|v| v.as_str())
-                    && let Some(ts) = parse_rfc3339_unix(ts_str)
-                    && ts < cutoff
-                {
+                if let Some(path) = val.get("cwd").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                    cwd = Some(PathBuf::from(path));
+                }
+                let ts = json_ts_secs(val.get("timestamp"));
+                if !in_usage_range(ts, mtime, cutoff) || !usage_matches_workspace(cwd.as_deref(), ws_filter) && cwd.is_some() {
                     continue;
                 }
                 let Some(msg) = val.get("message") else {
@@ -515,28 +593,27 @@ fn collect_claude_usage(
                     .get("output_tokens")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                let cached = cache_create + cache_read;
-                let tot = inp + cached + outp;
-                if tot == 0 {
+                let tokens = Tokens::split(inp, cache_create.saturating_add(cache_read), outp);
+                if tokens.total == 0 {
                     continue;
                 }
-                if !counted_session {
-                    row_out.sessions += 1;
-                    counted_session = true;
-                }
-                row_out.steps += 1;
-                row_out.input_tokens += inp;
-                row_out.cached_tokens += cached;
-                row_out.output_tokens += outp;
-                row_out.total_tokens += tot;
+                counted_session = true;
                 let model = msg
                     .get("model")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("claude")
                     .to_string();
-                accumulate_model(model_map, model, "Claude Code", inp, cached, outp, tot);
+                if let Some(id) = msg.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                    messages.insert(id.to_owned(), (model, cwd.clone(), ts, tokens));
+                } else {
+                    accumulator.record(&mut row_out, &model, cwd.as_deref(), ts, tokens, true);
+                }
             }
+            for (model, msg_cwd, ts, tokens) in messages.into_values() {
+                accumulator.record(&mut row_out, &model, msg_cwd.as_deref().or(cwd.as_deref()), ts, tokens, true);
+            }
+            row_out.sessions += usize::from(counted_session);
         }
     }
 
@@ -551,100 +628,197 @@ fn collect_codex_usage(
     home: &Path,
     cutoff: u64,
     ws_filter: Option<(&Path, &[PathBuf], &Path)>,
-    model_map: &mut HashMap<(String, String), ModelUsageRow>,
+    usage: &mut UsageAccumulator,
 ) -> Option<ProviderUsageRow> {
-    let db_path = home.join(".codex").join("state_5.sqlite");
-    if !db_path.is_file() {
-        return None;
+    let codex = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+    let db = codex.join("state_5.sqlite");
+    let rows = db.is_file().then(|| run_sqlite_json(&db,
+        "SELECT cwd, rollout_path, model, tokens_used FROM threads;"
+    ).or_else(|| run_sqlite_json(&db,
+        "SELECT cwd, rollout_path, tokens_used FROM threads;"
+    ))).flatten().unwrap_or_default();
+    let by_path: HashMap<_, _> = rows.iter().filter_map(|r| {
+        Some((Path::new(r.get("rollout_path")?.as_str()?), r))
+    }).collect();
+    let mut files = Vec::new();
+    for dir in ["sessions", "archived_sessions"] {
+        collect_recent_jsonl_files(&codex.join(dir), &mut files, 5);
     }
-    let rows = run_sqlite_json(
-        &db_path,
-        &format!(
-            "SELECT cwd, rollout_path, COALESCE(NULLIF(model, ''), 'codex') AS model, tokens_used \
-             FROM threads WHERE archived = 0 AND updated_at >= {cutoff};"
-        ),
-    )?;
-
     let mut row_out = ProviderUsageRow {
         provider_id: "codex".to_string(),
         provider_name: "OpenAI Codex CLI".to_string(),
         ..Default::default()
     };
 
-    for row in rows {
-        if let Some((ws_cwd, mounted, root_dir)) = ws_filter {
-            let cwd = row.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches_strict_workspace(Path::new(cwd), ws_cwd, mounted, root_dir) {
-                continue;
+    for (mtime, path) in files {
+        if mtime < cutoff || !path.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("rollout-")) { continue; }
+        let Ok(file) = File::open(&path) else { continue; };
+        let db_row = by_path.get(path.as_path()).copied();
+        let mut cwd = db_row.and_then(|r| r.get("cwd")).and_then(Value::as_str).map(PathBuf::from);
+        let mut model = db_row.and_then(|r| r.get("model")).and_then(Value::as_str)
+            .filter(|s| !s.is_empty()).unwrap_or("codex").to_owned();
+        let mut previous = None;
+        let mut saw_detail = false;
+        let before = row_out.steps;
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if !line.contains("\"token_count\"") && !line.contains("\"turn_context\"") && !line.contains("\"session_meta\"") { continue; }
+            let Ok(event) = serde_json::from_str::<Value>(&line) else { continue; };
+            let p = &event["payload"];
+            match event["type"].as_str() {
+                Some("session_meta" | "turn_context") => {
+                    if let Some(path) = p["cwd"].as_str().filter(|p| !p.is_empty()) { cwd = Some(PathBuf::from(path)); }
+                    if let Some(name) = p["model"].as_str().filter(|s| !s.is_empty()) { model = name.to_owned(); }
+                }
+                Some("event_msg") if p["type"].as_str() == Some("token_count") => {
+                    let info = &p["info"];
+                    let tokens = if let Some(total) = info.get("total_token_usage").filter(|u| u.is_object()) {
+                        let total = codex_token_fields(total);
+                        let delta = match previous.replace(total) {
+                            Some(prev) if total.total >= prev.total => Tokens::split(
+                                total.input.saturating_sub(prev.input), total.cached.saturating_sub(prev.cached), total.output.saturating_sub(prev.output)),
+                            _ => info.get("last_token_usage").filter(|u| u.is_object()).map(codex_token_fields).unwrap_or(total),
+                        };
+                        delta
+                    } else if let Some(last) = info.get("last_token_usage").filter(|u| u.is_object()) {
+                        codex_token_fields(last)
+                    } else { continue; };
+                    saw_detail = true;
+                    let ts = json_ts_secs(event.get("timestamp"));
+                    if in_usage_range(ts, mtime, cutoff) && usage_matches_workspace(cwd.as_deref(), ws_filter) {
+                        usage.record(&mut row_out, &model, cwd.as_deref(), ts, tokens, true);
+                    }
+                }
+                _ => {}
             }
         }
-        let tokens = row.get("tokens_used").and_then(|v| v.as_u64()).unwrap_or(0);
-        let model = row
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("codex")
-            .to_string();
-        let mut detail_opt: Option<(u64, u64, u64, u64)> = None;
-        if let Some(rollout) = row.get("rollout_path").and_then(|v| v.as_str())
-            && !rollout.is_empty()
-            && let Ok(mut f) = File::open(rollout)
-        {
-            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-            let start = size.saturating_sub(512 * 1024);
-            if f.seek(SeekFrom::Start(start)).is_ok() {
-                let mut buf = Vec::new();
-                if f.read_to_end(&mut buf).is_ok() {
-                    let text = String::from_utf8_lossy(&buf);
-                    for line in text.lines().rev() {
-                        if !line.contains("\"total_token_usage\"") {
-                            continue;
-                        }
-                        if let Ok(val) = serde_json::from_str::<Value>(line)
-                            && let Some(u) = val
-                                .get("payload")
-                                .and_then(|p| p.get("info"))
-                                .and_then(|i| i.get("total_token_usage"))
-                        {
-                            let raw_inp =
-                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let cached = u
-                                .get("cached_input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                + u.get("cache_write_input_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
-                            // OpenAI 口径的 input_tokens 包含缓存命中的 token，减去 cached 与 agy/claude 口径对齐
-                            let inp = raw_inp.saturating_sub(cached);
-                            let outp = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let tot = u
-                                .get("total_tokens")
-                                .and_then(|v| v.as_u64())
-                                .filter(|&t| t > 0)
-                                .unwrap_or(inp + cached + outp);
-                            detail_opt = Some((inp, cached, outp, tot));
-                            break;
-                        }
+        if !saw_detail && cutoff == 0 && usage_matches_workspace(cwd.as_deref(), ws_filter) {
+            let total = db_row.and_then(|r| r["tokens_used"].as_u64()).unwrap_or(0);
+            usage.record(&mut row_out, &model, cwd.as_deref(), 0, Tokens { total, ..Default::default() }, false);
+        }
+        row_out.sessions += usize::from(row_out.steps != before);
+    }
+    (row_out.steps > 0).then_some(row_out)
+}
+
+fn codex_token_fields(u: &Value) -> Tokens {
+    let input = number(u, "input_tokens");
+    let cached = number(u, "cached_input_tokens").min(input);
+    Tokens::split(input - cached, cached, number(u, "output_tokens"))
+}
+
+fn number(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+
+fn in_usage_range(ts: u64, file_ts: u64, cutoff: u64) -> bool {
+    (if ts == 0 { file_ts } else { ts }) >= cutoff
+}
+
+fn usage_matches_workspace(cwd: Option<&Path>, filter: Option<(&Path, &[PathBuf], &Path)>) -> bool {
+    filter.is_none_or(|(path, mounted, root)| cwd.is_some_and(|p| matches_strict_workspace(p, path, mounted, root)))
+}
+
+fn collect_gemini_usage(home: &Path, cutoff: u64, filter: Option<(&Path, &[PathBuf], &Path)>, usage: &mut UsageAccumulator) -> Option<ProviderUsageRow> {
+    let gemini = std::env::var_os("GEMINI_CLI_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.to_path_buf()).join(".gemini");
+    let projects = fs::read_dir(gemini.join("tmp")).ok()?;
+    let mut row = ProviderUsageRow { provider_id: "gemini".into(), provider_name: "Gemini CLI".into(), ..Default::default() };
+    let mut seen = HashSet::new();
+    for project in projects.flatten() {
+        let p = project.path();
+        let cwd = read_gemini_proj_cwd(&p);
+        if !usage_matches_workspace(cwd.as_deref(), filter) { continue; }
+        let Ok(files) = fs::read_dir(p.join("chats")) else { continue; };
+        for file in files.flatten() {
+            let path = file.path();
+            let mtime = file_mtime(&path);
+            if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+            let Some(session) = read_json_file(&path) else { continue; };
+            let before = row.steps;
+            if let Some(messages) = session["messages"].as_array() {
+                for message in messages {
+                    let ts = json_ts_secs(message.get("timestamp"));
+                    if !in_usage_range(ts, mtime, cutoff) { continue; }
+                    let model = message["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("gemini");
+                    let t = &message["tokens"];
+                    let input = number(t, "input");
+                    let cached = number(t, "cached").min(input);
+                    let tokens = Tokens::split(input - cached, cached, number(t, "output").saturating_add(number(t, "thoughts")));
+                    if tokens.total == 0 { continue; }
+                    if let (Some(sid), Some(mid)) = (session["sessionId"].as_str(), message["id"].as_str())
+                        && !seen.insert((sid.to_owned(), mid.to_owned())) { continue; }
+                    usage.record(&mut row, model, cwd.as_deref(), ts, tokens, true);
+                }
+            }
+            row.sessions += usize::from(row.steps != before);
+        }
+    }
+    (row.steps > 0).then_some(row)
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()
+}
+
+fn collect_opencode_usage(home: &Path, cutoff: u64, filter: Option<(&Path, &[PathBuf], &Path)>, usage: &mut UsageAccumulator) -> Option<ProviderUsageRow> {
+    let db = opencode_db_path(home);
+    let mut row = ProviderUsageRow { provider_id: "opencode".into(), provider_name: "OpenCode".into(), ..Default::default() };
+    let mut sessions = HashSet::new();
+    let mut record_message = |message: &Value, session: &str, cwd: Option<&Path>, ts: u64, fallback_ts: u64| {
+        if message["role"].as_str() != Some("assistant")
+            || !in_usage_range(ts, fallback_ts, cutoff) || !usage_matches_workspace(cwd, filter) { return; }
+        let t = &message["tokens"];
+        let tokens = Tokens::split(number(t, "input"), number(&t["cache"], "read").saturating_add(number(&t["cache"], "write")), number(t, "output").saturating_add(number(t, "reasoning")));
+        if tokens.total == 0 { return; }
+        let model = message["modelID"].as_str().filter(|m| !m.is_empty()).unwrap_or("opencode");
+        usage.record(&mut row, model, cwd, ts, tokens, true);
+        sessions.insert(session.to_owned());
+    };
+    if db.is_file() {
+        // OpenCode 迁移后会保留旧 JSON；只读 SQLite，避免重复计费。
+        let rows = run_sqlite_json(&db, &format!(
+            "SELECT message.session_id, message.time_created, message.data, session.directory \
+             FROM message JOIN session ON session.id = message.session_id \
+             WHERE message.time_created >= {} AND CASE WHEN json_valid(message.data) \
+             THEN json_extract(message.data, '$.role') = 'assistant' ELSE 0 END;", cutoff.saturating_mul(1000)
+        ))?;
+        for r in &rows {
+            let (Some(session), Some(data)) = (r["session_id"].as_str(), r["data"].as_str()) else { continue; };
+            if let Ok(message) = serde_json::from_str::<Value>(data) {
+                let cwd = r["directory"].as_str().map(Path::new);
+                let ts = json_ts_secs(r.get("time_created"));
+                record_message(&message, session, cwd, ts, 0);
+            }
+        }
+    } else {
+        let storage = db.parent()?.join("storage");
+        let mut cwds = HashMap::new();
+        if let Ok(projects) = fs::read_dir(storage.join("session")) {
+            for project in projects.flatten() {
+                let Ok(files) = fs::read_dir(project.path()) else { continue; };
+                for f in files.flatten() {
+                    if let Some(s) = read_json_file(&f.path())
+                        && let (Some(id), Some(cwd)) = (s["id"].as_str(), s["directory"].as_str()) {
+                        cwds.insert(id.to_owned(), PathBuf::from(cwd));
                     }
                 }
             }
         }
-        let (inp, cached, outp, tot) = detail_opt.unwrap_or((0, 0, 0, tokens));
-        row_out.sessions += 1;
-        row_out.steps += 1;
-        row_out.input_tokens += inp;
-        row_out.cached_tokens += cached;
-        row_out.output_tokens += outp;
-        row_out.total_tokens += tot;
-        accumulate_model(model_map, model, "OpenAI Codex CLI", inp, cached, outp, tot);
+        for session in fs::read_dir(storage.join("message")).ok()?.flatten() {
+            let id = session.file_name().to_string_lossy().into_owned();
+            let Ok(files) = fs::read_dir(session.path()) else { continue; };
+            for file in files.flatten() {
+                let path = file.path();
+                let mtime = file_mtime(&path);
+                if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+                if let Some(message) = read_json_file(&path) {
+                    let cwd = cwds.get(&id).map(PathBuf::as_path).or_else(|| message["path"]["cwd"].as_str().map(Path::new));
+                    record_message(&message, &id, cwd, json_ts_secs(message["time"].get("created")), mtime);
+                }
+            }
+        }
     }
-
-    let _ = sql_escape;
-    if row_out.sessions == 0 && row_out.total_tokens == 0 {
-        None
-    } else {
-        Some(row_out)
-    }
+    row.sessions = sessions.len();
+    (row.steps > 0).then_some(row)
 }
 
 fn collect_cursor_usage(
@@ -714,29 +888,6 @@ fn collect_cursor_usage(
             ..Default::default()
         })
     }
-}
-
-fn accumulate_model(
-    map: &mut HashMap<(String, String), ModelUsageRow>,
-    model: String,
-    provider_name: &str,
-    inp: u64,
-    cached: u64,
-    outp: u64,
-    tot: u64,
-) {
-    let entry = map
-        .entry((provider_name.to_string(), model.clone()))
-        .or_insert_with(|| ModelUsageRow {
-            model,
-            provider_name: provider_name.to_string(),
-            ..Default::default()
-        });
-    entry.input_tokens += inp;
-    entry.cached_tokens += cached;
-    entry.output_tokens += outp;
-    entry.total_tokens += tot;
-    entry.calls += 1;
 }
 
 fn file_mtime(path: &Path) -> u64 {
@@ -854,15 +1005,7 @@ fn format_reset_unix_cst(resets_at_secs: u64, now_secs: u64) -> String {
     let hh = rem_secs / 3600;
     let mm = (rem_secs % 3600) / 60;
 
-    // Howard Hinnant civil_from_days
-    let z = total_days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let (_, m, d) = civil_from_unix_day(total_days);
 
     let base = format!("{m:02}-{d:02} {hh:02}:{mm:02} 重置");
     if resets_at_secs > now_secs {
@@ -881,6 +1024,23 @@ fn format_reset_unix_cst(resets_at_secs: u64, now_secs: u64) -> String {
     } else {
         base
     }
+}
+
+pub fn format_usage_day(day: u64) -> String {
+    let (year, month, date) = civil_from_unix_day(day as i64);
+    format!("{year:04}-{month:02}-{date:02}")
+}
+
+fn civil_from_unix_day(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let date = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, date)
 }
 
 fn format_balance_string(raw: &str) -> String {
