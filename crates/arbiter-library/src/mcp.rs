@@ -14,8 +14,25 @@ use crate::{
     SyncScope, WriteRoute, config_target, document,
 };
 
+mod local_scan;
+pub use local_scan::{LocalConfigItem, LocalConfigKind, LocalConfigScan, scan_local_agent_configs};
+
 const PREFIX: &str = "library-mcp/";
 const ROUTER_NAME: &str = "arbiter-hub";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct McpProbeResult {
+    pub ok: bool,
+    pub protocol_version: Option<String>,
+    pub tools: Vec<McpDiscoveredTool>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct McpDiscoveredTool {
+    pub name: String,
+    pub description: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -56,7 +73,7 @@ impl McpServer {
         json!({"alwaysLoad": self.always_load || self.always_load_tools.contains(tool)})
     }
 
-    fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> io::Result<()> {
         if self.id.is_empty()
             || self.id.len() > 128
             || self.id == ROUTER_NAME

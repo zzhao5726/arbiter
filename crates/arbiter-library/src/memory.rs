@@ -13,13 +13,11 @@ use crate::{LibraryLayout, document, unix_now};
 
 mod maintenance;
 mod search;
-mod vectors;
 pub use maintenance::{
-    DistillCandidate, DistillConfig, DistillRequest, DistillResult, DistillStatus, DistillStore,
+    DistillCandidate, DistillConfig, DistillRequest, DistillResult, DistillRun, DistillStatus, DistillStore,
     TidyPolicy, TidyReport, TidySuggestion,
 };
 pub use search::{MemorySearch, MemorySearchItem, MemorySearchResult, SearchMode};
-pub use vectors::{ModelStatus, download_model, model_status};
 
 pub const DEFAULT_DIGEST_BUDGET: usize = 2000;
 

@@ -1,13 +1,19 @@
+#[cfg(feature = "server")]
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "server")]
 use futures_util::stream;
+#[cfg(feature = "server")]
 use hyper::Response;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::{GatewayBody, RoutingStrategy, SseEvent, sse_response};
+use crate::RoutingStrategy;
+#[cfg(feature = "server")]
+use crate::{GatewayBody, SseEvent, sse_response};
 
 pub const INSPECTOR_EVENTS_PATH: &str = "/_arbiter/inspector/events";
 
@@ -112,9 +118,11 @@ pub enum FailureReason {
     RequestRejected,
 }
 
+#[cfg(feature = "server")]
 #[derive(Clone)]
 pub(crate) struct Inspector(broadcast::Sender<InspectorEvent>);
 
+#[cfg(feature = "server")]
 impl Inspector {
     pub fn new() -> Self {
         Self(broadcast::channel(256).0)
@@ -148,6 +156,7 @@ impl Inspector {
     }
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }

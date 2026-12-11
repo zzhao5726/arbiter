@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use arbiter_workspace::atomic_write_bytes;
@@ -11,6 +10,7 @@ use uuid::Uuid;
 use crate::TokenPrincipal;
 use crate::fs::{is_not_found, read_private};
 use crate::protocol::{Block, Protocol, Turn};
+use crate::runtime::now;
 use crate::upstream::{StickyHint, UpstreamNode};
 
 const MAX_RECORDS: usize = 500;
@@ -18,13 +18,6 @@ const TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const PREFIX: &str = "resp_arb_";
-
-pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Owner {

@@ -41,6 +41,8 @@ pub struct InstructionMetadata {
     pub project_key: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     #[serde(default)]
     pub targets: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -54,6 +56,10 @@ pub struct Instruction {
     pub content: String,
 }
 
+fn enabled_by_default() -> bool {
+    true
+}
+
 impl Instruction {
     pub fn new(kind: InstructionKind, title: String, content: String) -> Self {
         Self {
@@ -63,6 +69,7 @@ impl Instruction {
                 title,
                 project_key: None,
                 priority: 0,
+                enabled: true,
                 targets: BTreeSet::new(),
                 skip_session_for: BTreeSet::new(),
             },
@@ -231,6 +238,18 @@ impl LibraryAssets {
         targets: BTreeSet<String>,
         priority: i32,
     ) -> io::Result<Instruction> {
+        let mut item = Self::read_instruction(kind, path)?;
+        item.metadata.project_key = project_key;
+        item.metadata.targets = targets;
+        item.metadata.priority = priority;
+        self.save_instruction(&item)?;
+        Ok(item)
+    }
+
+    pub fn read_instruction(
+        kind: InstructionKind,
+        path: &std::path::Path,
+    ) -> io::Result<Instruction> {
         let text = document::read_markdown(path)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "instruction source not found")
         })?;
@@ -242,24 +261,37 @@ impl LibraryAssets {
         } else {
             text
         };
-        let mut item = Instruction::new(
+        Ok(Instruction::new(
             kind,
             path.file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Imported instruction")
                 .to_owned(),
             content,
-        );
-        item.metadata.project_key = project_key;
-        item.metadata.targets = targets;
-        item.metadata.priority = priority;
-        self.save_instruction(&item)?;
-        Ok(item)
+        ))
     }
 
     pub fn list_instructions(&self, project_key: Option<&str>) -> io::Result<Vec<Instruction>> {
+        self.list_instruction_kinds(
+            project_key,
+            [InstructionKind::Instruction, InstructionKind::Rule],
+        )
+    }
+
+    pub fn list_current_instructions(
+        &self,
+        project_key: Option<&str>,
+    ) -> io::Result<Vec<Instruction>> {
+        self.list_instruction_kinds(project_key, [InstructionKind::Instruction])
+    }
+
+    fn list_instruction_kinds(
+        &self,
+        project_key: Option<&str>,
+        kinds: impl IntoIterator<Item = InstructionKind>,
+    ) -> io::Result<Vec<Instruction>> {
         let mut items = Vec::new();
-        for kind in [InstructionKind::Instruction, InstructionKind::Rule] {
+        for kind in kinds {
             let dir = self.layout.root().join(kind.dir());
             if !document::directory(&dir, false)? {
                 continue;
@@ -318,7 +350,7 @@ impl LibraryAssets {
         scope: SyncScope,
         project_key: Option<&str>,
     ) -> io::Result<Vec<DesiredItem>> {
-        self.desired_rules_for(scope, project_key, &self.delivery_settings()?)
+        self.desired_rules_for(scope, project_key, &self.delivery_settings()?, false)
     }
 
     fn desired_rules_for(
@@ -326,6 +358,7 @@ impl LibraryAssets {
         scope: SyncScope,
         project_key: Option<&str>,
         delivery: &RuleDeliverySettings,
+        instructions_only: bool,
     ) -> io::Result<Vec<DesiredItem>> {
         if (scope == SyncScope::Project) != project_key.is_some() || project_key == Some("") {
             return Err(document::invalid(
@@ -336,9 +369,14 @@ impl LibraryAssets {
             Some(key) => delivery.projects.get(key),
             None => Some(&delivery.global),
         };
-        Ok(self
-            .list_instructions(project_key)?
+        let instructions = if instructions_only {
+            self.list_current_instructions(project_key)?
+        } else {
+            self.list_instructions(project_key)?
+        };
+        Ok(instructions
             .into_iter()
+            .filter(|item| item.metadata.enabled)
             .map(|mut item| {
                 if let Some(overrides) = overrides {
                     item.metadata
@@ -651,7 +689,7 @@ impl LibraryAssets {
             }
         }
         let prefix = format!("{ASSET_PREFIX}{}/", kind.dir());
-        let mut items = self.desired_rules_for(scope, project_key, &delivery)?;
+        let mut items = self.desired_rules_for(scope, project_key, &delivery, false)?;
         items.retain_mut(|item| {
             let selected_kind = item.id.starts_with(&prefix);
             if selected_kind && action != SyncAction::Rollback && agent.is_none() {
@@ -794,6 +832,76 @@ impl LibraryAssets {
         )
     }
 
+    /// 资源库只启用指令与技能；既有规则仅维持已经确认的投放并重判共享安全。
+    pub fn sync_current_assets(
+        &self,
+        ctx: &PathCtx,
+        scope: SyncScope,
+        project_key: Option<&str>,
+        skills: &[SkillDeployment],
+        choices: &[ConflictChoice],
+        action: SyncAction,
+    ) -> io::Result<SyncReport> {
+        let applied_scope = match scope {
+            SyncScope::Global => crate::AppliedScope::Global,
+            SyncScope::Project => {
+                crate::AppliedScope::Project(crate::physical_path(&ctx.proj_dir)?)
+            }
+        };
+        let manifest = crate::AppliedManifest::load(&self.layout.applied_file())?;
+        let mut legacy_targets = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let legacy_prefix = "library-asset/rules/";
+        for entry in manifest
+            .entries
+            .values()
+            .filter(|entry| entry.scope == applied_scope)
+        {
+            for (id, item) in entry
+                .items
+                .iter()
+                .filter(|(id, _)| id.starts_with(legacy_prefix))
+            {
+                legacy_targets
+                    .entry(id)
+                    .or_default()
+                    .extend(item.targets.iter().map(String::as_str));
+            }
+        }
+        let mut items = self.desired_rules_for(
+            scope,
+            project_key,
+            &self.delivery_settings()?,
+            legacy_targets.is_empty(),
+        )?;
+        items.retain_mut(|item| {
+            if !item.id.starts_with(legacy_prefix) {
+                return true;
+            }
+            if let Some(targets) = legacy_targets.get(item.id.as_str()) {
+                item.targets
+                    .retain(|agent| targets.contains(agent.as_str()));
+            } else {
+                item.targets.clear();
+            }
+            !item.targets.is_empty()
+        });
+        items.extend(self.desired_skills(scope, skills)?);
+        let request = SyncRequest {
+            ctx,
+            scope,
+            items: &items,
+            conflict_choices: choices,
+        };
+        let engine = SyncEngine::new(self.layout.clone(), NativeAdapter::for_context(ctx)?);
+        match action {
+            SyncAction::Preview => engine.preview_assets(&request),
+            SyncAction::Apply => engine.reconcile_assets(&request),
+            SyncAction::Rollback => {
+                Err(document::invalid("select an individual asset for rollback"))
+            }
+        }
+    }
+
     /// 只读、仅返回目标 Agent 的隔离正文；调用方将其附加到会话专属上下文。
     pub fn session_rules(
         &self,
@@ -807,7 +915,7 @@ impl LibraryAssets {
             if scope == SyncScope::Project && key.is_none() {
                 continue;
             }
-            let items = self.desired_rules_for(scope, key, &delivery)?;
+            let items = self.desired_rules_for(scope, key, &delivery, false)?;
             if !items.iter().any(|item| item.targets.contains(agent_id)) {
                 continue;
             }

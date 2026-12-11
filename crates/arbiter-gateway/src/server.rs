@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock as SyncRwLock};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::net::TcpListener;
@@ -30,17 +30,9 @@ use crate::model::{Endpoint, ModelExtensions, ModelService, Routing};
 use crate::pool::ProviderPool;
 use crate::sse::{GatewayBody, full_body};
 use crate::upstream::{AttemptObserver, ModelRouter};
+use crate::{Health, PROTOCOL_VERSION, RuntimeMetadata, default_port};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-const RUNTIME_FILE: &str = "gateway-v1.json";
 const MAX_CONNECTIONS: usize = 128;
-
-pub const fn default_port(flavor: AppFlavor) -> u16 {
-    match flavor {
-        AppFlavor::Standard => 13425,
-        AppFlavor::Test => 13426,
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct GatewayOptions {
@@ -57,50 +49,6 @@ impl Default for GatewayOptions {
             flavor: current_app_flavor(),
             home: arbiter_home(),
             port: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RuntimeMetadata {
-    pub pid: u32,
-    /// OS 进程启动时间，Unix 秒，与 `sysinfo` 的探活口径相同。
-    pub process_start_time: u64,
-    pub instance_id: Uuid,
-    /// `Standard` / `Test`。
-    pub flavor: String,
-    /// 规范化的 `arbiter_home`。验证方比较前也应规范化。
-    pub home: PathBuf,
-    pub port: u16,
-    pub admin_token_sha256: String,
-    pub protocol_version: u32,
-}
-
-impl RuntimeMetadata {
-    pub fn path(home: &Path) -> PathBuf {
-        home.join("run").join(RUNTIME_FILE)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Health {
-    pub ok: bool,
-    pub instance_id: Uuid,
-    pub flavor: String,
-    pub home: PathBuf,
-    pub port: u16,
-    pub pid: u32,
-}
-
-impl From<&RuntimeMetadata> for Health {
-    fn from(meta: &RuntimeMetadata) -> Self {
-        Self {
-            ok: true,
-            instance_id: meta.instance_id,
-            flavor: meta.flavor.clone(),
-            home: meta.home.clone(),
-            port: meta.port,
-            pid: meta.pid,
         }
     }
 }
@@ -425,17 +373,24 @@ async fn handle(request: Request<Incoming>, state: &State) -> Response<GatewayBo
             let home = state.metadata.home.clone();
             let adapters = state.pool_adapters.clone();
             match spawn_blocking(move || {
-                let tokens = auth::reload(&dir, &digest)?;
+                let tokens = auth::reload(&dir, &digest).context("重载网关控制令牌")?;
                 let pool = adapters
                     .as_ref()
                     .map(|adapters| ProviderPool::load(&home, adapters))
-                    .transpose()?;
-                let extensions = ModelExtensions::load(&home, &GatewayConfig::load(&home)?)?;
+                    .transpose()
+                    .context("重载网关供应商池")?;
+                let extensions = ModelExtensions::load(
+                    &home,
+                    &GatewayConfig::load(&home).context("读取网关配置")?,
+                )
+                .context("重载网关路由扩展")?;
                 Ok::<_, anyhow::Error>((tokens, pool, extensions))
             })
             .await
+            .context("网关重载任务退出")
+            .and_then(|result| result)
             {
-                Ok(Ok((tokens, pool, extensions))) => {
+                Ok((tokens, pool, extensions)) => {
                     let mut index = state.tokens.write().await;
                     if let Some(pool) = pool {
                         state.models.replace_pool(pool);
@@ -444,12 +399,30 @@ async fn handle(request: Request<Incoming>, state: &State) -> Response<GatewayBo
                     *index = tokens;
                     json_response(StatusCode::OK, &json!({"ok": true}))
                 }
-                _ => error(StatusCode::INTERNAL_SERVER_ERROR, "gateway_reload_failed"),
+                Err(error) => {
+                    eprintln!("arbiter-gateway: 网关热重载失败：{error:?}");
+                    json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({"error": {"code": "gateway_reload_failed", "detail": format!("{error:#}")}}),
+                    )
+                }
+            }
+        }
+        (&Method::POST, "/_arbiter/nodes/test") => {
+            let id = request
+                .headers()
+                .get("x-arbiter-node-id")
+                .and_then(|value| value.to_str().ok());
+            match id.filter(|id| crate::config::safe_label(id)) {
+                Some(id) => state.models.probe_node(id).await,
+                None => error(StatusCode::BAD_REQUEST, "invalid_node_id"),
             }
         }
         (&Method::GET, INSPECTOR_EVENTS_PATH) => state.inspector.response(),
         (_, "/_arbiter/health" | INSPECTOR_EVENTS_PATH) => method_not_allowed("GET"),
-        (_, "/_arbiter/reload" | "/_arbiter/shutdown") => method_not_allowed("POST"),
+        (_, "/_arbiter/reload" | "/_arbiter/shutdown" | "/_arbiter/nodes/test") => {
+            method_not_allowed("POST")
+        }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
 }

@@ -1,17 +1,95 @@
-use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use arbiter_workspace::gateway_credentials;
+use arbiter_workspace::gateway_credentials::{Credentials, MAX_PLAINTEXT_BYTES};
 use serde::{Deserialize, Serialize};
+use url::Url;
+use zeroize::Zeroizing;
 
-use crate::fs::{check_dir, ensure_dir, is_not_found, open_private, read_private};
-use crate::{Protocol, TokenPricing};
+use crate::fs::{check_dir, is_not_found, read_private};
 
 const FILE_LIMIT: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    Chat,
+    Responses,
+    Messages,
+    Gemini,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenPricing {
+    pub input_per_million_usd: f64,
+    pub cached_per_million_usd: f64,
+    pub cache_write_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+}
+
+impl TokenPricing {
+    pub(crate) fn is_valid(&self) -> bool {
+        [
+            self.input_per_million_usd,
+            self.cached_per_million_usd,
+            self.cache_write_per_million_usd,
+            self.output_per_million_usd,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && value >= 0.0)
+    }
+}
+
+pub(crate) fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+pub(crate) fn validate_target(url: &Url, protocol: Protocol, model: &str) -> Result<()> {
+    ensure!(
+        url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid configured upstream API root"
+    );
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)),
+        "upstream must use HTTPS or loopback HTTP"
+    );
+    if protocol == Protocol::Gemini {
+        let model = model.strip_prefix("models/").unwrap_or(model);
+        ensure!(
+            valid_model_segment(model),
+            "invalid configured Gemini model"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_model_segment(model: &str) -> bool {
+    !model.is_empty()
+        && model != "."
+        && model != ".."
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 /// Non-secret configuration in `<home>/gateway/config.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -39,11 +117,11 @@ pub struct IntentRoutingConfig {
 
 impl GatewayConfig {
     pub fn path(home: &Path) -> PathBuf {
-        home.join("gateway/config.json")
+        home.join(gateway_credentials::CONFIG_PATH)
     }
 
     pub fn credentials_path(home: &Path) -> PathBuf {
-        home.join("gateway/credentials.json")
+        home.join(gateway_credentials::RELATIVE_PATH)
     }
 
     /// A missing configuration is an empty pool. Invalid or non-private files are rejected.
@@ -59,7 +137,51 @@ impl GatewayConfig {
 
     pub fn save(&self, home: &Path) -> Result<()> {
         self.validate()?;
-        ensure_dir(&home.join("gateway"), true)?;
+        self.write_config(home)
+    }
+
+    pub fn save_with_api_key(&self, home: &Path, key: Option<(&str, &str)>) -> Result<()> {
+        self.validate()?;
+        let credentials = load_credentials(home)?;
+        for node in &self.nodes {
+            let root = Url::parse(&node.api_root)
+                .with_context(|| format!("节点 {} 的 API Root 无效", node.id))?;
+            validate_target(&root, node.protocol, &node.model)
+                .with_context(|| format!("节点 {} 的连接设置无效", node.id))?;
+            match &node.auth {
+                ProviderAuthConfig::ApiKey { credential_id } => {
+                    ensure!(safe_label(credential_id), "节点 {} 的凭据 ID 无效", node.id);
+                    ensure!(
+                        !node.enabled
+                            || key.is_some_and(
+                                |(id, secret)| id == credential_id && valid_key(secret)
+                            )
+                            || credentials
+                                .api_keys
+                                .get(credential_id)
+                                .is_some_and(|secret| valid_key(secret)),
+                        "节点 {} 缺少 API Key",
+                        node.id,
+                    );
+                }
+                ProviderAuthConfig::OAuth { adapter, account } => {
+                    ensure!(
+                        safe_label(adapter) && safe_label(account),
+                        "节点 {} 的 OAuth 适配器或账号无效",
+                        node.id
+                    );
+                }
+                ProviderAuthConfig::Local => {}
+            }
+        }
+        if let Some((id, key)) = key {
+            Self::set_api_key(home, id, Some(key))?;
+        }
+        self.write_config(home)
+    }
+
+    fn write_config(&self, home: &Path) -> Result<()> {
+        gateway_credentials::ensure_directory(home)?;
         arbiter_workspace::atomic_write_bytes(
             &Self::path(home),
             &serde_json::to_vec_pretty(self)?,
@@ -69,27 +191,23 @@ impl GatewayConfig {
 
     pub fn set_api_key(home: &Path, credential_id: &str, key: Option<&str>) -> Result<()> {
         ensure!(safe_label(credential_id), "网关凭据标识无效");
-        let dir = home.join("gateway");
-        ensure_dir(&dir, true)?;
-        let lock = open_private(
-            &dir.join("credentials.lock"),
-            OpenOptions::new().write(true).create(true),
-        )?;
-        lock.lock()?;
-        let mut credentials = Credentials::load(home)?;
+        let lock = gateway_credentials::lock(home)?;
+        let mut credentials = load_credentials(home)?;
         if let Some(key) = key {
-            ensure!(crate::upstream::valid_key(key), "网关 API Key 格式无效");
+            ensure!(valid_key(key), "网关 API Key 格式无效");
             credentials
                 .api_keys
                 .insert(credential_id.into(), key.into());
         } else {
             credentials.api_keys.remove(credential_id);
         }
-        arbiter_workspace::atomic_write_bytes(
-            &Self::credentials_path(home),
-            &serde_json::to_vec_pretty(&credentials)?,
-            true,
-        )
+        let plaintext = Zeroizing::new(serde_json::to_vec(&credentials)?);
+        ensure!(
+            plaintext.len() <= MAX_PLAINTEXT_BYTES,
+            "网关凭据超过大小限制"
+        );
+        let sealed = lock.seal(&plaintext)?;
+        arbiter_workspace::atomic_write_bytes(&Self::credentials_path(home), &sealed, true)
     }
 }
 
@@ -144,6 +262,8 @@ pub struct RoutingGroupConfig {
     pub id: String,
     pub strategy: RoutingStrategy,
     pub nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weights: BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,19 +292,27 @@ pub enum OAuthError {
 
 pub type OAuthAdapters = HashMap<String, Arc<dyn OAuthAdapter>>;
 
-#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct Credentials {
-    pub api_keys: HashMap<String, String>,
-}
-
-impl Credentials {
-    pub fn load(home: &Path) -> Result<Self> {
-        load_json(
-            &GatewayConfig::credentials_path(home),
-            "invalid gateway credentials.json",
+pub(crate) fn load_credentials(home: &Path) -> Result<Credentials> {
+    let bytes = match read_private(
+        &GatewayConfig::credentials_path(home),
+        MAX_PLAINTEXT_BYTES as u64 * 2,
+    ) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(error) if is_not_found(&error) => return Ok(Credentials::default()),
+        Err(error) => return Err(error),
+    };
+    let plaintext = gateway_credentials::open(home, &bytes)?;
+    ensure!(
+        plaintext.len() <= MAX_PLAINTEXT_BYTES,
+        "网关凭据超过大小限制"
+    );
+    serde_json::from_slice(&plaintext).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid gateway credentials.json (line {}, column {})",
+            error.line(),
+            error.column()
         )
-    }
+    })
 }
 
 fn load_json<T: Default + serde::de::DeserializeOwned>(path: &Path, msg: &str) -> Result<T> {
@@ -253,7 +381,8 @@ impl GatewayConfig {
                     && group
                         .nodes
                         .iter()
-                        .all(|id| nodes.contains(id.as_str()) && members.insert(id)),
+                        .all(|id| nodes.contains(id.as_str()) && members.insert(id))
+                    && group.weights.keys().all(|id| members.contains(id)),
                 "invalid gateway group or members at index {i}"
             );
         }

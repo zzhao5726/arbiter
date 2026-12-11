@@ -120,6 +120,8 @@ struct TerminalLineCache {
     generation: u64,
 }
 
+const TERMINAL_LINE_CACHE_LIMIT: usize = 384;
+
 impl TerminalLineCache {
     fn get_or_shape(
         &mut self,
@@ -135,7 +137,7 @@ impl TerminalLineCache {
         entry.0 = self.generation;
         let result = entry.1.clone();
         self.access_order.insert(self.generation, key);
-        if self.rows.len() > 2048
+        if self.rows.len() > TERMINAL_LINE_CACHE_LIMIT
             && let Some((_, oldest)) = self.access_order.pop_first()
         {
             self.rows.remove(&oldest);
@@ -223,6 +225,14 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
+    pub(crate) fn has_cached_lines(&self) -> bool {
+        !self.line_cache.rows.is_empty()
+    }
+
+    pub(crate) fn clear_line_cache(&mut self) {
+        self.line_cache = TerminalLineCache::default();
+    }
+
     pub fn new(
         ws_id: WorkspaceId,
         term: Arc<ManagedTerminal>,
@@ -290,6 +300,7 @@ impl TerminalView {
 
     /// 替换为新的托管终端实例，重置尺寸与布局纪元并清理旧终端交互状态
     pub fn rebind_terminal(&mut self, term: Arc<ManagedTerminal>, cx: &mut Context<Self>) {
+        self.clear_line_cache();
         self.term.set_focused(false);
         self.agent_name = term.agent_name.clone();
         self.term = term;
@@ -2939,6 +2950,7 @@ impl Render for TerminalView {
                             let mut style = DefaultHasher::new();
                             base_font.hash(&mut style);
                             font_size_f.to_bits().hash(&mut style);
+                            cell_w.to_bits().hash(&mut style);
                             line_h.to_bits().hash(&mut style);
                             scale.to_bits().hash(&mut style);
                             palette.fg.hash(&mut style);
@@ -2954,8 +2966,8 @@ impl Render for TerminalView {
                                         terminal_row_hash(row, style),
                                         || {
                                             prepare_row(
-                                                row, &base_font, font_size, palette.fg, palette.bg,
-                                                contrast, window,
+                                                row, &base_font, font_size, cell_w, palette.fg,
+                                                palette.bg, contrast, window,
                                             )
                                         },
                                     )
@@ -3739,6 +3751,7 @@ fn prepare_row(
     row: &TerminalRow,
     base_font: &Font,
     font_size: Pixels,
+    cell_w: f32,
     default_fg: u32,
     default_bg: u32,
     contrast: f32,
@@ -3768,7 +3781,7 @@ fn prepare_row(
         if span.italic {
             span_font = span_font.italic();
         }
-        let shape = |text: String| {
+        let shape = |text: String, grid_step: Option<f32>| {
             let run = TextRun {
                 len: text.len(),
                 font: span_font.clone(),
@@ -3780,16 +3793,37 @@ fn prepare_row(
                     color: Some(fg),
                 }),
             };
-            window
-                .text_system()
-                .shape_line(SharedString::from(text), font_size, &[run], None)
+            let mut shaped =
+                window
+                    .text_system()
+                    .shape_line(SharedString::from(text), font_size, &[run], None);
+            if let Some(step) = grid_step {
+                // GPUI 的 force_width 按像素间距估计基字。按整形输出的字节索引锚定后，
+                // 即使回退字体的步进窄于一个网格也能逐列对齐。
+                let offsets: Vec<_> = shaped.text.char_indices().map(|(byte, _)| byte).collect();
+                let len = shaped.len();
+                // with_len 复制布局，避免改写 GPUI 缓存中共享的原始字形位置。
+                shaped = shaped.with_len(len);
+                let layout = Arc::get_mut(&mut *shaped).expect("独占整形布局");
+                layout.width = px(offsets.len() as f32 * step);
+                let mut cluster = None;
+                for glyph in layout.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
+                    if cluster.is_none_or(|(index, _)| index != glyph.index) {
+                        cluster = Some((glyph.index, glyph.position.x));
+                    }
+                    let column = offsets.partition_point(|byte| *byte <= glyph.index) - 1;
+                    glyph.position.x += px(column as f32 * step) - cluster.unwrap().1;
+                }
+            }
+            shaped
         };
         let mut text = Vec::new();
         let mut graphics = Vec::new();
         if span.text.is_ascii() && span.text.len() == span.col_len {
-            text.push((span.start_col, shape(span.text.clone())));
+            text.push((span.start_col, shape(span.text.clone(), None)));
         } else {
             let mut run_start = span.start_col;
+            let mut run_kind = None;
             let mut run = String::new();
             let suffix_start = row
                 .cell_suffixes
@@ -3805,17 +3839,29 @@ fn prepare_row(
                     continue;
                 }
                 let suffix = suffixes.next_if(|(suffix_col, _)| *suffix_col == start);
-                if ch.is_ascii() && width == 1 && suffix.is_none() {
+                let graphic = is_cell_graphic(ch) && suffix.is_none();
+                let skin_tone = |ch| ('\u{1f3fb}'..='\u{1f3ff}').contains(&ch);
+                let combined = suffix.is_some()
+                    || row
+                        .cells
+                        .get(col)
+                        .is_some_and(|&(next, _)| col < end && skin_tone(next));
+                let next_kind = (!graphic && !combined).then_some((ch.is_ascii(), width));
+                if run_kind != next_kind
+                    && let Some((ascii, run_width)) = run_kind
+                {
+                    let step = (!ascii).then_some(f32::from(run_width) * cell_w);
+                    text.push((run_start, shape(std::mem::take(&mut run), step)));
+                }
+                run_kind = next_kind;
+                if run_kind.is_some() {
                     if run.is_empty() {
                         run_start = start;
                     }
                     run.push(ch);
                     continue;
                 }
-                if !run.is_empty() {
-                    text.push((run_start, shape(std::mem::take(&mut run))));
-                }
-                if is_cell_graphic(ch) && suffix.is_none() {
+                if graphic {
                     graphics.push((start, ch));
                     continue;
                 }
@@ -3826,11 +3872,10 @@ fn prepare_row(
                 // 肤色修饰符可独占一格，零宽连接符则保存在前一格的后缀中。
                 while col < end {
                     let (next, next_width) = row.cells[col];
-                    let skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&next);
                     if next_width == 0
                         || next.is_whitespace()
                         || is_cell_graphic(next)
-                        || !(skin_tone || cell.ends_with('\u{200d}'))
+                        || !(skin_tone(next) || cell.ends_with('\u{200d}'))
                     {
                         break;
                     }
@@ -3842,10 +3887,11 @@ fn prepare_row(
                     }
                     col += usize::from(next_width);
                 }
-                text.push((start, shape(cell)));
+                text.push((start, shape(cell, None)));
             }
-            if !run.is_empty() {
-                text.push((run_start, shape(run)));
+            if let Some((ascii, run_width)) = run_kind {
+                let step = (!ascii).then_some(f32::from(run_width) * cell_w);
+                text.push((run_start, shape(run, step)));
             }
         }
         prepared.push(PreparedSpan {

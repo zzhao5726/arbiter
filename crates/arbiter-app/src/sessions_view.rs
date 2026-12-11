@@ -43,6 +43,13 @@ fn key(s: &NativeCliSession) -> SessionKey {
 }
 
 impl SessionsCenter {
+    pub(crate) fn release_snapshot(&mut self) {
+        self.cancel_selection();
+        self.native = Vec::new();
+        self.duplicate_ids = HashSet::new();
+        self.page = 0;
+    }
+
     pub(crate) fn cancel_selection(&mut self) {
         self.selected.clear();
         self.confirm.clear();
@@ -89,6 +96,10 @@ impl ArbiterApp {
                 .spawn(async { discover_session_catalog() })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.sessions_center.loading = false;
+                if !app.sessions_visible() {
+                    return;
+                }
                 let mut seen = HashSet::new();
                 app.sessions_center.duplicate_ids = sessions
                     .iter()
@@ -96,7 +107,6 @@ impl ArbiterApp {
                     .filter(|k| !seen.insert(k.clone()))
                     .collect();
                 app.sessions_center.native = sessions;
-                app.sessions_center.loading = false;
                 cx.notify();
             });
         })
@@ -177,6 +187,9 @@ impl ArbiterApp {
                     .retain(|s| !removed.contains(&key(s)));
                 app.rail_sessions_cache_hash = 0;
                 app.refresh_rail_native_sessions(cx);
+                if app.sessions_visible() {
+                    app.refresh_sessions_center(cx);
+                }
                 app.set_notice(
                     !errors.is_empty(),
                     format!(

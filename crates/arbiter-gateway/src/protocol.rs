@@ -15,13 +15,7 @@ pub(crate) use response::{
     Reply, decode_response, encode_response, item_id, read_finish, read_usage, responses_item,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Protocol {
-    Chat,
-    Responses,
-    Messages,
-    Gemini,
-}
+pub(crate) use crate::Protocol;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Role {

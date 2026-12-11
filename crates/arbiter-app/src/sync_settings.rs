@@ -31,6 +31,14 @@ pub(crate) struct SyncSettingsView {
     next_run: Option<Instant>,
     apply_available: bool,
     preview: Option<(ConflictId, usize, String)>,
+    preview_visit: u64,
+}
+
+impl SyncSettingsView {
+    pub(crate) fn release_preview(&mut self) {
+        self.preview = None;
+        self.preview_visit = self.preview_visit.wrapping_add(1);
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -79,9 +87,6 @@ impl ArbiterApp {
     }
 
     pub(crate) fn open_sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_settings.busy {
-            return;
-        }
         let raw = match serde_json::to_string_pretty(&self.sync_settings.config) {
             Ok(raw) => raw,
             Err(error) => {
@@ -259,6 +264,7 @@ impl ArbiterApp {
             return;
         }
         settings.busy = true;
+        let preview_visit = settings.preview_visit;
         let config = settings.config.clone();
         let in_memory = settings.credentials.clone();
         let id = entry.id;
@@ -291,10 +297,13 @@ impl ArbiterApp {
                 })
                 .await;
             let _ = app.update(cx, |app, cx| {
-                app.sync_settings.busy = false;
-                match result {
-                    Ok(diff) => app.sync_settings.preview = Some((id, index, diff)),
-                    Err(error) => app.sync_settings.status = Some(format!("{error:#}")),
+                let view = &mut app.sync_settings;
+                view.busy = false;
+                if view.preview_visit == preview_visit {
+                    match result {
+                        Ok(diff) => view.preview = Some((id, index, diff)),
+                        Err(error) => view.status = Some(format!("{error:#}")),
+                    }
                 }
                 cx.notify();
             });

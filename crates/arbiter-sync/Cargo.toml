@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-arbiter-workspace.workspace = true
+arbiter-workspace = { workspace = true, features = ["gateway-credentials"] }
 arbiter-library.workspace = true
 # 资源库的 JSONC CST 适配器使用由此 feature 提供的 `to_serde_value`。
 jsonc-parser = { version = "0.34", features = ["serde_json"] }
@@ -27,4 +27,4 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 roxmltree = "0.21"
 tempfile = "3"
 thiserror = "2"
-yaml-rust2 = "0.11"
+serde-saphyr = "1.3"

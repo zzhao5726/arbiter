@@ -5,25 +5,25 @@
 ### 1.1 既有架构与规范一致性声明
 本方案严格对齐仓库 [architecture.md](file:///Users/zhao.zhao/project/self-dev/.worktrees/paseo-ui-settings-library-gateway-sync/arbiter/docs/architecture.md) 与根仓 `openspec/config.yaml`（`schema: spec-driven`），并遵循以下工程边界与既有红线：
 1. **核心技术栈与隔离基座保持不变**：保持纯 Rust + `gpui-kit`（0.11.0）单进程桌面架构、`alacritty_terminal 0.26.0` + `portable-pty 0.9.0` + `arbiter-pty-host` 持久化 PTY 宿主架构；全仓继续统一以 `arbiter_workspace::arbiter_home()` 作为唯一数据目录真相源（支持 `ARBITER_HOME` 覆写与 `AppFlavor::Standard`/`Test` 物理隔离）；保持 `DATA_SCHEMA_VERSION = 1` 防降级护栏与 `#[serde(default)]` 加法扩充；所有新增持久化写盘统一使用 `arbiter_workspace::atomic_write_bytes`，并修复 Unix 下 `unix_mode_0600` 实现为自临时文件创建即 `0o600`（`OpenOptions::new().write(true).create_new(true).mode(0o600)`），敏感子目录设 `0o700` 消除创建后 `chmod` 竞态窗口。
-2. **零 SQLite 与无外部 JS 运行时原则**：记忆引擎（Wave 3）与网关账本（Wave 4）主存储均采用纯文件（Markdown+Frontmatter / JSON / JSONL），不引入 SQLite 原生依赖；网关中间件与 Code Mode `run_code` 直接复用既有 `mlua`（0.12.3 `luau` feature）沙箱，不强绑外部 Bun/Node 运行时。
+2. **零 SQLite、零本地 ONNX 推理引擎（A1）与无外部 JS 运行时原则**：记忆引擎（Wave 3）与网关账本（Wave 4）主存储均采用纯文件（Markdown+Frontmatter / JSON / JSONL），不引入 SQLite 原生依赖，且按 **A1** 彻底移除 `tract-onnx` 与 `tokenizers` 本地 ONNX 推理依赖；按 **B1** 将完整 HTTP/SSE 网关、MCP Router 与 Luau 中间件服务端收口于 `arbiter-ctl` 单二进制静态链接运行，复用既有 `mlua`（0.12.3 `luau` feature）沙箱，不强绑外部 Bun/Node 运行时。
 3. **既有 OpenSpec 规范红线严守**：
    - `workspace-session-ui-simplification`：侧边栏精简后**必须保留**活跃会话行非悬停态常驻弱化等宽 `@agent_name`、Tooltip 首行 `标题 (@agent_name · Provider · 模型)`、以及 `created_at_unix` 持久化创建时间倒序排列；
    - `agent-collab-transparency-and-naming`：严格保留 3 能力槽位（`planning`/`critic`/`implement`）双层路由、`build_launch_command_with_model` 参数安全注入与去重、Stop-Hook 状态机及 1s `stop_idle_grace`；
    - `board-stage-workflow-and-delivery`：保持看板 `需求 | 方案 | 开发 | BUG | 交付` 5 主 Tab 双栏架构、单入口去重与极简文案原则（仅对交付抽屉归档卡片的成功态日志默认折叠与过时提示收起做轻量展示简化，不改变 5 主 Tab 双栏架构）；
    - `usage`：保持套餐余量**按需点击查询、绝不设后台轮询**红线。
 4. **显式规范演进（MODIFIED）与不可丢失条款声明**：
-   - `lsp-service-management`：顶栏移除常驻 `LSP` 独立按钮，将其收敛至主画布「设置中心 → LSP 语言服务」；保留代码视图工具栏 LSP 徽章、侧栏底部「设置」入口告警角标、macOS 菜单栏直达、`LspTaskKey` 并发通道隔离，以及 `execute_lsp_plan_task(Java)` 清空 `selected_java_home` 前双守卫、`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`、`select_*_override` 入口守卫与 `java_lsp_check_seq` 代际刷新，零退化保留全 8 语言管理能力。
+   - `lsp-service-management`：顶栏移除常驻 `LSP` 独立按钮及折叠态孤立齿轮，将 LSP 管理收敛至主画布「设置中心 → LSP 语言服务」；支持将 `LSP` 固定于侧栏底部 1+4 横向图标栏与 `42px` 折叠 Mini Icon Rail，取消固定时 LSP Error 红点自动回退挂至最左固定「设置 (⚙)」图标；保留代码视图工具栏 LSP 徽章、macOS 菜单栏「LSP 语言服务管理...」直达、`LspTaskKey` 并发通道隔离，以及 `execute_lsp_plan_task(Java)` 清空 `selected_java_home` 前双守卫、`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`、`select_*_override` 入口守卫与 `java_lsp_check_seq` 代际刷新，零退化保留全 8 语言管理能力。
    - `terminal-interaction-and-emulation`：在完整保留既有 9 项契约（30,000 行缓冲、`EvictionTrackingHandler`、选区/搜索/Esc 分层、`⌘+点击` 链接、字号与非 macOS 快捷键放行、OSC 52 仅限 `ClipboardType::Clipboard` 且 `<= 1MB` 仅由活跃可见终端在 UI 主线程消费并切区排空等）的基础上，补齐原生级 PTY 协议与渲染强化要求。
 
-### 1.2 Cargo Workspace 架构演进（8 → 11 Crate，单向无环 DAG）
-在 `Cargo.toml` 新增 3 个职责正交的内部 Crate（`default-members` 保持 `arbiter-app`、`arbiter-ctl`、`arbiter-pty-host`），依赖方向严格无环：
+### 1.2 Cargo Workspace 架构演进（8 → 11 Crate，单向无环 DAG，A1 + B1 瘦身）
+在 `Cargo.toml` 新增 3 个职责正交的内部 Crate（`default-members` 保持 `arbiter-app`、`arbiter-ctl`、`arbiter-pty-host`），统一清理重复 YAML/TOML/HTTP 依赖并核验 `[profile.release] strip = "symbols"` 生效，依赖方向严格无环：
 - `arbiter-workspace`（基础层）：`arbiter_home()`、`atomic_write_bytes`、`DATA_SCHEMA_VERSION`、工作区与项目模型。
-- `arbiter-library`（Wave 3 新增）：依赖 `arbiter-workspace`、`toml_edit`、`jsonc-parser`、`serde`/`serde_json`/`sha2`/`regex` 及可选 `ort`（按需动态加载 ONNX 推理）；承载资源库五件套模型、保格式外科同步引擎、纯文件记忆引擎、BM25/ONNX 双路检索与 Distill/Tidy（不依赖 `arbiter-plugin` 或 `arbiter-app`）。
-- `arbiter-gateway`（Wave 4 新增）：依赖 `arbiter-workspace`、`arbiter-library`、`mlua`、轻量异步 HTTP/SSE 服务栈（如 `smol` + `async-io`/`http`/`rustls` 或 `hyper`/轻量协程客户端）；承载协议互转、MCP Router、5 策略路由组、粘性/Failover、意图路由、Luau 中间件、Live Inspector 与 JSONL 账本（不依赖 `arbiter-plugin`）。
-- `arbiter-sync`（Wave 5 新增）：依赖 `arbiter-workspace`、`arbiter-library`、`argon2`、`aes-gcm`；承载白名单/黑名单过滤、E2EE 信封、Git/WebDAV/S3/本地包 4 后端与增量合并/冲突解决。
-- `arbiter-plugin`：引入 `arbiter-library` 依赖（单向），负责将资源库 Digest 与网关环境变量注入 `build_launch_command_with_model`，并新增 `mimo`/`hermes` 与 `side_chat_command`。
-- `arbiter-ctl`：引入 `arbiter-library`（或经由本地文件/IPC），新增 `memory-mcp` 与 `library ...` 及可选 `gateway serve` 子命令。
-- `arbiter-app`：汇总依赖全部核心 Crate，提供 Paseo 极简主壳、全局画布视图、Orca 协同与旁聊抽屉。
+- `arbiter-library`（Wave 3 新增，**A1 瘦身**）：依赖 `arbiter-workspace`、`toml_edit`、`jsonc-parser`、`serde`/`serde_json`/`serde-saphyr`/`sha2`/`regex`；**彻底移除 `tract-onnx`、`tokenizers`、冗余 `yaml-rust2` 与仅用于模型下载的 `reqwest`（仅在 `mcp` 模块定义纯数据探测结果模型 `McpProbeResult`/`McpDiscoveredTool`，保持彻底零 HTTP 依赖）**；承载资源库资产模型（UI/同步仅保留「指令」并保留 `rules/` 物理文件兼容）、本机已有 Agent 配置扫描导入、保格式外科同步引擎、纯文件记忆引擎、零 ONNX 纯词法/BM25 检索与表单化 Distill/Tidy（不依赖 `arbiter-plugin` 或 `arbiter-app`）。
+- `arbiter-gateway`（Wave 4 新增，**B1 Feature 拆分**）：按默认轻量客户端特性（`default = []`）与可选服务端特性（`server`）隔离——默认仅暴露配置/鉴权类型、`RuntimeMetadata`/`Health`/`PROTOCOL_VERSION`/`default_port`、租约/账本/透视事件结构与复用全局单例的轻量 loopback HTTP 控制客户端（共用工作区 `reqwest` blocking、`json`、`rustls-tls-native-roots`，不含 `stream`）；完整 HTTP/SSE 代理、MCP Router、MCP 真实连接探测（`mcp::probe_mcp_server`）、Luau 中间件及服务端独占可选依赖与特性（`hyper/server`、`hyper-rustls`、`hyper-util`、`http-body-util`、`httpdate`、`futures-lite`、`futures-util`、`tokio`、`mlua/async`、`rustls`、`reqwest/stream`）全部收敛于 `feature = "server"`（不依赖 `arbiter-plugin`）。注：`arbiter-app`/`arbiter-sync` 共用 `reqwest` blocking 传递引入的客户端侧 `hyper/client`/`tokio`/`rustls` 子集与 `arbiter-plugin` 同步 `mlua` 宿主不属于网关服务端独占重依赖。
+- `arbiter-sync`（Wave 5 新增）：依赖 `arbiter-workspace`、`arbiter-library`、`argon2`、`aes-gcm`、`reqwest`（统一 `rustls-tls-native-roots`，清理重复 `yaml-rust2` 改用 `serde-saphyr`）；承载白名单/黑名单过滤、E2EE 信封、Git/WebDAV/S3/本地包 4 后端与增量合并/冲突解决。
+- `arbiter-plugin`：引入 `arbiter-library` 依赖及 `arbiter-gateway` 轻量控制客户端（`default-features = false`），负责将资源库 Digest 与网关环境变量注入 `build_launch_command_with_model`、移除内置与遗留 `grok` `--add-dir` 配置，并新增 `mimo`/`hermes` 与 `side_chat_command`。
+- `arbiter-ctl`：引入 `arbiter-library` 与 **`arbiter-gateway`（`features = ["server"]`，B1 全仓唯一网关服务端宿主）**，承载 `gateway serve` 守护进程、`memory-mcp` 与 `library ...` 子命令（含 `library mcp probe` 真实探测执行器）。
+- `arbiter-app`：汇总依赖核心 Crate（对 `arbiter-gateway` 仅以 `default-features = false` 依赖轻量控制客户端，**彻底剥离 `arbiter-gateway/server` feature（含 `hyper/server`、`mlua/async`）、`tract-onnx`、`tokenizers` 与 `yaml-rust2`**），提供 Paseo 极简主壳、1+4 底部图标栏与 `42px` Mini Rail、9 项内嵌设置中心、6 页签资源库、Orca 协同与旁聊抽屉。
 
 ---
 
@@ -32,16 +32,17 @@
 ### 2.1 分波次技术目标
 | 波次 | 核心技术目标 | 关键落地模块 |
 | :--- | :--- | :--- |
-| **Wave 1** | Paseo 极简顶栏与侧栏底部固定全局入口；主画布统一「设置中心」（7 分组）；内置 Provider 新增 `mimo` 与 `hermes`；主画布「会话中心」与「用量」升级；Orca 三项交互（全局决策队列、Diff/Code 行级批注草稿池与一键回流、全局通知铃铛与一键瞬移；携带项目名/工作区名/会话标题与终端末尾有效输出摘要、同会话去噪并下线不可跳转 `osascript` 系统通知）；交付归档面板成功态日志默认折叠与过时提示收起；策略 A 会话选区旁聊（13 个 Agent 原生 `/btw` 优先 + 独立多轮抽屉自动兜底） | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `orca_overlays.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `board/deliver_drawer.rs`, `modals.rs`, `lsp_ui.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
-| **Wave 2** | 对标 Ghostty/iTerm2 补齐 `alacritty_terminal` + `portable-pty` + `arbiter-pty-host` 协议与渲染：鼠标全透传、Kitty Keyboard Protocol、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、行级 `ShapedLine` 缓存与非 ASCII/宽字符/零宽后缀单元格逐格按 `col * cell_w` 锚定（消除 CJK 步进差引发的空白与选区列错位）、WCAG Minimum Contrast、可配置字体/配色主题与动态 OSC 10/11/12、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/跨行选区保守智能合并复制（含宽字符起点边界对齐、原样复制入口与设置开关）/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、`has_active_children` 关闭确认、非活跃窗格变暗、多窗格广播红框与统一 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
-| **Wave 3** | 内建 `arbiter-library` 资源库五件套（Instructions & Rules、Skills 含 Git/`skills.sh` 导入、MCP 直写与 Router/Code Mode/`alwaysLoad`、零 SQLite 纯文件 Memory 含 4 MCP 工具 + Digest + BM25/ONNX 混合检索 + Distill/Tidy、RTK Hook 与 `rtk gain`）；保格式围栏与 `toml_edit` 外科同步引擎（`library_applied.json` 追踪、幂等、备份与冲突保护，覆盖 `mimo`/`hermes`）；`arbiter-ctl memory-mcp` 与 `arbiter-ctl library ...` | `crates/arbiter-library`, `crates/arbiter-ctl`, `crates/arbiter-plugin`, `arbiter-app` (`library_view.rs`) |
-| **Wave 4** | 内建 `arbiter-gateway` 本地 HTTP/SSE 网关（`127.0.0.1:13425`）：OpenAI Chat/Responses、Anthropic Messages、Gemini GenerateContent 双向互转（SSE/Tool/Reasoning/Usage）；MCP Router（`/mcp/arbiter/hub/<agent>`）+ Luau Code Mode (`run_code`)；供应商池（API Key + 本地模型 + OAuth 适配预留）；5 策略路由组（Smart/Order/Rotate/Usage/Pace）、会话粘性与无感 Failover；可选意图路由；Live Inspector 实时透视；Luau 中间件；双模式生命周期（PTY 注入 vs 全局接管防断网）与 `0o600` 凭据安全 | `crates/arbiter-gateway`, `arbiter-app` (`gateway_inspector_view.rs`, `settings_view.rs`, `usage_view.rs`, `side_chat_drawer.rs`), `arbiter-plugin` |
-| **Wave 5** | 内建 `arbiter-sync` 跨设备 E2EE 同步（Argon2id + AES-256-GCM）：白名单资产同步与本机私有路径/ONNX 派生缓存自动隔离；Git 私有仓 / WebDAV / S3 / 本地加密包 4 后端；Memory UUID + `updated_at` + tombstone 双向增量合并；配置条目级冲突备份与 Diff 解决器；拉取后联动资源库 Apply | `crates/arbiter-sync`, `arbiter-app` (`settings_view.rs`) |
+| **Wave 1** | Paseo 极简顶栏（移除折叠态孤立齿轮）；侧栏展开态 `1+4` 单行等宽纯图标底栏（最左固定设置 + 右侧最多 4 项自选，LSP 未固定时红点回退挂回设置）与折叠态 `42px` Mini Icon Rail；全量 9 项内嵌「设置中心」（`通用与外观`、`终端与快捷键`、`资源库`、`用量`、`会话管理`、`Agent 与协同`、`LSP 语言服务`、`同步与备份`、`关于与更新`；「供应商与网关」迁入资源库第 6 页签）；`⌘,` 直达 `General` 与菜单栏直达项、退出全局画布主动释放大缓存；内置 Provider 新增 `mimo` 与 `hermes` 并**移除 `grok` `--add-dir` 参数与老配置迁移清理**；「用量」清除原始 JSON 与「尚未接入 RTK 采集」死占位并接入结构化 RTK KPI 卡片；Orca 三项交互与旁聊；交付归档面板简化 | `arbiter-app` (`main.rs`, `workspace_rail.rs`, `settings_view.rs`, `sessions_view.rs`, `usage_view.rs`, `orca_overlays.rs`, `side_chat_drawer.rs`, `diff_view.rs`, `board/deliver_drawer.rs`, `modals.rs`, `lsp_ui.rs`, `self_check.rs`), `arbiter-plugin` (`provider.rs`, `sessions.rs`, `usage.rs`) |
+| **Wave 2** | 对标 Ghostty/iTerm2 补齐 PTY 协议与渲染：鼠标全透传、Kitty Keyboard、DEC 1004、OSC 8/7/9;4/133、零配置 Shell Integration、DEC 2026 与合帧节流、`PtySize` 像素尺寸、BEL/OSC 9/99/777 通知、零宽字符、**行级 `ShapedLine` LRU 缓存上限收紧（`256~512` 行）并在终端隐藏/切工作区时主动清理**、连续 ASCII 合并整形 + **相邻同样式非 ASCII/CJK 字符整段合并整形按实际 `col * cell_w` 锚定定位（既防 CJK 步进错位又防逐字整形内存膨胀）**、WCAG Minimum Contrast、可配置字体/配色主题、下划线全样式与反色光标、Option as Meta/列选区/选中即复制/跨行选区保守智能合并复制（含宽字符起点边界对齐、原样复制入口与设置开关）/多行粘贴防护、Smart Selection、滚动防打断与 `scroll_on_keystroke`、右键投递/导出/`RIS`、关闭确认、非活跃窗格变暗、多窗格广播红框与 Triggers | `arbiter-pty-host` (`protocol.rs`, `main.rs`, `client.rs`), `arbiter-swarm` (`terminal.rs`), `arbiter-app` (`terminal_view.rs`, `swarm_view.rs`, `ui_tokens.rs`) |
+| **Wave 3** | 内建 `arbiter-library` **6 页签**深度对标 Magpie（`指令` / `Skills` / `MCP` / `记忆` / `RTK` / `供应商与网关`）：界面与同步仅保留「指令」暂移除「规则」（保留物理 `rules/` 与 CLI 兼容）；全面消灭裸 JSON/复合手敲输入框；新增本机已有 Agent 配置（`~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.grok/`、`~/.config/opencode/`）一键扫描导入；MCP 支持真实连接探测与逐 Tool `alwaysLoad` 图形复选框 + Router/Code Mode；**A1 移除 `tract-onnx`/`tokenizers`**，纯文件 Memory 改为零 ONNX 纯词法/BM25 检索 + 筛选芯片 + 中文下拉 + 全表单蒸馏；RTK 解析 `rtk gain --format json` 真实指标渲染 4 KPI 卡；取消未开资源库 10s 后台全盘扫描改按需刷新；保留外科同步引擎与 `arbiter-ctl library ...` | `crates/arbiter-library`, `crates/arbiter-ctl`, `crates/arbiter-plugin`, `arbiter-app` (`library_view.rs`) |
+| **Wave 4** | 内建 `arbiter-gateway` 本地 HTTP/SSE 网关（`127.0.0.1:13425`），**B1 由 `arbiter-ctl` 单二进制宿主运行服务端、`arbiter` GUI 仅留轻量控制客户端并复用全局单例 HTTP Client**；取消未启动/未开页签的 2s 空转轮询与每次探活重建 `sysinfo::System`；迁入资源库第 6 页签全图形化表单（预设模板、5 策略可视化路由组、意图路由、Live Inspector、Luau 中间件选择器、常见 Agent 一键预设接管开关、双模式生命周期与 `0o600` 凭据安全） | `crates/arbiter-gateway`, `crates/arbiter-ctl`, `crates/arbiter-app` (`library_view.rs`, `gateway_settings.rs`, `gateway_inspector_view.rs`, `usage_view.rs`, `side_chat_drawer.rs`), `arbiter-plugin` |
+| **Wave 5** | 内建 `arbiter-sync` 跨设备 E2EE 同步（Argon2id + AES-256-GCM）：白名单同步（含侧栏快捷入口偏好 `rail_pinned_entries` 与指令/Skills/MCP/Memory/RTK）及本机私有路径/本地派生缓存隔离；Git 私有仓 / WebDAV / S3 / 本地加密包 4 后端；Memory UUID + `updated_at` + tombstone 双向增量合并；配置条目级冲突备份与 Diff 解决器；拉取后联动资源库 Apply | `crates/arbiter-sync`, `crates/arbiter-app` (`settings_view.rs`) |
+| **跨波次专项 (v3)** | 安装包包体积与运行时内存全链路瘦身（A1 移除 `tract-onnx`/`tokenizers` + B1 网关单二进制承载 + YAML/TOML/HTTP 去重 + Release `strip` + 5 处运行时内存/缓存/空转治理） | `Cargo.toml`, `arbiter-library`, `arbiter-gateway`, `arbiter-ctl`, `arbiter-app`, `arbiter-plugin`, `arbiter-sync` |
 
 ### 2.2 非目标边界（Non-Goals）
-1. 不做针对 Magpie 或其他第三方工具的历史配置迁移、导入或卸载清理。
-2. 记忆主存储与网关账本不引入 SQLite（统一采用纯文件 Markdown/JSON/JSONL）；ONNX 模型与本地向量缓存按需下载与重建，绝不打入安装包或随同步上传。
-3. 网关中间件与 Code Mode 不强绑外部 Bun/Node 运行时，复用 `mlua` Luau 沙箱。
+1. 不做针对 Magpie 或其他第三方工具私有数据库的历史迁移或卸载清理（资源库仅支持按标准文件格式扫描导入本机已有 Agent 目录下的指令、Skills 与 MCP 配置）。
+2. 记忆主存储与网关账本不引入 SQLite（统一采用纯文件 Markdown/JSON/JSONL），且**不内嵌本地 ONNX 推理引擎或本地向量模型权重文件**（记忆统一采用纯词法/BM25 检索，后续如需语义检索仅作为可选外部 Embedding API 扩展）。
+3. 网关中间件与 Code Mode 不强绑外部 Bun/Node 运行时，复用 `mlua` Luau 沙箱（由 `arbiter-ctl` 网关服务端单份承载）。
 4. 不做 Paseo 移动端 App、Web 远端控制或内置浏览器预览面板。
 5. PTY 强化**明确不做**：Sixel / Kitty Graphics / iTerm2 内嵌图片渲染、C++/Zig `libghostty` FFI 替换、Warp 式劫持 readline 的底部富文本输入框、背景毛玻璃/自定义 Shader、`tmux -CC` 控制模式。
 6. 不重写 RTK 底层命令压缩解析器（直接探测、挂载并消费本机 `rtk`）。
@@ -57,27 +58,28 @@
 
 ```mermaid
 flowchart TD
-    APP["arbiter-app (主窗口 · 极简顶栏 · 侧栏Footer)<br/>GlobalCanvasView: 资源库 | 用量 | 会话 | 设置中心<br/>Orca: 决策队列 | 通知铃铛 | 行级批注 | 策略A旁聊<br/>PTY渲染: Shaping缓存 | 主题 | 广播 | 透视器"]
+    APP["arbiter-app (主窗口 · 极简顶栏 · 1+4底栏 · 42px Mini Rail)<br/>GlobalCanvasView: 资源库(6页签) | 用量 | 会话 | 设置中心(9分组)<br/>Orca: 决策队列 | 通知铃铛 | 行级批注 | 策略A旁聊<br/>PTY渲染: 收紧512行缓存 | CJK合并网格对齐 | 广播 | 透视器"]
     WS["arbiter-workspace<br/>arbiter_home() / AppFlavor / atomic_write_bytes / DATA_SCHEMA_VERSION"]
     SW["arbiter-swarm<br/>PTY内核 / OSC 7,8,9;4,133 / DEC 1004,2026 / Triggers & 审批"]
-    PLG["arbiter-plugin<br/>26内置CLI(含mimo,hermes) / side_chat_command / Digest与网关env注入"]
-    LIB["arbiter-library (Wave 3)<br/>外科同步(library_applied) / 5件套 / 纯文件Memory / BM25+ONNX / Distill"]
-    GW["arbiter-gateway (Wave 4)<br/>HTTP/SSE互转 / MCP Router & Luau run_code / 5策略组 / 粘性Failover / 账本"]
+    PLG["arbiter-plugin<br/>26内置CLI(mimo,hermes,grok修复) / side_chat_command / Digest与网关env"]
+    LIB["arbiter-library (Wave 3 · 零ONNX)<br/>外科同步(library_applied) / 本机扫描导入 / 6页签结构化 / 纯文件Memory+BM25 / Distill"]
+    GW["arbiter-gateway (Wave 4 · B1 Feature拆分)<br/>default: 轻量控制客户端(单例HTTP) | feature=server: HTTP/SSE · MCP Router · Luau · 5策略组"]
     SYNC["arbiter-sync (Wave 5)<br/>Argon2id+AES-256-GCM / Git,WebDAV,S3,Local / Tombstone增量合并"]
-    CTL["arbiter-ctl<br/>spec & repo / memory-mcp / library CLI / gateway daemon"]
+    CTL["arbiter-ctl (B1 网关唯一服务端宿主)<br/>spec & repo / memory-mcp / library CLI / gateway serve"]
     PTY["arbiter-pty-host<br/>Resize/Create 透传 pixel_width & pixel_height"]
 
     APP --> WS
     APP --> SW
     APP --> PLG
     APP --> LIB
-    APP --> GW
+    APP -->|"default-features = false (仅轻量控制客户端)"| GW
     APP --> SYNC
     SW --> WS
     SW --> PLG
     SW --> PTY
     PLG --> WS
     PLG --> LIB
+    PLG -->|"default-features = false (仅类型与Token)"| GW
     GW --> WS
     GW --> LIB
     SYNC --> WS
@@ -85,7 +87,7 @@ flowchart TD
     CTL --> WS
     CTL --> SW
     CTL --> LIB
-    CTL --> GW
+    CTL -->|"features = server (单二进制宿主)"| GW
 ```
 
 ### 3.2 策略 A 会话选区旁聊路由流程
@@ -125,7 +127,7 @@ sequenceDiagram
     participant Swarm as "arbiter-swarm (terminal.rs)"
     participant App as "arbiter-app (铃铛/决策队列/旁聊)"
     participant Lib as "arbiter-library"
-    participant Gw as "arbiter-gateway"
+    participant Gw as "arbiter-ctl gateway (B1单二进制宿主)"
     participant Up as "上游模型 / MCP Server"
 
     Note over Term,App: 链路 A：终端协议事件 -> 通知铃铛与决策队列一键瞬移
@@ -135,14 +137,14 @@ sequenceDiagram
     App->>App: 补全项目/工作区/会话标题与末尾有效摘要 -> 同会话去噪/聚焦免打扰 -> 应用内轻弹窗与提示音(无osascript)
     App->>App: 用户点击通知 -> 切换工作区并聚焦目标终端面板
 
-    Note over App,Lib: 链路 B：资源库外科同步与冲突保护
-    App->>Lib: apply_library_to_agents(预览/应用)
-    Lib->>Lib: 比对 library_applied.json 哈希 + 检测非受管同名冲突
+    Note over App,Lib: 链路 B：资源库按需刷新、本机扫描导入与外科同步
+    App->>Lib: 按需进入/操作触发 -> 扫描本机Agent配置(可选导入) 或 apply_library_to_agents(预览/应用)
+    Lib->>Lib: 比对 library_applied.json 哈希 + 检测非受管同名冲突(仅指令/Skills/MCP/RTK)
     alt 存在非受管同名 MCP/Skill
         Lib-->>App: 返回 ConflictItem 列表 (跳过/备份接管/改名)
     else 无冲突且哈希有变化
-        Lib->>Lib: 备份至 backups/ -> toml_edit/围栏块外科写入 -> 更新 library_applied.json
-        Lib-->>App: 返回同步摘要并刷新 Digest 缓存
+        Lib->>Lib: 备份至 backups/ -> toml_edit/JSONC/缩进YAML/围栏块外科写入 -> 更新 library_applied.json
+        Lib-->>App: 返回各Agent真实落盘路径与状态摘要并刷新 Digest 缓存
     end
 
     Note over Term,Up: 链路 C：网关请求路由、粘性与无感 Failover
@@ -208,16 +210,15 @@ stateDiagram-v2
 
 | 文件路径（相对 `arbiter_home()`） | 所属 Wave | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `app-prefs.json` | Wave 1 | 默认 | 主题模式、应用内通知弹窗与提示音开关、决策队列快捷键等应用通用偏好（移除 `AppPrefsConfig.system_notifications` 活跃字段与设置页「系统通知」开关及 `osascript` 触发，因 `AppPrefsConfig` 无 `deny_unknown_fields`[已核验]，旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略） |
+| `app-prefs.json` | Wave 1 | 默认 | 主题模式、侧栏底部固定快捷项 `rail_pinned_entries: Vec<RailPinnedEntry>`（最多 4 项，默认 `[Library, Usage, Agents, Lsp]`）、应用内通知弹窗与提示音开关、决策队列快捷键等应用通用偏好（移除 `AppPrefsConfig.system_notifications` 活跃字段与设置页「系统通知」开关及 `osascript` 触发，因 `AppPrefsConfig` 无 `deny_unknown_fields`[已核验]，旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略） |
 | `terminal.json` | Wave 1/2 | 默认 | 扩展既有 `TerminalPrefsConfig`：字体族、Nerd/CJK 回退、行高倍率、连字、配色主题 ID、Minimum Contrast 开关与阈值、`Option as Meta`、选中即复制、`smart_copy_unwrap`（智能合并跨行复制开关，默认 `true`）、滚动回底策略、自定义 Triggers、Shell Integration 开关 |
 | `model-pricing.json` | Wave 1 | 默认 | 内置可编辑模型输入/缓存/输出单价表（USD / 1M tokens） |
-| `providers/*.toml` | Wave 1 | 默认 | 新增 `mimo.toml`、`hermes.toml`；全量 `CliProvider` 扩展 `side_chat_command` |
-| `library/instructions/*.md` & `rules/*.md` | Wave 3 | 默认 | 全局与项目级指令与模块化规则（YAML Frontmatter + Markdown） |
+| `providers/*.toml` | Wave 1 | 默认 | 新增 `mimo.toml`、`hermes.toml`；全量 `CliProvider` 扩展 `side_chat_command`；**移除 `grok.toml` 的 `extra_dir_args = ["--add-dir", "{{dir}}"]` 并在加载老配置时自动清理** |
+| `library/instructions/*.md` | Wave 3 | 默认 | 全局与项目级指令（YAML Frontmatter + Markdown）；v3 起 UI 与导入/同步仅保留指令，既有历史 `library/rules/*.md` 物理文件与 CLI 保留兼容不破坏 |
 | `library/skills/<skill-id>/` | Wave 3 | 默认 | 统一技能目录（含 `SKILL.md` 与脚本资源） |
 | `library/mcp.json` & `rtk.json` | Wave 3 | 默认 | MCP Server 统一定义（含 `alwaysLoad` / `code_mode`）与 RTK 受管开关 |
-| `library/memories/<scope>/<uuid>.md` & `_tombstones.json` | Wave 3 | 默认 | 纯文件记忆主存储（Frontmatter 含 `id/scope/project_key/agent_id/kind/tags/created_at/updated_at/deleted_at`）及轻量级删除水位线索引 `_tombstones.json` |
+| `library/memories/<scope>/<uuid>.md` & `_tombstones.json` | Wave 3 | 默认 | 纯文件记忆主存储（Frontmatter 含 `id/scope/project_key/agent_id/kind/tags/created_at/updated_at/deleted_at`）及轻量级删除水位线索引 `_tombstones.json`（按 A1 移除 ONNX 模型与向量索引缓存） |
 | `library/library_applied.json` & `backups/` | Wave 3 | 默认 | 按规范化 `target_path` 维护 `owners` 聚合归属、围栏/键/目录哈希追踪与同步前快照备份 |
-| `cache/memory_vectors_v1.bin` & `tools/models/` | Wave 3 | 默认 | 派生 ONNX 向量索引与按需模型目录（严禁同步，缺失降级 BM25） |
 | `gateway/config.json` & `credentials.json` & `tokens.json` | Wave 4 | `0o600`（目录 `0o700`） | 监听端口（Standard 默认 `13425` / Test 默认 `13426`）、路由组 5 策略、意图路由；`tokens.json` 存储 `Admin Control Token` 与服务端绑定 `TokenPrincipal` 的作用域令牌哈希索引及 API Key 凭据，建文件即 `0o600` |
 | `gateway/responses-state.json` & `~/.arbiter-takeover-lease.json` | Wave 4 | `0o600` | 有界 `/v1/responses` 续接历史映射表与全局接管共享租约及逐键 WAL 状态（`state: Applying \| Active`、`owner_flavor/home`、事务进程 `tx_pid`、服务网关宿主 `(gateway_pid, gateway_process_start_time, gateway_instance_id, gateway_port)`、`true_original_before_state/written_value`；配合 `.lock` 实现跨风味互斥与单风味保活复用/崩溃恢复） |
 | `run/gateway-v1.json` | Wave 4 | `0o600` | 按 `arbiter_home()` 隔离的独立网关宿主进程元数据 `{ pid, process_start_time, instance_id, flavor, home, port, admin_token_sha256, protocol_version }` |
@@ -229,9 +230,12 @@ stateDiagram-v2
 
 ### 4.2 Wave 1：Paseo 极简布局、设置中心、Orca 交互与选区旁聊
 
-#### 4.2.1 主画布全局路由与顶栏/侧栏瘦身
+#### 4.2.1 主画布全局路由与顶栏/侧栏瘦身（v3：1+4 横向底栏 + 42px Mini Rail）
 - **`ArbiterApp` 新增路由字段**（`crates/arbiter-app/src/state.rs`）：
   ```rust
+  pub enum LibraryTab {
+      Instructions, Skills, Mcp, Memories, Rtk, ProvidersAndGateway,
+  }
   pub enum GlobalCanvasView {
       Library(LibraryTab),
       Usage,
@@ -239,29 +243,41 @@ stateDiagram-v2
       Settings(SettingsSection),
   }
   pub enum SettingsSection {
-      General, Terminal, Agents, ProvidersAndGateway, Lsp, SyncAndBackup, AboutAndUpdates,
+      General, Terminal, Library, Usage, Sessions, Agents, Lsp, SyncAndBackup, AboutAndUpdates,
+  }
+  pub enum RailPinnedEntry {
+      Library, Usage, Agents, Lsp, Sessions,
   }
   ```
+  - `AppPrefsConfig` 新增 `#[serde(default = "default_rail_pinned_entries")] pub rail_pinned_entries: Vec<RailPinnedEntry>`（去重且最多保留 4 项，默认 `[Library, Usage, Agents, Lsp]`）。
   - 主内容区渲染优先检查 `active_global_view`：为 `Some(view)` 时全画布渲染对应全局视图，**不覆盖**当前工作区 `MainTab` 记忆；点击顶栏中部 `终端 | 看板 | 文件` 或点击侧栏任意工作区/会话行时将 `active_global_view = None` 切回工作区内容。
+  - **离开全局画布主动释放大缓存**：当 `active_global_view` 从 `Some(_)` 切换为 `None`（切回工作区）或退出全画布视图时，主动清理重型视图快照缓存（如 `library_data`、`usage_snapshot`、`sessions_list` 等），下次进入时按需加载，防止全局数据长期滞留主进程堆内存。
 - **顶栏（`crates/arbiter-app/src/main.rs`）瘦身映射**：
-  - 保留左侧：侧栏折叠按钮（`⌘\`）+ 当侧栏折叠时额外呈现极简设置图标按钮（直达 `Settings(General)`）+ `项目 / 工作区` 面包屑；
+  - 保留左侧：侧栏折叠按钮（`⌘\`）+ `项目 / 工作区` 面包屑（**v3 移除侧栏折叠态顶栏左侧孤立的设置齿轮按钮**，由 `42px` Mini Icon Rail 统一承担折叠态导航）；
   - 保留中部：`终端 | 看板 | 文件`（及插件页签）分段控制；
   - 精简右侧：移除常驻 `用量`、`Agent`、`LSP`、主题切换按钮；保留「测试版徽标（仅 test flavor）」、「更新状态按需提示（仅检测到更新/下载中/待重启时展示）」、「全局决策队列徽标（未决总数 > 0 时高亮）」、「全局通知铃铛（未读计数）」、「全局搜索 (`⌘P`)」。
-- **侧栏底部固定入口（`crates/arbiter-app/src/workspace_rail.rs`）**：
-  - 在滚动树 `flex_1().overflow_y_scroll()` 下方固定渲染带顶部分割线的 Footer 导航组：`资源库`、`用量`、`会话`、`设置 (⚙)`；
-  - 「设置 (⚙)」行右侧按状态呈现轻量点状/数字角标（存在活跃 LSP Error 时展示红点，有可安装更新时展示蓝/琥珀点）；
+- **侧栏底部 1+4 横向底栏与折叠态 `42px` Mini Icon Rail（`crates/arbiter-app/src/workspace_rail.rs` & `main.rs`）**：
+  - **展开态底部栏 `render_global_footer`（3A）**：在滚动树 `flex_1().overflow_y_scroll()` 下方固定渲染带顶部分割线的**单行等宽纯图标横向并排栏**（`h_flex`，每项配清晰 Tooltip、当前页选中背景高亮及轻量点状角标，在 `180px` 最小侧栏宽度下不换行不截断）：
+    1. 最左侧单独固定 **「设置 (⚙)」**（不可取消固定，始终自带应用更新蓝点）；
+    2. 右侧横向并排 **最多 4 项** 来自 `rail_pinned_entries` 的可配置纯图标快捷入口（可选池：`资源库`、`用量`、`Agent 配置`、`LSP 配置`、`会话管理`；默认：`资源库`、`用量`、`Agent`、`LSP`）；
+    3. **角标降级回退规则**：当 `Lsp` 处于固定栏时，活跃 LSP Error 红点直接挂在 `LSP` 图标上；当 `Lsp` 未固定时，LSP Error 红点自动回退挂在最左固定的 **「设置 (⚙)」** 图标上。
+  - **折叠态 Mini Icon Rail `render_collapsed_workspace_rail`（2A）**：侧栏收起后不完全消失，保留约 `42px` 极窄左侧图标栏——顶部放置「展开侧边栏（`⌘\`）」按钮，底部竖排依次渲染固定「设置 (⚙)」及已固定的最多 4 项快捷图标（同样支持 Tooltip、选中高亮与角标回退）。
   - **严格保留既有红线**：活跃会话行非悬停且未开菜单时右侧常驻等宽 `@agent_name`；Tooltip 首行 `标题 (@agent_name · Provider · 模型)`；会话列表严格按持久化 `created_at_unix` 倒序排列。
 
-#### 4.2.2 统一设置中心迁移与 LSP 零退化复用
-- 新建 `crates/arbiter-app/src/settings_view.rs`，采用左导航（~`210px`，7 大分组）+ 右内容区结构：
-  1. `通用与外观`：主题模式（跟随系统 / 浅色 / 深色）、界面字号、编辑器自动保存（`editor.json`）、应用内通知弹窗与提示音开关（移除不可跳转的「系统通知」开关）；
+#### 4.2.2 统一设置中心（全量 9 项内嵌）与 `⌘,` 直达路由
+- 重构 `crates/arbiter-app/src/settings_view.rs`，采用左导航（~`210px`，**全量 9 项分组**）+ 右内容区结构，与侧栏底部快捷图标完全共享同一套内容渲染组件（即使某项从侧栏取消固定，仍可在设置中心内完整到达）：
+  1. `通用与外观`：主题模式（跟随系统 / 浅色 / 深色）、界面字号、编辑器自动保存（`editor.json`）、**「侧栏底部快捷入口（最多 4 项）」勾选/排序配置与「恢复默认」按钮**、应用内通知弹窗与提示音开关（移除不可跳转的「系统通知」开关）；
   2. `终端与快捷键`：直接读写扩展版 `TerminalPrefsConfig`（主字体族、Nerd/CJK 回退、字号/行高/连字、终端配色主题、Minimum Contrast 开关与阈值、光标样式与闪烁、Option as Meta、选中即复制、「智能合并跨行复制」开关[`smart_copy_unwrap`，默认开启]、Scroll on keystroke、Shell Integration、Triggers 正则编辑器）；
-  3. `Agent 与协同`：复用抽离自 `modals.rs` 的 `render_cli_settings_content`、`render_openspec_engine_card`、`render_global_stage_routes_card`（保留 `render_cli_edit_submodal` 作为编辑/新建自定义 Provider 弹窗），并在卡片内展示绑定供应商与资源库已同步资产摘要；
-  4. `供应商与网关`：Wave 1 先提供模型端点配置（供独立旁聊抽屉直连）与单价入口，Wave 4 接入完整供应商池、5 策略路由组、意图路由与网关双模式生命周期；
-  5. `LSP 语言服务`：从 `lsp_ui.rs` 抽离 `render_lsp_settings_content` 完整嵌入设置中心右栏，原 `ArbiterApp` 内的 `LspTaskKey` 并发状态机、`lsp_env_probing`、`started_java_epoch`、`java_lsp_check_seq` 与 `merge_java_lsp_status` **完全原样保留**，菜单栏「LSP 语言服务管理...」与代码视图工具栏 LSP 徽章统一切换至 `GlobalCanvasView::Settings(SettingsSection::Lsp)`；
-  6. `同步与备份`：Wave 5 接入 E2EE 后端与冲突解决入口（Wave 1 先展示占位引导或本地偏好导入导出）；
-  7. `关于与更新`：抽离自 `modals.rs` 的更新通道/测试版追踪/版本信息卡片。
-- `⌘,` 与 macOS 菜单栏「CLI 设置...」直接打开 `GlobalCanvasView::Settings(SettingsSection::Agents)`（或按最近/指定分组跳转）。
+  3. `资源库`：直接内嵌主画布资源库内容组件（6 页签：`指令` / `Skills` / `MCP` / `记忆` / `RTK` / 迁入的 `供应商与网关`）；
+  4. `用量`：直接内嵌主画布用量中心组件（结构化 RTK 累计节省 KPI 卡片与输入/输出对比条、可编辑模型单价表、按需查询余量与按日/按项目费用，**v3 彻底清除原始 JSON 字符串打印与矛盾的“尚未接入 RTK 采集”占位文案**）；
+  5. `会话管理`：直接内嵌主画布会话中心组件（支持跨项目/当前工作区筛选、按 Agent/关键词/时间过滤、元数据预览、一键恢复与批量重命名删除）；
+  6. `Agent 与协同`：复用抽离自 `modals.rs` 的 `render_cli_settings_content`、`render_openspec_engine_card`、`render_global_stage_routes_card`（保留 `render_cli_edit_submodal` 作为编辑/新建自定义 Provider 弹窗），并在卡片内展示绑定供应商与资源库已同步资产摘要；
+  7. `LSP 语言服务`：从 `lsp_ui.rs` 抽离 `render_lsp_settings_content` 完整嵌入设置中心右栏，原 `ArbiterApp` 内的 `LspTaskKey` 并发状态机、`lsp_env_probing`、`started_java_epoch`、`java_lsp_check_seq` 与 `merge_java_lsp_status` **完全原样保留**，菜单栏「LSP 语言服务管理...」与代码视图工具栏 LSP 徽章统一切换至 `GlobalCanvasView::Settings(SettingsSection::Lsp)`；
+  8. `同步与备份`：Wave 5 接入 E2EE 后端与冲突解决入口（含 `rail_pinned_entries` 侧栏快捷偏好同步）；
+  9. `关于与更新`：抽离自 `modals.rs` 的更新通道/测试版追踪/版本信息卡片。
+- **快捷入口与菜单栏路由**（v3：`5-⌘, 直达通用`）：
+  - **`⌘,` / `Ctrl+,`** 默认打开 **`GlobalCanvasView::Settings(SettingsSection::General)`**（「通用与外观」）；
+  - macOS 菜单栏保留并精确路由 `CLI / Agent 设置...`（→ `SettingsSection::Agents`）、`LSP 语言服务管理...`（→ `SettingsSection::Lsp`）、`会话管理...`（→ `SettingsSection::Sessions`）等直达项；「供应商与网关」不再位于设置中心左侧导航，而是通过 `资源库 → 供应商与网关` 第 6 页签访问。
 
 #### 4.2.3 内置 Provider 扩展、存量回填与 `side_chat_command`（`crates/arbiter-plugin/src/provider.rs`）
 - `CliProvider` 结构体新增字段：
@@ -270,6 +286,8 @@ stateDiagram-v2
   pub side_chat_command: Option<String>,
   #[serde(default)]
   pub side_chat_min_version: Option<String>,
+  #[serde(default)]
+  pub side_chat_max_version_exclusive: Option<String>, // 不同发行线不能共享实测结论（如 Kimi 1.x 与 2.x）
   #[serde(default)]
   pub side_chat_submit_mode: SideChatSubmitMode, // SingleFrameBracketedCr | DrawerOnly（默认 DrawerOnly）
   #[serde(default)]
@@ -290,6 +308,11 @@ stateDiagram-v2
   2. `hermes`：名称 `Nous Hermes Agent`，bin `hermes`，`model_flag = Some("--model")`，`install_cmd` 支持官方安装脚本 / `pipx install`，`upgrade_cmd` 与 `uninstall_cmd` 同步补齐，`side_chat_command = Some("/btw")`。
 - 为 13 个已核实原生支持 `/btw` 的内置 Agent 预置 `side_chat_command = Some("/btw".into())`：
   `agy`、`claude`、`codex`、`opencode`、`cursor-agent`、`copilot`、`qwen`、`kimi`、`kiro`、`droid`、`grok`、`mimo`、`hermes`；其余 13 款默认 `None`。
+- **`grok` Worktree `--add-dir` 启动兼容修复（v3）**：
+  - 实证 `grok` 1.0.106 ACP `session/new` 拒绝 `additionalDirectories` 参数，导致Worktree 下传入 `--add-dir` 时会话创建报错、永远无 `session_id`、回车消息卡死在队列；
+  - 从 `crates/arbiter-plugin/src/provider.rs` 内置 `grok.toml` 移除 `extra_dir_args = ["--add-dir", "{{dir}}"]`（置为空）；
+  - 在 `ensure_and_load_providers` 加载存量用户 `~/.arbiter/providers/grok.toml`（及测试版目录）时，自动探测并清除遗留的 `extra_dir_args = ["--add-dir", "{{dir}}"]` 配置并置 `dirty = true` 写回，确保升级用户零手工干预即恢复；
+  - 在 `crates/arbiter-app/src/self_check.rs` 新增 `grok` Worktree 启动参数不包含 `--add-dir` 的自检断言。
 
 #### 4.2.4 Orca 三项交互与策略 A 旁聊数据结构表
 
@@ -385,7 +408,7 @@ stateDiagram-v2
      - `bit 2 (0x04, REPORT_ALTERNATE_KEYS)`：携带偏移键码与基准键码 `unicode[:shifted[:base]]`；
      - `bit 3 (0x08, REPORT_ALL_KEYS_AS_ESC)`：将全部文本字符、无修饰 `Enter`（`\x1b[13u`）/`Tab`（`\x1b[9u`）/`Backspace`（`\x1b[127u`）及单按修饰键改以 CSI u 编码，但**方向键与功能键仍严格遵循上述功能键表**；
      - `bit 4 (0x10, REPORT_ASSOCIATED_TEXT)`：**严格依赖 `bit 3`**——仅当 `bit 3` 同时开启且按键产生文本（且非 `:3` release 事件）时，才在 CSI u 尾段附加 `;codepoint...` 关联文本码位（如 `bit 3 + bit 4` 下按 `a` 发 `\x1b[97;;97u`；单独开启 `bit 4` 而未开 `bit 3` 不产生额外效果，保持原始字符输出）。
-- **行级 `ShapedLine` 缓存与网格列对齐整形**：为 `TerminalView` 维护按 `(row_content_hash, font_family, font_size_bits, line_height_bits, theme_id, min_contrast_bits)` 索引的 LRU 行级整形缓存（上限 2,048 行），仅重算内容或字体/主题变化的行，避免 120Hz 刷屏时每帧重复调用 `window.text_system().shape_line`。在 `prepare_row` 整形阶段：对纯 ASCII 且无图形字符、无零宽后缀的 Span 走 O(1) 整段 `shape_line` 快路径；其余含非 ASCII / 宽字符 / 零宽后缀 / 图形字符的 Span 遍历 `col in span.start_col..(span.start_col + span.col_len).min(row.cells.len())`，跳过 `width == 0` 占位格，将 Box-Drawing/Block Elements 收入 `graphics`，连续单宽无后缀 ASCII 合并整形，非 ASCII / 双宽字符 / 带零宽后缀单元格逐格取 `row.cell_text(col)` 独立整形并以 `(col, shaped)` 锚定在 `origin.x + col * cell_w`，根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span/光标/IME 预编辑空白与鼠标点击/框选列错位，同时保留 `TerminalLineCache` LRU 缓存命中收益。
+- **行级 `ShapedLine` 缓存与网格列对齐整形（v3 收紧上限、主动清理与 CJK 合并整形）**：为 `TerminalView` 维护按 `(row_content_hash, font_family, font_size_bits, line_height_bits, theme_id, min_contrast_bits)` 索引的 LRU 行级整形缓存（**v3 将单终端缓存上限由 2,048 行收紧至合理范围如 `256~512` 行，并在终端隐藏或切换工作区时主动调用 `clear()` 释放非可见终端行缓存**），仅重算内容或字体/主题变化的行，避免 120Hz 刷屏时每帧重复调用 `window.text_system().shape_line`。在 `prepare_row` 整形阶段：对纯 ASCII 且无图形字符、无零宽后缀的 Span 走 O(1) 整段 `shape_line` 快路径；其余含非 ASCII / 宽字符 / 零宽后缀 / 图形字符的 Span 遍历 `col in span.start_col..(span.start_col + span.col_len).min(row.cells.len())`，跳过 `width == 0` 占位格，将 Box-Drawing/Block Elements 收入 `graphics`，连续单宽无后缀 ASCII 合并整形，**对相邻同样式且无特殊组合后缀的非 ASCII/CJK 字符整段合并整形并按实际 `col * cell_w` 锚定定位（以等宽步进/同宽分段或 `force_width` 保证每列对齐 `origin.x + col * cell_w`，仅含 ZWJ/变音符组合后缀的单格独立整形）**，既根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span/光标/IME 预编辑空白与鼠标点击/框选列错位，又消除逐字生成大量 `ShapedLine` 实例造成的内存膨胀。
 - **WCAG Minimum Contrast 校正**：当开启 `min_contrast > 1.0`（默认 `3.0`）且 `fg != bg` 时，计算相对亮度对比度 `(L1 + 0.05) / (L2 + 0.05)`；若低于阈值则沿感知亮度方向自动提亮或压暗前景色直到达标（保留色相）。
 - **下划线全样式与真反色光标**：绘制单线/双线/波浪线（正弦折线 path）/点线/虚线及 SGR 58 独立下划线色；`Block` 光标按 `cursor_bg` 填充实体块并用反色（`theme.bg`）重绘光标下的字符，支持 `Block/Beam/Underline` 样式切换与光标闪烁开关。
 - **字体族、主题与原生手感**：
@@ -395,33 +418,28 @@ stateDiagram-v2
 
 ---
 
-### 4.4 Wave 3：资源库五件套与纯文件记忆引擎（`crates/arbiter-library`）
+### 4.4 Wave 3：资源库 6 页签深度对标 Magpie、外科同步与纯文件记忆引擎（`crates/arbiter-library`）
 
-#### 4.4.1 外科同步引擎、宿主机外部 CLI 条件回退全覆盖判定与共享路径隔离
-- **区分「受管写入目标（`write_target`）」与「宿主机外部实际读取者集合（`effective_readers`）」**：
-  - 用户是否在 Arbiter 内设置 `provider.enabled = false`（`provider.rs:1621` 仅控制是否在 Arbiter UI 中隐藏启动项）**绝不能阻止用户在终端中直接启动宿主机已安装的外部 CLI**！同时，外部 CLI 往往不仅读单一固定路径，还存在**条件回退读取**——例如外部 OpenCode 会原生读取 `<proj>/AGENTS.md`，而**当 `<proj>/AGENTS.md` 不存在时，OpenCode 会自动回退读取 `<proj>/CLAUDE.md`**（见 `opencode.ai/docs/instructions#claude-md-fallback`）；`codex`、`hermes` 亦在外部终端直接读取 `<proj>/AGENTS.md`。若仅按 Arbiter 内部 `enabled` 列表判断，就会把仅为某个 Agent 勾选的规则误写入被禁用却存在于宿主机的外部 CLI 共享/回退文件中，造成直接越权污染！
-  - 每个内置 Agent 定义须同时声明无条件自动读取路径 `auto_read_paths: Vec<PathPattern>` 与条件回退读取规则 `conditional_fallback_read_paths: Vec<(Condition, PathPattern)>`（例如 `opencode`：`<proj>/CLAUDE.md` when `!<proj>/AGENTS.md.exists()`）。系统通过探测宿主机已安装/受检的外部 CLI 二进制或配置目录构建 **`HostInstalledOrDetectedReaders`**（**明确忽略 `provider.enabled`** 布尔开关），对当前项目路径 `proj_dir` 下任意规范化物理路径 `P` 动态计算真实受影响读取者集合：
-    `effective_readers(P, proj_dir, installed_clis) = { a ∈ HostInstalledOrDetectedReaders | P ∈ a.auto_read_paths ∨ P ∈ a.active_fallback_paths(proj_dir) }`。
-- **共享/回退物理文件写入唯一合法条件与全生命周期重判**：
-  - 给定物理文件 `P` 与受管规则集 `R`（目标集合 `targets(R)`）：
-    1. **真独享写入条件**（确认 `effective_readers(P, proj_dir, installed_clis) ⊆ { a }`）：例如 `<proj>/.opencode/arbiter-rules.md` 仅 `opencode` 读、`<proj>/MIMO.md` 仅 `mimo` 读；而 **`<proj>/CLAUDE.md` 仅当宿主机不存在外部 `opencode`（或 `<proj>/AGENTS.md` 存在从而屏蔽其回退）时才属于 `claude` 的真独享路径**！一旦外部 `opencode` 存在且无 `AGENTS.md`，`<proj>/CLAUDE.md` 的 `effective_readers` 即为 `{claude, opencode}`；
-    2. **共享及条件回退路径合法条件**：**仅当 `effective_readers(P, proj_dir, installed_clis) ⊆ targets(R)`（规则 `R` 全覆盖 `P` 的全部实际外部与条件回退读取者）时，才允许写入物理文件 `P`**，并按 `target_path -> owners` 聚合维护单个 `<!-- arbiter:begin --> ... <!-- arbiter:end -->` 围栏；
-    3. **全生命周期动态重判（新增/取消勾选/宿主机 CLI 或回退条件变化）**：每次 `apply`、`rollback`、新 CLI 安装探测变化、工作区 `AGENTS.md` 增删或规则勾选变动后 MUST 重算 `effective_readers(P, proj_dir, installed_clis) ⊆ targets(R)`——例如原先三方全部勾选 `R3` 而允许写入 `<proj>/AGENTS.md`，随后用户取消勾选 `codex`（哪怕此时把 `codex` 的 `provider.enabled` 设为 `false`），`R3` **立刻丧失写入 `<proj>/AGENTS.md` 的共享资格**，引擎 MUST **当即把 `R3` 从 `<proj>/AGENTS.md` 围栏中撤出**，将具备真独享通道的 `opencode` 迁至 `<proj>/.opencode/arbiter-rules.md`，其余无法安全落盘共享/回退文件的目标（如 `hermes` 或因外部 OpenCode 回退而被阻断直接写 `<proj>/CLAUDE.md` 的 `claude`）**严禁滞留于共享或回退物理文件**，立即转入 `IsolateViaSessionInject` 或触发 `SharedTargetScopeConflict`；
-    4. **非全覆盖时的 `SharedTargetScopeConflict` 隔离处置**：当任意规则的目标未能全覆盖所落共享/条件回退路径的 `effective_readers(P, proj_dir, installed_clis)`（且无真独享物理文件可写）时，预检立即阻断直写该物理文件并暴露三选一：`IsolateViaSessionInject`（推荐：不写共享或回退文件，仅在 `provider.rs` 启动目标 `agent_id` 会话时按会话隔离注入）、`PromoteToShared`（用户显式确认升级为覆盖全体 `effective_readers(P)` 后再写入 `P`）或 `Skip`（跳过）。
+#### 4.4.1 外科同步引擎、仅保留指令、本机扫描导入与按需刷新
+- **仅保留「指令」暂移除「规则」（v3）**：资源库第 1 页签精简命名为「指令（Instructions）」，UI、本机导入与同步入口暂时移除「规则（Rules）」按钮、表单与展示概念（磁盘既有 `library/rules/*.md` 物理文件与既有 CLI 兼容结构保持非破坏性留存，不作迁移删除）。
+- **本机已有 Agent 配置一键扫描并导入（v3）**：新增本机扫描发现器 `scan_local_agent_configs()`，自动探测 `~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.grok/`、`~/.config/opencode/` 等已安装 Agent 目录下的现有指令文档、Skills 目录与 MCP Server 定义，在 UI 弹出扫描结果预览弹窗，支持按项勾选并一键导入至 `~/.arbiter/library/`。
+- **取消 10s 常驻后台扫描，改为按需刷新（v3）**：彻底移除 `library_view.rs` 中每 10 秒全盘定时扫描全部项目的后台定时器；仅在打开资源库页签、执行显式导入/保存/同步/探测操作或应用窗口重新聚焦时按需触发增量刷新。
+- **区分「受管写入目标（`write_target`）」与「宿主机外部实际读取者集合（`effective_readers`）」**（守住原有全覆盖与条件回退安全红线）：
+  - 用户是否在 Arbiter 内设置 `provider.enabled = false`（`provider.rs:1621` 仅控制是否在 Arbiter UI 中隐藏启动项）**绝不能阻止用户在终端中直接启动宿主机已安装的外部 CLI**！同时，外部 CLI 往往不仅读单一固定路径，还存在**条件回退读取**——例如外部 OpenCode 会原生读取 `<proj>/AGENTS.md`，而**当 `<proj>/AGENTS.md` 不存在时，OpenCode 会自动回退读取 `<proj>/CLAUDE.md`**（见 `opencode.ai/docs/instructions#claude-md-fallback`）；`codex`、`hermes` 亦在外部终端直接读取 `<proj>/AGENTS.md`。
+  - 每个内置 Agent 定义声明无条件自动读取路径 `auto_read_paths: Vec<PathPattern>` 与条件回退读取规则 `conditional_fallback_read_paths: Vec<(Condition, PathPattern)>`。系统通过探测宿主机已安装/受检外部 CLI 构建 **`HostInstalledOrDetectedReaders`**（明确忽略 `provider.enabled`），计算 `effective_readers(P, proj_dir, installed_clis)`。
+  - **唯一合法写入与动态重判**：仅真独享路径或 `effective_readers(P) ⊆ targets(R)` 时允许写入物理文件 `P`；当因取消勾选、外部 CLI 安装变动或 `<proj>/AGENTS.md` 增删导致不再全覆盖时，立即从 `P` 撤出并分流真独享路径、转入 `IsolateViaSessionInject` 或触发 `SharedTargetScopeConflict`；保存与同步完成后 UI 明确逐 Agent 展示实际写入路径与成功/跳过/冲突状态。
 - **保格式 AST / CST 级外科补丁器（严禁损毁注释与原缩进）**：
   - Markdown 类目标（`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`）：仅原地替换 `<!-- arbiter:begin --> ... <!-- arbiter:end -->` 围栏块，围栏外用户内容字节零修改。
   - TOML 类目标（Codex `~/.codex/config.toml` 等）：使用 `toml_edit::DocumentMut` 在 AST 层仅插入/更新/移除受管表键（如 `[mcp_servers.<id>]`），100% 保留用户原有注释、空行与键序。
-  - JSON / JSONC 类目标（`settings.json`、`mcp.json`、`opencode.json`、`hooks.json` 等）：**严禁使用 `serde_json::Value` 整文件重序列化**，统一基于 `jsonc-parser` CST 获取精确字节偏移范围执行局部文本 splice（支持 `//`、`/* */` 注释与尾逗号检测），非受管键与原缩进字节 100% 不变。
-  - Hermes `config.yaml`（`~/.hermes/config.yaml`）：若环境支持优先写入独立 `~/.hermes/mcp.json`；当需要同步写入 `config.yaml` 的 MCP/Hook 配置节点时，使用缩进感知 YAML 块级文本补丁器搭配行内受管注释标记（`# arbiter:begin` / `# arbiter:end`）原地替换对应受管键块，保持其余 YAML 键的注释、引号风格与缩进逐字节无损。
+  - JSON / JSONC 类目标（`settings.json`、`mcp.json`、`opencode.json`、`hooks.json` 等）：**严禁使用 `serde_json::Value` 整文件重序列化**，统一基于 `jsonc-parser` CST 获取精确字节偏移范围执行局部文本 splice。
+  - Hermes `config.yaml`（`~/.hermes/config.yaml`）：若支持优先写入独立 `~/.hermes/mcp.json`；需写入 `config.yaml` 时使用缩进感知块级补丁器搭配 `# arbiter:begin` / `# arbiter:end` 原地替换，保持其余 YAML 注释与缩进逐字节无损（内部 YAML 数据解析统一收口至 `serde-saphyr`，清理冗余 `yaml-rust2`）。
 - **幂等、快照备份与冲突检测**：
-  - Apply 前对全部待改写目标计算新旧内容 SHA-256；若与 `library_applied.json` 中记录一致且磁盘当前哈希一致，则跳过写盘（100% 幂等）。
-  - 有实际写入前将受影响原文件完整备份至 `~/.arbiter/library/backups/<YYYYMMDD-HHMMSS>/`。
-  - 若目标路径已存在同名 MCP Server Key 或同名 Skill 目录，且**不在** `library_applied.json` `owners` 受管名单内，标记为 `ConflictItem` 阻断覆盖，向 UI/CLI 暴露三种用户决策：`Skip`（跳过）、`BackupAndTakeover`（备份后纳入受管）、`Rename`（改名保留）。
+  - Apply 前对全部待改写目标计算新旧内容 SHA-256；与 `library_applied.json` 及磁盘一致则零写盘（100% 幂等）；实际写前备份至 `~/.arbiter/library/backups/<YYYYMMDD-HHMMSS>/`；遇到非受管同名 MCP Key 或 Skill 目录触发 `ConflictItem`（`Skip` / `BackupAndTakeover` / `Rename`）。
 
-| Agent ID | 指令/规则目标文件（全局 / 项目） | Skills 目录 | MCP 配置位置 | RTK `PreToolUse` Hook 目标 |
+| Agent ID | 指令目标文件（全局 / 项目） | Skills 目录 | MCP 配置位置 | RTK `PreToolUse` Hook 目标 |
 | :--- | :--- | :--- | :--- | :--- |
-| `claude` | `~/.claude/CLAUDE.md` / `<proj>/CLAUDE.md`（若无 `AGENTS.md` 时外部 OpenCode 会条件回退读取） | `~/.claude/skills/` / `<proj>/.claude/skills/` | `~/.claude.json` (`mcpServers`) / `<proj>/.mcp.json` | `~/.claude/settings.json` (`hooks.PreToolUse`) |
-| `codex` | `~/.codex/AGENTS.md` / `<proj>/AGENTS.md` | `~/.codex/skills/` / `<proj>/.agents/skills/` | `~/.codex/config.toml` (`[mcp_servers.*]`) | `~/.codex/hooks.json` / 指令规则映射 |
+| `claude` | `~/.claude/CLAUDE.md` / `<proj>/CLAUDE.md`（无 `AGENTS.md` 时外部 OpenCode 会条件回退读取） | `~/.claude/skills/` / `<proj>/.claude/skills/` | `~/.claude.json` (`mcpServers`) / `<proj>/.mcp.json` | `~/.claude/settings.json` (`hooks.PreToolUse`) |
+| `codex` | `~/.codex/AGENTS.md` / `<proj>/AGENTS.md` | `~/.codex/skills/` / `<proj>/.agents/skills/` | `~/.codex/config.toml` (`[mcp_servers.*]`) | `~/.codex/hooks.json` / 指令映射 |
 | `agy` | `~/.gemini/antigravity/rules/arbiter.md` / `<proj>/.agent/rules/arbiter.md` | `~/.gemini/antigravity/skills/` / `<proj>/.agent/skills/` | `~/.gemini/antigravity/mcp_config.json` | `~/.gemini/config/hooks.json` / plugin hooks |
 | `gemini` | `~/.gemini/GEMINI.md` / `<proj>/GEMINI.md` | `~/.gemini/skills/` | `~/.gemini/settings.json` (`mcpServers`) | `~/.gemini/settings.json` (`hooks.PreToolUse`) |
 | `cursor-agent` | `~/.cursor/rules/arbiter.mdc` / `<proj>/.cursor/rules/` | `~/.cursor/skills/` / `<proj>/.cursor/skills/` | `~/.cursor/mcp.json` / `<proj>/.cursor/mcp.json` | `~/.cursor/hooks.json` |
@@ -429,32 +447,37 @@ stateDiagram-v2
 | `mimo` | `~/.mimo/MIMO.md` / `<proj>/MIMO.md` | `~/.mimo/skills/` | `~/.mimo/mcp.json` (及 `settings.json`) | `~/.mimo/hooks.json` |
 | `hermes` | `~/.hermes/AGENTS.md` / `<proj>/AGENTS.md` | `~/.hermes/skills/` | `~/.hermes/config.yaml` / `mcp.json` | `~/.hermes/hooks.json` |
 
-#### 4.4.2 零 SQLite 纯文件记忆引擎与四块架构
+#### 4.4.2 零 SQLite、零 ONNX（A1）纯文件记忆引擎与全表单化蒸馏
 1. **主存储格式（`~/.arbiter/library/memories/<scope>/<uuid>.md`）**：
    - `scope`：`global` | `project` | `agent`；`kind`：`profile` | `preference` | `rule` | `fact` | `reference` | `procedure` | `episode`。
-   - 自动分流：`profile / preference / rule` 默认落 `global`；`fact / reference / procedure / episode` 默认落当前 `project`（带 `project_key`，如归一化仓库目录或远程 slug）。
-   - 删除采用软删除标记 `deleted_at: Option<u64>`（Tombstone），并由 `_tombstones.json` 维护轻量级删除索引与安全 GC 水位线（Tidy 仅在全部已登记设备同步水位超过 `deleted_at` 或用户显式清理时物理移除正文，同时推进 `tombstone_gc_before` 防止长期离线设备重连复活已删条目）。
+   - 自动分流：`profile / preference / rule` 默认落 `global`；`fact / reference / procedure / episode` 默认落当前 `project`（带 `project_key`）。
+   - 删除采用软删除标记 `deleted_at: Option<u64>`（Tombstone），并由 `_tombstones.json` 维护轻量级删除索引与安全 GC 水位线（Tidy 仅在安全水位超过 `deleted_at` 或显式清理时物理移除正文，同时推进 `tombstone_gc_before` 防离线设备重连复活已删条目）。
 2. **MCP 4 工具契约表（`arbiter-ctl memory-mcp` stdio & 网关 `/mcp/arbiter/memory` 共用核心实现）**：
 
 | 工具名 | `_meta` 展开标志 | 入参字段（字段名 \| 类型 \| 必填 \| 默认值 \| 说明） | 出参核心字段 |
 | :--- | :--- | :--- | :--- |
-| `memory_search` | `alwaysLoad: true` | `query: string`（否, 空列出最近）、`scope: "all"\|"global"\|"project"\|"agent"`（否, `"all"`）、`kind: string`（否）、`project: string`（否）、`tags: string[]`（否）、`limit: integer`（否, `10`） | `items: [{ id, scope, kind, tags, title, snippet, score, updated_at }]`、`mode: "hybrid"\|"bm25"` |
+| `memory_search` | `alwaysLoad: true` | `query: string`（否, 空列出最近）、`scope: "all"\|"global"\|"project"\|"agent"`（否, `"all"`）、`kind: string`（否）、`project: string`（否）、`tags: string[]`（否）、`limit: integer`（否, `10`） | `items: [{ id, scope, kind, tags, title, snippet, score, updated_at }]`、`mode: "bm25"` |
 | `memory_save` | 按需发现 | `content: string`（是）、`kind: string`（是）、`scope: string`（否, 自动分流）、`project: string`（否）、`tags: string[]`（否）、`id: string`（否, 传入则更新） | `id`、`scope`、`path`、`created: bool` |
 | `memory_forget` | 按需发现 | `id: string`（是）、`reason: string`（否） | `id`、`deleted_at` |
 | `memory_context` | 按需发现 | `project: string`（否）、`agent: string`（否）、`budget_chars: integer`（否, `2000`） | `digest: string`、`included_ids: string[]` |
 
-3. **Digest 编译与双路检索**：
+3. **Digest 编译与 A1 轻量纯词法/BM25 检索引擎**：
    - 会话启动时 `provider.rs` 调用 `compile_memory_digest(project_key, agent_id, budget_chars)` 将高优先级 `global` 规则/偏好与当前 `project` 核心事实编入会话系统提示上下文；
-   - 检索时先计算 BM25 分数；若 `~/.arbiter/tools/models/paraphrase-multilingual-MiniLM-L12-v2/` 已按需下载且向量缓存可用，则并行计算查询向量与 `cache/memory_vectors_v1.bin` 余弦相似度，按 RRF（`1/(60+rank_bm25) + 1/(60+rank_vec)`）融合；模型缺失或推理失败时自动 100% 退化为纯 BM25，零报错阻塞。
-4. **后台 Distill & Tidy**：
-   - 仅在用户显式开启开关后运行（可配置触发模型与每日 Token/次预算上限）；Distill 读取已结束会话摘要提取候选记忆写入待审阅队列或自动保存（附 `source_session_id` 支持一键撤销）；Tidy 检测高相似度重复记忆与过期临时条目生成合并/归档建议。
+   - **A1 彻底移除 `tract-onnx`、`tokenizers` 与 `vectors.rs` 本地推理引擎**（消除 ~30–35 MB 安装包膨胀与 600 MB–1.2 GB 常驻内存）：`memory_search` 统一采用零依赖分词 + 多字段权重（标题/标签/正文）+ BM25 算法精确召回（固定返回 `mode: "bm25"`；后续如需语义检索仅作为可选外部 Embedding API 扩展）。
+4. **全表单化后台 Distill & Tidy**：
+   - 彻底消灭蒸馏配置 JSON 文本框，改用全图形化表单：开启后台自动蒸馏开关、触发周期、蒸馏模型/Provider 下拉、每日 Token 预算与次数上限、「立即执行蒸馏」按钮及最近一次执行日志/结果摘要展示，支持审阅队列一键确认或按 `source_session_id` 撤销，Tidy 支持去重合并建议。
 
-#### 4.4.3 `arbiter-ctl` 新增 CLI 契约
-- `arbiter-ctl memory-mcp`：启动 JSON-RPC 2.0 over stdio MCP 服务（无需 `ARBITER_WORKSPACE_ID` 即可独立被 Claude/Codex/Cursor 等外部客户端拉起）。
-- `arbiter-ctl library <domain> <action> [flags]`：
-  - `instructions | rules | skill | mcp | rtk | memory` 子域支持 `list`、`status`、`preview`、`apply [--agent <id>]`、`rollback [--agent <id>]`；
-  - `memory` 额外支持 `search <query>`、`save`、`forget <id>`、`digest`；
-  - `rtk` 额外支持 `gain`（输出 `rtk gain` 汇总 JSON）与 `doctor`。
+#### 4.4.3 6 页签深度对标 Magpie 全结构化 UI 表单规范 & `arbiter-ctl` CLI
+贯穿 6 页签（`指令` / `Skills` / `MCP` / `记忆` / `RTK` / `供应商与网关`）全面消灭裸 JSON `TextareaState`、逗号/分号复合手敲输入框、英文 enum 手敲框与手写 Frontmatter：
+1. **① 指令（Master-Detail 左右分栏）**：左侧为搜索框、作用域筛选（全局 / 当前项目）及指令列表卡片（启用开关、优先级徽章、同步状态、目标 Agent 芯片、预期落盘路径提示）；右侧为结构化编辑器（标题 Input、启用 Toggle、优先级数字步进、可视化 9 大 Agent 多选芯片含「全选 / 仅已安装 / 清空」、Markdown 正文编辑与预览、`cx.prompt_for_paths` 系统文件选择器导入、保存与一键同步及逐 Agent 写入状态回执）。
+2. **② Skills（卡片网格 + 结构化详情面板）**：结构化编辑 `技能名称`（kebab-case 实时校验，编辑态只读）、`简短描述`、`触发说明`、`目标 Agent 多选芯片`（按作用域自动过滤支持 Skill 的 Agent）与正文，系统自动拼装/回写合法 YAML Frontmatter；支持本机已有 Skill 一键扫描导入、本地目录系统选择器导入、Git/`skills.sh` URL 导入与单技能分发/启停。
+3. **③ MCP 路由器（直写 vs Router + 真实连接探测 + 逐 Tool `alwaysLoad`）**：顶部清晰分段切换「直写各 Agent 配置」与「MCP Router 统一路由」；结构化 Server 表单按 `Stdio`（命令、参数行增删、环境变量 `KEY=VALUE` KV 增删表）/ `SSE` / `Streamable HTTP`（URL、Headers KV 表）动态切换，配可视化目标 Agent 多选芯片（含 `public-sandbox` 说明，可选保留粘贴 JSON 导入辅助）；**真实连接测试与 Tools 探测（按 B1 下沉至 `arbiter-ctl` 承载）**：`arbiter-library/src/mcp.rs` 保持零 `reqwest` 依赖仅定义纯数据模型 `McpProbeResult { ok, protocol_version, tools: Vec<McpDiscoveredTool>, error }`；`arbiter-gateway/src/mcp.rs`（`#[cfg(feature = "server")]`）复用既有 `mcp/transport.rs`（支持 `Stdio`、`SSE`、`StreamableHttp`）暴露 `probe_mcp_server(&McpServer)` 执行 `initialize` → `protocolVersion` 校验 → `notifications/initialized` → `tools/list`（`nextCursor` 分页上限 10 页）；`arbiter-ctl/src/library.rs` 提供 `arbiter-ctl library mcp probe [--id <server_id> | --stdin-json]`（未保存草稿通过 stdin 传入 JSON，严禁将敏感 Header/Env 暴露于 CLI 命令行参数）输出 JSON；`arbiter-app/src/library_view.rs` 后台线程调用 `<arbiter_home>/bin/arbiter-ctl library mcp probe --stdin-json` 按需探测（不依赖网关守护进程常驻运行），展开 Server 后以图形化复选框逐 Tool 独立勾选 `alwaysLoad`（透传 `_meta`），其余折叠为 `find_tools`/`call_tool` 与 Code Mode `run_code`。**超时与进程回收边界**：握手上限 `5s`、单次 `tools/list` 上限 `10s`、整次探测总上限 `15s`、GUI 侧 `arbiter-ctl` 子进程硬兜底 `20s`（超时或关闭页面即 `kill` + `wait` 回收）、单条响应体上限 `1 MiB`；HTTP/SSE 保持 `reqwest::redirect::Policy::none()` 防重定向劫持并在探测后立即关闭流与连接；`Stdio` 保持 `env_clear()` + 安全基础环境变量白名单 + 禁用 Shell 拼接，探测结束/失败/超时时先关闭 `stdin` 发送 EOF 并最多等待 `300ms` 优雅退出，超时未退立即 `kill` 并强制 `wait` 彻底收割（配合 `kill_on_drop(true)` 兜底），严禁残留孤儿或僵尸进程。
+4. **④ 记忆（筛选芯片 + 中文下拉 + 表单蒸馏）**：列表页提供关键词搜索、作用域切换、`kind` 筛选芯片与 `tags` 过滤芯片；新增/编辑使用**中文下拉选择 `kind` + 标签芯片输入器**；Distill 设置全程表单化（无 JSON 编辑框）。
+5. **⑤ RTK（结构化 KPI 面板）**：探测本机 `rtk` 二进制与版本（未安装显示清晰安装指引与「重新检测」）；严格解析 `rtk gain --format json` 真实指标字段（`summary.total_commands`、`total_input`、`total_output`、`total_saved`、`avg_savings_pct`、`total_time_ms`、`avg_time_ms`），渲染 **4 张 KPI 指标卡 + 输入/输出节省对比条**（并复用至「用量」页），配合各 Agent 一键开关受管 `PreToolUse` Hook。
+6. **⑥ 供应商与网关（从设置中心迁入，全面表单化）**：以图形化组件承接服务启停与端口状态条、**预设供应商模板库（Anthropic/OpenAI/DeepSeek/OpenRouter/GLM/Kimi/Grok/Ollama/自定义）+ 结构化凭据表单**（节点 ID、协议、模型、API Root、认证方式 `ApiKey`/`Local`/`OAuth`、API Key 加密写入 `0o600` 凭据库、单节点连通测试）、**5 策略可视化路由组**（`Smart`/`Order`/`Rotate`/`Usage`/`Pace` 单选 + 上游节点勾选排序与权重）、**意图路由与 Luau 中间件选择器**、**常见 Agent 一键预设接管开关卡片**（消除手写 JSON Pointer）与 **Live Inspector 入口**；高级原始 JSON 仅可作只读诊断导出。
+- **`arbiter-ctl` CLI 契约**：
+  - `arbiter-ctl memory-mcp`：启动 JSON-RPC 2.0 over stdio MCP 服务。
+  - `arbiter-ctl library <domain> <action> [flags]`：`instructions | skill | mcp | rtk | memory`（保留历史 `rules` 只读别名兼容）支持 `list`、`status`、`preview`、`apply [--agent <id>]`、`rollback [--agent <id>]`；`mcp` 另支持 `probe [--id <server_id> | --stdin-json]`；`memory` 支持 `search`、`save`、`forget`、`digest`；`rtk` 支持 `gain` 与 `doctor`。
 
 ---
 
@@ -563,6 +586,11 @@ fn select_candidate(group, candidates, session_key, now):
       3. 目标文件不可解析时原样保留并向通知铃铛上报冲突告警。
   - **凭据安全**：所有 API Key/Header/Token 严禁写入明文日志或 CLI 命令行参数，`atomic_write_bytes` 建文件即 `0o600`（目录 `0o700`），macOS 支持桥接系统钥匙串。
 
+#### 4.5.3 B1 单二进制承载、单例控制客户端与运行时空转治理（v3）
+1. **B1 Feature 拆分与宿主边界**：`crates/arbiter-gateway/Cargo.toml` 将 `RuntimeMetadata`/`Health`/`PROTOCOL_VERSION`/`default_port` 从 `server.rs` 抽离至轻量运行时模块，并将网关完整服务端编译模块（`server.rs`、`protocol/`、`streaming/`、`mcp/`、`memory.rs`、`luau.rs`、`middleware.rs`、`pool.rs`、`response_state.rs`、`model.rs`、`sse.rs`、`upstream.rs`）及服务端独占可选依赖/特性（`hyper/server`、`hyper-rustls`、`hyper-util`、`http-body-util`、`httpdate`、`futures-lite`、`futures-util`、`tokio`、`mlua/async`、`rustls`、`reqwest/stream`）全部收敛至可选 `[features] server = [...]`（`default = []`，仅保留共享 `reqwest` blocking 与轻量控制客户端/配置/鉴权/租约/账本/透视事件结构）。`crates/arbiter-ctl` 启用 `features = ["server"]` 成为全仓唯一链接并托管网关守护进程及 `mcp::probe_mcp_server` 的二进制；`crates/arbiter-app` 与 `crates/arbiter-plugin` 仅通过 `default-features = false` 引入轻量控制客户端与共享模型结构。**客观可验证依赖裁剪口径**：`cargo tree -p arbiter-app -e features` 断言不含 `arbiter-gateway feature "server"`、`hyper feature "server"` 与 `mlua feature "async"`；`cargo tree -p arbiter-app` 断言不含 `tract-onnx`、`tokenizers`、`yaml-rust2`；`cargo tree -p arbiter-library` 断言不含 `reqwest`、`tract-onnx`、`tokenizers`、`yaml-rust2`；`cargo tree -p arbiter-ctl -e features` 断言启用 `arbiter-gateway feature "server"`（注：不把 `arbiter-app`/`arbiter-sync` 共用 `reqwest` blocking 传递引入的客户端侧 `hyper/client`/`tokio`/`rustls` 子集或 `arbiter-plugin` 同步 `mlua` 宿主误判为网关服务端依赖）。
+2. **全局单例轻量 HTTP Client**：`crates/arbiter-gateway/src/control.rs` 及 GUI 侧（`gateway_settings.rs`、`side_chat_drawer.rs`、`library_view.rs`）统一复用全局 `OnceLock<reqwest::blocking::Client>` 单例，严禁在每次探活、请求或刷屏周期重复 `Client::builder().build()` 创建新连接池与 TLS 上下文。
+3. **定向轻探活与消除后台空转**：`control.rs` 与进程身份查验禁止每次探活调用 `sysinfo::System::new()` 全量初始化，改为轻量定向 PID 存活/单进程查询（如 Unix `kill(pid, 0)` + `ProcessesToUpdate::Some(&[pid])`）；`gateway_inspector_view.rs` 在网关未处于运行态且当前未打开「资源库 → 供应商与网关」或透视器视图时立即停止 2 秒后台轮询线程。
+
 ---
 
 ### 4.6 Wave 5：E2EE 跨设备同步与备份（`crates/arbiter-sync`）
@@ -571,11 +599,12 @@ fn select_candidate(group, candidates, session_key, now):
 
 | 纳入 E2EE 同步（白名单） | 严格排除（本机私有黑名单） |
 | :--- | :--- |
-| 资源库五件套（`instructions/`、`rules/`、`skills/`、`mcp.json`、`rtk.json`、`memories/` 含 tombstone） | 工作区/项目本机绝对路径（`projects.json` `root_path`/`cwd`、`worktree-bases.json`） |
-| `terminal.json`（字体/主题/配色/Triggers/手感偏好）与 `app-prefs.json` | 单机二进制与工具覆写路径（`java_lsp.json` 路径、`openspec-cli.json` 本机命令） |
-| 供应商池非机密定义 + E2EE 加密后的 `credentials.json` + 路由组 | 派生与环境缓存（`cache/*`、`cli-env-cache.json`、`model-cache.json`、`tools/models/` ONNX 模型与向量索引） |
+| 资源库资产（`instructions/`、`skills/`、`mcp.json`、`rtk.json`、`memories/` 含 tombstone，历史 `rules/` 按需兼容） | 工作区/项目本机绝对路径（`projects.json` `root_path`/`cwd`、`worktree-bases.json`） |
+| `terminal.json`（字体/主题/配色/Triggers/手感偏好）与 `app-prefs.json`（含侧栏快捷入口偏好 `rail_pinned_entries`） | 单机二进制与工具覆写路径（`java_lsp.json` 路径、`openspec-cli.json` 本机命令） |
+| 供应商池非机密定义 + E2EE 加密后的 `credentials.json` + 路由组 | 派生与环境缓存（`cache/*`、`cli-env-cache.json`、`model-cache.json`、本地构建与临时派生索引缓存） |
 | 自定义 Provider `providers/*.toml` 与 `stage_agent_routes.json` | 运行时临时态（`run/*`、`prompts/*`、`gateway/ledger/*.jsonl`、终端历史、日志） |
 
+- **网关凭据**：本机用独立设备密钥加密 `gateway/credentials.json`。同步将凭据映射写入 E2EE 信封，在目标设备用其本机密钥重新加密。`gateway/credentials.key` 不进入同步范围。
 - **E2EE 信封格式**：使用 `Argon2id`（`m_cost=65536 KiB, t_cost=3, p_cost=1`）+ 随机 16B `salt` 从用户主密码派生 256-bit 主密钥（可选存入系统钥匙串免每次输入），每个条目独立随机 12B `nonce` 经 `AES-256-GCM` 加密，附 `item_sha256`（明文哈希用于增量去重与三路比较，但不泄露条目内容）：
   ```json
   {
@@ -608,8 +637,9 @@ fn select_candidate(group, candidates, session_key, now):
          - 存在 `>= 2` 个互不支配极大元且 `sha256` 不同（例如尚未裁决的 `R1` 在 A/B 间仍互斥并发，哪怕 A 后续又推了包含 `R2` 的新分片）：完整保留全部候选（至少 A/B 两份候选）生成 `SyncConflictEntry` 备份至 `sync/conflicts/` 走 Diff 三选一，**绝不因 A 的清单序号推进而误把未裁决 `R1` 当作已吸收 B 的版本**；
     4. **显式裁决支配与基线推进不变式**：仅当用户在 UI 显式裁决冲突条目 `R1`（选本地 / 选远端 / 手动合并）后，才生成支配向量 `resolved_vv = componentwise_max(all_sibling_vvs)` 并置 `resolved_vv[self_device] += 1`、清空 `unresolved_siblings`；推送前先上传缺失 `blobs/*.enc`，写入本设备 `manifests/<self_device_id>.json`（`device_seq + 1`）并**强制回读验证本设备分片 `device_seq` 一致**，仅回读确认成功后推进本地 `observed_device_seqs` 与已无冲突条目的 `base_sha256`。
   - `LocalArchiveBackend`：导出带校验清单的加密压缩包，导入端逐条目走同一套三路/Tombstone 合并与冲突保护；
-  - **Memory 增量合并与长期离线防复活水位线**：
+  - **Memory 增量合并、Frontmatter 确定性序列化与长期离线防复活水位线**：
     - Memory 按条目 `uuid` 比较 `(updated_at_unix, deleted_at)` 增量合并（保留较高时间戳状态与 tombstone，永不整包覆盖）；
+    - `arbiter-sync/src/memory.rs` 移除 `yaml-rust2` 统一改用 `serde-saphyr` 读写 Frontmatter 时，MUST 使用确定键序（规范化结构体或 `BTreeMap`）并确保时间/删除标记未变时原样返回输入字节，保障二次往返（`parse -> restamp/soft_delete -> parse -> restamp/soft_delete`）输出字节与 `item_sha256` 稳定一致，避免存量同步条目产生 hash 抖动；
     - Tidy 清理过期记忆正文后维护 `_tombstones.json` 并同步推进清单中的 `tombstone_gc_before` 水位线（分片模式下取各活跃分片聚合确认水位）；长期离线设备重连时若 `local.last_synced_at < remote.tombstone_gc_before`，对本地 `created_at <= tombstone_gc_before` 且远端缺失的条目**严禁静默重传复活**，统一转入「疑似远端已删除」待确认冲突列表由用户显式裁决保留或删除。
   - **普通配置冲突保护**：按 `(base_sha256, local_sha256, remote_sha256)` 三路对比，仅双端并发修改同一条目时将本地备份至 `~/.arbiter/sync/conflicts/<ts>/` 并生成待解决 Diff 项供用户在「设置 → 同步与备份」选择「保留本地 / 采用远端 / 保留副本」。
 
@@ -617,18 +647,11 @@ fn select_candidate(group, candidates, session_key, now):
 
 ## 5. 边界条件与风险降级
 
-1. **端口占用与双风味并行隔离**：`Standard`（`13425`）与 `Test`（`13426`）默认端口各自独立互不冲突；若当前端口被本机其他进程占用，记录错误状态、通过通知铃铛告警并在设置页提供「自动探测空闲端口」；内部终端在未启用网关或网关未就绪时回退直连上游（且支持修复/重连后新会话直连网关），不阻断 PTY 拉起。
-2. **原生 `/btw` 零残留、13 款能力矩阵核验与专属确认防护**：将 `proposal.md` 承诺的 13 款原生 `/btw` Agent 纳入 Wave 1 `builtin_side_chat_profiles` 能力矩阵核验与达标启用（基线 `claude >= 2.1.72` 直接启用，其余 12 款在 Wave 1 逐款核验达标启用）；仅已开启 `SingleFrameBracketedCr`、版本达标、具备非空 `side_chat_confirm_patterns`、净荷 `<= 4096B`（防 Host 64KiB 分片）、`BRACKETED_PASTE`、非 `ALT_SCREEN`、`AgentState::Idle` 且无草稿冷却才允许经写前 180ms 静止防抖后单帧写出；写出后仅当无报错且匹配专属消费信号才确认成功，禁止 `terminal.rs:1018` 裸 `Busy` 或普通回显充当回执；未达标/低版本（如 `codex 0.114.0`）一律 fail-closed `DrawerOnly` 零写入兜底；抽屉回流同受门禁且严禁绕过审批守卫。
-3. **ONNX 语义检索离线/缺失降级**：`paraphrase-multilingual-MiniLM-L12-v2` 未下载、校验失败或推理异常时，自动 100% 无感降级为 BM25 关键词检索，`memory_search` 返回 `mode: "bm25"`，绝不阻断 MCP 调用或崩溃。
+1. **端口占用与双风味并行隔离**：`Standard`（`13425`）与 `Test`（`13426`）默认端口各自独立互不冲突；若当前端口被本机其他进程占用，记录错误状态、通过通知铃铛告警并在资源库第 6 页签提供「自动探测空闲端口」；内部终端在未启用网关、B1 宿主 `arbiter-ctl` 缺失/启动失败或网关未就绪时回退直连上游（且支持修复/重连后新会话直连网关），不阻断 PTY 拉起。
+2. **原生 `/btw` 零残留、13 款能力矩阵核验与专属确认防护**：将 `proposal.md` 承诺的 13 款原生 `/btw` Agent 纳入 Wave 1 `builtin_side_chat_profiles` 能力矩阵核验与达标启用（基线 `claude >= 2.1.72`、`grok >= 1.0.106` 启用，其余核验未达标项保持 fail-closed `DrawerOnly`）；仅已开启 `SingleFrameBracketedCr`、版本达标、具备非空 `side_chat_confirm_patterns`、净荷 `<= 4096B`（防 Host 64KiB 分片）、`BRACKETED_PASTE`、非 `ALT_SCREEN`、`AgentState::Idle` 且无草稿冷却才允许经写前 180ms 静止防抖后单帧写出；写出后仅当无报错且匹配专属消费信号才确认成功，禁止 `terminal.rs:1018` 裸 `Busy` 或普通回显充当回执；抽屉回流同受门禁且严禁绕过审批守卫。
+3. **A1 零本地 ONNX 纯词法/BM25 检索与包体积/运行时瘦身护栏**：彻底剥离 `tract-onnx` 与 `tokenizers` 依赖后，历史用户目录残留的旧版 `tools/models/` 或 `cache/memory_vectors_v1.bin` 不影响主流程，记忆检索 100% 走零依赖纯词法/BM25（返回 `mode: "bm25"`）；B1 将网关 `server` feature 收口于 `arbiter-ctl`，`arbiter-app` 主 GUI 不含 `arbiter-gateway/server`、`hyper/server`、`mlua/async` 与 `yaml-rust2`，`arbiter-library` 彻底不含 `reqwest`（MCP 探测由 `arbiter-ctl library mcp probe` 承载并落实 `15s`/`20s` 超时与 `Stdio` `kill + wait` 零孤儿回收）；侧栏 1+4 图标栏适配 `180px` 最小宽度并在取消固定 `LSP` 时自动将 Error 红点回退至固定「设置 (⚙)」图标；`grok` 启动加载兼容自动清除存量配置中的 `--add-dir` 参数。
 4. **Luau 中间件与 `run_code` 超时隔离**：`mlua` 沙箱禁用 IO/OS/网络标准库，通过指令计数 Hook（50ms 中间件 / 15s `run_code`）强制中断死循环，异常捕获后按「记录错误事件 + 跳过中间件/返回结构化工具错误」降级。
 5. **全局接管防断网恢复、默认退出闭环、跨风味严格互斥与网关三态探活**：未开启常驻后台时 `KillAll` 与 `state.rs:4740` 无忙碌默认退出均须按租约三态逐键还原并停机；跨风味共享外部文件经 `.lock` 严格互斥拒绝；单风味严格区分 `Applying` 未完成事务（`tx_pid`）与 `Active` 服务网关宿主，经 `probe_lease_gateway` 判定三态——`GatewayAlive` 直接 Attach 复用，`GatewayUnverifiedTransient`（如单次 500ms 健康探活超时）严禁误回滚，保留接管与租约并退避重探/告警提示人工处理，仅 `Applying` 中断或 `GatewayConfirmedDead`（宿主已退出或身份失效）才按三态 WAL 自动还原并保留用户他键手改。
 6. **E2EE 解密失败、强条件阻断与分片条目因果收敛**：主密码错误导致 `AES-256-GCM` 标签校验失败时立即中止合并；WebDAV 不支持强 ETag + `If-Match` 时绝不退化 `If-Unmodified-Since` 而是显式阻断或引导切分片模式；分片模式以条目级 `item_vv` + `unresolved_siblings` 保留未决冲突（无关更新不污染未决冲突条目因果关系），回读确认后推进已解决基线。
 7. **跨风味与向下兼容回滚**：全量新增配置（`terminal.json`、`providers/*.toml`、`app-prefs.json`）均带 `#[serde(default)]` 且 `DATA_SCHEMA_VERSION` 保持 `1`，确保 `Arbiter`（`~/.arbiter/`）与 `Arbiter Test`（`~/.arbiter-test/`）双开零碰撞，按波次独立功能开关可逐项回滚关闭。
 8. **v2 增量配置兼容与保守智能复制兜底**：移除 `AppPrefsConfig.system_notifications` 活跃字段，因 `AppPrefsConfig` 无 `deny_unknown_fields`（已核验），旧配置文件中的 `system_notifications` 字段仅反序列化兼容并默认忽略而不触发默认配置重置；终端跨行智能合并复制严格坚持保守判定（宁可保留换行也不误拼代码块/列表/表格/提示符），并提供右键菜单「原样复制（保留换行）」、快捷键 `⌘⇧C`（非 macOS `Ctrl+Alt+C`）及「设置 → 终端与快捷键」总开关三重兜底。
-
----
-
-## 6. 待确认问题
-
-以下 1 项不阻塞编码的默认设计建议请在方案评审阶段确认：
-1. **本地 ONNX Embedding 模型默认下载源**：默认指向 HuggingFace 官方仓库并支持在「资源库 → 记忆设置」配置国内镜像源 URL（未下载前自动使用 BM25 检索，不阻塞安装与使用）。
