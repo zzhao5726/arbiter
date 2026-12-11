@@ -157,11 +157,15 @@
 - **THEN** 二次确认弹窗高亮并行开发覆盖风险并提供「增量重构（保留未受影响已完成任务）」与「全部重规划」两个专用派发模式
 
 ### Requirement: 单入口去重与极简文案零术语泄露规范
-看板主界面 MUST 遵守 10 组单入口去重约束与极简文案硬约束（按钮 2–6 字、标题 ≤6 字无括号流程图、横幅 ≤20 字无导游词、隐藏 `波次/Wave`/顶栏 `v2/r2` 前缀/`BranchPr`/`MainDirect`/`DeveloperAmend` 等内部术语），并基于 `UiTokens` 适配线性浅色色板与深色模式可读性。
+看板主界面、侧边栏、顶部导航与所有设置/管理弹窗 MUST 遵守 10 组单入口去重约束与极简文案硬约束（含「外部代码交叉互审」Switch 收口至开发副栏单点，移除顶栏 `[···]` 重复开关；`board/subbar.rs` 参数化目标阶段且顶栏 `[···]` 会话选择器仅在需求页渲染并按需求阶段过滤，方案/开发/BUG/交付页隐藏以避免误报与跨阶段污染；终端区脏锁定红条与排队蓝条解耦并保留红条积压计数）：按钮 2–6 字、标题 ≤6 字无括号流程图、横幅 ≤20 字无导游词，零内部英文枚举、蛇形字段、内部配置路径与过期界面引用泄露，统一 `text_xs()` 字号并收敛全应用 `empty_state_view` 副标题，同时完整保留既有 Spec 红线及单测锁死的告警横幅原文。
 
 #### Scenario: 10 组动作单入口收口与零内部术语暴露
-- **WHEN** 巡检全部阶段视图、弹窗与交付工作区文案及交互入口
-- **THEN** 10 组高频操作各仅保留 1 个归属入口，无内部英文枚举或「波次」术语泄露，深浅色双主题对比度正常
+- **WHEN** 巡检全部阶段视图、弹窗、公共顶栏 `[···]` 菜单与交付工作区文案及交互入口
+- **THEN** 10 组高频操作（含仅在开发副栏保留的「外部代码交叉互审」开关）各仅保留 1 个归属入口；顶栏 `[···]` 会话选择器在需求页按需求阶段精准过滤，在方案/开发/BUG/交付页隐藏（由各阶段三槽位路由驱动，不污染 `board_dispatch_session` 并严守需求/技术方案阶段硬隔离）；隐藏 `波次/Wave`/顶栏 `v2/r2`/`BranchPr`/`MainDirect`/`DeveloperAmend`/`SpecHub`/`proposal_version=`/`design_revision=`/`model_flag`/`change_id`/`env_probe.json`、`~/.arbiter/tmp-merge-worktrees/`、`~/.arbiter/lsp_servers.toml`、`java.configuration.runtimes` 等内部术语及过期文案（「右侧交付抽屉」「② 方案」），深浅色双主题对比度正常
+
+#### Scenario: 全应用三层减噪落位且不破坏既有核心标识与单测锁死横幅
+- **WHEN** 巡检看板四阶段、全应用 32 处 `empty_state_view`、顶栏搜索与 Spotlight、左侧边栏及所有设置与 LSP 弹窗
+- **THEN** `req_view.rs` 协同模式单点展示并修正为「交付页」；`design_view.rs` 移除 9 分支长导游卡；`deliver_drawer.rs` 无异常隐藏一致性雷达卡片、去掉干净仓冗余行与未绑定变更三处重复；`tasks_view.rs` 收纳时间轴版本胶囊、去掉「不计入自动开发完成率」与未投递横幅后半段导游词；`bugs_view.rs` 移除「定位依据」与「提报人：」「创建时间：」前缀；`main.rs` 删 Spotlight 底部教学栏与搜索按钮「搜索」二字；`workspace_rail.rs` 去计数灰块、统一 `10px/11px -> text_xs()` 且正式版（`is_test_flavor() == false`）无项目空态卡片仅保留单按钮 `导入项目`（测试版按 `test-flavor-data-import` 规范额外展示次入口）；移除 `render_add_project_modal` 中转弹窗，空态按钮、顶栏 `rail-add-proj` 与系统菜单 `AddRootProject` 统一直接调用 `browse_root_project` 拉起系统原生目录选择器，且 `browse_root_project` 明确区分用户取消（零副作用不报错）与平台选择器报错/通道中断（基于 `std::env::current_exe()` 生成正确引用含空格路径的可复制恢复命令、以常驻通知条保留原始错误原因并提供「复制命令」且明示先正常退出当前实例防 `projects.json` 并发覆写）；`board/mod.rs` 去 Switch 旁「开启/关闭」与重复芯片文本；`empty_state_view` 在紧邻行动按钮或加载态置空副标题且其余 ≤12 字；完整保留侧栏 `@agent_name`、Tooltip 首行、5 主 Tab、托管根目录、卸载真实路径及离线 `Doing` 恢复横幅原文
 
 ### Requirement: 顶栏一等交付主 Tab、可归档状态判定与全宽双栏工作区
 看板顶栏 MUST 扩展为 5 一等主 Tab（需求 | 方案 | 开发 | BUG | 交付），移除右侧独立交付按钮与窄抽屉；仅任务非空、全员（含 `[人工验收]`）`Done`、无 Open Bug、`deliver_count == 0` 且存在未归档活跃变更时，「交付」Tab MUST 展示绿勾与「可归档」并直达归档；「交付」视图 MUST 采用全宽双栏，顶栏固定次级「刷新状态」、副栏去重、唯一主 CTA 留步骤 2 卡片，切入须锁定 Scope（`mark_deliver_view_initialized`），切工作区/切变更/删空工作区 MUST 复位 `deliver_drawer_tab` 并清理 `board_prev_sub_view_before_deliver`，且批量与单仓异步推送前 MUST 同步前置捕获 `PushOrigin` 并同时校验 `active_tab == MainTab::Board && active_board_sub_view() == BoardSubView::Deliver`（否则记 `PushOrigin::Other`，绝不误写归档或阶段交付事件）。
@@ -217,19 +221,19 @@ AI 终端在线空闲触发的 `stop_hook_hint` 提示条 MUST 展示 `@<agent> 
 - **THEN** `mark_stop_hook_hint_locked` 不对其置位 `stop_hook_hint`，且详情页不渲染终端空闲提示条
 
 ### Requirement: 方案生成同步后自动挑刺与可配置阻塞回流熔断
-方案生成/同步闭合且无漂移时 MUST 后台静默自动挑刺；`auto_critic_replan` 开启且未超上限时 MUST 异步增量修订（保留 `[x]`，不预增版本）。修订期间 MUST 优先显「方案修订中」、禁用通过/重审并防刷新提前升版（含 `clear_plan_dispatch` 先行、`aborted_plan_reconcile_guard` 跨帧抑制旧 v1/`v2:` 升级及升版后旧 `Block` 显「已修订 · 待重审」），「挑刺与校验」子页 MUST 收敛重复状态展示。三槽位 MUST 隔离，`auto_replan_in_flight` 统一收口且失败退避，`actor == "auto"` 豁免跳数且熔断出队非 `auto_hop`，`Block` 常驻「修订方案」。
+方案生成/同步闭合且无漂移时 MUST 后台静默自动挑刺；`auto_critic_replan` 开启且未超有效上限（独立 `auto_critic_replan_max_rounds`，默认 `2` 次 `1..=10` + 工作区覆写，调高后自动恢复）时 MUST 异步增量修订（不重置熔断）。审核与回流 MUST 严守当前 `proposal.md` 与本次变更边界；`flow_dispatch_design_critic` 与 `flow_critic_verdict` MUST 持久化唯一 `PersistedCriticDispatch` 与单调递增 `critic_dispatch_counts_by_agent`，终端有任何历史派发即永久强制显式 `dispatch_id`，并核验 `agent_name`/`bind_gen` 拒收未提交、裸命令、`A→B→A` 与重启重报。
 
 #### Scenario: 挑刺阻塞修订期间准确展示方案修订中、区分旧结论升版语义并消除子页重复状态
-- **WHEN** 方案针对阻塞结论正在生成或修订（`plan_generating || replan_in_flight`），或修订完成（含正常闭合先清理派发再同帧对账升版）递增 `design_revision` 后旧结论分别属于 `Block` 与 `Pass`，以及用户在「方案文档 / 涉及仓库」与「挑刺与校验」子页间切换
-- **THEN** 修订中态 `CriticStepInput::badge()` 优先返回「方案修订中」（信息色调）并禁用「标为通过」「重新挑刺」，且 `refresh_openspec_snapshot_with_fetch` 先执行 `clear_plan_dispatch` 再执行 `reconcile_design_docs_sha256_on_refresh`（修订进行中受 `plan_dispatch_active` 与 `design_sync_in_progress` 双重守卫不提前升版，正常闭合当帧先升版再进自动挑刺，写盘中止后通过 `aborted_plan_reconcile_guard` 跨帧先于 `proposal_content_drifted` 定格 `Some(None)` 为 `Some(curr_sha)` 并持续跳过半成品对账与旧 v1/`v2:` 基线升级，直至磁盘指纹再变、同步闭合或经含 `resume_paused_planning_dispatch` 在内的全部 4 处写盘入口重新派发）；修订完成无运行中派发时旧 `Block` 升版显示「已修订 · 待重审」（「最近挑刺结论」卡片胶囊通过 `stale_verdict_pill_label` 显示「历史阻塞 · 方案已修订」）、旧 `Pass` 升版维持「已过期 · 需重审」（卡片胶囊显示「版本已过期」）；`design_view.rs` 文档/仓库副栏、左栏圆点、详情胶囊色与引导正文 5 处分支均完整适配新状态，进入「挑刺与校验」子页后隐藏副栏右侧 `design-subbar-critic-status`（其他子页保留跳转），左侧列表展示紧凑短状态词，右侧 `render_critic_detail_pane` 与 `render_validate_detail_pane` 仅顶栏保留唯一 `status_pill` 且 `render_critic_detail_pane` 下方卡片不再重复渲染「当前状态：xxx」标题行（`render_validate_detail_pane` 本身无该行）
+- **WHEN** 方案针对阻塞结论正在生成或修订（`plan_generating || replan_in_flight`），或修订完成递增 `design_revision` 后旧结论分别属于 `Block` 与 `Pass`，以及用户在「方案文档 / 涉及仓库」与「挑刺与校验」子页间切换
+- **THEN** 修订中态 `CriticStepInput::badge()` 优先返回「方案修订中」（信息色调）并禁用「标为通过」「重新挑刺」，且 `refresh_openspec_snapshot_with_fetch` 先执行 `clear_plan_dispatch` 再执行 `reconcile_design_docs_sha256_on_refresh`（修订进行中受双重守卫不提前升版，正常闭合当帧先升版再进自动挑刺，写盘中止后通过 `aborted_plan_reconcile_guard` 跨帧抑制半成品对账与旧 v1/`v2:` 升级）；修订完成无运行中派发时旧 `Block` 升版显示「已修订 · 待重审」（卡片胶囊 `stale_verdict_pill_label` 显示「历史阻塞 · 方案已修订」）、旧 `Pass` 升版维持「已过期 · 需重审」（卡片胶囊显示「版本已过期」）；版本对齐（`version_aligned == true`）时「最近挑刺结论」卡片不再重复渲染与顶栏同义的通过/阻塞 `status_pill`，挑刺阻塞态仅保留顶栏主 CTA「修订方案」（结论卡片底提示仅在达上限或被手动抑制等异常阻断态展示），且「重新挑刺」仅在已有方案且顶栏主 CTA 非「方案挑刺」时展示；`design_view.rs` 副栏、左栏圆点与详情胶囊色完整适配新状态，不再渲染 9 分支长导游卡（状态统一由顶栏 `status_pill` 与左栏短标承载），进入「挑刺与校验」子页或活跃派发条展示（`dispatch_bar.is_some()`）时隐藏副栏右侧 `design-subbar-critic-status`，`render_critic_detail_pane`（版本对齐时）与 `render_validate_detail_pane` 仅顶栏保留唯一 `status_pill`
 
 #### Scenario: 方案生成或同步闭合后默认后台自动挑刺并跨槽位防阻塞
-- **WHEN** `plan_bundle` 或 `incremental_recompute` 闭合且无未处理提案漂移，同 `(proposal_version, design_revision)` 尚未自动派发挑刺且未被手动 `×` 取消，即使需求侧存在并发 `amend_explore`/`proposal_finalize`/`proposal` 派发、用户曾点击「确认已同步」/「撤销同步」或工作区此前已触发 `circuit_broken`（含复用终端队头滞留历史 `is_auto_hop == true` 消息）
-- **THEN** 系统通过 `board_req_dispatch_state` 与 `board_dispatch_state` 隔离并发状态（`clear_board_req_dispatch_state` 不影响方案槽位，`clear_req_dispatch` 显式保留 `"proposal"` 单工件完成清理分支，`confirm_mark_design_synced`/`rollback_design_mark_dirty` 直接 `remove(&ws_id)` 防幽灵条目、`clear_board_dispatch_state` 手动 `×` 取消写盘方案阶段同步清理 `auto_replan_in_flight` 并复位 `design_sync_in_progress = false`，且 `has_active_dispatch` 判 `active_phase.is_some()`），按 `StageSlot::Critic` 在后台静默派发方案挑刺（不切 Tab 或抢占焦点），仅在 `hub` 调用成功后写入 `FlowRuntimeOverlay` 与前端幂等键；`flow_dispatch_design_critic` 对 `actor == "auto"` 豁免 `is_auto_hop`/`MAX_AUTO_HOPS` 限制，`start_scheduler_loop` 在熔断态以 `q.iter().any(|m| !ws_state.circuit_broken || !m.is_auto_hop)` 预检并扫描出队首个 `!m.is_auto_hop` 消息消除队头阻塞，挑刺指令仅引导通过 `arbiter-ctl spec critic pass|block` 上报结论
+- **WHEN** `plan_bundle` 或 `incremental_recompute` 闭合且无未处理提案漂移，同 `(proposal_version, design_revision)` 尚未自动派发挑刺且未被手动 `×` 取消，即使需求侧存在并发派发、曾确认/撤销同步或工作区此前已触发 `circuit_broken`
+- **THEN** 系统通过 `board_req_dispatch_state` 与 `board_dispatch_state` 隔离并发状态，按 `StageSlot::Critic` 携带 `(expected_spec_root, expected_change_key, expected_key)` 在后台静默派发方案挑刺（不切 Tab 或抢占焦点），`flow_dispatch_design_critic` 与 `flow_mark_auto_critic_dispatched` 锁内复核变更键与版本匹配后写入 `FlowRuntimeOverlay`；`flow_dispatch_design_critic` 对 `actor == "auto"` 豁免 `is_auto_hop`/`MAX_AUTO_HOPS` 限制，`start_scheduler_loop` 在熔断态扫描出队首个 `!m.is_auto_hop` 消息消除队头阻塞，挑刺指令注入方案审核范围红线并仅引导通过 `arbiter-ctl spec critic pass|block` 上报结论
 
 #### Scenario: 挑刺阻塞异步回流修订、失败退避可观测及常驻修订交互
-- **WHEN** `auto_critic_replan` 开启且挑刺上报 `CriticOutcome::Block`（未超 `max_auto_review_rounds` 上限）、用户手动点击「修订方案」，以及后台派发失败、到达上限、开关关闭或用户手动点击 `×` 取消当前派发
-- **THEN** `dispatch_critic_block_revision` 统一对手动与自动路径施加 `auto_replan_in_flight` 防并发双发并立即禁用按钮，自动路径携带 `auto_replan_ctx` 异步修订（`bump_design_revision = false`），仅在 `finish_plan_bundle_dispatch` 确认成功投递后写入 `auto_replan_last_key` 与递增轮次，并在 `sync-design` 单次递增 `design_revision` 后触发下一轮挑刺；任意同步早退、异步错误、`window_handle.update` 失效或投递失败路径 MUST 释放 `auto_replan_in_flight`，失败时写入 `auto_chain_retry_backoff`（第 1 次失败 30s 冷却，第 2 次失败置 `i64::MAX` 暂停同版本自动重试）并通过 `set_notice(true, ...)` 及 `Result` 错误回传显式提示；`Block` 态下方案顶栏与挑刺详情页始终提供「修订方案」按钮（`critic_running || plan_generating || replan_in_flight` 时禁用）与 5 分支精准状态文案，关闭、达上限熔断或手动 `×` 取消后停止自动续派
+- **WHEN** 全局默认回流次数设为 2 次、工作区 A 独立覆写为 4 次且工作区 B 保持跟随全局，随后发生 `CriticOutcome::Block` 自动回流（含达到旧上限后将上限调高场景）、用户手动点击「修订方案」、异步构包/派发期间工作区改绑或后台转前台、`A→B→A` 切走切回、同终端在失败/取消/已消费后发起第二次重派，或重启后重报已消费/未 `\r` 提交的 `arbiter-ctl spec critic pass|block`
+- **THEN** 工作区 A 最多自动回流 4 次且不影响工作区 B（生效 2 次）与代码审查 `max_auto_review_rounds`，调高上限高于已用轮次自动清除 `AutoChainKind::Replan` 退避恢复闭环；`dispatch_critic_block_revision` 注入范围红线并经 `ChangeDispatchToken` 与持久化 `cfg.flow_bind_gen` 双端复核失配中止；`flow_dispatch_design_critic` 单调递增持久化 `cfg.critic_dispatch_counts_by_agent` 并写入 `PersistedCriticDispatch`（仅 `\r` 真实 `Ok(())` 升级 `Committed`，同终端任何失败/取消/消费后重派均永久置 `require_explicit_dispatch_id = true`），`flow_critic_verdict` 核验 `Committed`、`bind_gen`、`agent_name` 与显式 `dispatch_id` 并原子落盘 `Consumed` 彻底拒收未提交态、重派裸命令、`A→B→A` 与重启重报
 
 ### Requirement: 方案页与需求页单横幅互斥及增量同步防并发重派
 方案页与需求页顶部 MUST 最多同时显示 1 条横幅：存在任意活跃派发横幅时 MUST 隐藏黄色漂移提示横幅，待派发结束且仍存在未同步漂移时再恢复；「增量同步」（`incremental_recompute`）MUST 纳入方案生成运行态并在运行期间禁用方案页顶栏主按钮防止并发重派。
@@ -253,15 +257,23 @@ AI 终端在线空闲触发的 `stop_hook_hint` 提示条 MUST 展示 `@<agent> 
 - **THEN** 已派发探索引用的 `prompts/amend-*` 附件目录完整保留不被误删；打开空变更弹窗时自动读取磁盘 `amend-explore-<change>-rev<rev>-summary.md` 回填输入框
 
 ### Requirement: 外部代码交叉互审解耦开关、专属审查会话后台拉起复用与共享决策去广播
-工作区 MUST 提供默认关闭的 `external_code_review` 开关解耦方案挑刺；开启后首个 `Review` 任务 MUST 后台静默拉起并复用唯一 `code_review:<skey>` 会话（不抢焦点）。退出 `Review`、`flow_update_task_meta` 变更/清空 `reviewer` 及 `sanitize_overlay_reviewers_locked` 清空或修复分裂态时 MUST 重置 `review_delivered`（升级人工裁决时保留）；提审/派发 MUST 先检熔断并按真实投递落盘；详情与时间线完整兜底，共享决策禁广播。
+工作区 MUST 提供默认关闭的 `external_code_review` 开关；开启后显式提审或 `tasks.md` 勾 `[x]` 拦截入 `Review` 时 MUST 投递或按 `(ws_id, change_key, task_key)` 入队后台拉起 `code_review:<skey>`（不抢焦点）。审查身份 MUST 贯穿第一/二层队列与延迟 `\r` 提交窗口（`inject_bracketed_paste_cancellable`），延迟 `\r` 前 MUST 可取消并二次复核边界且捕获真实 `io::Result`，仅 `\r` 真正提交成功后置 `review_delivered = true`；出队复核、切变更、关互审、25s 超时、提交取消/报错及跨消息触发熔断 MUST 经统一清理条件回滚，共享决策禁广播。
 
 #### Scenario: 外部交叉互审开关解耦方案挑刺且首个 Review 任务后台静默拉起并复用专属审查会话
 - **WHEN** 工作区存在方案自动挑刺终端，分别在 `external_code_review` 关闭（默认）与开启状态下执行并行开发并在开启后连续提交多个任务至 `Review` 态
 - **THEN** 开关关闭时并行开发走内置只读自审且不受方案挑刺会话影响；开启后首个 `Review` 任务后台静默拉起 1 个 `code_review:<skey>` 专属审查会话（不抢焦点）并投递审查包，同变更后续任务直接复用该会话
 
 #### Scenario: Review 态未自动投递三端兜底、退出重置、投递失败熔断回滚与共享决策不再广播全员终端
-- **WHEN** 任务进入 `Review` 态但未自动投递（含入队后台拉起、未启用开关、触发自动跳转熔断阻断或 `deliver_or_enqueue_locked` 投递失败），或任务经过任意路径离开 `Review` 态，或专属审查会话崩溃/关闭外部互审触发 `sanitize_overlay_reviewers_locked`，或打回触发 `hit_escalation == true` 停留在 `Review` 态，以及用户或终端新增共享决策
-- **THEN** 入队拉起场景在提审回执中明确提示「等待审查（未自动投递，后台拉起独立审查会话中）」，其余未投递（含熔断阻断与投递失败）场景绝不往 `inboxes` 写滞留脏消息、绝不置 `review_delivered = true` 或返回 `Delivered`（`flow_submit_task_with_outcome` 回滚 `reviewer = None, review_delivered = false` 返回 `NotAutoDelivered`、`flow_deliver_code_review` 先校验 `task.assignee` 互斥防人工触发绕过自审并在失败时返回 `Err` 由调用方触发未投递兜底），提示「等待审查（未自动投递）」，协同时间线记录 `review_pending_undelivered` 且详情页仅在 `!task.escalated && !task.review_delivered` 时显示未投递横幅并提供「派发独立审查」按钮及完整中文事件标签（非熔断正常排队 `Ok(false)` 与立即注入 `Ok(true)` 仍记为已投递）；周期 `sanitize_overlay_reviewers_locked` 在默认关闭模式下保留已手动投递且合规在线的活跃 `Review` 审查人（仅 `flow_set_external_code_review(false)` 显式关闭开关或离线/不合规时清空），任务离开 `Review` 态的全部 9 条路径、`flow_update_task_meta` 有效修改/清空 `reviewer` 及 `sanitize_overlay_reviewers_locked` 清空 `reviewer`（及修复 `reviewer == None && review_delivered == true` 分裂态）均将 `review_delivered` 重置为 `false`（`hit_escalation == true` 保留 `review_delivered`）；共享决策仅写入 `decisions.md` 并刷新协同时间线，不向任何无关在线终端注入 `[共享决策同步]` 消息
+- **WHEN** 任务进入 `Review` 态入第二层 `ws.inboxes` 或进入延迟 `\r` 提交窗口（`Submitting`）、延迟等待期间发生取消/切变更/熔断（对比手动 `!id.is_auto` 与自动 `id.is_auto`）或 `\r` 写入报错、另一消息先触发工作区 `circuit_broken` 而自动审查包仍排队在 `ws.inboxes`、离开 `Review` 态、触发 `hit_escalation == true` 或新增共享决策
+- **THEN** 进入 `ws.inboxes` 与延迟 `\r` 等待期间均保持 `review_delivered = false` 并登记 `in_flight_review_deliveries`；`inject_bracketed_paste_cancellable` 在写 `\r` 前复核边界与 `cancel_flag`（其中手动审查 `!id.is_auto` 在 `on_before_submit` 豁免 `ws.circuit_broken`），仅 `\r` 真实 `Ok(())` 且边界匹配后才置 `review_delivered = true` 并写 `"delivered"`/`review_delivered`；延迟期取消或 `\r` 报错绝不发 `\r`（存活终端发 `\x1b\x05\x15\x0b` 清草稿）或置 `review_delivered = true`，立即条件回滚待手动；任意路径触发熔断时调用 `trigger_circuit_break_locked` 统一清理全部终端已排队及延迟提交中的 `is_auto == true` 自动审查包并逐条条件回滚为 `review_pending_undelivered`；离开 `Review` 或变更审查人重置 `review_delivered = false`；共享决策不广播无关终端
+
+#### Scenario: 开启外部交叉互审时直接勾选 tasks.md 拦截入审并自动后台拉起审查会话
+- **WHEN** `external_code_review` 开启状态下，开发会话将非人工任务在 `tasks.md` 中直接勾为 `[x]`，同步被 `merge_openspec_tasks_with_revision_ex` 拦截进入 `Review` 并还原 `[ ]`，分别在工作区「已有合规在线 `code_review:<skey>` 会话」与「尚无在线审查会话（或处于后台工作区）」两种状态下触发
+- **THEN** 仅在状态新进入 `Review` 时写入 `newly_intercepted` 并调用 `enqueue_or_deliver_intercepted_reviews_locked`（已处 `Review` 态或已在 `in_flight_review_deliveries` 排队时恒幂等不重复入队）；有合规在线审查终端且未熔断时携带 `CodeReviewDeliveryIdentity` 调用 `deliver_or_enqueue_locked`（入 `ws.inboxes` 与 `Submitting` 期间保持 `review_delivered = false`，仅阶段 3 `\r` 返回 `Ok(())` 后由回调唯一置 `review_delivered = true`）；无在线审查终端时按 `(workspace_id, change_key, task_key)` 幂等入队 `PendingCodeReviewRequest`（绑定 `change_key`、`expected_revision` 与 `expected_review_rounds`）并唤醒 `process_pending_code_reviews` 后台静默拉起 `code_review:<skey>`（不抢焦点与活跃工作区）；熔断或失败回滚并记录 `review_pending_undelivered`
+
+#### Scenario: 排队待审查后切换变更、关闭互审、任务升版或离场贯穿三层提交窗口取消与边界隔离
+- **WHEN** 审查包位于第一层 `pending_code_reviews` 队列、第二层 PTY `ws.inboxes`（冷启动/忙碌/打字冷却中）或第三层延迟 `\r` 提交窗口（`Submitting`），在 `\r` 实际提交前分别发生「切换至含同名 `task_key` 的另一变更」「关闭 `external_code_review` 开关（对比自动拦截包 vs 手动「派发独立审查」包）」「任务离开 `Review`/升版/轮次变化/终端关闭」
+- **THEN** 切换变更时 `cancel_pending_code_reviews_locked` 立即清理第一/二层队列及置位第三层 `cancel_flag` 取消所有 `id.change_key != new_skey` 的自动与手动审查包，绝不拉起新终端也绝不发送 `\r`，严格按原 `id.change_key`、`expected_revision`、`expected_review_rounds` 在 `!task.review_delivered` 前提下条件回滚写 `review_pending_undelivered`；关闭 `external_code_review` 时仅取消第一层全部及第二/三层 `id.is_auto == true` 自动审查包（手动 `id.is_auto == false` 仍正常出队提交）；任务离场/升版/终端关闭立即丢弃旧包绝不误投
 
 ### Requirement: 方案修订指纹单一真相源、规范校验内容指纹与存量静默兼容
 `arbiter-plugin::openspec` MUST 作为 `v3:` 方案指纹 `compute_design_docs_sha256`（排除 `tasks.md`/`test-plan.md`/`proposal.md`/`bugs/`，剥离尾部 Wiki）、历史口径 `compute_legacy_design_docs_sha256` / `compute_legacy_v2_design_docs_sha256` / `compute_matching_legacy_design_docs_sha256` 与校验指纹 `compute_validate_docs_sha256`（规范化路径去重，排除 `tasks.md`/`bugs/`）的唯一实现。`hub.rs` MUST 无锁前置迁移未改 v1/`v2:` 旧基线并在 `flow_sync_design_from_disk` 兼容；`ValidateSnapshot` 与前后端 MUST 写入/重算 `docs_sha256` 并统一视图。
@@ -294,11 +306,11 @@ AI 终端在线空闲触发的 `stop_hook_hint` 提示条 MUST 展示 `@<agent> 
 - **THEN** 详情头部 `render_task_detail_header` 提供次级「退回待办」按钮；使用 `is_task_assignee_alive`（排除 `shell` 且清洗 `@` 前缀）统一判定在线性，当非人工、非人类认领 `Doing` 任务执行会话已离线或不存在时，`render_task_detail_pane` 渲染唯一离线告警恢复横幅（统一取代原离线 `stop_hook_hint` 分支，不重影，且对 `task.assignee == None` 或清洗为空展示「未绑定在线执行会话，任务无法继续自动推进」而不拼接空 `@`）并提供一键「退回待办」与「重新派发」按钮；`task_event_kind_label` 将 `"session_released"` 映射为中文「会话释放」
 
 ### Requirement: 看板全链路状态机持久化隔离、跨工作区巡检与人工任务自愈
-`design_sync_in_progress` MUST 改为纯内存态（`#[serde(skip)]` + `load_overlay_disk` 复位）；后台轮询 MUST 解除 `active_workspace_id` 早退阻塞、`last_ui_meta` MUST 按 `WorkspaceId` 分桶并严格分流活跃与后台工作区（`refresh_openspec_snapshot` 仅限活跃工作区防污染单工作区全局字段，后台工作区仅做 `seen_busy`/退出清理/`aborted_plan_reconcile_guard` 登记并在切回时触发对账衔接）；`merge_openspec_tasks_with_revision_ex` 透传 `external_code_review` 在开启时强制拦进 `Review`（即便尚无审查人）且既有 `Review` 态二次轮询恒幂等保持；`is_manual_acceptance_task` 扩展变体匹配并自愈；`compute_design_docs_sha256` 升级 `v3:` 移出 `test-plan.md` 并剥离尾部 Wiki 链接。
+`design_sync_in_progress` MUST 为纯内存态（`#[serde(skip)]` + `load_overlay_disk` 复位）；`ArbiterApp` MUST 接通 `SwarmHub::set_ui_wakeup` 至 `schedule_background_refresh`，`SwarmHub` 维护按 `WorkspaceId` 隔离的 `dirty_spec_workspaces` 与每工作区 `spec_seq`；后台工作区通过无 UI 污染的 `advance_background_workspace_flow` 独立完成指纹对账、`tasks.md` 巡检同步、单任务续派、自动挑刺与回流修订，严禁污染单工作区全局快照或抢占焦点。
 
 #### Scenario: 同步态重启自愈、跨工作区巡检、外部互审合并拦截与人工变体自愈
-- **WHEN** 应用在 `design_sync_in_progress = true` 期间重启、切工作区（含 `active_workspace_id == None`）时后台工作区存在活跃派发并随后切回原工作区、开启 `external_code_review` 且无在线审查会话时勾选 `[x]`（或既已 `Review` 态且 `default_reviewer == None` 触发二次同步）、任务标题含 `[人工/DBA]`/`【手动】` 被 AI 占坑，或仅改动 `test-plan.md`/回写文末 Wiki 链接
-- **THEN** 冷启动复位 `design_sync_in_progress = false` 不锁死对账与挑刺；切工作区后后台轮询解除 `active_workspace_id` 早退，各活跃派发后台工作区不调用 `refresh_openspec_snapshot`（不污染当前活跃工作区全局快照字段）而持续维护 `seen_busy`、终端退出清理（写盘方案 `agent_exited` 同步复位 `design_sync_in_progress = false` 并登记 `aborted_plan_reconcile_guard`），并在切回工作区时立即触发单工作区对账、定格与自动挑刺/回流衔接；开启外部互审勾选 `[x]` 强制拦进 `Review` 并还原 `tasks.md`（提示词禁止开发先勾 `[x]`），既已 `Review` 态即便 `default_reviewer == None` 二次轮询仍恒幂等保持 `Review`；多变体人工任务拦截 AI 认领/派发并自愈占坑 `Doing` 回 `Todo`；改动 `test-plan.md` 或文末 Wiki 链接不触发 `design_revision` 升版，且与 Stop-Hook 状态机协同杜绝派发横幅早消与假停滞
+- **WHEN** 应用在 `design_sync_in_progress = true` 期间重启、切工作区（含 `active_workspace_id == None`）或窗口最小化/未点开时后台工作区发生 `tasks.md` 勾 `[x]`/方案落盘/`spec` 变更/写盘中止半成品/旧非 `v2:` 指纹或随后切回原工作区、任务标题含 `[人工/DBA]`/`【手动】` 被 AI 占坑，或仅改动 `test-plan.md`/回写文末 Wiki 链接
+- **THEN** 冷启动复位 `design_sync_in_progress = false` 不锁死对账与挑刺；`SwarmHub` 通过 `dirty_spec_workspaces` 与 `ui_wakeup` 唤醒 `schedule_background_refresh`，对后台工作区调用受变更级 `bg_flow_in_flight` 保护的 `advance_background_workspace_flow`（不调用 `refresh_openspec_snapshot` 污染当前活跃工作区全局快照字段，不抢占焦点与 Tab，扫描回调复核 `(ws_id, spec_root, change_key, bind_gen)` 未改绑）并复用 `reconcile_design_docs_sha256_on_refresh` 与共享的 `aborted_plan_reconcile_guard`，保留中止半成品定格（含 `proposal_content_drifted == true` 时定格）及旧非 `v2:` 指纹静默升级不升版守卫，切回工作区时无缝衔接；多变体人工任务拦截 AI 认领并自愈回 `Todo`；改动 `test-plan.md` 或文末 Wiki 不触发 `design_revision` 升版
 
 ### Requirement: 通用基准分支归档跟随与归档收尾目标分支确认改选
 `RepoArchiveBranchInput` MUST 新增 `target_base_branch: Option<String>` 与 `target_base_origin: Option<BaseRefOrigin>`（复用 `BaseRefOrigin::{Remote { remote }, Local}`），且 `crates/arbiter-plugin/src/lib.rs` MUST 导出 `ArchiveBaseProbeResult::{Valid, NonGitLocal, InvalidTarget}`、`probe_repo_commits_ahead_of_base` 与 `resolve_archive_target_base_branch`；归档引擎与探测函数 MUST 保留 `!repo_path.join(".git").exists()` 非 Git SpecHub 的合法本地归档入口（直接返回 `ArchiveBaseProbeResult::NonGitLocal` 而不误判 `InvalidTarget`）；Git 仓按通用 4 级回退链（`归档收尾确认/改选 → MountedSubRepo.{base_branch, base_origin} → RootProject.resolve_base_branch → resolve_git_main_base_ref`）同步解析规范化短名与 `BaseRefOrigin`（当由异名跟踪 `"HEAD"` 建树时，§4.1.4 已自动映射为真实的 `<up_remote>/<up_short>`），并严格**解耦读基准 / 推送远端 / 提 PR 目标三项职责**：
@@ -309,3 +321,44 @@ AI 终端在线空闲触发的 `stop_hook_hint` 提示条 MUST 展示 `@<agent> 
 #### Scenario: 改选目标分支、刷新陈旧跟踪 ref、Local 分离、Fork 读推提解耦与无效目标阻断
 - **WHEN** 用户在「交付 → 归档收尾」步骤 2 查看非 Git SpecHub、本地跟踪 `refs/remotes/origin/<target>` 已过期但远端有新提交的无变更目录子仓 A、配置纯本地 `BaseRefOrigin::Local` 基准但同仓存在 `origin` 的子仓 B、基于只读 `upstream/main` 建树的 GitHub Fork 子仓 C、或将无变更目录子仓改选为不存在分支/远端同名 Tag 后触发归档
 - **THEN** 非 Git SpecHub 返回 `NonGitLocal` 放行本地归档；子仓 A 经权威 `remote_sha` 精确 `fetch` 后动态纳入归档；子仓 B 仅以本地 `refs/heads/<target>` 校验与合并不误读或推送 `origin` PR；子仓 C 以 `refs/remotes/upstream/main` 为基准合入并将归档分支推至可写 `origin`，再通过 `gh pr create --repo <upstream_slug> --head <fork_owner>:<archive_branch>` 向 `upstream` 提 PR（绝不 push `upstream`）；改选不存在分支或同名 Tag 返回 `InvalidTarget` 并在步骤 2 与 `ship_archive_workspace_specs_ex` 双重阻断，切换工作区清空 `cached_archive_base_probes` 不串台
+
+### Requirement: 后台自动流转熔断分级与静默终端就绪防丢输入注入
+`SwarmHub` MUST 执行三级熔断。`Starting` 态禁因首帧横幅翻 `Busy`，`human_sender` 守就绪门禁。可取消包 MUST 单行落盘；底层 `inject_bracketed_paste*` 及 `deliver_or_enqueue_locked`、`IpcRequest::Send`/`Broadcast`、`flush_pending_cooldown`、`force_deliver_next_queued` 与调度器出队 MUST 统一受 `draft_dirty_needs_manual_check` 硬拦截（锁定时禁写正文、禁发 `\r`、不移除队列消息），保留人工键盘输入与顶部显式确认解锁。
+
+#### Scenario: 连续多任务推进不误熔断、Starting 护栏与出队失败回滚及普通派发顶部一键重发
+- **WHEN** 同一工作区跨不同 `task_key` 推进 >6 步、并发任务穿插同任务第 4 次打回、向 `Starting` 态无 Stop-Hook B 终端发消息、在 `Submitting` 等待 `\r` 临界窗收到方向键 `\x1b[A`、用户提交 `\r`、`0x03`/`\x1b`（测试无回显未上屏取消、清草稿成功 vs 残留、以及提交 `\r` `write_all`/`flush` 返回 IO 错误）、**置 `draft_dirty_needs_manual_check = true` 后分别触发看板直发 `deliver_or_enqueue_locked`、`arbiter-ctl send`（`IpcRequest::Send`）、冷却确认按钮 `flush_pending_cooldown`、普通按键与顶部「一键立即发送」**，或 25s 超时/熔断后解锁重发
+- **THEN** 跨任务清零全局跳数、第 4 次同任务打回由 `MAX_SAME_TASK_REJECT_HOPS` 熔断；`Starting` 保持等待不因横幅翻 `Busy`；`is_explicit_cancel_input` 放行方向键 `\x1b[A`；无回显不可观测、清草稿残留或 `\r` 报错统一丢弃延迟提交并置 `draft_dirty_needs_manual_check = true`；**锁定期间全部程序化注入底层 `inject_bracketed_paste*` 与上层看板直发、`IpcRequest::Send`、`flush_pending_cooldown`、`force_deliver_next_queued` 及调度器出队均硬拦截（禁写正文、禁发 `\r`、看板直发与 IPC send 安全入队保留、冷却确认与一键重发不弹出任何待发消息）；人工键盘可输入清理草稿但不自动清锁，仅顶部显式确认解锁或重启终端后恢复投递**，且仅阶段 3 `\r` `Ok(())` 后唯一写入 `"delivered"`
+
+### Requirement: 复用同阶段会话按阶段开关前置原生压缩与原生排队投递
+`StageRouteSlot` MUST 支持持久化 `pre_compact_on_reuse` 开关，覆盖 `planning`/`critic`/`implement`（自动复用 `code_review:<skey>` 归属 `critic`；默认关闭 `false`）。`ReusePhaseSession` 及自动复用 `code_review:<skey>` 派发时，若对应开关开启、Provider 声明 `compact_cmd`（仅内置 `claude`/`codex`/`agy`；`gemini`/`opencode` 未验证默认不压缩）且终端为 `Idle`，MUST 先单行独立提交 `<cmd>\r` 再走现有 `inject_bracketed_paste` 由 CLI 排队；非 `Idle` 不压缩；写失败或未声明直接发提示词不阻断；压缩结束禁误判任务完成；手动 `/compact` 不变。
+
+#### Scenario: 按阶段开关在空闲复用会话独立提交压缩命令并交由 CLI 排队
+- **WHEN** 用户在全局设置或工作区覆写中开启目标阶段（`planning`/`critic`/`implement`）的 `pre_compact_on_reuse` 开关，随后通过 `StageDispatchTarget::ReusePhaseSession` 或 `tasks.md` 勾 `[x]` / 提交审查经 `resolve_code_review_agent_locked` 自动复用处于 `AgentState::Idle` 的同阶段/`code_review:<skey>` 在线会话（分别实测 `claude` 2.1.340、`codex` 0.175.0 与 `agy` 1.5.27 默认 `Queue` 模式及 `queuedMessages=send-immediately` 模式）派发新提示词
+- **THEN** 系统按 `compact_cmds_by_provider` 读取声明的 `compact_cmd`（`"/compact"`），由 `try_submit_pre_compact_if_idle` 通过一次独立 PTY 写入发送单行 `"<cmd>\r"`（绝不将压缩命令与业务提示词合并进同一段 bracketed paste），随即紧接着经既有 `inject_bracketed_paste` / `start_cancellable_inject_locked` 路径注入业务提示词，交由 CLI 原生队列承接在压缩回合结束后自动执行；若 `agy` 实测配置为 `queuedMessages=send-immediately` 且第二条消息并入压缩轮，须在文档与验收结论中如实记录并建议关闭对应开关或置 `compact_cmd = ""`
+
+#### Scenario: 非 Idle 跳过压缩、写入失败与未验证 CLI 安全降级及手动输入零干扰
+- **WHEN** 在以下边界场景发起派发或交互：(a) 复用会话当前处于 `Busy`、`Starting` 或 `WaitingApproval`（含 `human_sender` 派发与 `codex` 任务进行中禁用 `/compact` 场景）；(b) `try_submit_pre_compact_if_idle` 写入 PTY 失败、Provider 未声明 `compact_cmd` 或显式配置 `compact_cmd = ""`；(c) 使用内置 `gemini`（`/compress`）或 `opencode`（`/compact`）；(d) 用户在下拉框手动选 `ExistingSession`、新建 `SpawnNew`、显式指定 `task.reviewer`/`preferred_reviewer` 或直接在终端网格手动输入 `/compact`
+- **THEN** (a) 严格跳过前置压缩命令，完全按现有空闲/等待/入队逻辑投递或排队；(b) 写压缩命令失败仅记警告日志，直接发送业务提示词（不阻断派发、不弹错误提示、不置脏草稿锁）；(c) `gemini` 与 `opencode` 因排队行为未验证，内置默认不设置 `compact_cmd`（不自动发送压缩命令）；(d) 手动选端、新建终端、显式指定审查人及用户在终端内手动输入 `/compact` 的行为均保持原样不受干扰
+
+#### Scenario: 压缩回合结束不误判为任务完成与实机 Stop Hook / 短暂空闲核验
+- **WHEN** 发送独立 `<cmd>\r` 后紧接着注入已排队提示词，`claude`/`agy` 在压缩回合结束时触发或不触发 Stop Hook（`IpcRequest::NotifyState { state: AgentState::Idle }`），或无 Stop Hook 的 `codex` 在压缩回合结束与排队提示词启动之间出现极短暂输出静默
+- **THEN** 系统绝不将压缩回合结束当成任务完成（`NotifyState(Idle)` 在 `hub.rs` 仅刷新 `AgentState::Idle`、开启 `1s` `stop_idle_grace` 缓冲并置可读 `stop_hook_hint`，从不触发 `Done`/`Review`/自动审查状态流转）；`codex` 静默判闲窗口（15s/30s）远大于回合切换间隙，即便偶发短暂 `Idle` 亦不触发任务完成且实测记录确认切换与调度行为是否可接受；对 `claude`/`agy` 压缩结束时是否发出 Stop Hook 置 `Idle` 及由此引起的入队消息提前出队动作（由 CLI 排队承接）须经实机核验并记录结论
+
+### Requirement: 并行开发收尾统一编译与无外部审查原子逐条勾选
+并行开发与分组派发 MUST 禁止同仓并发 Subagent 运行仓库编译，按当前就绪波次由主 Agent 按子仓统一编译 1 次。`spec done` MUST 拒外审、`[人工验收]` 且禁 `Auto` 续派；`spec done`/`spec reopen` 共用两阶段落盘与回滚，补偿失败 MUST 写内存与侧文件 `task_sync_quarantine.json` 跨重启阻断全部直接合并入口（含 `flow_sync_design_from_disk`），隔离期间拦截桌面审批/人工完成且仅经 `spec done`/`spec reopen`（含「重开待办」）双侧恢复后清除。
+
+#### Scenario: 无外部审查模式禁止并发编译、每收汇报即时 spec done 与统一编译失败 reopen 回退
+- **WHEN** 工作区未开启 `external_code_review` 并触发一键并行开发，主 Agent 异步并发派发多个实现 Subagent，各 Subagent 相继返回完成汇报（含绑定 `fix_task_key` 的缺陷修复任务）且最终统一编译暴露某任务错误
+- **THEN** 派发提示词（含短模式提示）明确禁止同仓并发 Subagent 运行仓库级编译命令；主 Agent 每收到一个 Subagent 汇报即刻单点执行 `arbiter-ctl spec done <task-key> "摘要"`（严禁攒到最后批量勾选或手改 `tasks.md`），即时勾选 `tasks.md` `[x]`、刷新看板并记录关联 Bug 的 `closed_by_direct_done` 直完成闭合；全量汇报汇总后主 Agent 按业务子仓执行一次统一编译（默认跳过测试）；发现错误立即对该任务执行 `arbiter-ctl spec reopen <task-key> "统一编译失败: ..."` 对称两阶段取消勾选回退待办并同步重开直完成闭合的关联 Bug（不影响人工或外审关闭 Bug），修复并重跑统一编译通过后重新调 `spec done`，最后再发起独立只读复审
+
+#### Scenario: 外部审查模式禁止并发编译并按就绪波次统一编译通过后逐项 spec submit 解锁依赖
+- **WHEN** 工作区已开启 `external_code_review` 并触发存在任务依赖（如 `A -> B`）的一键并行开发，主 Agent 并发拉起当前就绪波次实现 Subagent
+- **THEN** 长短双模式提示词均禁止并发 Subagent 各自执行仓库级编译，并明确按就绪波次循环推进：当前就绪波次编码汇聚后由主 Agent 按受影响业务子仓统一编译一次（默认跳过测试），编译通过后逐项执行 `arbiter-ctl spec submit <task-key> "改动与校验摘要"`（严禁预先手改 `[x]`），待外部 Reviewer `arbiter-ctl spec approve` 置 `Done` 解锁下游依赖任务 `B`（满足 `flow_claim_task` 前置依赖校验）后再进入下一就绪波次，不因等待全量编码而卡死跨波次认领
+
+#### Scenario: arbiter-ctl spec done 与 spec reopen 两方向可信守卫、写失败补偿及跨重启全入口隔离
+- **WHEN** 在以下场景调用 `arbiter-ctl spec done <task-key>` 或 `spec reopen <task-key>`：(a) 外审启用时调 `spec done`、任意终端/脚本（含伪造 `ARBITER_AGENT_NAME=human`/空串）对 `[人工验收]` 调 `spec done`，或 `AdvanceMode::Auto` 下对普通 AI 任务调 `spec done`；(b) 两方向触发真实父目录只读故障（阶段 1 `tasks.md`、阶段 2 `flows/`）；(c) 在同一个长驻服务进程内通过写入工作区哨兵 `<ws_dir>/.debug-task-sync-fault` 复现两方向「阶段 2 写失败 + 补偿回滚失败」，同进程依次触发普通 `tasks.md` 刷新、`spec status`、`arbiter-ctl spec sync-design` 以及桌面「通过勾选」「人工标记完成」「拍板通过」，随后删除哨兵并经 `spec done` / `spec reopen`（或「重开待办」）恢复；(d) 在侧文件 `task_sync_quarantine.json` 落盘后重启服务进程，重启后首次触发普通对账与 `spec sync-design`，再删除哨兵并重跑命令
+- **THEN** (a) 外审启用拒入、IPC 对 `[人工验收]` 无条件拒绝（仅桌面端走 `flow_manual_complete_task`）、`AdvanceMode::Auto` 不自动续派；(b) 阶段 1 失败双侧零改动，阶段 2 失败时已翻转 `tasks.md` 对称回滚且零脏内存、零 `notify_ui()`；(c) 同一进程内补偿失败后返回复合错误（若连侧文件不可写则追加禁止重启告警）、不提交内存且落盘 `task_sync_quarantine.json`，恢复前 `sync_and_get_flow_tasks_inner`、`spec status` 与 `flow_sync_design_from_disk` 均严格保留原任务、历史与关联 Bug 原状，且桌面 `flow_approve_task`/`flow_manual_complete_task`/`flow_resolve_escalation` 均立即报错指引先用 `spec done`/`spec reopen`（或「重开待办」）恢复（零修改状态）；删除哨兵经 `spec done`/`spec reopen`（或「重开待办」）同进程重跑即幂等收敛、清除内存与侧文件并恢复桌面审批/完成能力；(d) 落盘侧文件后重启服务进程，首次对账与 `spec sync-design` 仍受隔离保护，删哨兵重试后双侧收敛并删除 `task_sync_quarantine.json`
+
+#### Scenario: 分组派发提示词按本次已派发就绪任务统一编译并解锁下游依赖
+- **WHEN** 看板执行分组派发（`SwarmHub::flow_dispatch_group`，仅派发 `!is_task_blocked` 的当前就绪任务 `ready_keys`）分别针对开启与关闭 `external_code_review` 的工作区生成派发消息
+- **THEN** 提示词均无「整组收尾」措辞且严格限定本次已派发就绪任务（禁止逐项或并发跑仓级编译）：开启外部审查时指导本次已派发就绪任务编码汇聚后按子仓统一编译 1 次、逐项 `arbiter-ctl spec submit <task-key> "摘要"`（禁手改 `[x]`），待 `spec approve` 置 `Done` 解锁组内依赖项后再推进下一就绪波次；关闭外部审查时指导本次就绪任务每完成一项即 `spec done`、本波次统一编译 1 次，失败项调 `spec reopen`（同步重开直完成 Bug）修复后再推进下游依赖
