@@ -6,14 +6,16 @@
 
 use std::{borrow::Cow, fmt, fs, io, path::Path};
 
+use arbiter_workspace::gateway_credentials;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 /// 被排除的原因（用于同步摘要与告警归因）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludeReason {
     /// 本机绝对路径与单机覆写（`root_path`/`cwd`、`worktree-bases.json`、`java_lsp.json`、`openspec-cli.json` 等）
     MachinePrivatePath,
-    /// 派生与环境缓存（`cache/*`、`cli-env-cache.json`、`model-cache.json`、`tools/models/` ONNX 模型与向量索引）
+    /// 派生与环境缓存（`cache/*`、`cli-env-cache.json`、`model-cache.json` 及临时索引）
     DerivedCache,
     /// 运行时临时态与日志/账本（`run/*`、`prompts/*`、`gateway/ledger/*`、终端历史、日志）
     RuntimeState,
@@ -53,8 +55,8 @@ const MACHINE_PRIVATE_PREFIXES: &[&str] = &["library/backups/"];
 /// 派生与环境缓存文件。
 const DERIVED_CACHE_FILES: &[&str] = &["cli-env-cache.json", "model-cache.json"];
 
-/// 派生与环境缓存目录前缀（含 ONNX 模型与向量索引）。
-const DERIVED_CACHE_PREFIXES: &[&str] = &["cache/", "tools/models/"];
+/// Arbiter Home 下的构建与临时目录。
+const DERIVED_CACHE_PREFIXES: &[&str] = &["build/", "target/", "tmp/", ".tmp/"];
 
 /// 运行时临时态与日志/账本目录前缀。
 const RUNTIME_PREFIXES: &[&str] = &["run/", "prompts/", "gateway/ledger/", "logs/", "history/"];
@@ -65,10 +67,10 @@ const SYNC_INTERNAL_PREFIXES: &[&str] = &["sync/"];
 /// 白名单文件（逐字精确匹配）。
 pub(crate) const WHITELIST_FILES: &[&str] = &[
     "terminal.json",
-    "app-prefs.json",
+    "app-prefs.json", // 含 rail_pinned_entries
     "stage_agent_routes.json",
-    "gateway/config.json",
-    "gateway/credentials.json",
+    gateway_credentials::CONFIG_PATH,
+    gateway_credentials::RELATIVE_PATH,
     "library/mcp.json",
     "library/rtk.json",
     "library/skill-targets.json",
@@ -79,7 +81,7 @@ pub fn classify(rel_path: &Path) -> SyncDecision {
     let Some(rel) = relative_key(rel_path) else {
         return SyncDecision::Exclude(ExcludeReason::MachinePrivatePath);
     };
-    classify_rel(rel.as_ref())
+    classify_key(&rel)
 }
 
 /// 判定以 `/` 分隔的同步键；公开入口同样校验，不能用白名单前缀绕过路径约束。
@@ -106,9 +108,10 @@ fn classify_key(rel: &str) -> SyncDecision {
 
     // 目录白名单（尤其是技能包）不豁免嵌套的本机文件、缓存与运行产物。
     let lower = rel.to_ascii_lowercase();
-    if MACHINE_PRIVATE_FILES
-        .iter()
-        .any(|p| ends_with_path(&lower, p))
+    if lower == "gateway/credentials.key"
+        || MACHINE_PRIVATE_FILES
+            .iter()
+            .any(|p| ends_with_path(&lower, p))
         || MACHINE_PRIVATE_PREFIXES
             .iter()
             .any(|p| lower.starts_with(p))
@@ -118,13 +121,12 @@ fn classify_key(rel: &str) -> SyncDecision {
     }
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
     if DERIVED_CACHE_FILES.contains(&basename)
-        || DERIVED_CACHE_PREFIXES.iter().any(|p| lower.starts_with(p))
-        || lower.split('/').any(|p| matches!(p, "cache" | ".cache"))
-        || lower.contains("/tools/models/")
-        || basename.ends_with(".onnx")
-        || basename.ends_with(".onnx_data")
-        || basename.ends_with(".onnx.data")
-        || basename.starts_with("memory_vectors_")
+        || DERIVED_CACHE_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        || lower
+            .split('/')
+            .any(|part| matches!(part, "cache" | ".cache"))
     {
         return exclude(DerivedCache);
     }
@@ -166,7 +168,7 @@ fn is_whitelisted(p: &str) -> bool {
         .is_some_and(|name| !name.contains('/') && name.ends_with(".toml"))
         || [
             "library/instructions/",
-            "library/rules/",
+            "library/rules/", // 保持旧同步清单可读及兼容既有规则
             "library/memories/",
         ]
         .iter()
@@ -186,9 +188,13 @@ fn relative_key(path: &Path) -> Option<Cow<'_, str>> {
     let rel = path.to_str()?;
     #[cfg(windows)]
     if rel.contains('\\') {
-        return Some(Cow::Owned(rel.replace('\\', "/")));
+        let mut key = rel.replace('\\', "/");
+        if key.starts_with("./") {
+            key.drain(..2);
+        }
+        return Some(Cow::Owned(key));
     }
-    Some(Cow::Borrowed(rel))
+    Some(Cow::Borrowed(rel.strip_prefix("./").unwrap_or(rel)))
 }
 
 /// 同步文件过滤错误；判断理由不包含载荷原文（如凭据）。
@@ -222,7 +228,7 @@ const PRIVATE_PATH: PayloadError = PayloadError::Excluded(ExcludeReason::Machine
 
 fn check_syncable(rel_path: &Path) -> Result<Cow<'_, str>, PayloadError> {
     let key = relative_key(rel_path).ok_or(PRIVATE_PATH)?;
-    if let SyncDecision::Exclude(reason) = classify_rel(&key) {
+    if let SyncDecision::Exclude(reason) = classify_key(&key) {
         return Err(PayloadError::Excluded(reason));
     }
     Ok(key)
@@ -233,7 +239,7 @@ fn check_syncable(rel_path: &Path) -> Result<Cow<'_, str>, PayloadError> {
 pub fn read_syncable_file(home: &Path, rel_path: &Path) -> Result<Vec<u8>, PayloadError> {
     let key = check_syncable(rel_path)?;
     let mut path = home.to_path_buf();
-    let mut parts = key.strip_prefix("./").unwrap_or(&key).split('/').peekable();
+    let mut parts = key.split('/').peekable();
     while let Some(part) = parts.next() {
         path.push(part);
         let meta = fs::symlink_metadata(&path).map_err(PayloadError::Io)?;
@@ -255,6 +261,11 @@ pub fn read_syncable_file(home: &Path, rel_path: &Path) -> Result<Vec<u8>, Paylo
         }
     }
     let bytes = fs::read(path).map_err(PayloadError::Io)?;
+    if key == gateway_credentials::RELATIVE_PATH {
+        let bytes = Zeroizing::new(bytes);
+        let plaintext = gateway_credentials::open(home, &bytes).map_err(PayloadError::Io)?;
+        return filter_content(&key, &plaintext).map(Cow::into_owned);
+    }
     match filter_content(&key, &bytes)? {
         Cow::Borrowed(_) => Ok(bytes),
         Cow::Owned(filtered) => Ok(filtered),
@@ -271,6 +282,17 @@ pub fn prepare_payload<'a>(
 }
 
 fn filter_content<'a>(key: &str, bytes: &'a [u8]) -> Result<Cow<'a, [u8]>, PayloadError> {
+    if key == gateway_credentials::RELATIVE_PATH {
+        if bytes.len() > gateway_credentials::MAX_PLAINTEXT_BYTES {
+            return Err(PayloadError::InvalidContent("网关凭据超过大小限制"));
+        }
+        // API Key 内容和凭据 ID 都是网关定义的值，允许与路径和其他配置字段同名。
+        let credentials: gateway_credentials::Credentials = serde_json::from_slice(bytes)
+            .map_err(|_| PayloadError::InvalidContent("网关凭据 JSON 格式无效"))?;
+        return serde_json::to_vec(&credentials)
+            .map(Cow::Owned)
+            .map_err(|_| PayloadError::InvalidContent("无法编码网关凭据"));
+    }
     let text =
         std::str::from_utf8(bytes).map_err(|_| PayloadError::InvalidContent("要求 UTF-8"))?;
     if text.contains('\0') {

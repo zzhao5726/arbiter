@@ -1,12 +1,18 @@
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "server")]
+use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+#[cfg(feature = "server")]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{ensure_dir, is_not_found, open_private};
+#[cfg(feature = "server")]
+use crate::fs::ensure_dir;
+use crate::fs::{is_not_found, open_private};
 
 /// 仅记录路由、用量和计费摘要。调用者须从已认证主体和可信路由状态填充标识，
 /// 不得把凭据、任意请求头、URL 或请求/响应正文放入这些字段。
@@ -66,6 +72,7 @@ impl Ledger {
     }
 
     /// 按记录时间的 UTC 日期追加完整 JSON 行，不阻塞异步执行器。
+    #[cfg(feature = "server")]
     pub async fn append(&self, entry: LedgerEntry) -> Result<()> {
         let gateway_dir = self.gateway_dir.clone();
         tokio::task::spawn_blocking(move || {

@@ -5,8 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use arbiter_gateway::{GatewayControl, Scope, TokenPrincipal, call_memory_tool, memory_tools};
 use arbiter_library::assets::{InstructionKind, LibraryAssets, SkillDeployment};
-use arbiter_library::mcp::{McpMode, McpRouterConfig, McpStore};
-use arbiter_library::memory::{DistillStore, MemoryStore, model_status, project_key};
+use arbiter_library::mcp::{McpMode, McpProbeResult, McpRouterConfig, McpServer, McpStore};
+use arbiter_library::memory::{DistillStore, MemoryStore, project_key};
 use arbiter_library::rtk::RtkStore;
 use arbiter_library::skills::SkillStore;
 use arbiter_library::{
@@ -17,14 +17,16 @@ use serde_json::{Value, json};
 
 const HELP: &str = "arbiter-ctl library
   status
-  <instructions|rules|skill|mcp|rtk|memory> <status|preview|apply|rollback> [--project <目录>] [--agent <ID>]
+  <instructions|skill|mcp|rtk|memory> <status|preview|apply|rollback> [--project <目录>] [--agent <ID>]
   <instructions|rules> list [项目目录]
-  <instructions|rules> import <Markdown> <Agent IDs，以逗号分隔> [项目目录]
-  <instructions|rules> remove <UUID>
+  rules <status|preview> [--project <目录>] [--agent <ID>]
+  instructions import <Markdown> <Agent IDs，以逗号分隔> [项目目录]
+  instructions remove <UUID>
   skill list | show <名称> | create <SKILL.md> | edit <名称> <SKILL.md>
   skill import <目录> | import-git <地址> [子目录] | import-skills-sh <来源> | remove <名称>
   <preview|apply> <global|项目目录> [技能名=Agent1,Agent2 ...]
   mcp <list|import <JSON>|remove <ID>>
+  mcp probe [--id <服务 ID> | --stdin-json]
   rtk list | doctor | gain | enable <Agent> | disable <Agent>
   memory list | search <关键词> | save <JSON> | forget <UUID> | digest [--project <目录>] [--agent <ID>]
   memory <search|save|forget|context|digest> [JSON 参数] [--project <目录>] [--agent <ID>]";
@@ -64,7 +66,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                         .collect();
                     print_json(&items)
                 }
-                ("import", [source, targets] | [source, targets, _]) => {
+                ("import", [source, targets] | [source, targets, _])
+                    if kind == InstructionKind::Instruction =>
+                {
                     let project = rest
                         .get(2)
                         .map(|path| canonical_project(path))
@@ -78,7 +82,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     )?;
                     print_json(&item.metadata)
                 }
-                ("remove", [id]) => {
+                ("remove", [id]) if kind == InstructionKind::Instruction => {
                     assets.remove_instruction(kind, id.parse()?)?;
                     print_json(&json!({"id": id, "removed": true}))
                 }
@@ -216,11 +220,98 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                     print_json(&server)
                 }
                 ("remove", [id]) => print_json(&json!({"id": id, "removed": store.remove(id)?})),
+                ("probe", _) => probe_mcp(&store, rest),
                 (_, _) => bail!("{HELP}"),
             }
         }
         _ => bail!("{HELP}"),
     }
+}
+
+fn probe_mcp(store: &McpStore, args: &[&str]) -> Result<()> {
+    let result = (|| match args {
+        ["--id", id] => {
+            let server = store
+                .list()?
+                .into_iter()
+                .find(|server| server.id == *id)
+                .with_context(|| format!("资源库中没有 MCP 服务 {id}"))?;
+            connect_mcp(&server, false)
+        }
+        ["--stdin-json"] => {
+            const LIMIT: u64 = 1024 * 1024;
+            let cancel_on_eof = std::env::var_os("ARBITER_MCP_PROBE_CANCEL_ON_EOF")
+                .is_some_and(|enabled| enabled == "1");
+            let mut input = Vec::new();
+            let mut stdin = io::stdin().lock().take(LIMIT + 1);
+            if cancel_on_eof {
+                stdin.read_until(b'\n', &mut input)?;
+            } else {
+                stdin.read_to_end(&mut input)?;
+            }
+            drop(stdin);
+            anyhow::ensure!(input.len() as u64 <= LIMIT, "MCP 探测配置超过 1 MiB");
+            let server: McpServer =
+                serde_json::from_slice(&input).context("MCP 探测配置 JSON 无效")?;
+            server.validate()?;
+            connect_mcp(&server, cancel_on_eof)
+        }
+        _ => bail!("{HELP}"),
+    })();
+    match result {
+        Ok(result) => print_json(&result),
+        Err(error) => {
+            let result = McpProbeResult {
+                ok: false,
+                protocol_version: None,
+                tools: Vec::new(),
+                error: Some(format!("{error:#}")),
+            };
+            print_json(&result).with_context(|| format!("{error:#}"))?;
+            Err(error)
+        }
+    }
+}
+
+fn connect_mcp(server: &McpServer, cancel_on_eof: bool) -> Result<McpProbeResult> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut eof = None;
+        if cancel_on_eof {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new().spawn(move || {
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                let _ = sender.send(());
+            })?;
+            eof = Some(receiver);
+        }
+        let stdin_closed = async move {
+            if let Some(receiver) = eof {
+                let _ = receiver.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let cancelled = async {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+                _ = stdin_closed => {}
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = stdin_closed => {}
+            }
+        };
+        arbiter_gateway::mcp::probe_mcp_server(server, cancelled).await
+    })
 }
 
 fn domain_operation(
@@ -229,6 +320,9 @@ fn domain_operation(
     operation: &str,
     switches: &[&str],
 ) -> Result<()> {
+    if domain == "rules" && matches!(operation, "apply" | "rollback") {
+        bail!("历史规则只支持查看和预览");
+    }
     let mut project = None;
     let mut agent = None;
     let mut switches = switches.chunks_exact(2);
@@ -255,7 +349,7 @@ fn domain_operation(
         let enabled = memory.session_context_enabled(key.as_deref(), agent)?;
         return match operation {
             "status" => print_json(&json!({
-                "enabled": enabled, "model": model_status(layout), "distill": DistillStore::new(layout.clone()).config()?,
+                "enabled": enabled, "mode": "bm25", "distill": DistillStore::new(layout.clone()).config()?,
             })),
             "preview" => {
                 let audience = arbiter_library::memory::MemoryAudience {

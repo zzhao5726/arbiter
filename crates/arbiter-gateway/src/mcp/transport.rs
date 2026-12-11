@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -10,24 +11,39 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
+#[cfg(windows)]
+mod windows_job;
+
 const MAX_MESSAGE: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const STDIO_GRACE: Duration = Duration::from_millis(300);
 
 pub(super) struct Session {
     server: McpServer,
     transport: Transport,
     id: u64,
+    protocol_version: String,
 }
 
 impl Session {
     pub(super) async fn connect(server: &McpServer, client: reqwest::Client) -> Result<Self> {
-        tokio::time::timeout(CONNECT_TIMEOUT, async {
+        Self::connect_until(server, client, std::future::pending()).await
+    }
+
+    pub(super) async fn connect_until(
+        server: &McpServer,
+        client: reqwest::Client,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Self> {
+        let mut session = None;
+        let handshake = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let transport = Transport::connect(&server.transport, client).await?;
-            let mut client = Self {
+            let client = session.insert(Self {
                 server: server.clone(),
                 transport,
                 id: 0,
-            };
+                protocol_version: String::new(),
+            });
             let response = client
                 .request(
                     "initialize",
@@ -50,6 +66,7 @@ impl Session {
             if let Transport::Http(http) = &mut client.transport {
                 http.protocol = Some(HeaderValue::from_str(protocol)?);
             }
+            client.protocol_version = protocol.to_owned();
             client
                 .transport
                 .exchange(
@@ -57,14 +74,105 @@ impl Session {
                     None,
                 )
                 .await?;
-            Ok(client)
-        })
-        .await
-        .context("连接或初始化下游 MCP 超时")?
+            Ok(())
+        });
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => Err(anyhow::anyhow!("MCP 探测已取消")),
+            result = handshake => result.context("连接或初始化下游 MCP 超时").and_then(|result| result),
+        };
+        if let Err(error) = result {
+            if let Some(session) = session {
+                session
+                    .close()
+                    .await
+                    .with_context(|| format!("{error:#}"))?;
+            }
+            return Err(error);
+        }
+        Ok(session.expect("successful handshake has a session"))
     }
 
     pub(super) fn matches(&self, server: &McpServer) -> bool {
         &self.server == server
+    }
+
+    pub(super) fn protocol_version(&self) -> &str {
+        &self.protocol_version
+    }
+
+    pub(super) async fn list_tools(&mut self) -> Result<Vec<Value>> {
+        let mut tools = Vec::new();
+        let mut params = json!({});
+        for _ in 0..10 {
+            let response = self.request("tools/list", params).await?;
+            tools.extend(
+                response["tools"]
+                    .as_array()
+                    .context("下游 MCP 工具目录无效")?
+                    .iter()
+                    .cloned(),
+            );
+            match response.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(tools),
+                Some(Value::String(cursor)) if !cursor.is_empty() => {
+                    params = json!({"cursor":cursor})
+                }
+                _ => bail!("下游 MCP 工具目录返回无效分页游标"),
+            }
+        }
+        bail!("下游 MCP 工具目录超过 10 页")
+    }
+
+    pub(super) async fn close(self) -> Result<()> {
+        if let Transport::Stdio(StdioTransport {
+            mut child,
+            input,
+            output,
+            #[cfg(windows)]
+            job,
+        }) = self.transport
+        {
+            #[cfg(unix)]
+            let process_group = child.id();
+            drop(input);
+            // 在等待进程响应 stdin EOF 时继续读 stdout，避免子进程因管道写满而无法退出。
+            let mut output = output;
+            let mut sink = tokio::io::sink();
+            let wait = async {
+                tokio::select! {
+                    status = child.wait() => status,
+                    _ = tokio::io::copy(&mut output, &mut sink) => child.wait().await,
+                }
+            };
+            let timed_out = match tokio::time::timeout(STDIO_GRACE, wait).await {
+                Ok(status) => {
+                    status.context("回收下游 MCP 进程失败")?;
+                    false
+                }
+                Err(_) => true,
+            };
+            #[cfg(windows)]
+            drop(job);
+            #[cfg(unix)]
+            if let Some(pid) = process_group {
+                // npx 等启动器可能在退出前派生同组进程。
+                if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        child.kill().await.context("终止下游 MCP 进程失败")?;
+                        return Err(error).context("终止下游 MCP 进程组失败");
+                    }
+                }
+            }
+            if timed_out {
+                #[cfg(windows)]
+                child.wait().await.context("回收下游 MCP 进程失败")?;
+                #[cfg(not(windows))]
+                child.kill().await.context("终止并回收下游 MCP 进程失败")?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -77,10 +185,9 @@ impl Session {
         .await
         .context("下游 MCP 调用超时")??
         .context("下游 MCP 响应缺失")?;
-        ensure!(
-            response.get("error").is_none(),
-            "下游 MCP 返回 JSON-RPC 错误"
-        );
+        if let Some(error) = response.get("error") {
+            bail!("下游 MCP 返回 JSON-RPC 错误: {error}");
+        }
         response
             .get("result")
             .cloned()
@@ -89,9 +196,11 @@ impl Session {
 }
 
 struct StdioTransport {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    #[cfg(windows)]
+    job: windows_job::Job,
 }
 
 struct HttpTransport {
@@ -114,6 +223,13 @@ impl Transport {
             McpTransport::Stdio { command, args, env } => {
                 let mut command = Command::new(command);
                 command.args(args).env_clear();
+                #[cfg(unix)]
+                command.process_group(0);
+                #[cfg(windows)]
+                let job = {
+                    command.creation_flags(windows_job::CREATE_SUSPENDED);
+                    windows_job::Job::new()?
+                };
                 for key in [
                     "PATH",
                     "HOME",
@@ -134,12 +250,22 @@ impl Transport {
                     .stderr(Stdio::null())
                     .kill_on_drop(true)
                     .spawn()?;
+                #[cfg(windows)]
+                if let Err(error) = job.attach_and_resume(&child) {
+                    child
+                        .kill()
+                        .await
+                        .context("回收未能启动的下游 MCP 进程失败")?;
+                    return Err(error);
+                }
                 let input = child.stdin.take().context("下游 MCP 未创建 stdin")?;
                 let output = BufReader::new(child.stdout.take().context("下游 MCP 未创建 stdout")?);
                 Ok(Self::Stdio(StdioTransport {
-                    _child: child,
+                    child,
                     input,
                     output,
+                    #[cfg(windows)]
+                    job,
                 }))
             }
             McpTransport::StreamableHttp { url, headers } => Ok(Self::Http(HttpTransport {
@@ -160,6 +286,11 @@ impl Transport {
                     .send()
                     .await?
                     .error_for_status()?;
+                ensure!(
+                    response.status().is_success(),
+                    "下游 MCP SSE HTTP {}",
+                    response.status()
+                );
                 ensure!(is_sse(&response), "下游 MCP SSE 响应类型无效");
                 let mut stream = HttpSse::new(response);
                 loop {
@@ -232,6 +363,11 @@ impl Transport {
                     request = request.header("mcp-protocol-version", protocol);
                 }
                 let response = request.send().await?.error_for_status()?;
+                ensure!(
+                    response.status().is_success(),
+                    "下游 MCP HTTP {}",
+                    response.status()
+                );
                 if let Some(value) = response.headers().get("mcp-session-id") {
                     transport.session_id = Some(value.clone());
                 }

@@ -6,7 +6,7 @@ use std::{
     ops::Range,
 };
 
-use yaml_rust2::{Yaml, YamlLoader};
+use serde_json::Value;
 
 use crate::{Placement, sha256_hex};
 
@@ -15,24 +15,22 @@ use super::{config_key, invalid, newline, segments};
 const JOIN: &str = "yaml:added-line-break";
 const EMPTY_FLOW: &str = "yaml:empty-flow:";
 
-fn document(source: &str) -> io::Result<Option<Yaml>> {
-    let mut docs = YamlLoader::load_from_str(source).map_err(invalid)?;
+fn document(source: &str) -> io::Result<Option<Value>> {
+    let mut docs = serde_saphyr::from_multiple::<Value>(source).map_err(io::Error::other)?;
     match docs.len() {
         0 => Ok(None),
-        1 if docs[0].as_hash().is_some() => Ok(docs.pop()),
+        1 if docs[0].as_object().is_some() => Ok(docs.pop()),
         _ => Err(invalid("Hermes config must be a single YAML mapping")),
     }
 }
 
 pub(super) fn names(source: &str) -> io::Result<BTreeSet<String>> {
-    fn add(node: &Yaml, prefix: &str, keys: &mut BTreeSet<String>) {
-        if let Some(map) = node.as_hash() {
+    fn add(node: &Value, prefix: &str, keys: &mut BTreeSet<String>) {
+        if let Some(map) = node.as_object() {
             for (key, value) in map {
-                if let Some(key) = key.as_str() {
-                    let path = format!("{prefix}{}", config_key(&[key]));
-                    add(value, &path, keys);
-                    keys.insert(path);
-                }
+                let path = format!("{prefix}{}", config_key(&[key]));
+                add(value, &path, keys);
+                keys.insert(path);
             }
         }
     }
@@ -100,9 +98,9 @@ fn fields(
                     continue;
                 };
                 let Some(key) = node
-                    .as_hash()
-                    .and_then(|map| map.front())
-                    .and_then(|(k, _)| k.as_str())
+                    .as_object()
+                    .and_then(|map| map.keys().next())
+                    .map(String::as_str)
                 else {
                     continue;
                 };
@@ -143,18 +141,16 @@ fn fields(
     Ok(result)
 }
 
-fn keys(node: Option<&Yaml>) -> io::Result<BTreeSet<&str>> {
+fn keys(node: Option<&Value>) -> io::Result<BTreeSet<&str>> {
     let Some(node) = node else {
         return Ok(BTreeSet::new());
     };
-    node.as_hash()
+    Ok(node
+        .as_object()
         .ok_or_else(|| invalid("expected a YAML mapping"))?
         .keys()
-        .map(|key| {
-            key.as_str()
-                .ok_or_else(|| invalid("non-string key in YAML block"))
-        })
-        .collect()
+        .map(String::as_str)
+        .collect())
 }
 
 fn marker(key: &str, begin: bool) -> String {

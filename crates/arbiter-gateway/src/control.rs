@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +16,8 @@ use crate::{
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const RESPONSE_LIMIT: u64 = 32 * 1024;
+static PROCESS_QUERY: LazyLock<Result<Mutex<System>, sysinfo::Error>> =
+    LazyLock::new(|| System::new().map(Mutex::new));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayProbeOutcome {
@@ -26,7 +29,6 @@ pub enum GatewayProbeOutcome {
 pub struct GatewayControl {
     metadata: RuntimeMetadata,
     admin: SecretToken,
-    client: Client,
 }
 
 impl GatewayControl {
@@ -80,16 +82,21 @@ impl GatewayControl {
                 == Some(metadata.admin_token_sha256.as_str()),
             "网关运行元数据与本地令牌不匹配"
         );
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(PROBE_TIMEOUT)
-            .build()?;
-        Ok(Self {
-            metadata,
-            admin,
-            client,
-        })
+        Ok(Self { metadata, admin })
+    }
+
+    pub fn client() -> Result<&'static Client> {
+        static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(PROBE_TIMEOUT)
+                    .build()
+            })
+            .as_ref()
+            .context("初始化网关 HTTP 客户端")
     }
 
     pub fn metadata(&self) -> &RuntimeMetadata {
@@ -101,10 +108,31 @@ impl GatewayControl {
     }
 
     pub fn reload(&self) -> Result<()> {
-        self.request(reqwest::Method::POST, "/_arbiter/reload")
+        let response = self
+            .request(reqwest::Method::POST, "/_arbiter/reload")?
             .timeout(Duration::from_secs(3))
-            .send()?
-            .error_for_status()?;
+            .send()?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let mut details = String::new();
+            response.take(RESPONSE_LIMIT).read_to_string(&mut details)?;
+            bail!("网关热重载失败 · HTTP {status} · {details}");
+        }
+        Ok(())
+    }
+
+    pub fn test_node(&self, id: &str) -> Result<()> {
+        let response = self
+            .request(reqwest::Method::POST, "/_arbiter/nodes/test")?
+            .header("x-arbiter-node-id", id)
+            .timeout(Duration::from_secs(15))
+            .send()?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let mut details = String::new();
+            response.take(RESPONSE_LIMIT).read_to_string(&mut details)?;
+            bail!("网关节点 {id} 连通测试失败 · HTTP {status} · {details}");
+        }
         Ok(())
     }
 
@@ -113,7 +141,7 @@ impl GatewayControl {
             crate::auth::cached_scoped_token(&self.metadata.home, &self.admin, principal)?;
         if created
             || self
-                .request(reqwest::Method::GET, "/_arbiter/tokens/loaded")
+                .request(reqwest::Method::GET, "/_arbiter/tokens/loaded")?
                 .header(
                     "x-arbiter-token-digest",
                     crate::auth::bearer_digest(token.expose_secret()).unwrap(),
@@ -123,7 +151,7 @@ impl GatewayControl {
                 .status()
                 != StatusCode::NO_CONTENT
         {
-            self.request(reqwest::Method::POST, "/_arbiter/tokens/reload")
+            self.request(reqwest::Method::POST, "/_arbiter/tokens/reload")?
                 .timeout(Duration::from_secs(3))
                 .send()?
                 .error_for_status()?;
@@ -136,7 +164,7 @@ impl GatewayControl {
             self.probe()? == GatewayProbeOutcome::GatewayAlive,
             "无法验真待停机的网关宿主"
         );
-        self.request(reqwest::Method::POST, "/_arbiter/shutdown")
+        self.request(reqwest::Method::POST, "/_arbiter/shutdown")?
             .header(
                 "x-arbiter-gateway-instance",
                 self.metadata.instance_id.to_string(),
@@ -162,31 +190,33 @@ impl GatewayControl {
         ensure!(metadata.home == home, "无法验证待停止的网关宿主目录");
         let _control = Self::from_metadata(metadata.clone())?;
         let pid = Pid::from_u32(metadata.pid);
-        let mut system = System::new().context("初始化网关宿主身份查询")?;
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            false,
-            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-        );
-        let Some(process) = system
-            .process(pid)
-            .filter(|process| process.start_time() == metadata.process_start_time)
-        else {
-            return Ok(());
-        };
-        let name = process.name().to_string_lossy();
-        let args = process.cmd();
-        ensure!(
-            matches!(name.as_ref(), "arbiter-ctl" | "arbiter-ctl.exe")
-                && args.get(1).is_some_and(|arg| arg == "gateway")
-                && args.get(2).is_some_and(|arg| arg == "serve")
-                && args.windows(2).any(|pair| pair[0] == "--home"
-                    && Path::new(&pair[1])
-                        .canonicalize()
-                        .is_ok_and(|path| path == home)),
-            "网关守护进程的命令与记录不匹配"
-        );
-        ensure!(process.kill(), "无法停止已验证的无响应网关宿主");
+        {
+            let mut system = process_query()?;
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+            );
+            let Some(process) = system
+                .process(pid)
+                .filter(|process| process.start_time() == metadata.process_start_time)
+            else {
+                return Ok(());
+            };
+            let name = process.name().to_string_lossy();
+            let args = process.cmd();
+            ensure!(
+                matches!(name.as_ref(), "arbiter-ctl" | "arbiter-ctl.exe")
+                    && args.get(1).is_some_and(|arg| arg == "gateway")
+                    && args.get(2).is_some_and(|arg| arg == "serve")
+                    && args.windows(2).any(|pair| pair[0] == "--home"
+                        && Path::new(&pair[1])
+                            .canonicalize()
+                            .is_ok_and(|path| path == home)),
+                "网关守护进程的命令与记录不匹配"
+            );
+            ensure!(process.kill(), "无法停止已验证的无响应网关宿主");
+        }
         for _ in 0..40 {
             if running_process(&metadata)?.is_none() {
                 return Ok(());
@@ -198,24 +228,24 @@ impl GatewayControl {
 
     pub fn inspector_stream(&self) -> Result<impl BufRead + use<>> {
         let response = self
-            .request(reqwest::Method::GET, INSPECTOR_EVENTS_PATH)
+            .request(reqwest::Method::GET, INSPECTOR_EVENTS_PATH)?
             .send()?
             .error_for_status()?;
         Ok(BufReader::new(response))
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
-        self.client
+    fn request(&self, method: reqwest::Method, path: &str) -> Result<RequestBuilder> {
+        Ok(Self::client()?
             .request(
                 method,
                 format!("http://127.0.0.1:{}{path}", self.metadata.port),
             )
-            .bearer_auth(self.admin.expose_secret())
+            .bearer_auth(self.admin.expose_secret()))
     }
 
     fn read_health(&self) -> Result<Option<Health>> {
         let response = self
-            .request(reqwest::Method::GET, "/_arbiter/health")
+            .request(reqwest::Method::GET, "/_arbiter/health")?
             .timeout(PROBE_TIMEOUT)
             .send()?;
         if response.status() != StatusCode::OK {
@@ -239,17 +269,37 @@ pub(crate) fn load_metadata(home: &Path) -> Result<Option<RuntimeMetadata>> {
 }
 
 fn running_process(metadata: &RuntimeMetadata) -> Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(metadata.pid).context("无效的网关宿主 PID")?;
+        ensure!(pid > 0, "无效的网关宿主 PID");
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(error).context("查询网关宿主 PID");
+        }
+    }
     let pid = Pid::from_u32(metadata.pid);
-    let mut system = System::new().context("初始化网关宿主身份查询")?;
+    let mut system = process_query()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
-        false,
+        true,
         ProcessRefreshKind::nothing(),
     );
     Ok(system
         .process(pid)
         .filter(|process| process.start_time() == metadata.process_start_time)
         .map(|process| process.name().to_string_lossy().into_owned()))
+}
+
+fn process_query() -> Result<std::sync::MutexGuard<'static, System>> {
+    PROCESS_QUERY
+        .as_ref()
+        .context("初始化网关宿主身份查询")?
+        .lock()
+        .map_err(|_| anyhow::anyhow!("网关宿主身份查询锁不可用"))
 }
 
 pub(crate) fn probe_runtime(

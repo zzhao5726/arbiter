@@ -43,21 +43,55 @@ pub fn detect() -> RtkStatus {
     }
 }
 
-pub fn gain() -> io::Result<Value> {
-    let executable = detect()
-        .executable
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "rtk executable was not found"))?;
-    let result = Command::new(executable)
-        .args(["gain", "--format", "json"])
-        .output()?;
-    if !result.status.success() {
-        return Err(io::Error::other(format!(
-            "rtk gain exited {}: {}",
-            result.status,
-            String::from_utf8_lossy(&result.stderr)
-        )));
+#[derive(Clone, Debug, Deserialize)]
+pub struct RtkGainSummary {
+    pub total_commands: u64,
+    pub total_input: u64,
+    pub total_output: u64,
+    pub total_saved: u64,
+    pub avg_savings_pct: f64,
+    pub total_time_ms: u64,
+    pub avg_time_ms: f64,
+}
+
+impl RtkStatus {
+    pub fn version(&self) -> io::Result<String> {
+        let bytes = self.output(&["--version"])?;
+        String::from_utf8(bytes)
+            .map(|version| version.trim().to_owned())
+            .map_err(io::Error::other)
     }
-    serde_json::from_slice(&result.stdout).map_err(io::Error::other)
+
+    pub fn gain_summary(&self) -> io::Result<RtkGainSummary> {
+        #[derive(Deserialize)]
+        struct Gain {
+            summary: RtkGainSummary,
+        }
+        let result: Gain = serde_json::from_slice(&self.output(&["gain", "--format", "json"])?)
+            .map_err(io::Error::other)?;
+        Ok(result.summary)
+    }
+
+    fn output(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+        let executable = self.executable.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "rtk executable was not found")
+        })?;
+        let result = Command::new(executable).args(args).output()?;
+        if !result.status.success() {
+            return Err(io::Error::other(format!(
+                "rtk {} exited {}: {}",
+                args.join(" "),
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            )));
+        }
+        Ok(result.stdout)
+    }
+}
+
+pub fn gain() -> io::Result<Value> {
+    serde_json::from_slice(&detect().output(&["gain", "--format", "json"])?)
+        .map_err(io::Error::other)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

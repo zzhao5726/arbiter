@@ -19,16 +19,17 @@ use crate::inspector::{
 use crate::middleware::Middleware;
 use crate::pool::{Lease, PoolRoute, ProviderPool, Skip, classify};
 use crate::protocol::{self, Block, Completion, ModelRequest, Protocol, Reply, Role, Turn, Usage};
-use crate::response_state::{
-    HistoricalTurn, Origin, Owner, ResponseRecord, ResponseStateStore, now,
-};
+use crate::response_state::{HistoricalTurn, Origin, Owner, ResponseRecord, ResponseStateStore};
+use crate::runtime::now;
 use crate::server::{bearer, json_response, method_not_allowed};
 use crate::streaming::{Decoder, Encoder, Reader};
 use crate::upstream::{
     self, AttemptObserver, AttemptOutcome, ClientType, ModelRouter, RouteError, RouteRequest,
-    TokenPricing, UpstreamNode,
+    UpstreamNode,
 };
-use crate::{GatewayBody, Ledger, LedgerEntry, SseEvent, TokenPrincipal, sse_response};
+use crate::{
+    GatewayBody, Ledger, LedgerEntry, SseEvent, TokenPricing, TokenPrincipal, sse_response,
+};
 
 const MAX_INGRESS: usize = 2 * 1024 * 1024;
 const MAX_UPSTREAM_JSON: usize = 8 * 1024 * 1024;
@@ -99,6 +100,61 @@ impl ModelService {
             if !pool.same_routes(&replacement) {
                 *pool = Arc::new(replacement);
             }
+        }
+    }
+
+    pub async fn probe_node(&self, id: &str) -> Response<GatewayBody> {
+        let node = match &self.routing {
+            Routing::Pool(pool) => pool
+                .read()
+                .expect("gateway config lock poisoned")
+                .probe_node(id),
+            Routing::Custom(_) => None,
+        };
+        let Some(node) = node else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                &json!({"error":"节点不存在、未启用或 OAuth 适配器不可用"}),
+            );
+        };
+        let probe = async {
+            let token = upstream::access_token(&node.auth)
+                .await
+                .map_err(|err| anyhow::anyhow!("身份验证失败：{err:?}"))?;
+            let sample = protocol::decode_request(
+                Protocol::Chat,
+                None,
+                false,
+                &json!({"model": node.model, "messages":[{"role":"user","content":"OK"}], "max_tokens":16}),
+            )?;
+            let body = protocol::encode_request(
+                &sample,
+                node.protocol,
+                &node.model,
+                &sample.history,
+                None,
+            )?;
+            let request = upstream::build_request(&node, false, &body, None, token.as_deref())?;
+            let response = upstream::send(&self.client, request)
+                .await
+                .map_err(|err| anyhow::anyhow!("上游连接失败：{err:?}"))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "上游 HTTP {}",
+                response.status()
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        match tokio::time::timeout(Duration::from_secs(12), probe).await {
+            Ok(Ok(())) => json_response(StatusCode::OK, &json!({"ok":true})),
+            Ok(Err(error)) => json_response(
+                StatusCode::BAD_GATEWAY,
+                &json!({"error":format!("{error:#}")}),
+            ),
+            Err(_) => json_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                &json!({"error":"上游请求超时"}),
+            ),
         }
     }
 }
@@ -172,7 +228,9 @@ impl Endpoint {
                     _ => return None,
                 };
                 if model.len() > 160
-                    || !upstream::valid_model_segment(model.strip_prefix("group/").unwrap_or(model))
+                    || !crate::config::valid_model_segment(
+                        model.strip_prefix("group/").unwrap_or(model),
+                    )
                 {
                     return None;
                 }

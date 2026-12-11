@@ -83,15 +83,11 @@
 - **THEN** 窗格顶缘与侧栏同步显示 65% 极细进度条；画面仅在同步块结束或合帧周期整帧刷新无半帧撕裂；`PtySize` 携带有非零真实 `pixel_width`/`pixel_height`
 
 ### Requirement: 零宽组合字符渲染、网格列对齐整形与行级 Shaping 缓存
-`extract_snapshot_rows` MUST 完整读取并拼接 `cell.zerowidth()` 字符解决组合字符与 Emoji ZWJ 截断，并保留连续同样式 `TerminalSpan` 合并与行级 `ShapedLine` LRU 缓存；渲染整形阶段 `prepare_row` MUST 采用「连续 ASCII 合并整形 + 非 ASCII/宽字符/零宽后缀单元格逐格按 `col * cell_w` 锚定」绘制，根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span 链接、光标、IME 预编辑前异常空白及鼠标点击/框选列错位。
+`extract_snapshot_rows` MUST 完整读取并拼接 `cell.zerowidth()` 字符解决组合字符与 Emoji ZWJ 截断，并保留连续同样式 `TerminalSpan` 合并与行级 `ShapedLine` LRU 缓存（单终端行级缓存上限 MUST 收紧至 `256~512` 行范围，并在终端隐藏或切换工作区时主动清理非可见终端缓存）；渲染整形阶段 `prepare_row` MUST 将连续 ASCII 合并整形，同时将相邻同样式且无特殊组合后缀的非 ASCII/CJK 字符整段合并整形并按实际 `col * cell_w` 锚定定位（既根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span 链接、光标、IME 预编辑前异常空白及鼠标点击/框选列错位，又避免逐字生成 `ShapedLine` 导致的内存膨胀）。
 
-#### Scenario: Emoji ZWJ 与重音组合字符完整渲染及高吞吐缓存命中
-- **WHEN** 终端输出含 ZWJ 序列的 Emoji、带组合变音符的 Unicode 文本及连续多页中文日志
-- **THEN** 组合字符与 Emoji 完整渲染不丢失；连续非 ASCII 同样式字符合并为最少 Span 且未变动行直接命中行级 `ShapedLine` 缓存
-
-#### Scenario: 中英混排、跨 Span 链接与 IME 预编辑网格列精确对齐
-- **WHEN** 终端输出中文与英文混排、含带链接/样式切换的行并在中文后开启 IME 预编辑，同时执行鼠标点击或框选
-- **THEN** 中文与光标、IME 预编辑及跨 Span 链接之间无异常空白间隔，每个非 ASCII/宽字符精准锚定于 `col * cell_w`，鼠标点击与框选列位准确
+#### Scenario: Emoji ZWJ 渲染、混排网格对齐与行缓存上限及切区清理
+- **WHEN** 终端输出含 ZWJ 序列 Emoji、中英混排与带链接行，随后执行大量滚动输出并切换工作区或隐藏当前终端
+- **THEN** 组合字符完整且中文与光标/IME/链接按 `col * cell_w` 精确对齐无空白错位，相邻同样式 CJK 合并整形不产生逐字 `ShapedLine` 膨胀；单终端行缓存严格不超过 `256~512` 行上限且在隐藏/切换工作区后主动释放
 
 ### Requirement: 最小文字对比度校正、下划线全样式与真反色光标
 渲染层 MUST 提供可配置 WCAG 阈值（默认 `3.0`）的 Minimum Contrast 前景色自动校正；支持渲染波浪/双/点/虚下划线及 SGR 58 独立下划线色；块状光标采用实体填充加反色重绘字符，并对 Box-Drawing / Block Elements 字符执行像素级对齐消除行间缝隙。

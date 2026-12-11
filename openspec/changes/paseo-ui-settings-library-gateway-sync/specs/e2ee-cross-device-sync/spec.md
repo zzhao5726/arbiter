@@ -5,11 +5,11 @@
 ## ADDED Requirements
 
 ### Requirement: 同步资产白名单与本机私有及派生缓存隔离
-跨设备同步 MUST 仅覆盖资源库五件套、终端字体/主题与偏好设置、供应商与路由组、Agent 自定义定义与阶段路由及通用外观偏好；系统 MUST 严格排除工作区本地绝对路径（`root_path`/`cwd`）、单机可执行路径覆写、LSP 探测缓存、ONNX 模型文件与向量派生缓存、临时运行态、网关账本与终端历史。
+跨设备同步 MUST 覆盖资源库资产（指令、Skills、MCP 配置、纯文件记忆、RTK 配置）、侧栏底部快捷入口偏好（`app-prefs.json` 含 `rail_pinned_entries`）、终端字体/主题与偏好设置、供应商与路由组、Agent 自定义定义与阶段路由及通用外观偏好；系统 MUST 严格排除工作区本地绝对路径（`root_path`/`cwd`）、单机可执行路径覆写、LSP 探测缓存、本地构建与临时派生索引缓存、临时运行态、网关账本与终端历史。
 
-#### Scenario: 导出同步清单时自动剥离本机路径与 ONNX 派生缓存
-- **WHEN** 本机同时存在 `~/.arbiter/projects.json`、已下载的 ONNX 模型、`cache/memory_vectors_v1.bin`、记忆条目与终端主题配置，用户触发同步打包或推送
-- **THEN** 同步载荷仅包含受允许的五件套与通用/终端/供应商/Agent 配置，任何 `root_path`、`java_lsp.json` 覆写、ONNX 模型与向量缓存均被严格排除，远端拉取后在本机按需重建派生索引
+#### Scenario: 导出同步清单时自动剥离本机路径与派生缓存并同步侧栏偏好
+- **WHEN** 本机同时存在 `~/.arbiter/projects.json`、本地派生与环境缓存、`app-prefs.json`（含 `rail_pinned_entries`）、记忆条目与终端主题配置，用户触发同步打包或推送
+- **THEN** 同步载荷包含允许同步的资源库资产及 `rail_pinned_entries`/终端/供应商/Agent 配置，任何 `root_path`、`java_lsp.json` 覆写、环境变量与临时派生缓存均被严格排除
 
 ### Requirement: 多后端端到端加密同步（Argon2id + AES-256-GCM）
 系统 MUST 支持 Git、WebDAV、S3 与本地包 4 后端经 `Argon2id + AES-256-GCM` 同步；强 CAS 模式 WebDAV 强制强 ETag + `If-Match` 严禁退化 `If-Unmodified-Since`；无条件写分片模式采用条目级 `item_vv` + `unresolved_siblings`（清单级仅 `device_seq` 回读校验，推送无关项严禁吸收未决冲突分量），仅显式裁决后推进支配 `item_vv`，回读确认后推基线。

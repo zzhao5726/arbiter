@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use arbiter_workspace::gateway_credentials;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
@@ -108,6 +109,11 @@ impl Capture {
         } else {
             None
         };
+        let credentials_lock = changes
+            .iter()
+            .any(|change| change.key.as_str() == gateway_credentials::RELATIVE_PATH)
+            .then(|| gateway_credentials::lock(home))
+            .transpose()?;
         let mut pending = Vec::with_capacity(changes.len());
         for change in changes {
             let raw = self.verify(home, &change.key)?;
@@ -135,6 +141,22 @@ impl Capture {
                     )?))
                 }
             };
+            let output = if change.key.as_str() == gateway_credentials::RELATIVE_PATH {
+                let lock = credentials_lock.as_ref().expect("凭据写入持有锁");
+                output
+                    .as_deref()
+                    .map(|bytes| lock.seal(bytes))
+                    .transpose()?
+                    .map(Zeroizing::new)
+            } else {
+                output
+            };
+            if change.key.as_str() == gateway_credentials::CONFIG_PATH
+                && output.is_some()
+                && credentials_lock.is_none()
+            {
+                gateway_credentials::ensure_directory(home)?;
+            }
             pending.push((change.key, path, output));
         }
         let index_path = if index_changed {
@@ -244,7 +266,11 @@ pub(super) fn read(home: &Path, relative: &str) -> Result<Option<Zeroizing<Vec<u
             return Err(SyncError::Invalid("拒绝同步硬链接"));
         }
     }
-    Ok(Some(Zeroizing::new(fs::read(path)?)))
+    let bytes = Zeroizing::new(fs::read(path)?);
+    if relative == gateway_credentials::RELATIVE_PATH {
+        return Ok(Some(gateway_credentials::open(home, &bytes)?));
+    }
+    Ok(Some(bytes))
 }
 
 fn restore_private(
@@ -252,6 +278,9 @@ fn restore_private(
     local: Option<&[u8]>,
     incoming: Option<&[u8]>,
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if path == gateway_credentials::RELATIVE_PATH {
+        return Ok(None);
+    }
     let Some(local) = local else {
         return Ok(None);
     };

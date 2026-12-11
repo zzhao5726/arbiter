@@ -9,22 +9,89 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{
-    AppPrefsConfig, AppThemeMode, ArbiterApp, GlobalCanvasView, OptionAsMeta, SettingsSection,
-    TerminalCursorStyle, TerminalPrefsConfig, TerminalTriggerRule, TriggerAction, save_app_prefs,
+    AppPrefsConfig, AppThemeMode, ArbiterApp, GlobalCanvasView, LibraryTab, OptionAsMeta,
+    RailPinnedEntry, SettingsSection, TerminalCursorStyle, TerminalPrefsConfig,
+    TerminalTriggerRule, TriggerAction, default_rail_pinned_entries, save_app_prefs,
     save_terminal_prefs,
 };
 
-const SECTIONS: [(SettingsSection, &str); 7] = [
+const SECTIONS: [(SettingsSection, &str); 9] = [
     (SettingsSection::General, "通用与外观"),
     (SettingsSection::Terminal, "终端与快捷键"),
+    (SettingsSection::Library, "资源库"),
+    (SettingsSection::Usage, "用量"),
+    (SettingsSection::Sessions, "会话管理"),
     (SettingsSection::Agents, "Agent 与协同"),
-    (SettingsSection::ProvidersAndGateway, "供应商与网关"),
     (SettingsSection::Lsp, "LSP 语言服务"),
     (SettingsSection::SyncAndBackup, "同步与备份"),
     (SettingsSection::AboutAndUpdates, "关于与更新"),
 ];
 
 impl ArbiterApp {
+    pub(crate) fn current_library_tab(&self) -> Option<LibraryTab> {
+        match self.active_global_view {
+            Some(GlobalCanvasView::Library(tab)) => Some(tab),
+            Some(GlobalCanvasView::Settings(SettingsSection::Library)) => {
+                Some(self.library_center.tab)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn usage_visible(&self) -> bool {
+        matches!(
+            self.active_global_view,
+            Some(GlobalCanvasView::Usage | GlobalCanvasView::Settings(SettingsSection::Usage))
+        )
+    }
+
+    pub(crate) fn sessions_visible(&self) -> bool {
+        matches!(
+            self.active_global_view,
+            Some(
+                GlobalCanvasView::Sessions | GlobalCanvasView::Settings(SettingsSection::Sessions)
+            )
+        )
+    }
+
+    pub(crate) fn select_library_tab(
+        &mut self,
+        tab: LibraryTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(previous) = self.current_library_tab() else {
+            return;
+        };
+        self.library_center.tab = tab;
+        if let Some(GlobalCanvasView::Library(active)) = self.active_global_view.as_mut() {
+            *active = tab;
+        }
+        self.update_gateway_panel(Some(previous), Some(tab), window, cx);
+        cx.notify();
+    }
+
+    fn update_gateway_panel(
+        &mut self,
+        previous: Option<LibraryTab>,
+        next: Option<LibraryTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gateway = Some(LibraryTab::ProvidersAndGateway);
+        if previous == next {
+            return;
+        }
+        if previous == gateway {
+            self.settings_edit = None;
+            self.gateway_settings.release();
+        }
+        if next == gateway {
+            self.side_chat_endpoint = SideChatEndpoint::load();
+            self.prepare_gateway_panel(window, cx);
+        }
+    }
+
     pub(crate) fn open_global_canvas(
         &mut self,
         view: GlobalCanvasView,
@@ -34,6 +101,7 @@ impl ArbiterApp {
         self.close_all_modals();
         self.show_global_search = false;
         self.settings_edit = None;
+        self.agent_gateway_bindings.clear();
         self.sessions_center.cancel_selection();
         self.usage_center.cancel_edit();
         if let Some(ws_id) = self.active_workspace_id {
@@ -41,19 +109,76 @@ impl ArbiterApp {
                 term.set_focused(false);
             }
         }
+        let previous_library_tab = self.current_library_tab();
+        let previous_usage_visible = self.usage_visible();
+        let previous_sessions_visible = self.sessions_visible();
+        let sync_settings = GlobalCanvasView::Settings(SettingsSection::SyncAndBackup);
+        if self.active_global_view.as_ref() == Some(&sync_settings) && view != sync_settings {
+            self.sync_settings.release_preview();
+        }
+        if let GlobalCanvasView::Library(tab) = view {
+            self.library_center.tab = tab;
+        }
         self.active_global_view = Some(view);
+        let next_library_tab = self.current_library_tab();
+        if previous_library_tab.is_some() && next_library_tab.is_none() {
+            self.library_center.release_snapshot();
+        }
+        if previous_usage_visible && !self.usage_visible() {
+            self.usage_center.release_snapshot();
+        }
+        if previous_sessions_visible && !self.sessions_visible() {
+            self.sessions_center.release_snapshot();
+        }
+        self.update_gateway_panel(previous_library_tab, next_library_tab, window, cx);
         match self.active_global_view {
-            Some(GlobalCanvasView::Library(_)) => self.open_library_center(window, cx),
-            Some(GlobalCanvasView::Sessions) => self.open_sessions_center(window, cx),
-            Some(GlobalCanvasView::Usage) => self.open_usage_center(cx),
-            Some(GlobalCanvasView::Settings(SettingsSection::ProvidersAndGateway)) => {
-                self.side_chat_endpoint = SideChatEndpoint::load();
-                self.open_gateway_settings(window, cx);
+            Some(
+                GlobalCanvasView::Library(_) | GlobalCanvasView::Settings(SettingsSection::Library),
+            ) => {
+                if previous_library_tab.is_none() {
+                    self.open_library_center(window, cx);
+                }
+            }
+            Some(
+                GlobalCanvasView::Sessions | GlobalCanvasView::Settings(SettingsSection::Sessions),
+            ) => {
+                if !previous_sessions_visible {
+                    self.open_sessions_center(window, cx);
+                }
+            }
+            Some(GlobalCanvasView::Usage | GlobalCanvasView::Settings(SettingsSection::Usage)) => {
+                if !previous_usage_visible {
+                    self.open_usage_center(cx);
+                }
             }
             Some(GlobalCanvasView::Settings(SettingsSection::Agents | SettingsSection::SyncAndBackup)) => {
                 self.library_sync_summary = load_library_sync_summary();
                 if self.active_global_view == Some(GlobalCanvasView::Settings(SettingsSection::SyncAndBackup)) {
                     self.open_sync_settings(window, cx);
+                } else {
+                    self.agent_gateway_bindings = match arbiter_gateway::GatewayConfig::load(
+                        &arbiter_workspace::arbiter_home(),
+                    ) {
+                        Ok(config) => {
+                            use arbiter_plugin::provider::{
+                                GATEWAY_MODEL_PROVIDERS, default_gateway_node,
+                            };
+                            let bindings = GATEWAY_MODEL_PROVIDERS
+                                .iter()
+                                .filter_map(|agent| {
+                                    default_gateway_node(&config, agent).map(|node| {
+                                        format!("{agent} · {} · {}", node.id, node.model)
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            if bindings.is_empty() {
+                                "暂无默认网关绑定".into()
+                            } else {
+                                bindings.join(" / ")
+                            }
+                        }
+                        Err(error) => format!("无法读取网关绑定：{error:#}"),
+                    };
                 }
             }
             _ => {}
@@ -63,10 +188,20 @@ impl ArbiterApp {
     }
 
     pub(crate) fn leave_global_canvas(&mut self) {
-        if self.active_global_view.take().is_some() {
+        let library_tab = self.current_library_tab();
+        if let Some(view) = self.active_global_view.take() {
             self.settings_edit = None;
-            self.sessions_center.cancel_selection();
-            self.usage_center.cancel_edit();
+            self.sessions_center.release_snapshot();
+            self.usage_center.release_snapshot();
+            self.library_center.release_snapshot();
+            self.library_sync_summary = Ok(Default::default());
+            self.agent_gateway_bindings = String::new();
+            if view == GlobalCanvasView::Settings(SettingsSection::SyncAndBackup) {
+                self.sync_settings.release_preview();
+            }
+            if library_tab == Some(LibraryTab::ProvidersAndGateway) {
+                self.gateway_settings.release();
+            }
             self.pending_uninstall_lsp = None;
             self.pending_uninstall_cli = None;
         }
@@ -268,10 +403,37 @@ pub(crate) fn render_global_canvas(
                 }),
         );
     let content = match section {
+        SettingsSection::Library => {
+            let tab = app.library_center.tab;
+            crate::library_view::render(app, tab, window, cx)
+        }
+        SettingsSection::Usage => crate::usage_view::render(app, window, cx),
+        SettingsSection::Sessions => crate::sessions_view::render(app, cx),
         SettingsSection::Agents => v_flex()
             .size_full()
-            .child(div().flex_shrink_0().px_3().pt_3().child(render_library_sync_summary(app, cx)))
-            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(crate::modals::render_cli_settings_content(app, window, cx)))
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt_3()
+                    .gap_2()
+                    .child(
+                        setting_group("Agent 默认网关绑定", &theme).child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(app.agent_gateway_bindings.clone()),
+                        ),
+                    )
+                    .child(render_library_sync_summary(app, cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(crate::modals::render_cli_settings_content(app, window, cx)),
+            )
             .into_any_element(),
         SettingsSection::Lsp => crate::lsp_ui::render_lsp_settings_content(app, cx),
         SettingsSection::AboutAndUpdates => crate::modals::render_updater_settings_content(app, cx),
@@ -287,6 +449,13 @@ pub(crate) fn render_global_canvas(
                 .flex_1()
                 .min_w(px(0.))
                 .overflow_hidden()
+                .when(
+                    matches!(
+                        section,
+                        SettingsSection::Library | SettingsSection::Usage | SettingsSection::Sessions
+                    ),
+                    |el| el.p_5(),
+                )
                 .child(content),
         )
         .into_any_element()
@@ -318,14 +487,6 @@ fn render_basic_section(
     match section {
         SettingsSection::General => panel.child(render_general(app, cx)),
         SettingsSection::Terminal => panel.child(render_terminal(app, cx)),
-        SettingsSection::ProvidersAndGateway => panel
-            .child(render_direct_endpoint(app, cx))
-            .child(crate::gateway_settings::render(app, cx))
-            .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("provider-open-agent-settings").secondary().label("管理 CLI Provider")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_settings_section(SettingsSection::Agents, window, cx))))
-                .child(Button::new("provider-open-usage").secondary().label("编辑模型单价")
-                    .on_click(cx.listener(|app, _, window, cx| app.open_model_pricing(window, cx))))),
         SettingsSection::SyncAndBackup => panel
             .child(crate::sync_settings::render(app, cx))
             .child(render_library_sync_summary(app, cx)),
@@ -356,7 +517,7 @@ impl SideChatEndpoint {
     }
 }
 
-fn render_direct_endpoint(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
+pub(crate) fn render_direct_endpoint(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
     let theme = cx.theme().clone();
     let card = setting_group("旁聊直连端点 · OpenAI 兼容", &theme).child(
         div().text_sm().text_color(theme.muted_foreground)
@@ -548,6 +709,7 @@ fn render_general(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
             cx,
             |app, _, cx| app.toggle_editor_auto_save(cx),
         )))
+        .child(render_rail_pin_settings(app, cx))
         .child(
             setting_group("通知偏好", &theme)
                 .child(toggle(
@@ -576,6 +738,112 @@ fn render_general(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
                         );
                     },
                 )),
+        )
+}
+
+fn render_rail_pin_settings(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
+    let theme = cx.theme().clone();
+    let pins = &app.app_prefs.rail_pinned_entries;
+    let is_full = pins.len() == RailPinnedEntry::LIMIT;
+    let other_entries = RailPinnedEntry::ALL
+        .iter()
+        .filter(|entry| !pins.contains(entry));
+    setting_group("侧栏底部快捷入口（最多 4 项）", &theme)
+        .child(setting_row(
+            "设置 · 始终固定在第一位",
+            Button::new("rail-pins-default")
+                .ghost()
+                .with_size(Size::XSmall)
+                .label("恢复默认")
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.change_app_prefs(
+                        |prefs| prefs.rail_pinned_entries = default_rail_pinned_entries(),
+                        window,
+                        cx,
+                    );
+                })),
+        ))
+        .children(
+            pins.iter()
+                .chain(other_entries)
+                .copied()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let pinned = index < pins.len();
+                    let enabled = pinned || !is_full;
+                    let id = entry as usize;
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .id(("rail-pin", id))
+                                .flex_1()
+                                .gap_2()
+                                .p_1()
+                                .rounded_sm()
+                                .text_sm()
+                                .child(crate::modals::render_modern_checkbox(pinned, &theme))
+                                .child(entry.label())
+                                .when(!enabled, |el| el.text_color(theme.muted_foreground))
+                                .when(enabled, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|el| el.bg(theme.accent))
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            app.change_app_prefs(
+                                                |prefs| {
+                                                    let pins = &mut prefs.rail_pinned_entries;
+                                                    if pinned {
+                                                        pins.retain(|candidate| {
+                                                            *candidate != entry
+                                                        });
+                                                    } else {
+                                                        pins.push(entry);
+                                                    }
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                }),
+                        )
+                        .when(pinned, |el| {
+                            el.child(
+                                Button::new(("rail-pin-up", id))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::ArrowUp)
+                                    .tooltip("向前移动")
+                                    .disabled(index == 0)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.change_app_prefs(
+                                            |prefs| {
+                                                prefs.rail_pinned_entries.swap(index, index - 1)
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(("rail-pin-down", id))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::ArrowDown)
+                                    .tooltip("向后移动")
+                                    .disabled(index + 1 == pins.len())
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        app.change_app_prefs(
+                                            |prefs| {
+                                                prefs.rail_pinned_entries.swap(index, index + 1)
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                }),
         )
 }
 

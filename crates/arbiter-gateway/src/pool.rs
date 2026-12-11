@@ -1,21 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use arbiter_workspace::gateway_credentials::Credentials;
 use hyper::StatusCode;
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::{
-    Credentials, GatewayConfig, OAuthAdapters, ProviderAuthConfig, QuotaWindow, RoutingStrategy,
-    safe_label,
+    GatewayConfig, OAuthAdapters, ProviderAuthConfig, QuotaWindow, RoutingStrategy,
+    load_credentials, safe_label,
 };
 use crate::inspector::{FailureReason, SelectionReason, SkipReason, millis};
-use crate::response_state::{Origin, now};
-use crate::upstream::{self, AttemptOutcome, ModelInfo, UpstreamAuth, UpstreamNode};
+use crate::response_state::Origin;
+use crate::runtime::now;
+use crate::upstream::{AttemptOutcome, ModelInfo, UpstreamAuth, UpstreamNode};
 use crate::{Protocol, RouteError, TokenPrincipal};
 
 const AFFINITY_TTL: Duration = Duration::from_secs(1800);
@@ -26,6 +28,7 @@ struct Group {
     strategy: RoutingStrategy,
     members: Vec<usize>,
     explicit: bool,
+    weights: BTreeMap<String, u32>,
 }
 
 pub(crate) struct ProviderPool {
@@ -58,7 +61,7 @@ impl ProviderPool {
     pub fn load(home: &Path, adapters: &OAuthAdapters) -> Result<Self> {
         let config = GatewayConfig::load(home)?;
         config.validate()?;
-        let credentials = Credentials::load(home)?;
+        let credentials = load_credentials(home)?;
         let mut nodes = Vec::with_capacity(config.nodes.len());
         let mut groups = HashMap::new();
         let mut indexes = HashMap::new();
@@ -70,12 +73,13 @@ impl ProviderPool {
                     strategy: RoutingStrategy::Order,
                     members: vec![],
                     explicit: false,
+                    weights: BTreeMap::new(),
                 })
                 .members
                 .push(i);
             let api_root = Url::parse(&spec.api_root)
                 .with_context(|| format!("invalid API root at node index {i}"))?;
-            upstream::validate_target(&api_root, spec.protocol, &spec.model)?;
+            crate::config::validate_target(&api_root, spec.protocol, &spec.model)?;
             ensure!(
                 !spec.can_resume_responses || spec.protocol == Protocol::Responses,
                 "only Responses nodes can opt into native continuation (index {i})"
@@ -94,7 +98,7 @@ impl ProviderPool {
                     let key = credentials
                         .api_keys
                         .get(credential_id)
-                        .filter(|key| upstream::valid_key(key))
+                        .filter(|key| crate::config::valid_key(key))
                         .with_context(|| format!("missing or invalid API key at node index {i}"))?
                         .clone();
                     match spec.protocol {
@@ -136,6 +140,7 @@ impl ProviderPool {
                 Group {
                     strategy: group.strategy,
                     explicit: true,
+                    weights: group.weights.clone(),
                     members: group.nodes.iter().map(|id| indexes[id]).collect(),
                 },
             );
@@ -156,6 +161,14 @@ impl ProviderPool {
 
     pub fn port(&self) -> Option<u16> {
         self.config.port
+    }
+
+    pub fn probe_node(&self, id: &str) -> Option<UpstreamNode> {
+        self.nodes
+            .iter()
+            .flatten()
+            .find(|node| node.node_id == id)
+            .cloned()
     }
 
     pub fn same_routes(&self, other: &Self) -> bool {
@@ -324,7 +337,11 @@ impl PoolRoute {
                     let node = &pool.config.nodes[i];
                     let period = Period::at(unix, node.quota.as_ref());
                     let usage = period.used(&state.nodes[i]);
-                    (period, usage, node.score)
+                    let score = group
+                        .weights
+                        .get(&node.id)
+                        .map_or(node.score, |weight| f64::from(*weight));
+                    (period, usage, score)
                 };
                 let candidate = match group.strategy {
                     RoutingStrategy::Order => healthy[0],

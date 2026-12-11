@@ -90,6 +90,7 @@ pub struct SideChatProfile {
     pub side_chat_command: &'static str,
     /// 实测达标最低 CLI 版本（尚未核验为 None）
     pub side_chat_min_version: Option<&'static str>,
+    pub side_chat_max_version_exclusive: Option<&'static str>,
     pub side_chat_submit_mode: SideChatSubmitMode,
     /// 专属 `/btw` 消费确认匹配特征（为空时禁止单帧直写）
     pub side_chat_confirm_patterns: &'static [&'static str],
@@ -249,6 +250,9 @@ pub struct CliProvider {
     /// 单帧直写达标最低 CLI 版本（如 `2.1.72`）
     #[serde(default)]
     pub side_chat_min_version: Option<String>,
+    /// 某些已验证版本线的排他上限。
+    #[serde(default)]
+    pub side_chat_max_version_exclusive: Option<String>,
     /// 单帧直写提交模式（默认 `DrawerOnly` fail-closed）
     #[serde(default)]
     pub side_chat_submit_mode: SideChatSubmitMode,
@@ -378,6 +382,7 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
         let pending = SideChatProfile {
             side_chat_command: "/btw",
             side_chat_min_version: None,
+            side_chat_max_version_exclusive: None,
             side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
             side_chat_confirm_patterns: &[],
             side_chat_error_patterns: &[],
@@ -389,6 +394,7 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
             SideChatProfile {
                 side_chat_command: "/btw",
                 side_chat_min_version: Some("2.1.72"),
+                side_chat_max_version_exclusive: None,
                 side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
                 // `/btw` 旁问浮层专属消费信号
                 side_chat_confirm_patterns: &["Side question", "side question"],
@@ -401,6 +407,7 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
             SideChatProfile {
                 side_chat_command: "/btw",
                 side_chat_min_version: Some("1.0.106"),
+                side_chat_max_version_exclusive: None,
                 side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
                 // Inline 模式的旁聊面板边框，普通消息与主输入框回显均无此标题。
                 side_chat_confirm_patterns: &[r"(?m)^[ \t]*╭─[ \t]+/btw[ \t]"],
@@ -411,15 +418,42 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
                 ],
             },
         );
+        profiles.insert(
+            "qwen",
+            SideChatProfile {
+                side_chat_command: "/btw",
+                side_chat_min_version: Some("0.29.9"),
+                side_chat_max_version_exclusive: None,
+                side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
+                // 普通屏的独立旁聊框。默认 Virtualized History 使用备用屏，仍由运行时门禁拒写。
+                side_chat_confirm_patterns: &[r"(?m)^[ \t]*│[ \t]+/btw[ \t]"],
+                side_chat_error_patterns: &[r"(?im)^[ \t]*│[ \t]+\(API error:"],
+            },
+        );
+        profiles.insert(
+            "kimi",
+            SideChatProfile {
+                side_chat_command: "/btw",
+                side_chat_min_version: Some("1.52.0"),
+                // 2.x 是独立发行线，不能沿用旧版 Kimi CLI 的 PTY 核验结果。
+                side_chat_max_version_exclusive: Some("2.0.0"),
+                side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
+                side_chat_confirm_patterns: &[r"(?m)^[ \t]*╭─[ \t]+btw[ \t]+·"],
+                side_chat_error_patterns: &[
+                    r"(?i)Unknown[ \t]+slash[ \t]+command",
+                    r"(?i)Error[ \t]+code:",
+                ],
+            },
+        );
+        // test-plan.md 的 PTY 记录中，agy 的回执超时，Cursor 仅有回显。
         // Codex 新会话拒绝 /btw 并留下问题文本，当前 Idle 门禁无法区分该状态。
+        // 其余档案须待实测专属消费回执后才可启用单帧提交。
         for id in [
             "agy",
             "codex",
             "opencode",
             "cursor-agent",
             "copilot",
-            "qwen",
-            "kimi",
             "kiro",
             "droid",
             "mimo",
@@ -459,7 +493,9 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("读取 Provider 文件失败: {}", path.display()))?;
-        let mut provider: CliProvider = toml::from_str(&raw)
+        let table: toml::Table = toml::from_str(&raw)
+            .with_context(|| format!("解析 Provider TOML 失败: {}", path.display()))?;
+        let mut provider: CliProvider = table.clone().try_into()
             .with_context(|| format!("解析 Provider TOML 失败: {}", path.display()))?;
         let has_compact_cmd_key = toml::from_str::<toml::Value>(&raw)
             .ok()
@@ -504,6 +540,11 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             && provider.prompt_injection.flag.as_deref() == Some("--append-system-prompt")
         {
             provider.prompt_injection.flag = Some("--rules".to_string());
+            dirty = true;
+        }
+        if provider.id == "grok" && provider.extra_dir_args == ["--add-dir", "{{dir}}"] {
+            // Grok ACP 的 session/new 拒绝 --add-dir 转换出的 additionalDirectories。
+            provider.extra_dir_args.clear();
             dirty = true;
         }
         if provider.id == "opencode"
@@ -602,30 +643,33 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 dirty = true;
             }
         }
-        // 存量 TOML `side_chat_*` 缺键回填（design §4.2.3 四条加载优先级）：
-        // 1) 显式非空 `side_chat_command` 最高优先级生效（缺 submit_mode / 确认特征时
-        //    由 serde 默认兜底为 DrawerOnly + 空特征）；2) 显式 `""` 表示用户关闭，禁止回填覆写；
-        // 3) 任一 `side_chat_*` 键缺失的旧内置配置按 `builtin_side_chat_profiles` 回填并写回；
-        // 4) 自定义第三方 Provider 缺键保持 None + DrawerOnly 兜底独立抽屉。
-        let declared_side_chat = match toml::from_str::<toml::Value>(&raw) {
-            Ok(v) => v.as_table().is_some_and(|t| {
-                [
-                    "side_chat_command",
-                    "side_chat_min_version",
-                    "side_chat_submit_mode",
-                    "side_chat_confirm_patterns",
-                    "side_chat_error_patterns",
-                ]
-                .iter()
-                .any(|k| t.contains_key(*k))
-            }),
-            Err(_) => false,
-        };
-        if !declared_side_chat
+        let declared_side_chat = [
+            "side_chat_command",
+            "side_chat_min_version",
+            "side_chat_max_version_exclusive",
+            "side_chat_submit_mode",
+            "side_chat_confirm_patterns",
+            "side_chat_error_patterns",
+        ]
+        .iter()
+        .any(|key| table.contains_key(*key));
+        // 与旧自动落盘的完整 TOML 比较，保留自定义启动配置和旁聊配置。
+        let legacy_default_side_chat = declared_side_chat
+            && matches!(provider.id.as_str(), "kimi" | "qwen")
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some(provider.id.as_str())
+            && builtin_defaults.get(&provider.id).is_some_and(|builtin| {
+                let mut legacy = builtin.clone();
+                legacy.side_chat_command = Some("/btw".to_string());
+                toml::Value::try_from(legacy)
+                    .is_ok_and(|baseline| baseline.as_table() == Some(&table))
+            });
+        if (!declared_side_chat || legacy_default_side_chat)
             && let Some(profile) = builtin_side_chat_profiles().get(provider.id.as_str())
         {
             provider.side_chat_command = Some(profile.side_chat_command.to_string());
             provider.side_chat_min_version = profile.side_chat_min_version.map(str::to_string);
+            provider.side_chat_max_version_exclusive =
+                profile.side_chat_max_version_exclusive.map(str::to_string);
             provider.side_chat_submit_mode = profile.side_chat_submit_mode;
             provider.side_chat_confirm_patterns = profile
                 .side_chat_confirm_patterns
@@ -1574,6 +1618,18 @@ pub fn build_launch_command_with_model_and_effort(
 }
 
 
+pub const GATEWAY_MODEL_PROVIDERS: &[&str] = &["claude", "codex", "opencode"];
+
+pub fn default_gateway_node<'a>(
+    config: &'a arbiter_gateway::GatewayConfig,
+    provider_id: &str,
+) -> Option<&'a arbiter_gateway::ProviderNodeConfig> {
+    config
+        .nodes
+        .iter()
+        .find(|node| node.enabled && node.provider_id == provider_id)
+}
+
 fn configure_gateway_launch(
     provider: &CliProvider,
     agent_name: &str,
@@ -1585,7 +1641,7 @@ fn configure_gateway_launch(
 ) -> Result<Option<uuid::Uuid>> {
     use arbiter_gateway::{GatewayConfig, GatewayControl, Scope, TokenPrincipal};
 
-    if !matches!(provider.id.as_str(), "claude" | "codex" | "opencode") {
+    if !GATEWAY_MODEL_PROVIDERS.contains(&provider.id.as_str()) {
         return Ok(None);
     }
     let Some(workspace_id) = workspace
@@ -1612,7 +1668,7 @@ fn configure_gateway_launch(
             return Ok(None);
         }
         model
-    } else if let Some(node) = enabled_nodes().find(|node| node.provider_id == provider.id) {
+    } else if let Some(node) = default_gateway_node(&config, &provider.id) {
         node.model.as_str()
     } else {
         return Ok(None);
@@ -1977,7 +2033,6 @@ approval_patterns = ["Approve\\?", "\\[y/N\\]"]
 name = "Grok Build"
 bin = "grok"
 description = "xAI 官方终端编码 Agent"
-extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "curl -fsSL https://x.ai/cli/install.sh | bash"
 upgrade_cmd = "grok update"
 uninstall_cmd = "npm uninstall -g @xai-official/grok 2>/dev/null; rm -f \"$HOME/.grok/bin/grok\" \"$HOME/.local/bin/grok\""
@@ -2360,6 +2415,7 @@ pub fn builtin_shell_provider() -> CliProvider {
         models: Vec::new(),
         side_chat_command: None,
         side_chat_min_version: None,
+        side_chat_max_version_exclusive: None,
         side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
         side_chat_confirm_patterns: Vec::new(),
         side_chat_error_patterns: Vec::new(),
@@ -3218,19 +3274,42 @@ fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
     (v.len() >= 2).then_some(v)
 }
 
-/// 单帧旁聊仅允许达到已核验最低版本的稳定版 CLI。
-pub fn meets_side_chat_version(current: Option<&str>, minimum: Option<&str>) -> bool {
-    let (Some(current), Some(minimum)) = (current, minimum) else { return false };
+/// 单帧旁聊仅允许已核验版本范围内的稳定版 CLI。
+pub fn meets_side_chat_version(
+    current: Option<&str>,
+    minimum: Option<&str>,
+    maximum_exclusive: Option<&str>,
+) -> bool {
+    let (Some(current), Some(minimum)) = (current, minimum) else {
+        return false;
+    };
     if has_prerelease_tag(current) || has_prerelease_tag(minimum) {
         return false;
     }
-    let (Some(mut current), Some(mut minimum)) = (parse_version_tuple(current), parse_version_tuple(minimum)) else {
+    let (Some(mut current), Some(mut minimum)) =
+        (parse_version_tuple(current), parse_version_tuple(minimum))
+    else {
         return false;
     };
     let len = current.len().max(minimum.len());
     current.resize(len, 0);
     minimum.resize(len, 0);
-    current >= minimum
+    if current < minimum {
+        return false;
+    }
+    let Some(maximum_exclusive) = maximum_exclusive else {
+        return true;
+    };
+    let Some(mut maximum) = parse_version_tuple(maximum_exclusive) else {
+        return false;
+    };
+    if has_prerelease_tag(maximum_exclusive) {
+        return false;
+    }
+    let len = current.len().max(maximum.len());
+    current.resize(len, 0);
+    maximum.resize(len, 0);
+    current < maximum
 }
 
 /// 严格判断远端最新版本是否高于本地当前版本（预发布版本不触发提示）
@@ -3563,6 +3642,7 @@ mod tests {
             models: Vec::new(),
             side_chat_command: None,
             side_chat_min_version: None,
+            side_chat_max_version_exclusive: None,
             side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
             side_chat_confirm_patterns: Vec::new(),
             side_chat_error_patterns: Vec::new(),

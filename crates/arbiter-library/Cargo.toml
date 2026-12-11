@@ -12,9 +12,5 @@ sha2 = "0.10"
 tempfile = "3"
 url = "2"
 uuid.workspace = true
-toml_edit = "0.22"
-jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
-yaml-rust2 = "0.11"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-tract-onnx = "0.22.1"
+toml_edit = { version = "0.22", features = ["serde"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }

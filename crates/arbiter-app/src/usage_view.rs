@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use arbiter_library::rtk::{self, RtkGainSummary};
 use arbiter_plugin::usage::{
     UsageModalTab, UsageRange, UsageSnapshot, collect_local_token_usage, format_tokens_human,
     format_usage_day,
@@ -12,8 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::state::{
-    ArbiterApp, GlobalCanvasView, ModelPricingConfig, ModelPricingEntry, load_model_pricing,
-    save_model_pricing,
+    ArbiterApp, ModelPricingConfig, ModelPricingEntry, load_model_pricing, save_model_pricing,
 };
 
 #[derive(Default)]
@@ -29,8 +29,8 @@ pub(crate) struct UsageCenter {
     show_prices: bool,
     edit: Option<PriceEdit>,
     supplemental: Option<Result<SupplementalUsage, String>>,
-    refreshed_at: Option<std::time::Instant>,
-    refreshing: bool,
+    rtk: Option<Result<RtkGainSummary, String>>,
+    rtk_loading: bool,
 }
 
 struct SupplementalUsage {
@@ -38,7 +38,6 @@ struct SupplementalUsage {
     cached_tokens: u64,
     cost_usd: f64,
     savings_usd: f64,
-    rtk: Option<Result<serde_json::Value, String>>,
 }
 
 struct PriceEdit {
@@ -51,17 +50,24 @@ impl UsageCenter {
     pub(crate) fn cancel_edit(&mut self) {
         self.edit = None;
     }
+
+    pub(crate) fn release_snapshot(&mut self) {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.loading = false;
+        self.snapshot = None;
+        self.supplemental = None;
+        self.rtk = None;
+        self.rtk_loading = false;
+        self.cancel_edit();
+    }
 }
 
 impl ArbiterApp {
     pub(crate) fn open_usage_center(&mut self, cx: &mut Context<Self>) {
         // Only build local card skeletons here. Quota RPC is owned exclusively by the card button.
         self.sync_agent_quota_cards();
-        self.usage_center.scan_generation = self.usage_center.scan_generation.wrapping_add(1);
-        self.usage_center.loading = false;
-        self.usage_center.snapshot = None;
-        self.usage_center.refreshed_at = None;
-        self.refresh_supplemental_usage(cx);
+        self.usage_center.release_snapshot();
+        self.refresh_rtk_usage(cx);
         match load_model_pricing() {
             Ok(pricing) => {
                 self.usage_center.pricing = pricing;
@@ -78,19 +84,12 @@ impl ArbiterApp {
         }
     }
 
-    pub(crate) fn open_model_pricing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.usage_center.tab = UsageModalTab::LocalTokens;
-        self.usage_center.show_prices = true;
-        self.open_global_canvas(GlobalCanvasView::Usage, window, cx);
-    }
-
     fn scan_usage_center(&mut self, cx: &mut Context<Self>) {
         if self.usage_center.loading {
             return;
         }
         self.usage_center.snapshot = None;
-        self.usage_center.refreshed_at = None;
-        self.refresh_supplemental_usage(cx);
+        self.usage_center.supplemental = None;
         let ws = if self.usage_center.current_only {
             let Some(ws) = self.active_workspace_ctx_paths() else {
                 cx.notify();
@@ -102,15 +101,23 @@ impl ArbiterApp {
         };
         self.usage_center.loading = true;
         let range = self.usage_center.range;
+        let workspace = self
+            .usage_center
+            .current_only
+            .then_some(self.active_workspace_id)
+            .flatten();
         let generation = self.usage_center.scan_generation;
         cx.spawn(async move |this, cx| {
-            let snapshot = cx
+            let (snapshot, supplemental) = cx
                 .background_executor()
                 .spawn(async move {
                     let filter = ws.as_ref().map(|(cwd, mounted, root)| {
                         (cwd.as_path(), mounted.as_slice(), root.as_path())
                     });
-                    collect_local_token_usage(range, filter, None)
+                    (
+                        collect_local_token_usage(range, filter, None),
+                        supplemental_usage(range, workspace).map_err(|error| format!("{error:#}")),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -119,6 +126,7 @@ impl ArbiterApp {
                 }
                 app.usage_center.loading = false;
                 app.usage_center.snapshot = Some(snapshot);
+                app.usage_center.supplemental = Some(supplemental);
                 cx.notify();
             });
         })
@@ -126,30 +134,32 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    pub(crate) fn refresh_supplemental_usage(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.usage_center;
-        if self.active_global_view != Some(GlobalCanvasView::Usage) || state.refreshing
-            || state.refreshed_at.is_some_and(|time| time.elapsed().as_secs() < 10)
-        {
+    fn refresh_rtk_usage(&mut self, cx: &mut Context<Self>) {
+        if self.usage_center.rtk_loading {
             return;
         }
-        let range = state.range;
-        let workspace = state.current_only.then_some(self.active_workspace_id).flatten();
-        state.refreshing = true;
+        self.usage_center.rtk_loading = true;
+        let generation = self.usage_center.scan_generation;
         cx.spawn(async move |app, cx| {
-            let result = cx.background_executor().spawn(async move {
-                supplemental_usage(range, workspace).map_err(|error| format!("{error:#}"))
-            }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = rtk::detect();
+                    status
+                        .executable
+                        .is_some()
+                        .then(|| status.gain_summary().map_err(|error| error.to_string()))
+                })
+                .await;
             let _ = app.update(cx, |app, cx| {
-                let state = &mut app.usage_center;
-                state.refreshing = false;
-                if state.range == range && state.current_only.then_some(app.active_workspace_id).flatten() == workspace {
-                    state.supplemental = Some(result);
-                    state.refreshed_at = Some(std::time::Instant::now());
+                if app.usage_center.scan_generation == generation {
+                    app.usage_center.rtk_loading = false;
+                    app.usage_center.rtk = result;
                     cx.notify();
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn start_price_edit(
@@ -246,25 +256,52 @@ impl ArbiterApp {
     }
 }
 
-fn supplemental_usage(range: UsageRange, workspace: Option<uuid::Uuid>) -> anyhow::Result<SupplementalUsage> {
+fn supplemental_usage(
+    range: UsageRange,
+    workspace: Option<uuid::Uuid>,
+) -> anyhow::Result<SupplementalUsage> {
     use chrono::{NaiveDate, Utc};
     let home = arbiter_workspace::arbiter_home();
     let ledger = arbiter_gateway::Ledger::new(&home);
     let now = Utc::now().timestamp().max(0) as u64;
     let cutoff = range.cutoff_unix(now);
-    let mut result = SupplementalUsage { requests: 0, cached_tokens: 0, cost_usd: 0., savings_usd: 0., rtk: None };
+    let mut result = SupplementalUsage {
+        requests: 0,
+        cached_tokens: 0,
+        cost_usd: 0.,
+        savings_usd: 0.,
+    };
     match std::fs::read_dir(home.join("gateway/ledger")) {
         Ok(days) => {
             let workspace = workspace.map(|id| id.to_string());
             for day in days {
                 let date = day?.file_name();
-                let Some(date) = date.to_str().and_then(|name| name.strip_suffix(".jsonl"))
-                    .and_then(|name| NaiveDate::parse_from_str(name, "%Y-%m-%d").ok()) else { continue };
-                if (date.succ_opt().unwrap_or(date).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as u64) < cutoff { continue; }
+                let Some(date) = date
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".jsonl"))
+                    .and_then(|name| NaiveDate::parse_from_str(name, "%Y-%m-%d").ok())
+                else {
+                    continue;
+                };
+                if (date
+                    .succ_opt()
+                    .unwrap_or(date)
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp() as u64)
+                    < cutoff
+                {
+                    continue;
+                }
                 for entry in ledger.read_day(date)? {
                     if entry.ts.timestamp() < cutoff as i64
-                        || workspace.as_ref().is_some_and(|id| entry.workspace_id.as_ref() != Some(id))
-                    { continue; }
+                        || workspace
+                            .as_ref()
+                            .is_some_and(|id| entry.workspace_id.as_ref() != Some(id))
+                    {
+                        continue;
+                    }
                     result.requests += 1;
                     result.cached_tokens += entry.cached_tokens;
                     result.cost_usd += entry.cost_usd;
@@ -275,8 +312,6 @@ fn supplemental_usage(range: UsageRange, workspace: Option<uuid::Uuid>) -> anyho
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    result.rtk = arbiter_library::rtk::detect().executable.is_some().then(|| arbiter_library::rtk::gain()
-        .map_err(|error| error.to_string()));
     Ok(result)
 }
 
@@ -292,7 +327,12 @@ pub(crate) fn render(
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
-        .gap_3();
+        .gap_3()
+        .child(render_rtk_summary(
+            state.rtk.as_ref(),
+            state.rtk_loading,
+            cx,
+        ));
     match state.tab {
         UsageModalTab::AgentQuotas => {
             content = content.child(
@@ -415,7 +455,10 @@ pub(crate) fn render(
                             .secondary()
                             .disabled(state.loading)
                             .label("扫描本地账本")
-                            .on_click(cx.listener(|app, _, _, cx| app.scan_usage_center(cx))),
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.refresh_rtk_usage(cx);
+                                app.scan_usage_center(cx);
+                            })),
                     )
                     .child(
                         Button::new("usage-prices")
@@ -433,19 +476,21 @@ pub(crate) fn render(
                     ),
             );
             if let Some(result) = &state.supplemental {
-                let mut summary = v_flex().gap_1().p_3().rounded_md().border_1().border_color(theme.border);
+                let mut summary = v_flex()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border);
                 match result {
                     Ok(usage) => {
-                        summary = summary
-                            .child(div().text_sm().child(format!(
-                                "网关 · {} 请求 · 费用 ${:.6} · 缓存 {} tokens · 节省 ${:.6}",
-                                usage.requests, usage.cost_usd, format_tokens_human(usage.cached_tokens), usage.savings_usd
-                            )))
-                            .child(div().text_xs().child(match &usage.rtk {
-                                Some(Ok(gain)) => format!("RTK · {gain}"),
-                                Some(Err(error)) => format!("RTK · {error}"),
-                                None => "RTK 未在 PATH 中找到".into(),
-                            }));
+                        summary = summary.child(div().text_sm().child(format!(
+                            "网关 · {} 请求 · 费用 ${:.6} · 缓存 {} tokens · 节省 ${:.6}",
+                            usage.requests,
+                            usage.cost_usd,
+                            format_tokens_human(usage.cached_tokens),
+                            usage.savings_usd
+                        )));
                     }
                     Err(error) => summary = summary.child(div().text_sm().child(error.clone())),
                 }
@@ -454,25 +499,6 @@ pub(crate) fn render(
             if state.show_prices {
                 content = content.child(render_prices(state, cx));
             }
-            content = content.child(
-                v_flex()
-                    .p_3()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("RTK 累计节省"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("尚未接入 RTK 采集，暂无节省数据。"),
-                    ),
-            );
             content = if state.loading {
                 content.child("正在读取本地账本…")
             } else if let Some(snapshot) = &state.snapshot {
@@ -521,6 +547,101 @@ pub(crate) fn render(
         )
         .child(content)
         .into_any_element()
+}
+
+pub(crate) fn render_rtk_summary(
+    result: Option<&Result<RtkGainSummary, String>>,
+    loading: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let panel = v_flex()
+        .p_3()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("RTK 累计节省"),
+        );
+    let data = match (loading, result) {
+        (true, _) => return panel.child("正在读取 RTK 统计…"),
+        (_, Some(Ok(data))) => data,
+        (_, Some(Err(error))) => return panel.child(div().text_sm().child(error.clone())),
+        _ => return panel.child(div().text_sm().child("本机未检测到 RTK")),
+    };
+    let cards = [
+        ("处理命令", data.total_commands.to_string()),
+        ("节省 Token", format_tokens_human(data.total_saved)),
+        ("平均节省", format!("{:.1}%", data.avg_savings_pct)),
+        (
+            "累计耗时",
+            format!("{:.1} 秒", data.total_time_ms as f64 / 1000.0),
+        ),
+    ];
+    let max = data.total_input.max(data.total_output).max(1) as f64;
+    panel
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(cards.map(|(label, value)| {
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(100.))
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.muted)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+                })),
+        )
+        .children(
+            [
+                ("输入", data.total_input, theme.muted_foreground),
+                ("输出", data.total_output, theme.primary),
+            ]
+            .map(|(label, count, color)| {
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(35.)).text_xs().child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(theme.muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(color)
+                                    .w(relative((count as f64 / max) as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .text_right()
+                            .text_xs()
+                            .child(format_tokens_human(count)),
+                    )
+            }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("每条命令平均 {:.0} 毫秒", data.avg_time_ms)),
+        )
 }
 
 fn render_prices(state: &UsageCenter, cx: &mut Context<ArbiterApp>) -> Div {

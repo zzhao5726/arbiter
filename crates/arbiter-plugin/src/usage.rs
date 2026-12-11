@@ -718,40 +718,81 @@ fn usage_matches_workspace(cwd: Option<&Path>, filter: Option<(&Path, &[PathBuf]
     filter.is_none_or(|(path, mounted, root)| cwd.is_some_and(|p| matches_strict_workspace(p, path, mounted, root)))
 }
 
-fn collect_gemini_usage(home: &Path, cutoff: u64, filter: Option<(&Path, &[PathBuf], &Path)>, usage: &mut UsageAccumulator) -> Option<ProviderUsageRow> {
-    let gemini = std::env::var_os("GEMINI_CLI_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.to_path_buf()).join(".gemini");
+fn collect_gemini_usage(
+    home: &Path,
+    cutoff: u64,
+    filter: Option<(&Path, &[PathBuf], &Path)>,
+    usage: &mut UsageAccumulator,
+) -> Option<ProviderUsageRow> {
+    let gemini = std::env::var_os("GEMINI_CLI_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf())
+        .join(".gemini");
     let projects = fs::read_dir(gemini.join("tmp")).ok()?;
-    let mut row = ProviderUsageRow { provider_id: "gemini".into(), provider_name: "Gemini CLI".into(), ..Default::default() };
+    let mut row = ProviderUsageRow {
+        provider_id: "gemini".into(),
+        provider_name: "Gemini CLI".into(),
+        ..Default::default()
+    };
     let mut seen = HashSet::new();
+    let mut sessions = HashSet::new();
     for project in projects.flatten() {
         let p = project.path();
-        let cwd = read_gemini_proj_cwd(&p);
-        if !usage_matches_workspace(cwd.as_deref(), filter) { continue; }
-        let Ok(files) = fs::read_dir(p.join("chats")) else { continue; };
+        let project_root = read_gemini_proj_cwd(&p);
+        let Ok(files) = fs::read_dir(p.join("chats")) else { continue };
         for file in files.flatten() {
             let path = file.path();
             let mtime = file_mtime(&path);
-            if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
-            let Some(session) = read_json_file(&path) else { continue; };
+            if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(session) = read_json_file(&path) else { continue };
+            let cwd = project_root.as_deref().or_else(|| {
+                session["projectRoot"].as_str().map(Path::new)
+            });
+            if !usage_matches_workspace(cwd, filter) {
+                continue;
+            }
+            let session_id = session["sessionId"].as_str()
+                .map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
             let before = row.steps;
             if let Some(messages) = session["messages"].as_array() {
                 for message in messages {
                     let ts = json_ts_secs(message.get("timestamp"));
-                    if !in_usage_range(ts, mtime, cutoff) { continue; }
+                    if !in_usage_range(ts, mtime, cutoff) {
+                        continue;
+                    }
                     let model = message["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("gemini");
                     let t = &message["tokens"];
                     let input = number(t, "input");
                     let cached = number(t, "cached").min(input);
-                    let tokens = Tokens::split(input - cached, cached, number(t, "output").saturating_add(number(t, "thoughts")));
-                    if tokens.total == 0 { continue; }
-                    if let (Some(sid), Some(mid)) = (session["sessionId"].as_str(), message["id"].as_str())
-                        && !seen.insert((sid.to_owned(), mid.to_owned())) { continue; }
-                    usage.record(&mut row, model, cwd.as_deref(), ts, tokens, true);
+                    let mut tokens = Tokens::split(
+                        input - cached,
+                        cached,
+                        number(t, "output").saturating_add(number(t, "thoughts")),
+                    );
+                    let has_breakdown = tokens.total != 0;
+                    if !has_breakdown {
+                        tokens.total = number(t, "total");
+                    }
+                    if tokens.total == 0 {
+                        continue;
+                    }
+                    if let Some(mid) = message["id"].as_str()
+                        && !seen.insert((session_id.clone(), mid.to_owned()))
+                    {
+                        continue;
+                    }
+                    usage.record(&mut row, model, cwd, ts, tokens, has_breakdown);
                 }
             }
-            row.sessions += usize::from(row.steps != before);
+            if row.steps != before {
+                sessions.insert(session_id);
+            }
         }
     }
+    row.sessions = sessions.len();
     (row.steps > 0).then_some(row)
 }
 
@@ -764,6 +805,9 @@ fn collect_opencode_usage(home: &Path, cutoff: u64, filter: Option<(&Path, &[Pat
     let mut row = ProviderUsageRow { provider_id: "opencode".into(), provider_name: "OpenCode".into(), ..Default::default() };
     let mut sessions = HashSet::new();
     let mut record_message = |message: &Value, session: &str, cwd: Option<&Path>, ts: u64, fallback_ts: u64| {
+        let cwd = cwd.filter(|path| path.is_absolute()).or_else(|| {
+            message["path"]["cwd"].as_str().map(Path::new)
+        });
         if message["role"].as_str() != Some("assistant")
             || !in_usage_range(ts, fallback_ts, cutoff) || !usage_matches_workspace(cwd, filter) { return; }
         let t = &message["tokens"];
@@ -811,7 +855,7 @@ fn collect_opencode_usage(home: &Path, cutoff: u64, filter: Option<(&Path, &[Pat
                 let mtime = file_mtime(&path);
                 if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
                 if let Some(message) = read_json_file(&path) {
-                    let cwd = cwds.get(&id).map(PathBuf::as_path).or_else(|| message["path"]["cwd"].as_str().map(Path::new));
+                    let cwd = cwds.get(&id).map(PathBuf::as_path);
                     record_message(&message, &id, cwd, json_ts_secs(message["time"].get("created")), mtime);
                 }
             }

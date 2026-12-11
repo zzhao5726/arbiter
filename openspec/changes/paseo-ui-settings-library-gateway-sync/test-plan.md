@@ -6,16 +6,16 @@
 
 | 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| TC-BASE-01 | 全 Workspace 编译与三二进制构建 | 已完成对应 Wave 代码修改 | 执行 `cargo check --workspace` 与 `cargo build --workspace` | 11 个 Crate 均编译零错误，成功生成 `arbiter`、`arbiter-ctl`、`arbiter-pty-host` |
+| TC-BASE-01 | 全 Workspace 编译、A1+B1 依赖裁剪与 Memory Frontmatter 往返稳定性核验 | 已完成对应 Wave 代码修改 | 执行 `cargo check --workspace`、`cargo build --workspace`、`cargo tree -p arbiter-app -e features`、`cargo tree -p arbiter-ctl -e features` 与 `cargo tree -p arbiter-library`，并验证 `arbiter-sync` Memory frontmatter 二次往返 | 11 个 Crate 均编译零错误，成功生成 `arbiter`、`arbiter-ctl`、`arbiter-pty-host`；`arbiter-app` 依赖树不含 `tract-onnx`、`tokenizers`、`yaml-rust2`、`arbiter-gateway feature "server"`、`hyper feature "server"` 与 `mlua feature "async"`，`arbiter-library` 不含 `reqwest`，仅 `arbiter-ctl` 启用 `arbiter-gateway feature "server"`；`[profile.release]` 启用 `strip = "symbols"`；`arbiter-sync/src/memory.rs` 改用 `serde-saphyr` 后二次往返输出字节与 `item_sha256` 稳定一致 |
 | TC-BASE-02 | 无窗口自检与双风味隔离 | `ARBITER_HOME` 未指向污染路径 | 分别以标准版与 `ARBITER_APP_VARIANT=test` 构建并运行 `--self-check` | `--self-check` 退出码为 `0`；标准版落盘 `~/.arbiter/`、测试版落盘 `~/.arbiter-test/`，互不锁表或覆盖 |
 
 ## 2. Wave 1：Paseo 布局、设置中心、Orca 交互与选区旁聊验收
 
 | 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| TC-W1-01 | 极简顶栏、侧栏 Footer 与既有红线回归 | 工作区存在至少 2 个不同 `created_at_unix` 的活跃与历史会话 | 1. 观察顶栏与侧栏底部<br>2. 折叠侧栏（`⌘\`）再展开<br>3. 查看活跃会话行与鼠标悬停 Tooltip | 顶栏无常驻 `用量`/`Agent`/`LSP`/主题按钮；侧栏底部固定「资源库」「用量」「会话」「设置」且 LSP Error 时设置带角标；折叠后顶栏露极简设置图标；活跃行右侧常驻等宽 `@agent_name`，Tooltip 首行 `标题 (@agent_name · Provider · 模型)`，严格按创建时间倒序 |
-| TC-W1-02 | 设置中心 7 分组与 LSP 迁移并发零退化 | 工作区打开代码视图且存在 2 种语言（如 Go/TS） | 1. 按 `⌘,` 与点代码视图 LSP 徽章分别跳入设置中心<br>2. 在 LSP 页同时触发 Go 与 TS 安装及本机 Shell 重探<br>3. 切回看板「开发」Tab | 均精确跳转对应设置分组；多 LSP 任务与重探并发互不阻塞、无 Lost Update；切回工作区保留原 `MainTab` 与子页记忆 |
-| TC-W1-03 | 新增内置 Provider `mimo` / `hermes` 与会话/用量页 | 首次启动或清理旧缓存 | 1. 查看 `~/.arbiter/providers/` 与「设置 → Agent 与协同」<br>2. 进入「会话」筛选并恢复历史会话<br>3. 进入「用量」修改单价并单卡点击查询余量 | `mimo.toml` 与 `hermes.toml` 存在且含安装升级命令与 `side_chat_command = "/btw"`；会话中心跨项目过滤、重命名与恢复正常；用量页未点击卡片 0 网络请求，单卡查询及单价费用汇总实时更新 |
+| TC-W1-01 | 极简顶栏、1+4 横向底栏、42px Mini Rail 与既有红线回归 | 工作区存在至少 2 个不同 `created_at_unix` 的活跃与历史会话 | 1. 观察展开态顶栏与侧栏底部 1+4 图标栏（`180px` 最小宽度验证不换行）<br>2. 按 `⌘\` 折叠侧栏至 `42px` Mini Icon Rail 并检查顶栏左侧，再在「设置 → 通用与外观」取消固定 `LSP` 后触发 LSP Error<br>3. 查看活跃会话行与鼠标悬停 Tooltip | 顶栏无常驻冗余按钮，折叠后无孤立设置齿轮；展开态底栏最左固定设置、右侧 4 项纯图标单行等宽；折叠态展示 `42px` Mini Icon Rail（顶展开 + 底竖排）；`LSP` 未固定时红点回退至设置图标；活跃行右侧常驻 `@agent_name`，Tooltip 首行完整，按 `created_at_unix` 倒序 |
+| TC-W1-02 | 设置中心全量 9 分组、`⌘,` 直达通用、缓存释放与 LSP 并发零退化 | 工作区打开代码视图且存在 2 种语言（如 Go/TS） | 1. 在看板「开发」Tab 下按 `⌘,` 并查看设置左导航，随后切换「资源库」「会话管理」及代码视图 LSP 徽章进入 LSP<br>2. 在 LSP 页同时触发 Go 与 TS 安装及本机 Shell 重探<br>3. 切回看板「开发」Tab | `⌘,` 直达「设置 → 通用与外观」，左侧完整 9 分组（不含「供应商与网关」）；多 LSP 任务并发互不阻塞无 Lost Update；切回工作区保留原 `MainTab` 并主动释放全局画布缓存快照 |
+| TC-W1-03 | 新增内置 Provider `mimo` / `hermes`、会话管理与结构化用量页 | 首次启动或清理旧缓存；本机已装或模拟 `rtk` | 1. 查看 `~/.arbiter/providers/` 与「设置 → Agent 与协同」<br>2. 进入「设置 → 会话管理」（或底栏快捷）筛选并恢复历史会话<br>3. 进入「用量」查看 RTK 区域、修改单价并单卡点击查询余量 | `mimo.toml` 与 `hermes.toml` 存在且含 `side_chat_command = "/btw"`；会话过滤重命名恢复正常；用量页无裸 JSON 与“尚未接入 RTK 采集”矛盾占位而展示结构化 RTK KPI 卡片，未点击余量卡片 0 网络请求 |
 | TC-W1-04 | Orca 全局决策队列、行级批注草稿池与通知铃铛瞬移 | 后台工作区 B 终端进入 `WaitingApproval`；当前工作区有文件变更 | 1. 观察顶栏决策队列徽标并点击条目<br>2. 在 Diff 视图对两处不同行号添加批注后点击「一键回流」<br>3. 触发终端完成/响铃后点击铃铛条目 | 决策队列即时汇总后台阻塞并一键切入工作区 B 终端；多条行级批注拼装为统一 Markdown 批量投递当前 Agent；铃铛汇集事件且点击瞬间切换工作区并聚焦对应终端 |
 | TC-W1-05 | 策略 A 选区旁聊（13 款能力矩阵达标直通 vs `DrawerOnly`/低版本兜底） | 分别准备 `@claude-1`（Idle，`>= 2.1.72`）、Wave 1 实测达标启用 Agent、`@claude-1`（`WaitingApproval`）、`@codex-1`（0.114.0，低于门限 `DrawerOnly`）与 `shell` | 1. 在 Idle 且无草稿 `@claude-1` 及 Wave 1 达标启用 Agent 框选文本通过悬浮条提问<br>2. 在 `WaitingApproval` `@claude-1`、`@codex-1`（0.114.0）与 `shell` 分别按 `⌘⇧L` 提问<br>3. 在独立抽屉多轮追问并点击「一键回流主会话」 | Idle 无草稿且属 `builtin_side_chat_profiles` 实测达标 Agent 直接拼装 `/btw` 入主会话不破坏草稿并见专属确认；`WaitingApproval`、低版本/未达标 `DrawerOnly` 与 `shell` 均零写入严格兜底独立抽屉；回流同受门禁且不越级强发 |
 | TC-W1-06 | 旧内置 TOML 按 13 款能力档案回填、显式 `""` 关闭与版本/特征守卫 | 准备旧 `claude.toml`（无 `side_chat_*`）、旧 `codex.toml`（0.114.0）、Wave 1 其他 11 款旧 TOML、`opencode.toml`（显式 `""`）、`pi.toml`（`"/btw"` 无确认模式）与低版本模拟 | 启动 Arbiter 读取 `providers/*.toml` 并对上述 Agent 触发选区旁聊 | 13 款内置均按 `builtin_side_chat_profiles` 回填（实测达标款含 `side_chat_min_version` + `SingleFrameBracketedCr` + `side_chat_confirm_patterns`；未达标/低版本保守 `DrawerOnly`）；显式 `""` 禁用不覆写；缺确认模式 `pi.toml` 兜底抽屉 |
@@ -26,22 +26,22 @@
 
 ### 任务 3.5 版本与 PTY 核验记录（2026-12-11）
 
-在独立临时工作目录和 PTY 中，待空闲后单次写入 `ESC[200~/btw <固定短问题>ESC[201~CR`，观察 2 秒。Grok Inline 通过单帧旁聊确认，其他待核验档案继续使用 `DrawerOnly`。
+在独立临时工作目录和 PTY 中，待空闲后单次写入 `ESC[200~/btw <固定短问题>ESC[201~CR`，观察 2 秒。Grok Inline、Qwen Code 普通屏与 Kimi 旧版独立 CLI 通过单帧旁聊确认。未通过或缺少 PTY 证据的档案继续使用 `DrawerOnly`。
 
 | Provider | 本机版本 | PTY 核验结果 | 上游命令证据 |
 | :--- | :--- | :--- | :--- |
 | `agy` | `1.5.29`，前次 `1.5.28` | 以 `altScreenMode=never` 进入空闲会话，单帧写入 67 字节。2 秒内仅见回显及 `Thinking... (Enter/Esc to cancel)`。延长观察后收到旁聊回答及 `Tab to expand · Enter/Esc to dismiss`，超出门限 | [CLI 命令](https://antigravity.google/docs/cli/reference/)、[渲染模式](https://antigravity.google/docs/settings/) |
 | `codex` | PATH 为 `0.177.1`，独立安装目录另验 `0.177.0` | `0.177.1` 使用可写隔离配置及本地模拟模型服务。已有主对话时单帧命中 `Side 1/1 from main thread`，但新会话报 `'/side' is unavailable until the current conversation has started. Send a message first, then try /side again.`，并在输入框留下问题文本。当前门禁无法区别这两个空闲状态 | [0.114.0 命令表无 /btw](https://github.com/openai/codex/blob/rust-v0.114.0/codex-rs/tui/src/slash_command.rs)、[后续加入 /btw 别名的 PR](https://github.com/openai/codex/pull/23592) |
-| `opencode` | 早期探测值 `1.19.6`，本轮未定位可执行文件 | 待复核版本并验证单帧 | [1.19.6 发布页](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)、[OpenCode TUI 命令](https://opencode.ai/docs/cli/tui) |
+| `opencode` | 官方 macOS ARM64 `1.19.6` | 用隔离 HOME 与本机模拟模型服务，在空白和已有主对话的 PTY 单次写入 53 字节。2 秒内均把 `/btw …` 作为主会话用户消息提交并显示主回答，无专属旁聊回执 | [1.19.6 发布页](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)、[OpenCode TUI 命令](https://opencode.ai/docs/cli/tui) |
 | `cursor-agent` | `2026.12.02-5c6ebdc` | 将 Socket 和会话数据重定向至隔离目录后进入 Ask 会话。单帧写入 67 字节，2 秒内仅见 `→ /btw …` 回显，无专属回执 | [Cursor CLI /btw 发布公告](https://cursor.com/changelog/04-14-26) |
-| `copilot` | 未定位可执行文件 | 待实测 | [GitHub Copilot CLI 命令](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
-| `qwen` | 未定位可执行文件 | 待实测 | [Qwen Code CLI 命令](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/) |
-| `kimi` | 未定位可执行文件 | 待实测 | [Kimi Code CLI 交互指南](https://github.com/MoonshotAI/kimi-cli/blob/main/docs/en/guides/interaction.md) |
-| `kiro`（`kiro-cli`） | 未定位可执行文件 | 待实测。Crew Side Chat 文档不足以确认独立 CLI 可单帧消费 | [独立 CLI 命令](https://kiro.dev/docs/cli/reference/slash-commands/)、[Crew Side Chat](https://kiro.dev/changelog/crew/0-7/) |
-| `droid` | 未定位可执行文件 | 待实测 | [Droid CLI 命令](https://docs.factory.com/droid-cli/cli-reference) |
+| `copilot` | 官方 macOS ARM64 `1.0.124` 待安装 | npm 与 GitHub 下载均出现 `curl (28)`。npm 八段重试共收到 40,064,701 / 165,003,464 字节，无完整产物。官方 CLI 确认 `/btw` 为 `/ask` 别名，单帧门槛仍待实测 | [GitHub Copilot CLI 旁聊](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/ask-a-side-question) |
+| `qwen` | 官方 macOS ARM64 `0.29.9` | 默认启用备用屏，继续由安全门禁拒写；隔离配置 `ui.useTerminalBuffer=false` 时在 Bracketed Paste 普通屏下单次写入 53 字节。2 秒内出现专属 `│ /btw … │` 面板，固定回答与 HTTP 400 均经本机模拟服务复核，错误轮出现框内 `API error`，主输入保持空白 | [0.29.9 发布页](https://github.com/QwenLM/qwen-code/releases/tag/v0.29.9)、[Qwen Code 命令](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/) |
+| `kimi` | 官方 macOS ARM64 独立包 `1.52.0` | 普通屏启用 Bracketed Paste，两次单次写入 35 字节后均在 2 秒内独立显示 `╭─ btw · answering <1s`，本机模拟服务收到专用旁聊请求。普通消息无该面板；模拟 401 同窗出现 `Error code: 401`，未知命令返回 `Unknown slash command`。Native 门禁限制 `>=1.52.0, <2.0.0`；当前 Kimi Code 2.x 独立发行线继续走抽屉 | [1.52.0 独立包](https://github.com/MoonshotAI/kimi-cli/releases/tag/1.52.0)、[Kimi Code 现行发行](https://github.com/MoonshotAI/kimi-code/releases) |
+| `kiro`（`kiro-cli`） | 官方 macOS `3.10.2` 待安装 | 八段下载出现 `curl (28)`，共收到 39,828,629 / 274,844,044 字节。独立 CLI 命令文档尚无 `/btw`，PTY 待实测 | [独立 CLI 命令](https://kiro.dev/docs/cli/reference/slash-commands/)、[Crew Side Chat](https://kiro.dev/changelog/crew/0-7/) |
+| `droid` | 官方 macOS ARM64 `0.174.0` | 断点续传完成并通过官方 SHA-256 校验，`--version` 返回 `0.174.0`。隔离 PTY 启用 Bracketed Paste 且保持普通屏，随后提示 `Please login with your Factory account to continue.`，未进入聊天输入区，单帧旁聊待实测 | [Droid CLI 命令](https://docs.factory.com/droid-cli/cli-reference) |
 | `grok` | `1.0.106` | 两次在 `--no-alt-screen` 的空白新会话单帧写入 67 字节，独立显示 `╭─ /btw … [Esc]╮` 与 `Answering…`，2 秒内无报错，120 列回放通过 Arbiter 同款 Alacritty 终端解析。普通消息未出现旁聊面板，未知命令返回 `Unknown command:`，另一次旁聊触发服务端 `You are sending requests too quickly` 并纳入否定规则。默认备用屏幕继续零写入，存量 TOML 中已声明的旁聊配置继续优先 | [Grok Build 原生命令](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/04-slash-commands.md) |
-| `mimo` | 未定位可执行文件 | 待实测 | [MiMo Code /btw 上游实现讨论](https://github.com/XiaomiMiMo/MiMo-Code/pull/2051) |
-| `hermes` | 未定位可执行文件 | 待实测 | [Hermes Agent CLI 命令](https://hermesagent.com/docs/reference/slash-commands) |
+| `mimo` | 官方 macOS ARM64 `0.1.18` | 默认备用屏在已有主对话时可用单次 53 字节打开独立旁聊并发起一条本机请求，新会话 5 秒无回执。使用 `MIMOCODE_TUI_PLAIN=1` 切换普通屏后，Bracketed Paste 已启用，空白及尝试建立主对话的会话均无独立旁聊确认，保持 `DrawerOnly` | [0.1.18 发布页](https://github.com/XiaomiMiMo/MiMo-Code/releases/tag/v0.1.18)、[普通屏配置](https://github.com/XiaomiMiMo/MiMo-Code/blob/v0.1.18/packages/cli/src/cli/cmd/tui/util/terminal.ts) |
+| `hermes` | 官方源码发行版 `v1.0.2` 待安装 | 隔离环境成功安装 Python 3.14.7。源码包下载超时 `curl (28)`，收到 32,662,742 / 115,357,603 字节，未运行 CLI | [v1.0.2 发布页](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.2)、[Hermes Agent CLI 命令](https://hermesagent.com/docs/reference/slash-commands) |
 
 ## 3. Wave 2：PTY 终端内核与原生级渲染强化验收
 
@@ -61,7 +61,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | TC-W3-01 | 外科围栏、保格式同步、幂等与冲突保护 | `~/.codex/config.toml` 含手工注释及非受管同名 MCP `foo` | 1. 在资源库配置 Rule 与同名 MCP `foo` 及另一 MCP `bar`，点击「预览并同步」<br>2. 处理冲突后再次连续点击两次「同步」<br>3. 取消勾选并回滚 | `foo` 被拦截标记冲突（可选跳过/备份接管/改名）；`bar` 用 `toml_edit` 写入且原注释零破坏；第二次同步内容哈希一致零写盘；取消勾选后干净移除受管围栏与表键 |
 | TC-W3-02 | 多 Agent 覆盖（含 `mimo`/`hermes`）与 Skills 导入 | 本机存在或新建 `~/.mimo/` 与 `~/.hermes/` 目录 | 在资源库导入一个本地/Git Skill 及规则并勾选同步至 `claude`、`codex`、`mimo`、`hermes` | 目标路径均准确落盘受管文件并记入 `library_applied.json`，撤销后完整清理 |
-| TC-W3-03 | 纯文件 Memory 4 工具、BM25 降级、ONNX 检索与 Distill/Tidy | 未下载 ONNX 模型（随后再下载启用） | 1. 通过 `arbiter-ctl memory-mcp` 依次调用 `memory_save`（rule/fact 各 1 条）、`memory_search`、`memory_forget`、`memory_context`<br>2. 下载 ONNX 模型后再检索<br>3. 触发 Distill 提炼并检查 `library/memories/` 目录 | 未引入任何 `.sqlite` 文件，全部以 `<uuid>.md` 存放且自动分流 global/project；未下载模型无缝降级 BM25，下载后切换 hybrid；删除带 `deleted_at`；Distill 产出可审阅撤销 |
+| TC-W3-03 | 纯文件 Memory 4 工具、零 ONNX 纯词法 BM25 检索、筛选芯片与表单蒸馏 | 存在若干不同 `scope`/`kind`/`tags` 的纯文件记忆 | 1. 通过 `arbiter-ctl memory-mcp` 调用 `memory_save`（rule/fact 各 1 条）、`memory_search`、`memory_forget`、`memory_context`<br>2. 在 UI 按作用域/`kind`/标签芯片筛选、用中文 `kind` 下拉新增并打开 Distill 图形表单触发一次蒸馏及 Tidy 清理检查 `library/memories/` | 未引入任何 `.sqlite` 与 ONNX 模型/向量文件，`memory_search` 统一返回 `mode="bm25"`；全部以 `<uuid>.md` 存放并自动分流 global/project；无裸 JSON 文本框；Distill 候选可审阅撤销 |
 | TC-W3-04 | RTK 集成与 `arbiter-ctl library` CLI | 本机已安装 `rtk` | 1. 在资源库为 `claude` 开启 RTK Hook<br>2. 终端执行 `arbiter-ctl library rtk gain` 与 `arbiter-ctl library status`<br>3. 查看「用量」页 RTK 卡片 | Hook 写入受管追踪且 `rtk gain` JSON 正常解析并在用量页展示累计节省；关闭开关无痕移除 Hook |
 | TC-W3-05 | 共享与条件回退规则按宿主机外部 CLI 全覆盖判定、撤销重判与原字节保真 | 宿主机装有外部 `codex`/`hermes`/`opencode`（且测将 Arbiter 内 `opencode` 设为 `enabled=false`）；含带注释 JSONC 与 `~/.hermes/config.yaml` | 1. 无 `<proj>/AGENTS.md` 时仅勾 `claude` 同步规则 R1 并核验写入行为<br>2. 有 `AGENTS.md` 时仅勾 `codex`+`hermes` 同步规则 R2，再三方全勾 R3 写 `<proj>/AGENTS.md` 后撤销 `codex`（核验 JSONC/YAML 原字节 diff） | 无 `AGENTS.md` 时因宿主机外部 `opencode` 会回退读 `<proj>/CLAUDE.md`，即使 `enabled=false` 仍阻断 R1 直写 `CLAUDE.md` 改走隔离；R2 不写 `AGENTS.md`；R3 撤销 `codex` 立刻从 `AGENTS.md` 撤出并分流独享/隔离；JSONC/YAML 原注释 100% 不变 |
 
@@ -81,6 +81,18 @@
 
 | 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| TC-W5-01 | 白名单隔离与 E2EE 加密载荷验证 | 本机存在 `projects.json`、ONNX 模型/向量缓存、API Key 与 Memory | 配置本地加密包（及 WebDAV/Git/S3）后端，设置主密码执行导出/推送，解压或查看远端存储内容 | 远端仅见 `Argon2id + AES-256-GCM` 密文信封无明文 Key；`root_path`、ONNX 模型及向量索引均被严格排除；错误主密码解密失败且不毁坏本地文件 |
+| TC-W5-01 | 白名单隔离（含侧栏快捷偏好）与 E2EE 加密载荷验证 | 本机存在 `projects.json`、派生缓存、`app-prefs.json`（含 `rail_pinned_entries`）、API Key 与 Memory | 配置本地加密包（及 WebDAV/Git/S3）后端，设置主密码执行导出/推送，解压或查看远端存储内容 | 远端仅见 `Argon2id + AES-256-GCM` 密文信封无明文 Key；`root_path` 与本地派生缓存被严格排除，侧栏快捷入口偏好 `rail_pinned_entries` 完整纳入白名单；错密码解密失败不毁本地文件 |
 | TC-W5-02 | 双机并发增量合并与配置冲突备份解决 | 设备 A 与 B 已同步同一初始快照 | 1. 设备 A 新增 M1、软删 M2、修改规则 R1 并推送<br>2. 设备 B 离线新增 M3、修改同条 R1<br>3. 设备 B 执行拉取合并并处理 R1 冲突 | Memory 合并后同时包含 M1、M3 且保留 M2 的 tombstone 软删除；R1 生成备份至 `sync/conflicts/` 并弹出 Diff 三选一，确认后自动触发资源库 Apply 生效 |
 | TC-W5-03 | 强 CAS、WebDAV 强条件、S3 分片未决冲突传播及防复活水位线 | 准备强/弱条件 WebDAV 服务、无条件写 S3 桶（A/B/C 三机）及长期离线设备 D | 1. 并发推送强 CAS 与仅支持 `Last-Modified`/弱 ETag WebDAV<br>2. S3 分片下 A/B 并发改 R1 后，A 带未决冲突仅改无关 R2 并推送，随后第三台 C 首次拉取；最后 A 显式裁决 R1 推送<br>3. Tidy 推进水位线后 D 重连 | 弱条件 WebDAV 阻断不退化 `If-Unmodified-Since`；S3 分片 C 首次拉取自动同步 R2 且仍见 R1 两份并发候选（未被 A 掩盖），回读 `device_seq` 后才推基线，裁决推送后收敛；D 低于水位线不静默复活 |
+
+## 7. v3 增量修订验收（布局重构、资源库 6 页签、A1+B1 瘦身与 `grok` 修复）
+
+| 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| TC-V3-01 | 侧栏 1+4 横向底栏、LSP 角标回退与 42px Mini Rail | 侧栏调整至 `180px` 最小宽度并存在活跃 LSP Error | 1. 检查展开态底栏布局与 Tooltip<br>2. 在「设置 → 通用与外观」取消固定 `LSP` 并重排快捷项，随后点击「恢复默认」<br>3. 折叠侧栏验证 `42px` Mini Rail 与顶栏左侧 | 展开态最左固定「设置 (⚙)」，右侧最多 4 项单行等宽不换行截断；取消固定 `LSP` 时 Error 红点回退至「设置」图标；折叠态展示 `42px` Mini Rail 且顶栏无孤立齿轮 |
+| TC-V3-02 | 设置中心全量 9 项内嵌、`⌘,` 直达通用与供应商迁出 | 应用处于任意工作区看板页签 | 1. 按 `⌘,` 观察默认落点与左侧导航项<br>2. 点击菜单栏 `CLI / Agent 设置...`、`LSP 语言服务管理...`、`会话管理...` 与「设置 → 资源库 → 供应商与网关」<br>3. 切回工作区 | `⌘,` 直达 `General`（通用与外观）；左导航完整展示 9 项（「供应商与网关」位于资源库第 6 页签）；各菜单直达精准且切回工作区后释放全局大缓存 |
+| TC-V3-03 | 资源库去规则 6 页签、全图形表单与本机配置一键扫描导入 | 本机存在 `~/.claude/`、`~/.codex/`、`~/.grok/` 等原生配置（含已有指令/Skill/MCP） | 1. 打开「资源库 → 指令」查看无「规则」按钮与表单<br>2. 点击「扫描本机配置」预览勾选导入并使用 `cx.prompt_for_paths` 新增指令保存同步<br>3. 打开 Skills 与 MCP 编辑区查验无裸 JSON/逗号复合框 | 全程无裸 JSON 文本框、无「规则」界面；本机配置扫描成功预览并导入；保存同步后清晰显示各目标 Agent 实际写入路径与成功/跳过/冲突状态 |
+| TC-V3-04 | MCP 真实探测（Stdio/HTTP 回收边界）、逐工具 `alwaysLoad` 与零 ONNX 记忆筛选/表单蒸馏 | 备可运行 `stdio` 与 `SSE`/`Streamable HTTP` MCP Server（含敏感 Header/Env）、1 个故意阻塞不退出的 `stdio` 命令，及若干记忆条目 | 1. 在网关未常驻时于 MCP 页分别填好 `stdio` 与 `HTTP/SSE` 表单（含未保存草稿）点击真实连接探测（核查命令行参数不含敏感 Header/Env），展开 Tools 清单勾选单工具 `alwaysLoad`<br>2. 对故意阻塞 `stdio` 命令触发探测并等待超时/取消，随后 `ps` 检查子进程残留<br>3. 在「记忆」页按作用域/`kind`/标签芯片筛选、用中文 `kind` 下拉新增并打开表单化 Distill 执行一次 | 两种传输均经 `arbiter-ctl library mcp probe --stdin-json` 返回下游真实 Tool 名称与描述（不依赖网关常驻，凭据不入命令行），逐 Tool `alwaysLoad` 复选框可持久化并生效；探测结束或超时后 `stdio` 下游进程被彻底收割无孤儿/僵尸残留；记忆页全程无 SQLite 与 ONNX 依赖，蒸馏表单无裸 JSON 框 |
+| TC-V3-05 | RTK 结构化 KPI 卡片、用量页清理与供应商与网关第 6 页签 | 本机已安装 `rtk`（`rtk gain --format json` 返回数据） | 1. 打开「资源库 → RTK」与「用量」页对比查看 KPI 与对比条<br>2. 切至「资源库 → 供应商与网关」依次操作预设模板、结构化凭据、5 策略路由组与 Agent 一键接管开关 | RTK 展示 4 张 KPI 卡片与输入/输出对比条，「用量」页无原始 JSON 与「尚未接入 RTK 采集」矛盾占位；第 6 页签全程图形化组件完成配置无需手写 JSON |
+| TC-V3-06 | A1+B1 包体积瘦身与运行时 5 处内存/空转治理 | Release 构建完成并启动 Arbiter 观测未开网关与未开资源库待机态、及多终端滚动后切换工作区 | 1. 检查 Release 安装包体积及 `cargo tree -p arbiter-app -e features` / `cargo tree -p arbiter-library` / `cargo tree -p arbiter-ctl -e features`<br>2. 观测未开网关与资源库待机时的 CPU/轮询行为<br>3. 在多终端大量滚动后隐藏/切换工作区并退出全画布设置页 | 包体积显著回落（无 ONNX/`yaml-rust2`，`arbiter-library` 无 `reqwest`，`arbiter-app` 无 `arbiter-gateway feature "server"`/`hyper feature "server"`/`mlua feature "async"`，Release `strip` 生效）；待机无 2s 网关与 10s 资源库空转扫描、无每次探活重建 `sysinfo`；隐藏终端（缓存<=512行）与离开画布后内存及时回落 |
+| TC-V3-07 | `grok` Worktree 启动去除 `--add-dir` 与正常回车发送消息 | 准备含老版本 `extra_dir_args = ["--add-dir", "{{dir}}"]` 的 `~/.arbiter/providers/grok.toml` 与 Worktree 工作区 | 1. 启动 Arbiter（触发配置加载与自检 `--self-check`），核查 `~/.arbiter/providers/grok.toml`<br>2. 在 Worktree 工作区拉起 `grok` 终端，输入文本或命令按回车发送 | 老配置 `--add-dir` 被自动清理写回，`--self-check` 断言启动参数不含 `--add-dir`；`grok` 会话正常建立且回车消息立即发送并收到响应 |
