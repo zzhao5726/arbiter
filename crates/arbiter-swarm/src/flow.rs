@@ -565,6 +565,9 @@ pub struct WorkspaceFlowConfig {
     /// 挑刺阻塞自动回流修订的工作区独立最大轮次覆写（`None` 表示跟随全局默认）
     #[serde(default)]
     pub auto_critic_replan_max_rounds: Option<u32>,
+    /// 独立代码审查投递单调递增 ID 计数器（持久化，防重启重提撞号）
+    #[serde(default)]
+    pub next_review_dispatch_id: u64,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -591,6 +594,7 @@ impl Default for WorkspaceFlowConfig {
             next_critic_dispatch_id: 0,
             critic_dispatch_counts_by_agent: HashMap::new(),
             auto_critic_replan_max_rounds: None,
+            next_review_dispatch_id: 0,
         }
     }
 }
@@ -638,6 +642,9 @@ pub struct FlowTask {
     /// 最近一次进入 `Review` 态时是否已成功向独立代码审查终端自动投递审查交接包
     #[serde(default)]
     pub review_delivered: bool,
+    /// 当前有效审查投递的轮次令牌（`None` 表示无有效投递，存量无令牌投递会被自动失效）
+    #[serde(default)]
+    pub active_review_dispatch_id: Option<u64>,
     /// 提交审查时显式声明的本任务已确认改动文件列表
     #[serde(default)]
     pub submitted_files: Vec<String>,
@@ -1270,6 +1277,19 @@ pub fn merge_openspec_tasks_with_revision_ex(
     current_revision: u32,
     external_code_review: bool,
 ) -> MergeTasksOutcome {
+    merge_openspec_tasks_with_review_reservation(
+        md_tasks, overlay, default_reviewer, current_revision, external_code_review, |_, _| true,
+    )
+}
+
+pub(crate) fn merge_openspec_tasks_with_review_reservation(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+    current_revision: u32,
+    external_code_review: bool,
+    mut reserve_review: impl FnMut(&str, Option<&str>) -> bool,
+) -> MergeTasksOutcome {
     let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
     let mut old_by_norm: HashMap<String, String> = HashMap::new();
     let mut changed = false;
@@ -1295,6 +1315,10 @@ pub fn merge_openspec_tasks_with_revision_ex(
 
         let mut task = if let Some(mut prev) = matched {
             if prev.key != md.task_key || prev.group != md.group || prev.title != md.text {
+                if prev.active_review_dispatch_id.take().is_some() {
+                    prev.review_delivered = false;
+                    prev.reviewer = None;
+                }
                 changed = true;
             }
             prev.key = md.task_key.clone();
@@ -1304,6 +1328,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
             if is_manual && prev.reviewer.is_some() {
                 prev.reviewer = None;
                 prev.review_delivered = false;
+                prev.active_review_dispatch_id = None;
                 changed = true;
             }
             if is_manual
@@ -1317,6 +1342,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
                 prev.assignee = None;
                 prev.reviewer = None;
                 prev.review_delivered = false;
+                prev.active_review_dispatch_id = None;
                 prev.stop_hook_hint = false;
                 prev.updated_at = now;
                 changed = true;
@@ -1334,38 +1360,37 @@ pub fn merge_openspec_tasks_with_revision_ex(
                     .map(|r| r.trim().trim_start_matches('@'))
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if !is_manual
+                let reviewer_conflict = !is_manual
                     && clean_assignee.is_some()
-                    && clean_prev_reviewer == clean_assignee
-                {
-                    prev.reviewer = None;
-                    prev.review_delivered = false;
-                    changed = true;
-                }
+                    && clean_prev_reviewer == clean_assignee;
                 let clean_default_rev = default_reviewer
                     .map(|r| r.trim().trim_start_matches('@'))
                     .filter(|s| !s.is_empty());
                 let effective_rev = if is_manual {
                     None
                 } else {
-                    prev.reviewer
-                        .as_deref()
-                        .map(|r| r.trim().trim_start_matches('@'))
-                        .filter(|s| !s.is_empty())
+                    clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict)
                         .or(clean_default_rev)
                 };
                 let independent_rev =
                     effective_rev.filter(|r| clean_assignee.as_deref() != Some(*r));
                 let has_review_gate =
                     !is_manual && (external_code_review || independent_rev.is_some());
+                if has_review_gate && prev.status != SwarmTaskStatus::Review
+                    && external_code_review
+                    && !reserve_review(&prev.key, clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict))
+                {
+                    revert_done_keys.push(prev.key.clone());
+                    next_tasks.push(prev);
+                    continue;
+                }
+                if reviewer_conflict {
+                    prev.reviewer = None;
+                    prev.review_delivered = false;
+                    prev.active_review_dispatch_id = None;
+                    changed = true;
+                }
                 if !is_manual && prev.status == SwarmTaskStatus::Review {
-                    if prev.review_delivered
-                        && prev.reviewer.is_none()
-                        && independent_rev.is_some()
-                    {
-                        prev.reviewer = independent_rev.map(str::to_string);
-                        changed = true;
-                    }
                     if prev.stop_hook_hint {
                         prev.stop_hook_hint = false;
                         changed = true;
@@ -1373,8 +1398,9 @@ pub fn merge_openspec_tasks_with_revision_ex(
                     revert_done_keys.push(prev.key.clone());
                 } else if has_review_gate {
                     prev.status = SwarmTaskStatus::Review;
-                    prev.reviewer = independent_rev.map(str::to_string);
+                    prev.reviewer = None;
                     prev.review_delivered = false;
+                    prev.active_review_dispatch_id = None;
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
                     prev.history.push(FlowTaskEvent {
@@ -1389,6 +1415,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
                 } else {
                     prev.status = SwarmTaskStatus::Done;
                     prev.review_delivered = false;
+                    prev.active_review_dispatch_id = None;
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
                     changed = true;
@@ -1396,6 +1423,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
             } else if !md.done && prev.status == SwarmTaskStatus::Done {
                 prev.status = SwarmTaskStatus::Todo;
                 prev.review_delivered = false;
+                prev.active_review_dispatch_id = None;
                 prev.updated_at = now;
                 changed = true;
             }
@@ -1424,6 +1452,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
                 findings: Vec::new(),
                 escalated: false,
                 review_delivered: false,
+                active_review_dispatch_id: None,
                 submitted_files: Vec::new(),
                 submitted_commits: Vec::new(),
                 base_head_commits: HashMap::new(),
@@ -1688,6 +1717,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1717,6 +1747,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1739,6 +1770,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1772,6 +1804,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2103,6 +2136,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2214,6 +2248,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2266,6 +2301,7 @@ mod tests {
                     findings: Vec::new(),
                     escalated: false,
                     review_delivered: false,
+                    active_review_dispatch_id: None,
                     submitted_files: Vec::new(),
                     submitted_commits: Vec::new(),
                     base_head_commits: HashMap::new(),
@@ -2399,7 +2435,7 @@ mod tests {
         assert_eq!(outcome.newly_intercepted, vec!["1.1".to_string()]);
         assert_eq!(outcome.revert_done_keys, vec!["1.1".to_string()]);
         assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
-        assert_eq!(overlay.tasks[0].reviewer.as_deref(), Some("rev-1"));
+        assert_eq!(overlay.tasks[0].reviewer, None);
         assert!(!overlay.tasks[0].review_delivered);
         assert_eq!(overlay.tasks[0].history.len(), 1);
         assert_eq!(overlay.tasks[0].history[0].kind, "md_checked_pending_review");
@@ -2409,7 +2445,9 @@ mod tests {
         assert_eq!(overlay.tasks[2].reviewer, None);
 
         // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false，但仍纳入 revert_done_keys
+        overlay.tasks[0].reviewer = Some("rev-1".to_string());
         overlay.tasks[0].review_delivered = true;
+        overlay.tasks[0].active_review_dispatch_id = Some(1);
         let outcome_2 =
             merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
         assert!(!outcome_2.changed);

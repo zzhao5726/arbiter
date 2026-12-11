@@ -81,3 +81,22 @@
 #### Scenario: 压缩回合结束不误判为任务完成与实机 Stop Hook / 短暂空闲核验
 - **WHEN** 发送独立 `<cmd>\r` 后紧接着注入已排队提示词，`claude`/`agy` 在压缩回合结束时触发或不触发 Stop Hook（`IpcRequest::NotifyState { state: AgentState::Idle }`），或无 Stop Hook 的 `codex` 在压缩回合结束与排队提示词启动之间出现极短暂输出静默
 - **THEN** 系统绝不将压缩回合结束当成任务完成（`NotifyState(Idle)` 在 `hub.rs` 仅刷新 `AgentState::Idle`、开启 `1s` `stop_idle_grace` 缓冲并置可读 `stop_hook_hint`，从不触发 `Done`/`Review`/自动审查状态流转）；`codex` 静默判闲窗口（15s/30s）远大于回合切换间隙，即便偶发短暂 `Idle` 亦不触发任务完成且实测记录确认切换与调度行为是否可接受；对 `claude`/`agy` 压缩结束时是否发出 Stop Hook 置 `Idle` 及由此引起的入队消息提前出队动作（由 CLI 排队承接）须经实机核验并记录结论
+
+### Requirement: 并行开发收尾统一编译与无外部审查原子逐条勾选
+并行开发与分组派发 MUST 禁止同仓并发 Subagent 运行仓库编译，按当前就绪波次由主 Agent 按子仓统一编译 1 次。`spec done` MUST 拒外审、`[人工验收]` 且禁 `Auto` 续派；`spec done`/`spec reopen` 共用两阶段落盘与回滚，补偿失败 MUST 写内存与侧文件 `task_sync_quarantine.json` 跨重启阻断全部直接合并入口（含 `flow_sync_design_from_disk`），隔离期间拦截桌面审批/人工完成且仅经 `spec done`/`spec reopen`（含「重开待办」）双侧恢复后清除。
+
+#### Scenario: 无外部审查模式禁止并发编译、每收汇报即时 spec done 与统一编译失败 reopen 回退
+- **WHEN** 工作区未开启 `external_code_review` 并触发一键并行开发，主 Agent 异步并发派发多个实现 Subagent，各 Subagent 相继返回完成汇报（含绑定 `fix_task_key` 的缺陷修复任务）且最终统一编译暴露某任务错误
+- **THEN** 派发提示词（含短模式提示）明确禁止同仓并发 Subagent 运行仓库级编译命令；主 Agent 每收到一个 Subagent 汇报即刻单点执行 `arbiter-ctl spec done <task-key> "摘要"`（严禁攒到最后批量勾选或手改 `tasks.md`），即时勾选 `tasks.md` `[x]`、刷新看板并记录关联 Bug 的 `closed_by_direct_done` 直完成闭合；全量汇报汇总后主 Agent 按业务子仓执行一次统一编译（默认跳过测试）；发现错误立即对该任务执行 `arbiter-ctl spec reopen <task-key> "统一编译失败: ..."` 对称两阶段取消勾选回退待办并同步重开直完成闭合的关联 Bug（不影响人工或外审关闭 Bug），修复并重跑统一编译通过后重新调 `spec done`，最后再发起独立只读复审
+
+#### Scenario: 外部审查模式禁止并发编译并按就绪波次统一编译通过后逐项 spec submit 解锁依赖
+- **WHEN** 工作区已开启 `external_code_review` 并触发存在任务依赖（如 `A -> B`）的一键并行开发，主 Agent 并发拉起当前就绪波次实现 Subagent
+- **THEN** 长短双模式提示词均禁止并发 Subagent 各自执行仓库级编译，并明确按就绪波次循环推进：当前就绪波次编码汇聚后由主 Agent 按受影响业务子仓统一编译一次（默认跳过测试），编译通过后逐项执行 `arbiter-ctl spec submit <task-key> "改动与校验摘要"`（严禁预先手改 `[x]`），待外部 Reviewer `arbiter-ctl spec approve` 置 `Done` 解锁下游依赖任务 `B`（满足 `flow_claim_task` 前置依赖校验）后再进入下一就绪波次，不因等待全量编码而卡死跨波次认领
+
+#### Scenario: arbiter-ctl spec done 与 spec reopen 两方向可信守卫、写失败补偿及跨重启全入口隔离
+- **WHEN** 在以下场景调用 `arbiter-ctl spec done <task-key>` 或 `spec reopen <task-key>`：(a) 外审启用时调 `spec done`、任意终端/脚本（含伪造 `ARBITER_AGENT_NAME=human`/空串）对 `[人工验收]` 调 `spec done`，或 `AdvanceMode::Auto` 下对普通 AI 任务调 `spec done`；(b) 两方向触发真实父目录只读故障（阶段 1 `tasks.md`、阶段 2 `flows/`）；(c) 在同一个长驻服务进程内通过写入工作区哨兵 `<ws_dir>/.debug-task-sync-fault` 复现两方向「阶段 2 写失败 + 补偿回滚失败」，同进程依次触发普通 `tasks.md` 刷新、`spec status`、`arbiter-ctl spec sync-design` 以及桌面「通过勾选」「人工标记完成」「拍板通过」，随后删除哨兵并经 `spec done` / `spec reopen`（或「重开待办」）恢复；(d) 在侧文件 `task_sync_quarantine.json` 落盘后重启服务进程，重启后首次触发普通对账与 `spec sync-design`，再删除哨兵并重跑命令
+- **THEN** (a) 外审启用拒入、IPC 对 `[人工验收]` 无条件拒绝（仅桌面端走 `flow_manual_complete_task`）、`AdvanceMode::Auto` 不自动续派；(b) 阶段 1 失败双侧零改动，阶段 2 失败时已翻转 `tasks.md` 对称回滚且零脏内存、零 `notify_ui()`；(c) 同一进程内补偿失败后返回复合错误（若连侧文件不可写则追加禁止重启告警）、不提交内存且落盘 `task_sync_quarantine.json`，恢复前 `sync_and_get_flow_tasks_inner`、`spec status` 与 `flow_sync_design_from_disk` 均严格保留原任务、历史与关联 Bug 原状，且桌面 `flow_approve_task`/`flow_manual_complete_task`/`flow_resolve_escalation` 均立即报错指引先用 `spec done`/`spec reopen`（或「重开待办」）恢复（零修改状态）；删除哨兵经 `spec done`/`spec reopen`（或「重开待办」）同进程重跑即幂等收敛、清除内存与侧文件并恢复桌面审批/完成能力；(d) 落盘侧文件后重启服务进程，首次对账与 `spec sync-design` 仍受隔离保护，删哨兵重试后双侧收敛并删除 `task_sync_quarantine.json`
+
+#### Scenario: 分组派发提示词按本次已派发就绪任务统一编译并解锁下游依赖
+- **WHEN** 看板执行分组派发（`SwarmHub::flow_dispatch_group`，仅派发 `!is_task_blocked` 的当前就绪任务 `ready_keys`）分别针对开启与关闭 `external_code_review` 的工作区生成派发消息
+- **THEN** 提示词均无「整组收尾」措辞且严格限定本次已派发就绪任务（禁止逐项或并发跑仓级编译）：开启外部审查时指导本次已派发就绪任务编码汇聚后按子仓统一编译 1 次、逐项 `arbiter-ctl spec submit <task-key> "摘要"`（禁手改 `[x]`），待 `spec approve` 置 `Done` 解锁组内依赖项后再推进下一就绪波次；关闭外部审查时指导本次就绪任务每完成一项即 `spec done`、本波次统一编译 1 次，失败项调 `spec reopen`（同步重开直完成 Bug）修复后再推进下游依赖

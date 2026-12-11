@@ -434,6 +434,8 @@ pub fn render_workspace_rail(
                             let p_open = proj_path_menu.clone();
                             let p_copy = proj_path_menu.display().to_string();
                             let p_name = proj_name_menu.clone();
+                            let p_close_name = proj_name_menu.clone();
+                            let weak_close = weak_proj.clone();
 
                             menu.item(
                                 PopupMenuItem::new("协同与规范设置...")
@@ -495,6 +497,21 @@ pub fn render_workspace_rail(
                                                 this.copy_text_to_clipboard(
                                                     p_copy.clone(),
                                                     "项目路径",
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("一键关闭项目下打开的会话...")
+                                    .icon(LucideIcon::X)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(ent) = weak_close.upgrade() {
+                                            ent.update(cx, |this, cx| {
+                                                this.open_rail_close_project_sessions(
+                                                    pid_menu,
+                                                    &p_close_name,
                                                     cx,
                                                 );
                                             });
@@ -817,6 +834,7 @@ fn render_workspace_block(
     };
     let ws_drag_name = ws.name.clone();
     let ws_rename_name = ws.name.clone();
+    let ws_close_name = ws.name.clone();
     let ws_prompt_menu = ws.system_prompt.clone();
     let weak_ws = app_weak.clone();
     let ws_drag_bg = theme.accent.opacity(0.8);
@@ -827,6 +845,8 @@ fn render_workspace_block(
     let session_cnt = rail_sessions.len();
     let is_multi_ws = app.rail_multiselect_ws == Some(ws.id);
     let has_badges = session_cnt > 0;
+    // 实时打开中会话数（仅 hub 实时终端，绝不含未恢复工作区 saved_terminals 快照）
+    let open_live_cnt = app.hub.workspace_terminals(ws.id).len();
 
     let ws_menu_key = format!("ws:{}", ws.id);
     let ws_hover_key = ws_menu_key.clone();
@@ -1040,6 +1060,30 @@ fn render_workspace_block(
                                     })),
                             ),
                     )
+                    .when(open_live_cnt > 0, |el| {
+                        el.child(
+                            div()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "ws-close-sessions-{}",
+                                        ws.id
+                                    )))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(LucideIcon::X)
+                                    .tooltip("一键关闭此工作空间打开中的会话")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_rail_close_workspace_sessions(
+                                            wid,
+                                            &ws_close_name,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1052,12 +1096,14 @@ fn render_workspace_block(
                                         let dir_open = eff_dir.clone();
                                         let dir_copy = eff_dir.display().to_string();
                                         let ws_name_menu = ws_rename_name.clone();
+                                        let ws_close_menu = ws_rename_name.clone();
                                         let ws_prompt_cur = ws_prompt_menu.clone();
                                         let weak0 = weak_ws.clone();
                                         let weak1 = weak_ws.clone();
                                         let weak2 = weak_ws.clone();
                                         let weak3 = weak_ws.clone();
                                         let weak4 = weak_ws.clone();
+                                        let weak_close = weak_ws.clone();
 
                                         menu = menu
                                             .item(
@@ -1106,6 +1152,22 @@ fn render_workspace_block(
                                                         if let Some(ent) = weak_refresh.upgrade() {
                                                             ent.update(cx, |this, cx| {
                                                                 this.refresh_rail_native_sessions_manual(cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("一键关闭会话...")
+                                                    .icon(LucideIcon::X)
+                                                    .disabled(open_live_cnt == 0)
+                                                    .on_click(move |_, _, cx| {
+                                                        if let Some(ent) = weak_close.upgrade() {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.open_rail_close_workspace_sessions(
+                                                                    wid,
+                                                                    &ws_close_menu,
+                                                                    cx,
+                                                                );
                                                             });
                                                         }
                                                     }),

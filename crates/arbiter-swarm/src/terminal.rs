@@ -1382,7 +1382,55 @@ fn build_term_runtime(
 }
 
 /// 托管原生交互式 CLI 终端实例（Local portable-pty 或 Hosted arbiter-pty-host + alacritty_terminal）
+#[derive(Default)]
+struct BusinessPtyGate {
+    state: Mutex<BusinessPtyGateState>,
+    close_decided: Condvar,
+}
+
+#[derive(Default)]
+struct BusinessPtyGateState {
+    close: PtyCloseState,
+    writes: usize,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum PtyCloseState {
+    #[default]
+    Open,
+    Preparing,
+    Closing,
+}
+
+/// Admit a business write without holding any mutex across PTY I/O or callbacks.
+struct BusinessPtyWrite<'a>(&'a BusinessPtyGate);
+
+impl<'a> BusinessPtyWrite<'a> {
+    fn begin(gate: &'a BusinessPtyGate) -> Result<Self> {
+        let mut state = gate
+            .close_decided
+            .wait_while(gate.state.lock().map_err(|_| anyhow::anyhow!("PTY 写入状态锁异常"))?, |state| {
+                state.close == PtyCloseState::Preparing
+            })
+            .map_err(|_| anyhow::anyhow!("PTY 写入状态锁异常"))?;
+        if state.close == PtyCloseState::Closing {
+            return Err(PasteInjectError::TerminalExited.into());
+        }
+        state.writes += 1;
+        Ok(Self(gate))
+    }
+}
+
+impl Drop for BusinessPtyWrite<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut gate) = self.0.state.lock() {
+            gate.writes -= 1;
+        }
+    }
+}
+
 pub struct ManagedTerminal {
+    business_pty_gate: Arc<BusinessPtyGate>,
     workspace_id: Mutex<Uuid>,
     pub agent_name: String,
     pub role: String,
@@ -1540,6 +1588,7 @@ impl ManagedTerminal {
         let expects_bracketed_paste = cfg.provider_id != "shell";
 
         Ok(Arc::new(Self {
+            business_pty_gate: Arc::default(),
             workspace_id: Mutex::new(cfg.workspace_id),
             agent_name: cfg.agent_name,
             role: cfg.role,
@@ -1698,6 +1747,7 @@ impl ManagedTerminal {
         );
 
         Ok(Arc::new(Self {
+            business_pty_gate: Arc::default(),
             workspace_id: Mutex::new(cfg.workspace_id),
             agent_name: cfg.agent_name,
             role: cfg.role,
@@ -1917,6 +1967,7 @@ impl ManagedTerminal {
         let spawned_at = Instant::now();
 
         Ok(Arc::new(Self {
+            business_pty_gate: Arc::default(),
             workspace_id: Mutex::new(meta.workspace_id),
             agent_name: meta.agent_name,
             role: meta.role,
@@ -2417,6 +2468,33 @@ impl ManagedTerminal {
             .unwrap_or(AgentState::Exited)
     }
 
+    /// Called under the workspace lock. An admitted write counts as running even
+    /// before I/O completes; closing prevents any later admissions.
+    pub(crate) fn try_prepare_close(&self, include_running: bool) -> Option<bool> {
+        let mut gate = self.business_pty_gate.state.lock().ok()?;
+        let state = self.state.lock().ok()?;
+        let running = !matches!(state.state, AgentState::Idle | AgentState::Exited)
+            || gate.writes != 0
+            || (state.state != AgentState::Exited
+                && self.paste_submitting.load(Ordering::Acquire));
+        if gate.close != PtyCloseState::Open || (running && !include_running) {
+            return None;
+        }
+        gate.close = PtyCloseState::Preparing;
+        Some(running)
+    }
+
+    pub(crate) fn finish_close_preparation(&self, committed: bool) {
+        if let Ok(mut gate) = self.business_pty_gate.state.lock() {
+            if committed {
+                gate.close = PtyCloseState::Closing;
+            } else if gate.close == PtyCloseState::Preparing {
+                gate.close = PtyCloseState::Open;
+            }
+            self.business_pty_gate.close_decided.notify_all();
+        }
+    }
+
     pub fn set_explicit_state(&self, new_state: AgentState) {
         if let Ok(mut guard) = self.state.lock() {
             guard.state = new_state;
@@ -2623,7 +2701,14 @@ impl ManagedTerminal {
                 return Ok(false);
             }
         }
-        apply_user_input_inner(&self.state, &self.writer, &self.revision, bytes, is_submit)
+        apply_user_input_inner(
+            &self.state,
+            &self.writer,
+            &self.revision,
+            &self.business_pty_gate,
+            bytes,
+            is_submit,
+        )
     }
 
     /// 人类手动键盘输入（返回 true 表示本次输入包含普通提交回车，可用于重置自动跳数）
@@ -2802,6 +2887,9 @@ impl ManagedTerminal {
         let Ok(_write_guard) = self.write_queue_lock.acquire() else {
             return false;
         };
+        let Ok(_business_write) = BusinessPtyWrite::begin(&self.business_pty_gate) else {
+            return false;
+        };
         {
             let Ok(guard) = self.state.lock() else {
                 return false;
@@ -2826,12 +2914,16 @@ impl ManagedTerminal {
             );
             return false;
         }
+        if self.agent_state() == AgentState::Idle {
+            self.set_explicit_state(AgentState::Busy);
+        }
         true
     }
 
     /// 通过串行写队列与 Bracketed Paste / 单行落盘指针协议注入消息并动态延迟发送回车
     pub fn inject_bracketed_paste(&self, message: String) -> Result<()> {
         let write_guard = self.write_queue_lock.acquire()?;
+        let _business_write = BusinessPtyWrite::begin(&self.business_pty_gate)?;
         if self.draft_dirty_needs_manual_check.load(Ordering::Acquire) {
             return Err(anyhow::Error::new(
                 PasteInjectError::DraftDirtyManualCheckRequired,
@@ -2910,6 +3002,7 @@ impl ManagedTerminal {
         self.revision.fetch_add(1, Ordering::Relaxed);
 
         let state_ref = self.state.clone();
+        let gate_ref = self.business_pty_gate.clone();
         let writer_ref = self.writer.clone();
         let dirty_flag_ref = self.draft_dirty_needs_manual_check.clone();
         let rev_ref = self.revision.clone();
@@ -2924,12 +3017,23 @@ impl ManagedTerminal {
             if !alive_ref.load(Ordering::SeqCst) {
                 return;
             }
+            let Ok(_business_write) = BusinessPtyWrite::begin(&gate_ref) else {
+                return;
+            };
             let submit_ok = writer_ref.write_bytes(b"\r").is_ok();
             if submit_ok {
+                if let Ok(mut state) = state_ref.lock()
+                    && state.state == AgentState::Idle
+                {
+                    state.state = AgentState::Busy;
+                    state.last_output_at = Instant::now();
+                    state.stop_idle_at = None;
+                }
                 finish_paste_critical_state(
                     &state_ref,
                     &writer_ref,
                     &rev_ref,
+                    &gate_ref,
                     &deferred_ref,
                     &submitting_ref,
                     None,
@@ -2958,6 +3062,7 @@ impl ManagedTerminal {
         F2: FnOnce(std::result::Result<(), PasteInjectError>) + Send + 'static,
     {
         let write_guard = self.write_queue_lock.acquire()?;
+        let _business_write = BusinessPtyWrite::begin(&self.business_pty_gate)?;
         if self.draft_dirty_needs_manual_check.load(Ordering::Acquire) {
             return Err(anyhow::Error::new(
                 PasteInjectError::DraftDirtyManualCheckRequired,
@@ -3045,6 +3150,7 @@ impl ManagedTerminal {
         };
 
         let state_ref = self.state.clone();
+        let gate_ref = self.business_pty_gate.clone();
         let writer_ref = self.writer.clone();
         let alive_ref = self.alive.clone();
         let rev_ref = self.revision.clone();
@@ -3102,6 +3208,7 @@ impl ManagedTerminal {
                     &state_ref,
                     &writer_ref,
                     &rev_ref,
+                    &gate_ref,
                     &deferred_ref,
                     &submitting_ref,
                     Some(&active_commit_ref),
@@ -3110,7 +3217,13 @@ impl ManagedTerminal {
                 );
             };
 
-            if aborted {
+            // on_before_submit takes the workspace lock. Admit the final write
+            // only after that callback returns, then recheck cancellation.
+            let business_write = (!aborted)
+                .then(|| BusinessPtyWrite::begin(&gate_ref).ok())
+                .flatten()
+                .filter(|_| !cancel_flag.load(Ordering::Acquire));
+            let Some(business_write) = business_write else {
                 if !alive_ref.load(Ordering::SeqCst) {
                     clear_critical_state(true);
                     rev_ref.fetch_add(1, Ordering::Relaxed);
@@ -3128,7 +3241,9 @@ impl ManagedTerminal {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.clone())
                     .unwrap_or_else(|| DEFAULT_CLEAR_DRAFT_SEQ.to_vec());
-                let clear_io_ok = writer_ref.write_bytes(&clear_seq).is_ok();
+                let clear_io_ok = BusinessPtyWrite::begin(&gate_ref)
+                    .and_then(|_write| writer_ref.write_bytes(&clear_seq))
+                    .is_ok();
 
                 let mut draft_clear_confirmed = false;
                 if clear_io_ok {
@@ -3165,8 +3280,7 @@ impl ManagedTerminal {
                     on_commit_result(Err(PasteInjectError::CancelledDraftUnclear));
                 }
                 return;
-            }
-
+            };
             let submit_res = writer_ref.write_bytes(b"\r");
 
             match submit_res {
@@ -3180,6 +3294,7 @@ impl ManagedTerminal {
                         guard.stop_idle_at = None;
                     }
                     clear_critical_state(false);
+                    drop(business_write);
                     rev_ref.fetch_add(1, Ordering::Relaxed);
                     submitting_guard.disarm();
                     drop(write_guard);
@@ -3187,6 +3302,7 @@ impl ManagedTerminal {
                 }
                 Err(e) => {
                     clear_critical_state(true);
+                    drop(business_write);
                     dirty_flag_ref.store(true, Ordering::Release);
                     rev_ref.fetch_add(1, Ordering::Relaxed);
                     submitting_guard.disarm();
@@ -3387,6 +3503,8 @@ impl ManagedTerminal {
     }
 
     pub fn kill(&self) {
+        self.finish_close_preparation(true);
+        self.cancel_active_paste_commit();
         self.detached.store(false, Ordering::SeqCst);
         match &self.backend {
             TerminalBackend::Local { child, .. } => {
@@ -3826,9 +3944,11 @@ fn apply_user_input_inner(
     state: &Arc<Mutex<TermState>>,
     writer: &TerminalWriter,
     revision: &Arc<AtomicU64>,
+    gate: &BusinessPtyGate,
     bytes: &[u8],
     is_submit: bool,
 ) -> Result<bool> {
+    let _business_write = BusinessPtyWrite::begin(gate)?;
     if let Ok(mut guard) = state.lock() {
         guard.term.scroll_display(Scroll::Bottom);
         if bytes.contains(&0x03) {
@@ -3847,6 +3967,14 @@ fn apply_user_input_inner(
         }
     }
     writer.write_bytes(bytes)?;
+    if is_submit
+        && let Ok(mut guard) = state.lock()
+        && guard.state == AgentState::Idle
+    {
+        guard.state = AgentState::Busy;
+        guard.last_output_at = Instant::now();
+        guard.stop_idle_at = None;
+    }
     revision.fetch_add(1, Ordering::Relaxed);
     Ok(is_submit)
 }
@@ -3892,6 +4020,7 @@ fn finish_paste_critical_state(
     state_ref: &Arc<Mutex<TermState>>,
     writer_ref: &TerminalWriter,
     rev_ref: &Arc<AtomicU64>,
+    gate: &BusinessPtyGate,
     deferred_ref: &Arc<Mutex<Vec<(Vec<u8>, bool)>>>,
     submitting_ref: &Arc<AtomicBool>,
     active_commit_ref: Option<&Arc<Mutex<Option<PasteCommitToken>>>>,
@@ -3929,7 +4058,7 @@ fn finish_paste_critical_state(
             std::mem::take(&mut *q)
         };
         for (bytes, is_submit) in batch {
-            let _ = apply_user_input_inner(state_ref, writer_ref, rev_ref, &bytes, is_submit);
+            let _ = apply_user_input_inner(state_ref, writer_ref, rev_ref, gate, &bytes, is_submit);
         }
     }
 }

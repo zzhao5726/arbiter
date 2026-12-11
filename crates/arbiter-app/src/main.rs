@@ -100,11 +100,20 @@ impl Render for ArbiterApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_pending_image_evictions(cx);
         crate::image_cache::flush_all_pending_image_drops(window, cx);
-        let cur_spec_seq = self.hub.spec_change_seq();
-        if cur_spec_seq != self.last_seen_spec_seq {
-            self.last_seen_spec_seq = cur_spec_seq;
-            self.reload_discovery_records_for_active_ws();
+        let rail_spec_seq = self.hub.spec_change_seq();
+        let rail_spec_changed = rail_spec_seq != self.last_seen_rail_spec_seq;
+        if rail_spec_changed && !self.rail_spec_scanning {
+            self.last_seen_rail_spec_seq = rail_spec_seq;
             self.refresh_rail_spec_overview(cx);
+        }
+        if (rail_spec_changed
+            || self.last_requested_openspec_ws_seq.map(|(ws_id, _)| ws_id)
+                != self.active_workspace_id)
+            && self
+                .active_workspace_id
+                .map(|ws_id| (ws_id, self.hub.workspace_spec_seq(ws_id)))
+                != self.last_requested_openspec_ws_seq
+        {
             self.refresh_openspec_snapshot(cx);
         }
         let cur_repo_seq = self.hub.repo_change_seq();
@@ -649,7 +658,7 @@ impl Render for ArbiterApp {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     if this.attachment_image_preview.is_some() {
                         this.clear_attachment_image_preview();
@@ -659,7 +668,15 @@ impl Render for ArbiterApp {
                         this.close_mermaid_lightbox(cx);
                         cx.notify();
                         cx.stop_propagation();
+                    } else if this.pending_rail_close_sessions.take().is_some() {
+                        // 在终端子视图处理前消费 Esc，避免透传 PTY。
+                        cx.notify();
+                        cx.stop_propagation();
                     }
+                } else if this.pending_rail_close_sessions.is_some()
+                    && this.is_terminal_focused(window, cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -922,6 +939,7 @@ impl Render for ArbiterApp {
                     && !this.show_unsaved_exit_modal
                     && !this.show_busy_exit_modal
                     && this.pending_rail_delete_sessions.is_empty()
+                    && this.pending_rail_close_sessions.is_none()
                     && !this.show_sessions_modal
                     && !this.show_usage_modal
                     && this.rename_target.is_none()

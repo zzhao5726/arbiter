@@ -31,7 +31,8 @@ use crate::state::{
     ArbiterApp, BatchMergeOutcomeStatus, CliFilterTab, CommitTemplateContext,
     DiscoveryEditorViewMode, ExitTerminalPolicy, ForceDeleteWorkspacePrompt, GitOpsBatchMode,
     NewRequirementMode, PendingDeleteBranchTarget, PendingExitIntent, PendingRepoRemoveConfirm,
-    ProviderModelsEditorState, RenameTarget, RichBriefTarget, compose_brief_with_attachments,
+    ProviderModelsEditorState, RailCloseSessionsScope, RenameTarget, RichBriefTarget,
+    compose_brief_with_attachments,
     is_image_preview_file, is_valid_cli_model_id_input, provider_supports_effort_flag,
     provider_supports_model_flag, render_commit_template, resolve_markdown_image_source,
 };
@@ -180,6 +181,7 @@ pub fn render_modal_overlay(
         && app.pending_delete_fs_target.is_none()
         && app.rename_target.is_none()
         && app.pending_rail_delete_sessions.is_empty()
+        && app.pending_rail_close_sessions.is_none()
         && !app.show_cli_settings
         && !app.show_lsp_settings
         && !app.show_cli_edit_modal
@@ -214,6 +216,8 @@ pub fn render_modal_overlay(
         Some(render_provider_models_editor_modal(app, &ed, cx))
     } else if !app.pending_rail_delete_sessions.is_empty() {
         Some(render_rail_delete_session_modal(app, cx))
+    } else if app.pending_rail_close_sessions.is_some() {
+        Some(render_rail_close_sessions_modal(app, cx))
     } else if app.rename_target.is_some() {
         Some(render_rename_modal(app, cx))
     } else if app.pending_specs_modal_project_id.is_some() {
@@ -10840,6 +10844,272 @@ fn render_rail_delete_session_modal(
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_delete_rail_sessions(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 目录级一键关闭打开中会话确认弹窗（design.md §4.17.2：状态分桶、Shell 提示与仅运行中防误关守卫）
+fn render_rail_close_sessions_modal(
+    app: &mut ArbiterApp,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let tokens = ui_tokens::UiTokens::from_theme(&theme);
+    let Some(pending) = app.pending_rail_close_sessions.as_ref() else {
+        return div().into_any_element();
+    };
+    let finished_count = pending.items.iter().filter(|i| !i.running).count();
+    let running_count = pending.items.len() - finished_count;
+    let has_shell = pending.items.iter().any(|i| i.provider_id == "shell");
+    let include_running = pending.include_running;
+    let closable_count = if include_running {
+        pending.items.len()
+    } else {
+        finished_count
+    };
+    let confirm_disabled = closable_count == 0;
+    let only_running = finished_count == 0 && running_count > 0;
+    let danger = ui_tokens::semantic_danger(&theme);
+    let warning = tokens.warning.fg;
+    let title_text = match &pending.scope {
+        RailCloseSessionsScope::Workspace(_) => {
+            format!("一键关闭「{}」打开中的会话？", pending.scope_label)
+        }
+        RailCloseSessionsScope::Project(_) => {
+            format!("一键关闭「{}」项目下打开的会话？", pending.scope_label)
+        }
+    };
+
+    let mut preview_box = v_flex()
+        .p_3()
+        .gap_1p5()
+        .rounded_md()
+        .bg(ui_tokens::card_surface_bg(&theme))
+        .border_1()
+        .border_color(theme.border);
+    for item in pending
+        .items
+        .iter()
+        .filter(|item| include_running || !item.running)
+        .take(8)
+    {
+        let dot_color = if item.running {
+            warning
+        } else {
+            theme.muted_foreground
+        };
+        preview_box = preview_box.child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_family("Menlo")
+                        .text_color(if item.running {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(format!("@{}", item.agent_name)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(format!("{} · {}", item.title, item.ws_name)),
+                ),
+        );
+    }
+    if closable_count > 8 {
+        preview_box = preview_box.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("... 以及另外 {} 个", closable_count - 8)),
+        );
+    }
+    if confirm_disabled {
+        preview_box = preview_box.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("暂无已执行完毕的会话，请勾选下方选项纳入执行中的会话"),
+        );
+    }
+
+    v_flex()
+        .id("modal-rail-close-sessions-card")
+        .relative()
+        .occlude()
+        .w(px(520.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(LucideIcon::X).size(px(16.)).text_color(danger))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title_text),
+                        ),
+                )
+                .child(
+                    Button::new("modal-rail-close-x")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_rail_close_sessions = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("已执行完毕 {finished_count}")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(warning),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(warning)
+                                .child(format!("正在执行中 {running_count}")),
+                        ),
+                ),
+        )
+        .child(preview_box)
+        .when(running_count > 0, |el| {
+            el.child(
+                h_flex()
+                    .id("modal-rail-close-include-running")
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(p) = this.pending_rail_close_sessions.as_mut() {
+                            p.include_running = !p.include_running;
+                        }
+                        cx.notify();
+                    }))
+                    .child(render_modern_checkbox(include_running, &theme))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(format!("同时关闭正在执行中的会话 ({running_count})")),
+                    ),
+            )
+        })
+        .when(has_shell, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(warning)
+                    .child("纯 Shell 终端关闭后无历史记录可恢复"),
+            )
+        })
+        .when(include_running && running_count > 0, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(danger)
+                    .child("将中断正在执行的终端，并将其绑定的「进行中 / 待审查」看板任务释放回「待办」"),
+            )
+        })
+        .when(only_running && !include_running, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(danger)
+                    .child("当前所有打开中的会话均在执行中，请勾选上方选项后确认关闭"),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("modal-rail-close-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_rail_close_sessions = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("modal-rail-close-confirm")
+                        .danger()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::X)
+                        .disabled(confirm_disabled)
+                        .label(format!("确认关闭 ({closable_count})"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_rail_close_sessions(window, cx);
                         })),
                 ),
         )

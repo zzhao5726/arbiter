@@ -247,7 +247,12 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
             } else {
                 Some(note_parts.join(" "))
             };
-            Ok(IpcRequest::TaskUpdate { id, status, note })
+            Ok(IpcRequest::TaskUpdate {
+                id,
+                status,
+                note,
+                review_dispatch_id: None,
+            })
         }
         other => bail!("未知 task 子命令: {other}"),
     }
@@ -419,19 +424,35 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                 .get(1)
                 .map(|s| s.trim().trim_start_matches('#').to_string())
                 .filter(|s| !s.is_empty())
-                .context("用法: arbiter-ctl spec approve <task-key> [\"审查通过结论\"]")?;
-            let note_raw = args[2..].join(" ").trim().to_string();
+                .context("用法: arbiter-ctl spec approve <task-key> [\"审查通过结论\"] [--review-dispatch-id <id>]")?;
+            let mut note_parts = Vec::new();
+            let mut review_dispatch_id: Option<u64> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if let Some(raw) = take_review_dispatch_id_flag(args, &mut i)? {
+                    review_dispatch_id = Some(raw);
+                } else {
+                    note_parts.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            let note_raw = note_parts.join(" ").trim().to_string();
             let note = (!note_raw.is_empty()).then_some(note_raw);
-            Ok(IpcRequest::SpecApprove { key, note })
+            Ok(IpcRequest::SpecApprove {
+                key,
+                note,
+                review_dispatch_id,
+            })
         }
         "reject" => {
             let key = args
                 .get(1)
                 .map(|s| s.trim().trim_start_matches('#').to_string())
                 .filter(|s| !s.is_empty())
-                .context("用法: arbiter-ctl spec reject <task-key> \"具体修改意见\" [--finding file:line:msg]")?;
+                .context("用法: arbiter-ctl spec reject <task-key> \"具体修改意见\" [--finding file:line:msg] [--review-dispatch-id <id>]")?;
             let mut note_parts = Vec::new();
             let mut findings = Vec::new();
+            let mut review_dispatch_id: Option<u64> = None;
             let mut i = 2;
             while i < args.len() {
                 if args[i] == "--finding" || args[i] == "-f" {
@@ -439,6 +460,8 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                         findings.push(parse_cli_finding(raw, findings.len() + 1));
                     }
                     i += 2;
+                } else if let Some(raw) = take_review_dispatch_id_flag(args, &mut i)? {
+                    review_dispatch_id = Some(raw);
                 } else {
                     note_parts.push(args[i].clone());
                     i += 1;
@@ -452,6 +475,7 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                 key,
                 note,
                 findings,
+                review_dispatch_id,
             })
         }
         "amend" => {
@@ -522,6 +546,20 @@ fn take_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<
     } else {
         Ok(None)
     }
+}
+
+/// 解析审查轮次令牌 `--review-dispatch-id <id>`（兼容别名 `--dispatch-id` 与 `--flag=value` 形式）
+fn take_review_dispatch_id_flag(args: &[String], i: &mut usize) -> Result<Option<u64>> {
+    for flag in ["--review-dispatch-id", "--dispatch-id"] {
+        if let Some(raw) = take_flag_value(args, i, flag)? {
+            return Ok(Some(
+                raw.trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("{flag} 无效: {raw}"))?,
+            ));
+        }
+    }
+    Ok(None)
 }
 
 fn push_csv_items(dst: &mut Vec<String>, raw: &str) {
@@ -1338,8 +1376,8 @@ fn print_help() {
   arbiter-ctl spec add "任务" [--group "组"] [--to @终端] [--reviewer @审查] [--depends 1.1] [--bug <id>]
   arbiter-ctl spec claim <task-key>                      认领任务（防多实现终端撞单）
   arbiter-ctl spec submit <task-key> ["改动说明"] [--files <p1,p2>] [--commits <sha1,sha2>]  提交审查（自动唤醒审查终端）
-  arbiter-ctl spec approve <task-key> ["通过结论"]       审查通过（自动勾选 tasks.md）
-  arbiter-ctl spec reject <task-key> "意见" [--finding file:line:msg]  审查打回并记录结构化意见
+  arbiter-ctl spec approve <task-key> ["通过结论"] [--review-dispatch-id <id>]  审查通过（自动勾选 tasks.md，须携带审查投递令牌）
+  arbiter-ctl spec reject <task-key> "意见" [--finding file:line:msg] [--review-dispatch-id <id>]  审查打回并记录结构化意见（须携带审查投递令牌）
   arbiter-ctl spec critic pass|block "<结论>" [--dispatch-id <id>] [--change <key>] [--proposal-version <v>] [--design-revision <rev>]  上报方案挑刺结论
   arbiter-ctl spec bug add <标题...> [--severity P0..P3] [--task <key>] [--body <md>|--stdin] [--attach <path>...]
                                                         登记测试缺陷
