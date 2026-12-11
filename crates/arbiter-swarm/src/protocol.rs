@@ -226,6 +226,9 @@ pub enum IpcRequest {
         status: SwarmTaskStatus,
         #[serde(default)]
         note: Option<String>,
+        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
+        #[serde(default)]
+        review_dispatch_id: Option<u64>,
     },
     Send {
         target: String,
@@ -285,12 +288,18 @@ pub enum IpcRequest {
         key: String,
         #[serde(default)]
         note: Option<String>,
+        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
+        #[serde(default)]
+        review_dispatch_id: Option<u64>,
     },
     SpecReject {
         key: String,
         note: String,
         #[serde(default)]
         findings: Vec<crate::flow::ReviewFinding>,
+        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
+        #[serde(default)]
+        review_dispatch_id: Option<u64>,
     },
     SpecAmend {
         reason: String,

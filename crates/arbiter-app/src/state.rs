@@ -1233,6 +1233,36 @@ impl RailSessionEntry {
     }
 }
 
+/// 目录级一键关闭打开中会话的作用域（工作空间级 / 根项目级聚合）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RailCloseSessionsScope {
+    Workspace(WorkspaceId),
+    Project(ProjectId),
+}
+
+/// 目录级一键关闭的单个实时打开会话候选（仅来自 `hub.workspace_terminals` 实时终端）
+#[derive(Clone)]
+pub struct RailCloseSessionCandidate {
+    pub ws_id: WorkspaceId,
+    pub ws_name: String,
+    pub agent_name: String,
+    pub provider_id: String,
+    pub title: String,
+    /// 是否处于正在执行中桶（Busy / Starting / WaitingApproval）
+    pub running: bool,
+    /// 确认时提交预览中同一实例，不能按名称重查。
+    terminal: Arc<ManagedTerminal>,
+}
+
+/// 目录级一键关闭打开中会话的待确认弹窗状态
+#[derive(Clone)]
+pub struct PendingRailCloseSessions {
+    pub scope: RailCloseSessionsScope,
+    pub scope_label: String,
+    pub include_running: bool,
+    pub items: Vec<RailCloseSessionCandidate>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardSessionChoice {
     /// 兼容旧版「跟随角色」占位（运行时等价于新建首选 AI 会话）
@@ -2636,7 +2666,8 @@ pub struct ArbiterApp {
     pub terminal_focus_handles: HashMap<(WorkspaceId, String), FocusHandle>,
     pub terminal_views: HashMap<(WorkspaceId, String), Entity<TerminalView>>,
     pub terminal_font_size: f32,
-    pub last_seen_spec_seq: u64,
+    pub last_seen_rail_spec_seq: u64,
+    pub last_requested_openspec_ws_seq: Option<(WorkspaceId, u64)>,
     pub last_seen_repo_seq: u64,
     pub busy_repo_ops: HashSet<(WorkspaceId, String)>,
     pub pending_paused_resume_workspaces: HashMap<WorkspaceId, (Option<String>, Option<AnyWindowHandle>)>,
@@ -2960,6 +2991,7 @@ pub struct ArbiterApp {
     pub rail_selected_keys: HashSet<String>,
     pub rail_select_anchor: Option<(WorkspaceId, usize)>,
     pub pending_rail_delete_sessions: Vec<RailSessionEntry>,
+    pub pending_rail_close_sessions: Option<PendingRailCloseSessions>,
     pub show_sessions_modal: bool,
     pub sessions_loading: bool,
     pub discovered_sessions: Vec<NativeCliSession>,
@@ -4140,7 +4172,9 @@ impl ArbiterApp {
             terminal_focus_handles: HashMap::new(),
             terminal_views: HashMap::new(),
             terminal_font_size,
-            last_seen_spec_seq: hub.spec_change_seq(),
+            last_seen_rail_spec_seq: hub.spec_change_seq(),
+            last_requested_openspec_ws_seq: active_workspace_id
+                .map(|ws_id| (ws_id, hub.workspace_spec_seq(ws_id))),
             last_seen_repo_seq: hub.repo_change_seq(),
             busy_repo_ops: HashSet::new(),
             pending_paused_resume_workspaces: HashMap::new(),
@@ -4443,6 +4477,7 @@ impl ArbiterApp {
             rail_selected_keys: HashSet::new(),
             rail_select_anchor: None,
             pending_rail_delete_sessions: Vec::new(),
+            pending_rail_close_sessions: None,
             show_sessions_modal: false,
             sessions_loading: false,
             discovered_sessions: Vec::new(),
@@ -4551,6 +4586,7 @@ impl ArbiterApp {
     fn schedule_background_refresh(&self, cx: &mut Context<Self>) {
         let hub = self.hub.clone();
         let wakeup = self.ui_wakeup_signal.clone();
+        let mut last_spec_wakeup_seq = self.last_seen_rail_spec_seq;
         cx.spawn(async move |this, cx| {
             let mut last_seq: u64 = 0;
             let mut last_activity_at = Instant::now();
@@ -4626,9 +4662,11 @@ impl ArbiterApp {
                             });
                         }
                         let dirty_ws = hub.take_dirty_spec_workspaces();
-                        let cur_spec_seq = hub.spec_change_seq();
-                        if cur_spec_seq != app.last_seen_spec_seq {
-                            app.last_seen_spec_seq = cur_spec_seq;
+                        // 全局序号由 render 在真正启动侧栏扫描时消费。
+                        let spec_seq = hub.spec_change_seq();
+                        if spec_seq != last_spec_wakeup_seq {
+                            last_spec_wakeup_seq = spec_seq;
+                            cx.notify();
                         }
                         app.process_pending_code_reviews(cx);
                         if last_ws_id != app.active_workspace_id {
@@ -4972,6 +5010,8 @@ impl ArbiterApp {
                                 if !active_refreshed
                                     && dirty_ws.contains(&ws_id)
                                     && !app.openspec_loading
+                                    && app.last_requested_openspec_ws_seq
+                                        != Some((ws_id, hub.workspace_spec_seq(ws_id)))
                                 {
                                     app.refresh_openspec_snapshot(cx);
                                     active_refreshed = true;
@@ -5981,6 +6021,7 @@ impl ArbiterApp {
             || self.show_unsaved_exit_modal
             || self.show_busy_exit_modal
             || !self.pending_rail_delete_sessions.is_empty()
+            || self.pending_rail_close_sessions.is_some()
             || self.show_sessions_modal
             || self.show_usage_modal
             || self.rename_target.is_some()
@@ -9274,11 +9315,37 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.hub.close_terminal(ws_id, &agent_name);
+        self.reconcile_closed_terminals_ui(
+            ws_id,
+            std::slice::from_ref(&agent_name),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// 同步收敛单个或批量关闭后的派发、分屏与焦点状态。
+    fn reconcile_closed_terminals_ui(
+        &mut self,
+        ws_id: WorkspaceId,
+        closed_names: &[String],
+        persist_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if closed_names.is_empty() {
+            return;
+        }
+        let target_closed = |dispatch: &OpenSpecDispatchState| {
+            dispatch
+                .target_agent
+                .as_ref()
+                .is_some_and(|target| closed_names.contains(target))
+        };
         if self
             .board_req_dispatch_state
             .get(&ws_id)
-            .and_then(|ds| ds.target_agent.as_deref())
-            == Some(agent_name.as_str())
+            .is_some_and(target_closed)
             && let Some(prev) = self.board_req_dispatch_state.remove(&ws_id)
             && prev.active_phase.as_deref() == Some("amend_explore")
         {
@@ -9288,8 +9355,7 @@ impl ArbiterApp {
         if self
             .board_dispatch_state
             .get(&ws_id)
-            .and_then(|ds| ds.target_agent.as_deref())
-            == Some(agent_name.as_str())
+            .is_some_and(target_closed)
             && let Some(prev) = self.board_dispatch_state.remove(&ws_id)
             && is_plan_write_phase(prev.active_phase.as_deref())
         {
@@ -9306,32 +9372,74 @@ impl ArbiterApp {
         if self
             .board_apply_dispatch_state
             .get(&ws_id)
-            .and_then(|ds| ds.target_agent.as_deref())
-            == Some(agent_name.as_str())
+            .is_some_and(target_closed)
         {
             self.board_apply_dispatch_state.remove(&ws_id);
         }
-        self.terminal_focus_handles
-            .remove(&(ws_id, agent_name.clone()));
-        self.terminal_views.remove(&(ws_id, agent_name.clone()));
+        // 焦点句柄与视图按 (ws_id, agent_name) 隔离，任何分支均可安全清理
+        for name in closed_names {
+            self.terminal_focus_handles.remove(&(ws_id, name.clone()));
+            self.terminal_views.remove(&(ws_id, name.clone()));
+        }
+        let remaining = self.hub.workspace_terminals(ws_id);
+        let active_closed = self.active_workspace_id == Some(ws_id)
+            && self
+                .active_terminal
+                .as_ref()
+                .is_some_and(|active| closed_names.contains(active));
+        let cache_hit = self
+            .ws_active_terminal_cache
+            .get(&ws_id)
+            .is_some_and(|cached| closed_names.contains(cached));
+        let next_active = if active_closed && !persist_focus {
+            remaining
+                .iter()
+                .find(|term| term.is_focused())
+                .or_else(|| remaining.first())
+        } else {
+            remaining.first()
+        };
+        if cache_hit || active_closed {
+            match next_active {
+                Some(t) => {
+                    self.ws_active_terminal_cache
+                        .insert(ws_id, t.agent_name.clone());
+                }
+                None => {
+                    self.ws_active_terminal_cache.remove(&ws_id);
+                }
+            }
+        }
+        if self.active_workspace_id != Some(ws_id) {
+            cx.notify();
+            return;
+        }
         if self
             .collab_pair_names
             .as_ref()
-            .is_some_and(|(a, b)| a == &agent_name || b == &agent_name)
+            .is_some_and(|(a, b)| closed_names.iter().any(|n| n == a || n == b))
         {
             self.collab_pair_names = None;
         }
-        if self.review_target.as_deref() == Some(agent_name.as_str()) {
+        if self
+            .review_target
+            .as_ref()
+            .is_some_and(|target| closed_names.contains(target))
+        {
             self.review_target = None;
         }
-        let remaining = self.hub.workspace_terminals(ws_id);
         let live_cnt = remaining.iter().filter(|t| t.is_alive()).count();
         if live_cnt < 2 {
             self.terminal_layout = TerminalLayout::Single;
         }
-        if self.active_terminal.as_deref() == Some(agent_name.as_str()) {
-            let next_active = remaining.first().map(|t| t.agent_name.clone());
-            self.activate_workspace_terminal(ws_id, next_active.clone());
+        if active_closed {
+            let next_active = next_active.map(|t| t.agent_name.clone());
+            // 批量关闭在 hub 的同一次快照写入中已同步焦点。
+            if persist_focus {
+                self.activate_workspace_terminal(ws_id, next_active.clone());
+            } else {
+                self.active_terminal = next_active.clone();
+            }
             if let Some(next_name) = next_active {
                 let fh = self.ensure_terminal_focus_handle(ws_id, &next_name, cx);
                 fh.focus(window, cx);
@@ -9405,6 +9513,7 @@ impl ArbiterApp {
         self.show_sessions_modal = false;
         self.pending_delete_session = None;
         self.pending_rail_delete_sessions.clear();
+        self.pending_rail_close_sessions = None;
         self.show_usage_modal = false;
         self.show_git_ops_modal = false;
         self.git_ops_pending_delete = None;
@@ -15306,6 +15415,138 @@ impl ArbiterApp {
         cx.notify();
     }
 
+    /// 收集目录级一键关闭候选：仅取 `hub.workspace_terminals` 实时打开终端，
+    /// 按 `AgentState` 分桶（`Idle | Exited` = 已执行完毕，其余 = 正在执行中）
+    fn collect_rail_close_candidates(
+        &self,
+        targets: &[(WorkspaceId, String)],
+    ) -> Vec<RailCloseSessionCandidate> {
+        let mut items = Vec::new();
+        for (ws_id, ws_name) in targets {
+            for t in self.hub.workspace_terminals(*ws_id) {
+                let running = !matches!(t.agent_state(), AgentState::Idle | AgentState::Exited);
+                items.push(RailCloseSessionCandidate {
+                    ws_id: *ws_id,
+                    ws_name: ws_name.clone(),
+                    agent_name: t.agent_name.clone(),
+                    provider_id: t.provider_id.clone(),
+                    title: t.display_title(),
+                    running,
+                    terminal: t,
+                });
+            }
+        }
+        items
+    }
+
+    /// 工作空间级入口：一键关闭该工作空间当前打开中的实时会话
+    pub fn open_rail_close_workspace_sessions(
+        &mut self,
+        ws_id: WorkspaceId,
+        ws_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.collect_rail_close_candidates(&[(ws_id, ws_name.to_string())]);
+        if items.is_empty() {
+            self.set_notice(true, "当前目录暂无打开中的会话", cx);
+            return;
+        }
+        self.close_all_modals();
+        self.pending_rail_close_sessions = Some(PendingRailCloseSessions {
+            scope: RailCloseSessionsScope::Workspace(ws_id),
+            scope_label: ws_name.to_string(),
+            include_running: false,
+            items,
+        });
+        cx.notify();
+    }
+
+    /// 根项目级聚合入口：聚合该项目下全部虚拟工作空间与 Worktree 的实时打开会话
+    pub fn open_rail_close_project_sessions(
+        &mut self,
+        project_id: ProjectId,
+        project_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<(WorkspaceId, String)> = self
+            .workspaces_for_project(project_id)
+            .into_iter()
+            .map(|w| (w.id, w.name))
+            .collect();
+        let items = self.collect_rail_close_candidates(&targets);
+        if items.is_empty() {
+            self.set_notice(true, "当前项目暂无打开中的会话", cx);
+            return;
+        }
+        self.close_all_modals();
+        self.pending_rail_close_sessions = Some(PendingRailCloseSessions {
+            scope: RailCloseSessionsScope::Project(project_id),
+            scope_label: project_name.to_string(),
+            include_running: false,
+            items,
+        });
+        cx.notify();
+    }
+
+    /// 按工作区将预览实例提交给 hub，依据实际关闭结果逐一收敛 UI。
+    pub fn confirm_rail_close_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(PendingRailCloseSessions {
+            include_running,
+            items,
+            ..
+        }) = self.pending_rail_close_sessions.take()
+        else {
+            return;
+        };
+        let mut groups: Vec<(WorkspaceId, String, Vec<Arc<ManagedTerminal>>)> = Vec::new();
+        for item in items {
+            if item.running && !include_running {
+                continue;
+            }
+            match groups.iter_mut().find(|(wid, _, _)| *wid == item.ws_id) {
+                Some((_, _, terminals)) => terminals.push(item.terminal),
+                None => groups.push((item.ws_id, item.ws_name, vec![item.terminal])),
+            }
+        }
+        let mut closed_total = 0usize;
+        let mut closed_running = 0usize;
+        let mut failures = Vec::new();
+        for (ws_id, ws_name, candidates) in groups {
+            let closed = match self
+                .hub
+                .close_terminals_batch(ws_id, &candidates, include_running)
+            {
+                Ok(closed) => closed,
+                Err(err) => {
+                    failures.push(format!("「{ws_name}」：{err:#}"));
+                    continue;
+                }
+            };
+            closed_total += closed.len();
+            closed_running += closed.iter().filter(|(_, running)| *running).count();
+            let closed_names: Vec<_> = closed.into_iter().map(|(name, _)| name).collect();
+            self.reconcile_closed_terminals_ui(ws_id, &closed_names, false, window, cx);
+        }
+        self.rail_sessions_cache_hash = 0;
+        let has_failures = !failures.is_empty();
+        if closed_total == 0 && !has_failures {
+            self.set_notice(true, "没有可关闭的打开中会话", cx);
+            return;
+        }
+        let mut summary = if closed_total == 0 {
+            "未关闭任何会话".to_string()
+        } else if closed_running > 0 {
+            format!("已关闭 {closed_total} 个会话（含 {closed_running} 个运行中）")
+        } else {
+            format!("已关闭 {closed_total} 个已执行完毕会话")
+        };
+        if has_failures {
+            summary.push_str("；以下工作区关闭失败：");
+            summary.push_str(&failures.join("；"));
+        }
+        self.set_notice(has_failures, summary, cx);
+    }
+
     pub fn confirm_delete_rail_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let targets = std::mem::take(&mut self.pending_rail_delete_sessions);
         if targets.is_empty() {
@@ -15526,6 +15767,7 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         let Some(ws) = self.active_workspace() else {
+            self.last_requested_openspec_ws_seq = None;
             self.openspec_snapshot = None;
             self.openspec_snapshot_ws_id = None;
             self.board_overview_changes.clear();
@@ -15545,6 +15787,12 @@ impl ArbiterApp {
         let Some((ws_cwd, mounted, root_dir)) = self.active_workspace_ctx_paths() else {
             return;
         };
+        let seq_before_read = self.hub.workspace_spec_seq(ws.id);
+        let request_ws_seq = Some((ws.id, seq_before_read));
+        if request_ws_seq != self.last_requested_openspec_ws_seq {
+            self.last_requested_openspec_ws_seq = request_ws_seq;
+            self.reload_discovery_records_for_active_ws();
+        }
         let flow_cfg = self.hub.workspace_flow_config(ws.id);
         let pref_root = self
             .openspec_selected_root
@@ -15578,7 +15826,6 @@ impl ArbiterApp {
             .or_else(|| flow_cfg.change_id.clone());
         self.openspec_refresh_seq = self.openspec_refresh_seq.wrapping_add(1);
         let req_seq = self.openspec_refresh_seq;
-        let seq_before_read = self.hub.spec_change_seq();
         self.openspec_loading = true;
         cx.notify();
 
@@ -18592,14 +18839,7 @@ impl ArbiterApp {
             match self.hub.validate_pending_code_review(&req) {
                 PendingCodeReviewDecision::Drop => continue,
                 PendingCodeReviewDecision::MarkUndelivered { reason } => {
-                    self.hub.flow_mark_review_undelivered_for_change(
-                        req.workspace_id,
-                        &req.change_key,
-                        &req.task_key,
-                        Some(req.expected_revision),
-                        Some(req.expected_review_rounds),
-                        &reason,
-                    );
+                    self.hub.fail_pending_code_review(&req, &reason);
                     continue;
                 }
                 PendingCodeReviewDecision::Ready => {}
@@ -18654,40 +18894,19 @@ impl ArbiterApp {
                             ),
                         );
                     }
-                    if let Err(e) = self.hub.flow_deliver_code_review_for_change_with_pre_compact(
-                        req.workspace_id,
-                        &req.change_key,
-                        &req.task_key,
+                    if let Err(e) = self.hub.deliver_pending_code_review(
+                        &req,
                         &agent,
-                        &req.actor,
-                        req.review_msg,
-                        Some(req.expected_revision),
-                        Some(req.expected_review_rounds),
-                        req.is_auto,
                         reused_review.then_some(StageSlot::Critic),
                     ) {
-                        self.hub.flow_mark_review_undelivered_for_change(
-                            req.workspace_id,
-                            &req.change_key,
-                            &req.task_key,
-                            Some(req.expected_revision),
-                            Some(req.expected_review_rounds),
-                            &format!("{e:#}"),
-                        );
+                        self.hub.fail_pending_code_review(&req, &format!("{e:#}"));
                     }
                 }
                 None => {
                     let reason = spawn_err.unwrap_or_else(|| {
                         "后台拉起专属代码审查会话失败，请检查模型配置或手动派发".to_string()
                     });
-                    self.hub.flow_mark_review_undelivered_for_change(
-                        req.workspace_id,
-                        &req.change_key,
-                        &req.task_key,
-                        Some(req.expected_revision),
-                        Some(req.expected_review_rounds),
-                        &reason,
-                    );
+                    self.hub.fail_pending_code_review(&req, &reason);
                 }
             }
         }
@@ -34883,6 +35102,7 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            active_review_dispatch_id: None,
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),

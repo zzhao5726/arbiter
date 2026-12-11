@@ -166,9 +166,27 @@ pub fn find_subrepo_change_dir(
     change_slug: &str,
     change_id: Option<&str>,
 ) -> Option<PathBuf> {
+    find_subrepo_change_dir_inner(repo_path, change_slug, change_id, false).ok().flatten()
+}
+
+/// Verdicts cannot use the board's first-match fallback for an ambiguous change directory.
+pub fn find_review_subrepo_change_dir(
+    repo_path: &Path,
+    change_slug: &str,
+    change_id: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    find_subrepo_change_dir_inner(repo_path, change_slug, change_id, true)
+}
+
+fn find_subrepo_change_dir_inner(
+    repo_path: &Path,
+    change_slug: &str,
+    change_id: Option<&str>,
+    unique_fallback: bool,
+) -> Result<Option<PathBuf>> {
     let slug = change_slug.trim();
     if slug.is_empty() {
-        return None;
+        return Ok(None);
     }
     let changes_dir = repo_path.join("openspec").join("changes");
     if let Some(cid) = change_id.map(str::trim).filter(|s| !s.is_empty())
@@ -176,17 +194,26 @@ pub fn find_subrepo_change_dir(
     {
         let with_id = changes_dir.join(format!("{slug}-{cid}"));
         if with_id.is_dir() {
-            return Some(with_id);
+            return Ok(Some(with_id));
         }
     }
     let exact = changes_dir.join(slug);
     if exact.is_dir() {
-        return Some(exact);
+        return Ok(Some(exact));
     }
     let prefix = format!("{slug}-");
-    let entries = fs::read_dir(&changes_dir).ok()?;
+    let entries = match fs::read_dir(&changes_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("读取变更目录失败: {}", changes_dir.display())),
+    };
     let mut matched: Option<PathBuf> = None;
-    for e in entries.flatten() {
+    for entry in entries {
+        let e = match entry {
+            Ok(e) => e,
+            Err(e) if unique_fallback => return Err(e.into()),
+            Err(_) => continue,
+        };
         let p = e.path();
         if !p.is_dir() {
             continue;
@@ -196,11 +223,16 @@ pub fn find_subrepo_change_dir(
             continue;
         }
         if name.starts_with(&prefix) {
+            if unique_fallback && matched.is_some() {
+                bail!("变更 {slug} 的子仓目录有歧义: {}", changes_dir.display());
+            }
             matched = Some(p);
-            break;
+            if !unique_fallback {
+                break;
+            }
         }
     }
-    matched
+    Ok(matched)
 }
 
 /// 解析业务子仓内用于落盘/查找的变更目录路径（优先命中已存在目录，否则按规范拼接）
@@ -1451,6 +1483,31 @@ fn parse_tasks_markdown_str(raw: &str) -> Vec<OpenSpecTaskItem> {
     items
 }
 
+/// 审查结论按看板使用的任务键定位，校验标题、分组和勾选状态。
+pub fn check_openspec_review_task(
+    path: &Path,
+    key: &str,
+    title: &str,
+    group: &str,
+    mark_done: bool,
+) -> Result<()> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", path.display()))?;
+    let rows = parse_tasks_markdown_str(&raw);
+    let mut matches = rows.iter().filter(|row| row.task_key == key);
+    let row = matches.next().with_context(|| format!("tasks.md 中没有唯一任务 #{key}"))?;
+    if matches.next().is_some() || row.text != title || row.group != group || row.done {
+        bail!("tasks.md 中任务 #{key} 的标题、分组或勾选状态已变更，或任务编号有歧义");
+    }
+    if mark_done {
+        let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
+        let checked = lines[row.line_idx].replacen("[ ]", "[x]", 1);
+        lines[row.line_idx] = &checked;
+        arbiter_workspace::atomic_write_bytes(path, lines.concat().as_bytes(), false)?;
+    }
+    Ok(())
+}
+
 fn find_task_line_index(lines: &[String], task_key: &str, fallback_text: &str) -> Option<usize> {
     let mut seen_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut norm_match: Option<usize> = None;
@@ -1581,32 +1638,91 @@ pub fn append_openspec_task(
         .context("写入任务后解析失败")
 }
 
-/// 原地更新 tasks.md 中指定任务文案（保留完成状态与缩进）
+/// 更新 tasks.md 的指定任务文案并返回该行解析后的任务（含去重键）。
 pub fn edit_openspec_task_by_key(
     tasks_path: &Path,
     task_key: &str,
     fallback_text: &str,
     new_text: &str,
-) -> Result<()> {
+) -> Result<OpenSpecTaskItem> {
     let clean = new_text.trim();
     if clean.is_empty() {
         bail!("任务内容不能为空");
     }
     let raw = fs::read_to_string(tasks_path)
         .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
-    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let lines: Vec<String> = raw.lines().map(str::to_string).collect();
     let idx = find_task_line_index(&lines, task_key, fallback_text)
         .with_context(|| format!("未在 tasks.md 中定位到任务: {task_key}"))?;
-    let (indent, bullet, done, _) =
-        parse_task_line(&lines[idx]).context("目标行不是标准 Markdown 任务项")?;
-    let mark = if done { "x" } else { " " };
-    lines[idx] = format!("{indent}{bullet} [{mark}] {clean}");
-    let mut out = lines.join("\n");
-    if raw.ends_with('\n') || raw.is_empty() {
-        out.push('\n');
+    let out = render_openspec_task_edit(&raw, idx, clean)?;
+    let edited = parse_tasks_markdown_str(&out)
+        .into_iter()
+        .find(|item| item.line_idx == idx)
+        .context("编辑任务后解析失败")?;
+    arbiter_workspace::atomic_write_bytes(tasks_path, out.as_bytes(), false)?;
+    Ok(edited)
+}
+
+/// 在清单写入前验证原任务身份及其他行的解析键，返回校验过的完整清单。
+pub fn prepare_openspec_task_edit(
+    tasks_path: &Path,
+    task_key: &str,
+    old_title: &str,
+    old_group: &str,
+    new_title: &str,
+) -> Result<(OpenSpecTaskItem, String)> {
+    if new_title.contains(['\n', '\r']) {
+        bail!("任务文案必须为单行");
     }
-    fs::write(tasks_path, out)?;
-    Ok(())
+    let raw = fs::read_to_string(tasks_path)
+        .with_context(|| format!("读取 tasks.md 失败: {}", tasks_path.display()))?;
+    let before = parse_tasks_markdown_str(&raw);
+    let mut matches = before.iter().filter(|item| item.task_key == task_key);
+    let original = matches
+        .next()
+        .with_context(|| format!("tasks.md 中未找到任务 #{task_key}"))?;
+    if matches.next().is_some() || original.text != old_title || original.group != old_group {
+        bail!("任务 #{task_key} 的任务键、标题或分组已变化，请刷新后重试");
+    }
+
+    let out = render_openspec_task_edit(&raw, original.line_idx, new_title)?;
+    let after = parse_tasks_markdown_str(&out);
+    let edited = after
+        .iter()
+        .find(|item| item.line_idx == original.line_idx)
+        .context("编辑任务后解析失败")?;
+    let key_conflict = after
+        .iter()
+        .filter(|item| item.task_key == edited.task_key)
+        .count()
+        != 1;
+    let other_keys_changed = before.len() != after.len()
+        || before.iter().zip(&after).any(|(old, new)| {
+            old.line_idx != original.line_idx
+                && (old.line_idx != new.line_idx || old.task_key != new.task_key)
+        });
+    if key_conflict || other_keys_changed {
+        bail!("编辑会使任务键产生歧义，请保留原编号，或使用不改变其他任务身份的编号");
+    }
+    Ok((edited.clone(), out))
+}
+
+fn render_openspec_task_edit(raw: &str, idx: usize, clean: &str) -> Result<String> {
+    let mut lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    let old_line = lines[idx];
+    let (indent, bullet, done, _) =
+        parse_task_line(old_line).context("目标行不是标准 Markdown 任务项")?;
+    let mark = if done { "x" } else { " " };
+    let ending = if old_line.ends_with("\r\n") {
+        "\r\n"
+    } else if old_line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let edited = format!("{indent}{bullet} [{mark}] {clean}{ending}");
+    lines[idx] = &edited;
+    Ok(lines.concat())
 }
 
 /// 从 tasks.md 删除指定任务行
