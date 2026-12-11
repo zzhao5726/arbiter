@@ -179,11 +179,8 @@ fn has_external_proposal_drift(app: &ArbiterApp) -> bool {
     app.external_proposal_drift.as_ref().is_some_and(|d| {
         d.local_drifted
             || !d.diff_unified.trim().is_empty()
-            || d.remote_probe.as_ref().is_some_and(|p| {
-                p.behind_count > 0
-                    || p.default_branch_behind_count > 0
-                    || !p.default_branch_proposal_diff.trim().is_empty()
-            })
+            || d.has_upstream_update()
+            || d.has_default_branch_update()
     })
 }
 
@@ -424,24 +421,29 @@ pub(crate) fn render_design_view(
         ),
     ];
 
-    let subbar_el = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
-
     let is_drifted = has_active_change
         && (is_proposal_design_drifted(&overlay) || has_external_proposal_drift(app));
-    let drift_banner = if is_drifted && dispatch_bar.is_none() {
-        Some(subbar::render_drift_banner(
-            "design-proposal-drift-banner",
-            &tokens.warning,
-            "需求已变 · 需增量同步",
-            "增量同步",
-            |this, window, cx| {
-                this.trigger_incremental_design_recompute(window, cx);
-            },
-            cx,
-        ))
+    let right_slot = if is_drifted {
+        Some(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .text_xs()
+                        .text_color(tokens.warning.fg)
+                        .child(div().size(px(5.0)).rounded_full().bg(tokens.warning.fg))
+                        .child("需求已变"),
+                )
+                .children(right_slot)
+                .into_any_element(),
+        )
     } else {
-        None
+        right_slot
     };
+    let subbar_el = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
 
     let feedback_bar = app.task_design_feedback_context.clone().map(|fb| {
         let note_tip = fb.note.trim().to_string();
@@ -584,7 +586,6 @@ pub(crate) fn render_design_view(
         .min_h(px(0.))
         .overflow_hidden()
         .child(subbar_el)
-        .when_some(drift_banner, |el, banner| el.child(banner))
         .when_some(stale_overall_banner, |el, banner| el.child(banner))
         .when_some(feedback_bar, |el, bar| el.child(bar))
         .when_some(dispatch_bar, |el, bar| el.child(bar))
@@ -1220,11 +1221,16 @@ fn render_critic_detail_pane(
                 .items_center()
                 .child(
                     Button::new("design-critic-mark-pass")
-                        .secondary()
+                        .primary()
                         .with_size(Size::XSmall)
                         .icon(LucideIcon::Check)
                         .label("标为通过")
-                        .disabled(!has_active_change || critic_in.verdict_ok() || critic_in.plan_revising)
+                        .disabled(
+                            !has_active_change
+                                || critic_in.verdict_ok()
+                                || critic_in.running
+                                || critic_in.plan_revising,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_design_critic_reviewed(Some(current_design_ver), cx);
                         })),

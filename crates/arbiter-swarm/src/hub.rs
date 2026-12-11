@@ -10605,6 +10605,33 @@ impl SwarmHub {
         Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &skey).clone()
     }
 
+    pub fn flow_set_pending_amend_explore(
+        &self,
+        workspace_id: Uuid,
+        expected_change: &str,
+        pending: Option<crate::flow::PendingAmendExplore>,
+    ) -> Result<()> {
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Hub 锁异常: {error}"))?;
+        let ws = map.entry(workspace_id).or_default();
+        let cfg = Self::ensure_flow_config_locked(&self.arbiter_home, workspace_id, ws);
+        anyhow::ensure!(
+            cfg.active_change.as_deref() == Some(expected_change),
+            "当前变更已切换，无法保存影响探索上下文"
+        );
+        let key = active_overlay_key(&cfg);
+        let overlay = Self::ensure_overlay_locked(&self.arbiter_home, workspace_id, ws, &key);
+        let mut updated = overlay.clone();
+        updated.pending_amend_explore = pending;
+        Self::try_save_overlay_disk(&self.arbiter_home, workspace_id, &key, &updated)?;
+        *overlay = updated;
+        drop(map);
+        self.notify_ui();
+        Ok(())
+    }
+
     /// 持久化 Proposal 基线与正文快照
     pub fn flow_set_proposal_baseline(
         &self,
@@ -13613,6 +13640,15 @@ impl SwarmHub {
                 .entry(ws_id)
                 .or_insert_with(|| self.load_saved_terminals(ws_id));
         }
+        let pending_explores: HashMap<_, _> = saved_by_ws
+            .keys()
+            .filter_map(|&ws_id| {
+                self.flow_get_overlay(ws_id)
+                    .pending_amend_explore
+                    .filter(|pending| !pending.ready)
+                    .map(|pending| (ws_id, pending))
+            })
+            .collect();
 
         let provider_patterns = self
             .provider_approval_patterns
@@ -13649,6 +13685,16 @@ impl SwarmHub {
                 let _ = client.kill_terminal(tid, Duration::from_millis(500));
                 continue;
             }
+
+            let native_session = info.meta.session_id.as_deref().or_else(|| {
+                matched_saved
+                    .filter(|saved| saved.host_terminal_id == Some(tid))
+                    .and_then(|saved| saved.session_id.as_deref())
+            });
+            let revalidate_amend_explore = info.meta.provider_id != "shell"
+                && pending_explores.get(&ws_id).is_some_and(|pending| {
+                    pending.matches_session(&agent_name, tid, native_session)
+                });
 
             let approval_patterns = if !info.meta.approval_patterns.is_empty() {
                 info.meta.approval_patterns.clone()
@@ -13706,6 +13752,7 @@ impl SwarmHub {
                 fallback_cwd,
                 approval_patterns,
                 has_stop_hook: attach_stop_hook,
+                revalidate_amend_explore,
                 scrollback_lines,
                 palette: self.terminal_palette.read().ok().and_then(|palette| *palette),
                 on_wakeup: wakeup_cb.clone(),

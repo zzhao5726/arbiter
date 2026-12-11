@@ -71,9 +71,9 @@ use arbiter_plugin::{
     prepare_openspec_incremental_recompute_dispatch_with_scope_and_prompt_dir,
     prepare_openspec_parallel_apply_dispatch_ex,
     prepare_openspec_plan_bundle_dispatch_with_scope,
-    prepare_openspec_proposal_finalize_dispatch,
-    prepare_openspec_stage_dispatch_ex_with_scope, provider_model_config_fingerprint,
-    CandidateRepoInfo, RepoScopeDispatchContext,
+    prepare_openspec_proposal_amend_dispatch, prepare_openspec_proposal_finalize_dispatch,
+    prepare_openspec_stage_dispatch_ex_with_scope, CandidateRepoInfo, RepoScopeDispatchContext,
+    provider_model_config_fingerprint,
     probe_and_check_cli_updates, probe_openspec_cli_status, probe_provider_version,
     probe_repo_commits_ahead_of_base, probe_spec_repo_remote_proposal, query_session_title,
     query_single_agent_native_quota, refresh_env_probe_disk, rename_native_session,
@@ -86,12 +86,12 @@ use arbiter_plugin::{
     sync_proposal_from_git_ref, sync_proposal_to_target_repos, amend_explore_summary_file_path,
     RepoValidateTarget, validate_openspec_workspace_ex, workspace_session_match_score,
 };
-use arbiter_swarm::flow::ArchiveSource;
+use arbiter_swarm::flow::{ArchiveSource, PendingAmendExplore};
 use arbiter_swarm::{
     AgentRole, AgentState, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
     CriticOutcome, DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
     FlowRuntimeOverlay, FlowTask, IpcRequest, IpcRequestEnvelope, IpcServer, ManagedTerminal,
-    PendingCodeReviewDecision, ProposalBaseline, REQUIREMENT_PHASE_TAG,
+    PendingCodeReviewDecision, ProposalBaseline,
     RepoScopeSuggestionStatus, RepoTopologyEvent, ReviewDeliveryOutcome,
     ReviewFinding, SavedTerminalEntry, SpecAmendment, StageAgentRoutes, StageFlowEvent, StageFlowKind,
     StageSessionPolicy, StageSlot, SwarmHub, SwarmTaskStatus, ValidateSnapshot,
@@ -999,6 +999,35 @@ pub struct ExternalProposalDriftState {
     pub checked_at: i64,
 }
 
+impl ExternalProposalDriftState {
+    pub(crate) fn has_upstream_update(&self) -> bool {
+        self.remote_probe.as_ref().is_some_and(|probe| probe.behind_count > 0)
+    }
+
+    pub(crate) fn can_pull_upstream(&self) -> bool {
+        self.remote_probe
+            .as_ref()
+            .is_some_and(|probe| probe.behind_count > 0 && !probe.dirty_worktree)
+    }
+
+    pub(crate) fn has_default_branch_update(&self) -> bool {
+        self.remote_probe.as_ref().is_some_and(|probe| {
+            probe.default_branch_ref.is_some() && probe.default_branch_behind_count > 0
+        })
+    }
+
+    pub(crate) fn can_sync_default_branch(&self) -> bool {
+        self.has_default_branch_update()
+            && self.remote_probe.as_ref().is_some_and(|probe| {
+                probe.behind_count == 0
+                    && !probe.dirty_worktree
+                    && probe.error.is_none()
+                    && probe.default_branch_commit.is_some()
+                    && !probe.default_branch_proposal_diff.trim().is_empty()
+            })
+    }
+}
+
 /// OpenSpec 轻量阶段派发态（替代已移除的 STAGE-* 虚拟任务）
 #[derive(Debug, Clone, Default)]
 pub struct OpenSpecDispatchState {
@@ -1009,7 +1038,6 @@ pub struct OpenSpecDispatchState {
     pub seen_busy: bool,
     pub explore_proposal_version: Option<u32>,
     pub explore_proposal_sha256: Option<String>,
-    pub explore_summary_path: Option<PathBuf>,
     pub amend_source_bug_ids: Vec<u32>,
 }
 
@@ -1334,6 +1362,18 @@ pub struct PendingRailCloseSessions {
     pub items: Vec<RailCloseSessionCandidate>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateCheckSource {
+    Background,
+    SettingsOpen,
+    Manual,
+}
+
+enum BackgroundDownloadFeedback {
+    Unobserved,
+    Observed(u64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardSessionChoice {
     /// 兼容旧版「跟随角色」占位（运行时等价于新建首选 AI 会话）
@@ -1341,12 +1381,28 @@ pub enum BoardSessionChoice {
     FollowRole,
     /// 派发给当前工作区指定的存活 AI 终端（agent_name）
     Existing(String),
-    /// 新建干净会话（provider_id=None 使用当前默认 AI CLI；model=Some 指定模型参数；effort=Some 指定推理强度）
+    /// 指定 CLI 时新建干净会话，否则沿用阶段派发策略
     NewSession {
         provider_id: Option<String>,
         model: Option<String>,
         effort: Option<String>,
     },
+}
+
+impl BoardSessionChoice {
+    fn stage_override(&self) -> Option<StageDispatchOverride> {
+        match self {
+            Self::Existing(agent_name) => Some(StageDispatchOverride::ExistingSession(agent_name.clone())),
+            Self::NewSession { provider_id: Some(provider_id), model, effort } => {
+                Some(StageDispatchOverride::TempProvider {
+                    provider_id: provider_id.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                })
+            }
+            Self::FollowRole | Self::NewSession { provider_id: None, .. } => None,
+        }
+    }
 }
 
 impl Default for BoardSessionChoice {
@@ -2426,6 +2482,25 @@ pub(crate) fn format_auto_session_title(
     }
 }
 
+fn dispatch_phase_compatible(
+    terminal: Option<&str>,
+    slot: StageSlot,
+    target: Option<&str>,
+) -> bool {
+    let Some(terminal) = terminal.map(str::trim).filter(|tag| !tag.is_empty()) else {
+        return true;
+    };
+    let is_requirement = |tag: &str| {
+        is_requirement_phase_tag(Some(tag))
+            || matches!(tag, "planning:proposal" | "planning:discovery" | "planning:amend_explore" | "planning:amend")
+    };
+    if target.is_some_and(is_requirement) {
+        is_requirement(terminal)
+    } else {
+        !is_requirement(terminal) && is_terminal_compatible_with_target_phase(Some(terminal), slot, target)
+    }
+}
+
 /// 4 层阶段协同策略纯解析函数：单次微调 > 工作区覆写 > 全局默认 > 首选 Agent + 本机默认模型
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_stage_dispatch_pure<F>(
@@ -2475,7 +2550,7 @@ where
                         "单次微调指定的会话 @{clean_agent} 已退出，请改选已有在线会话或清除微调"
                     ));
                 };
-                if !is_terminal_compatible_with_target_phase(
+                if !dispatch_phase_compatible(
                     term.phase_tag.as_deref(),
                     slot,
                     clean_target_tag,
@@ -2596,9 +2671,7 @@ where
 
     if active_slot.session_policy == StageSessionPolicy::ReusePhase
         && let Some(reused) = live_terminals.iter().find(|t| {
-            if is_requirement_phase_tag(clean_target_tag) {
-                is_requirement_phase_tag(t.phase_tag.as_deref())
-            } else if let Some(target) = clean_target_tag {
+            if let Some(target) = clean_target_tag {
                 t.phase_tag
                     .as_deref()
                     .map(str::trim)
@@ -2623,7 +2696,7 @@ where
             20,
         );
         let full_tooltip = format!(
-            "{} · {} · 复用同阶段会话（@{} · {}）",
+            "{} · {} · 复用同子阶段会话（@{} · {}）",
             reused.provider_name, model_txt, reused.agent_name, reused.display_title
         );
         return Ok(ResolvedStageDispatch {
@@ -3043,6 +3116,8 @@ pub struct ArbiterApp {
     pub cli_name_input: Entity<InputState>,
     pub cli_bin_input: Entity<InputState>,
     pub cli_args_input: Entity<InputState>,
+    pub cli_auto_approve: bool,
+    pub cli_auto_approve_args_input: Entity<InputState>,
     pub cli_req_env_input: Entity<InputState>,
     pub cli_env_pairs_input: Entity<InputState>,
     pub cli_install_cmd_input: Entity<InputState>,
@@ -3204,7 +3279,7 @@ pub struct ArbiterApp {
     pub amend_modal_attachments: Vec<PathBuf>,
     pub amend_modal_view_mode: DiscoveryEditorViewMode,
     pub active_amend_draft_id: Option<String>,
-    pub amend_modal_two_phase: bool,
+    pub amend_modal_read_only: bool,
     /// 「提 Bug」弹窗复用 `show_amend_modal` 承载（Esc 关闭链与 `close_all_modals` 同步覆盖），本标记区分渲染内容
     pub bug_modal_open: bool,
     pub bug_title_input: Entity<InputState>,
@@ -3219,6 +3294,7 @@ pub struct ArbiterApp {
     pub bug_fold_expanded: bool,
     pub bug_reason_input: Entity<InputState>,
     pub bug_pending_action: Option<(u32, BugPendingAction)>,
+    pub pending_bug_fix: Option<(WorkspaceId, u32, String)>,
     pub attachment_image_preview: Option<PathBuf>,
     pub image_cache: Entity<crate::image_cache::BoundedLruImageCache>,
     pub pending_image_evict_paths: Vec<PathBuf>,
@@ -3370,6 +3446,7 @@ pub struct ArbiterApp {
     pub git_ops_dirty_prompt: bool,
     pub git_ops_dirty_warning: Option<String>,
     pub git_ops_error: Option<String>,
+    pub git_ops_delete_result: Option<String>,
     pub git_ops_pending_delete: Option<PendingDeleteBranch>,
     pub git_ops_deleting_branch: bool,
     pub git_ops_batch_mode: GitOpsBatchMode,
@@ -3434,12 +3511,15 @@ pub struct ArbiterApp {
     pub updater_last_notified_tag: Option<String>,
     pub updater_busy: Option<String>,
     pub updater_download_progress: Option<UpdateDownloadProgress>,
+    updater_background_download_feedback: Option<BackgroundDownloadFeedback>,
     pub updater_result: Option<Result<ReleaseCheckResult, String>>,
     pub updater_installed_app: Option<PathBuf>,
     pub updater_installed_replaced: bool,
     pub updater_ready_tag: Option<String>,
     pub updater_auto_downloaded_tag: Option<String>,
-    pub updater_channel_switch_error: Option<String>,
+    pub updater_inline_feedback: Option<(bool, String)>,
+    updater_feedback_seq: u64,
+    updater_feedback_expires_at: Option<Instant>,
     pub updater_probe_cursor: usize,
     pub updater_result_test_slug: Option<String>,
     pub updater_pending_switch_target: Option<(ReleaseChannel, Option<String>)>,
@@ -3450,7 +3530,6 @@ pub struct ArbiterApp {
     pub updater_side_by_side_manual: Option<(PathBuf, String, String)>,
     pub updater_test_releases: Option<TestReleaseListResult>,
     pub updater_test_releases_loading: bool,
-    pub updater_test_releases_error: Option<String>,
     pub updater_test_panel_expanded: bool,
 
     // 悬浮 Toast 与关闭确认
@@ -3777,6 +3856,10 @@ impl ArbiterApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("可执行命令或路径"));
         let cli_args_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("启动参数（可选，空格分隔）"));
+        let cli_auto_approve_args_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r#"例如 ["-a", "never", "-s", "workspace-write"]"#)
+        });
         let cli_req_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("必需环境变量（可选，逗号分隔）"));
         let cli_env_pairs_input = cx.new(|cx| {
@@ -4162,7 +4245,7 @@ impl ArbiterApp {
             cx.subscribe_in(
                 &board_discovery_input,
                 window,
-                |this, _, ev: &InputEvent, window, cx| match ev {
+                |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
                         this.discovery_draft_has_text = !this
                             .board_discovery_input
@@ -4172,27 +4255,13 @@ impl ArbiterApp {
                             .is_empty();
                         cx.notify();
                     }
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => {
-                        if this.show_new_req_modal {
-                            match this.new_req_mode {
-                                NewRequirementMode::DirectChange => {
-                                    this.quick_create_change_from_ui(window, cx);
-                                }
-                                NewRequirementMode::Incubate => {
-                                    this.board_start_discovery(window, cx);
-                                }
-                            }
-                        }
-                    }
                     _ => {}
                 },
             ),
             cx.subscribe_in(
                 &amend_modal_input,
                 window,
-                |this, _, ev: &InputEvent, window, cx| match ev {
+                |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
                         this.amend_draft_has_text = !this
                             .amend_modal_input
@@ -4202,24 +4271,13 @@ impl ArbiterApp {
                             .is_empty();
                         cx.notify();
                     }
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => {
-                        if this.show_amend_modal {
-                            if this.amend_modal_two_phase {
-                                this.submit_amend_explore(window, cx);
-                            } else {
-                                this.submit_amend_proposal_only(window, cx);
-                            }
-                        }
-                    }
                     _ => {}
                 },
             ),
             cx.subscribe_in(
                 &bug_modal_input,
                 window,
-                |this, _, ev: &InputEvent, window, cx| match ev {
+                |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::Change => {
                         this.bug_draft_has_text = !this
                             .bug_modal_input
@@ -4228,13 +4286,6 @@ impl ArbiterApp {
                             .trim()
                             .is_empty();
                         cx.notify();
-                    }
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => {
-                        if this.show_amend_modal && this.bug_modal_open {
-                            this.submit_bug(window, cx);
-                        }
                     }
                     _ => {}
                 },
@@ -4576,6 +4627,8 @@ impl ArbiterApp {
             cli_name_input,
             cli_bin_input,
             cli_args_input,
+            cli_auto_approve: true,
+            cli_auto_approve_args_input,
             cli_req_env_input,
             cli_env_pairs_input,
             cli_install_cmd_input,
@@ -4723,7 +4776,7 @@ impl ArbiterApp {
             amend_modal_attachments: Vec::new(),
             amend_modal_view_mode: DiscoveryEditorViewMode::default(),
             active_amend_draft_id: None,
-            amend_modal_two_phase: true,
+            amend_modal_read_only: true,
             bug_modal_open: false,
             bug_title_input,
             bug_last_auto_title: None,
@@ -4737,6 +4790,7 @@ impl ArbiterApp {
             bug_fold_expanded: false,
             bug_reason_input,
             bug_pending_action: None,
+            pending_bug_fix: None,
             attachment_image_preview: None,
             image_cache,
             pending_image_evict_paths: Vec::new(),
@@ -4882,6 +4936,7 @@ impl ArbiterApp {
             git_ops_dirty_prompt: false,
             git_ops_dirty_warning: None,
             git_ops_error: None,
+            git_ops_delete_result: None,
             git_ops_pending_delete: None,
             git_ops_deleting_branch: false,
             git_ops_batch_mode: GitOpsBatchMode::default(),
@@ -4942,12 +4997,15 @@ impl ArbiterApp {
             updater_last_notified_tag: None,
             updater_busy: None,
             updater_download_progress: None,
+            updater_background_download_feedback: None,
             updater_result: None,
             updater_installed_app: None,
             updater_installed_replaced: false,
             updater_ready_tag: None,
             updater_auto_downloaded_tag: None,
-            updater_channel_switch_error: None,
+            updater_inline_feedback: None,
+            updater_feedback_seq: 0,
+            updater_feedback_expires_at: None,
             updater_probe_cursor: 0,
             updater_result_test_slug: None,
             updater_pending_switch_target: None,
@@ -4958,7 +5016,6 @@ impl ArbiterApp {
             updater_side_by_side_manual: None,
             updater_test_releases: None,
             updater_test_releases_loading: false,
-            updater_test_releases_error: None,
             updater_test_panel_expanded: false,
             status_banner: None,
             status_banner_copy_cmd: None,
@@ -5154,6 +5211,9 @@ impl ArbiterApp {
                             let mut bg_needs_advance = !is_active_ws && dirty_ws.contains(&ws_id);
                             let mut active_refreshed = false;
                             let terms = hub.workspace_terminals(ws_id);
+                            if check_dispatch_poll {
+                                app.reconcile_pending_amend_explore_ready(ws_id, cx);
+                            }
                             if is_active_ws {
                                 let visible_names = app.active_ws_visible_terminal_names(ws_id);
                                 for t in &terms {
@@ -6509,6 +6569,7 @@ impl ArbiterApp {
             || self.show_new_req_modal
             || self.pending_delete_fs_target.is_some()
             || self.show_amend_modal
+            || self.pending_bug_fix.is_some()
             || self.show_external_drift_diff_modal
             || self.show_full_regenerate_confirm_modal
             || self.stage_action_menu_open
@@ -7433,7 +7494,7 @@ impl ArbiterApp {
                     self.openspec_selected_change = Some(slug);
                 }
 
-                self.show_new_workspace = false;
+            self.show_new_workspace = false;
                 self.new_ws_selected_repos.clear();
                 self.new_ws_primary_repo = None;
                 self.new_ws_repo_base_overrides.clear();
@@ -8827,6 +8888,7 @@ impl ArbiterApp {
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
+                                "plan",
                                 match &choice {
                                     BoardSessionChoice::Existing(name) => {
                                         Some(StageDispatchOverride::ExistingSession(name.clone()))
@@ -9983,7 +10045,8 @@ impl ArbiterApp {
         }
         self.bug_modal_open = false;
         self.bug_pending_action = None;
-        self.show_new_workspace = false;
+        self.pending_bug_fix = None;
+            self.show_new_workspace = false;
         self.new_ws_spec_hub_branch_preset = None;
         self.pending_repo_remove_confirm = None;
         self.pending_specs_modal_project_id = None;
@@ -12137,6 +12200,9 @@ impl ArbiterApp {
 
     pub fn reset_cli_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cli_editing_id = None;
+        self.cli_auto_approve = true;
+        self.cli_auto_approve_args_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
         self.cli_bin_pending = None;
         self.cli_id_input
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -12165,6 +12231,11 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.cli_editing_id = Some(p.id.clone());
+        self.cli_auto_approve = p.auto_approve;
+        self.cli_auto_approve_args_input.update(cx, |i, cx| {
+            let args = serde_json::to_string(&p.auto_approve_args).unwrap_or_default();
+            i.set_value(args, window, cx);
+        });
         let id = p.id.clone();
         let name = p.name.clone();
         let bin = p.bin.clone();
@@ -12234,6 +12305,18 @@ impl ArbiterApp {
             .split_whitespace()
             .map(str::to_string)
             .collect();
+        let approval_args = self.cli_auto_approve_args_input.read(cx).value();
+        let approval_args = if approval_args.trim().is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_str(approval_args.as_str()) {
+                Ok(args) => args,
+                Err(error) => {
+                    self.set_notice(true, format!("免审批参数应为字符串数组: {error:#}"), cx);
+                    return;
+                }
+            }
+        };
         let required_env: Vec<String> = self
             .cli_req_env_input
             .read(cx)
@@ -12275,6 +12358,8 @@ impl ArbiterApp {
                 session_config: None,
                 resume: None,
                 approval_patterns: Vec::new(),
+                auto_approve: true,
+                auto_approve_args: Vec::new(),
                 pre_launch_cmd: None,
                 model_flag: None,
                 effort_flag: None,
@@ -12313,6 +12398,8 @@ impl ArbiterApp {
         provider.bin = bin;
         provider.enabled = true;
         provider.default_args = args;
+        provider.auto_approve = self.cli_auto_approve;
+        provider.auto_approve_args = approval_args;
         provider.required_env = required_env;
         provider.env = env;
         provider.install_cmd = (!install_cmd_raw.is_empty()).then_some(install_cmd_raw);
@@ -12338,6 +12425,16 @@ impl ArbiterApp {
                 self.set_notice(false, format!("已保存 CLI 配置: {id}"), cx);
             }
             Err(e) => self.set_notice(true, format!("保存 CLI 配置失败: {e:#}"), cx),
+        }
+    }
+
+    pub fn set_cli_auto_approve(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(mut provider) = self.plugin_host.find_provider(id) {
+            provider.auto_approve = enabled;
+            if let Err(error) = self.plugin_host.upsert_provider(provider) {
+                self.set_notice(true, format!("保存免审批设置失败: {error:#}"), cx);
+            }
+            cx.notify();
         }
     }
 
@@ -18151,6 +18248,7 @@ impl ArbiterApp {
                                 .resolve_board_dispatch_terminal(
                                     target_ws_id,
                                     BoardDispatchRole::Planner,
+                                    "proposal",
                                     &quick_choice,
                                     window,
                                     cx,
@@ -18566,6 +18664,7 @@ impl ArbiterApp {
                         let Some(res) = app.resolve_board_dispatch_terminal(
                             target_ws_id,
                             BoardDispatchRole::Planner,
+                            "proposal",
                             &choice,
                             window,
                             cx,
@@ -18984,6 +19083,7 @@ impl ArbiterApp {
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Implement,
+                                "apply",
                                 captured_override.as_ref(),
                                 window,
                                 cx,
@@ -19130,9 +19230,17 @@ impl ArbiterApp {
         let (fallback, newly_spawned, pre_compact_slot) = if let Some(explicit) = explicit_assignee {
             (Some(explicit), false, None)
         } else {
-            let Some(res) = self.resolve_stage_dispatch_terminal(
+            let sub_stage = if self.hub.flow_bugs(ws_id).0.iter().any(|bug| {
+                bug.fix_task_key.as_deref() == Some(key.as_str())
+            }) {
+                "bug_fix"
+            } else {
+                "apply"
+            };
+                    let Some(res) = self.resolve_stage_dispatch_terminal(
                 ws_id,
                 StageSlot::Implement,
+                sub_stage,
                 None,
                 window,
                 cx,
@@ -19397,7 +19505,7 @@ impl ArbiterApp {
                 match self.resolve_stage_dispatch_terminal_silent(
                     req.workspace_id,
                     StageSlot::Critic,
-                    Some(code_review_phase_tag(&req.change_key)),
+                    code_review_phase_tag(&req.change_key),
                     cx,
                 ) {
                     Ok(res) => Some((res.agent_name, res.newly_spawned, res.reused_phase)),
@@ -19471,7 +19579,7 @@ impl ArbiterApp {
             match self.resolve_stage_dispatch_terminal_silent(
                 ws_id,
                 StageSlot::Critic,
-                Some(code_review_phase_tag(&skey)),
+                code_review_phase_tag(&skey),
                 cx,
             ) {
                 Ok(res) => (res.agent_name, res.newly_spawned, res.reused_phase),
@@ -19562,11 +19670,8 @@ impl ArbiterApp {
         let ext_drifted = self.external_proposal_drift.as_ref().is_some_and(|d| {
             d.local_drifted
                 || !d.diff_unified.trim().is_empty()
-                || d.remote_probe.as_ref().is_some_and(|p| {
-                    p.behind_count > 0
-                        || p.default_branch_behind_count > 0
-                        || !p.default_branch_proposal_diff.trim().is_empty()
-                })
+                || d.has_upstream_update()
+                || d.has_default_branch_update()
         });
         let drifted = arbiter_swarm::is_proposal_design_drifted(&overlay) || ext_drifted;
         collect_manual_complete_risk_reasons(&all_tasks, key, drifted)
@@ -19705,94 +19810,162 @@ impl ArbiterApp {
         cx.notify();
     }
 
-    /// 检查工作区是否处于两段式需求变更探索态且拍板目标仍为在线的原探索会话
+    fn pending_amend_explore_terminal(
+        &self,
+        ws_id: WorkspaceId,
+        pending: &PendingAmendExplore,
+    ) -> Option<Arc<ManagedTerminal>> {
+        self.hub.workspace_terminals(ws_id).into_iter().find(|terminal| {
+            terminal.is_alive()
+                && pending.matches_session(
+                    &terminal.agent_name,
+                    terminal.terminal_instance_id(),
+                    terminal.session_id().as_deref(),
+                )
+        })
+    }
+
+    pub fn amend_explore_status(
+        &self,
+        ws_id: WorkspaceId,
+        pending: &PendingAmendExplore,
+    ) -> (bool, bool, bool) {
+        let terminal = self.pending_amend_explore_terminal(ws_id, pending);
+        if pending.ready {
+            return (false, true, terminal.is_some());
+        }
+        let dispatch = self.board_req_dispatch_state.get(&ws_id).filter(|state| {
+            state.active_phase.as_deref() == Some("amend_explore")
+                && state.target_agent.as_deref() == Some(pending.agent_name.as_str())
+        });
+        let running = match &terminal {
+            Some(terminal) => {
+                terminal.agent_state() != AgentState::Idle
+                    || dispatch.is_some_and(|state| !dispatch_cooldown_ready(state, now_unix_i64(), true))
+            }
+            None => !self.hub.is_workspace_restored(ws_id),
+        };
+        (running, false, terminal.is_some())
+    }
+
+    fn reconcile_pending_amend_explore_ready(&self, ws_id: WorkspaceId, cx: &mut Context<Self>) {
+        let Some(mut pending) = self.hub.flow_get_overlay(ws_id).pending_amend_explore else {
+            return;
+        };
+        if pending.ready
+            || !fs::metadata(&pending.summary_path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        {
+            return;
+        }
+        if self.amend_explore_status(ws_id, &pending).0 {
+            return;
+        }
+        let Some(change) = self.hub.workspace_flow_config(ws_id).active_change else {
+            return;
+        };
+        pending.ready = true;
+        if let Some(terminal) = self.pending_amend_explore_terminal(ws_id, &pending) {
+            pending.session_id = terminal.session_id().or(pending.session_id);
+        }
+        if let Err(error) = self.hub.flow_set_pending_amend_explore(ws_id, &change, Some(pending)) {
+            eprintln!("保存探索就绪状态失败: {error:#}");
+            return;
+        }
+        cx.notify();
+    }
+
     pub fn is_amend_finalize_targeting_online_explore(&self, ws_id: WorkspaceId) -> bool {
-        let Some(ds) = self.board_req_dispatch_state.get(&ws_id) else {
-            return false;
-        };
-        if ds.active_phase.as_deref() != Some("amend_explore") {
-            return false;
-        }
-        let Some(explore_agent) = ds.target_agent.as_deref() else {
-            return false;
-        };
-        if !matches!(
+        self.hub.flow_get_overlay(ws_id).pending_amend_explore.as_ref().is_some_and(|pending| {
+            matches!(
             self.amend_explore_session_choice_for(ws_id),
-            BoardSessionChoice::Existing(ref chosen) if chosen == explore_agent
-        ) {
-            return false;
-        }
-        self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
-            t.is_alive() && t.provider_id != "shell" && t.agent_name == explore_agent
+                BoardSessionChoice::Existing(ref agent) if agent == &pending.agent_name
+            ) && self.pending_amend_explore_terminal(ws_id, pending).is_some()
         })
     }
 
     fn maybe_clear_amend_explore_on_proposal_update(
         &mut self,
         ws_id: WorkspaceId,
+        change: &str,
         disk_version: u32,
         disk_sha256: Option<&str>,
-        overlay: &arbiter_swarm::FlowRuntimeOverlay,
+        overlay: &FlowRuntimeOverlay,
     ) {
-        let Some(ds) = self.board_req_dispatch_state.get(&ws_id) else {
-            return;
-        };
-        let cur_ver = overlay.proposal_version.max(disk_version).max(1);
-        if amend_explore_proposal_updated(ds, cur_ver, disk_sha256) {
+        if overlay.pending_amend_explore.as_ref().is_some_and(|pending| {
+            disk_version > pending.proposal_version
+                || disk_sha256.is_some_and(|sha| sha != pending.proposal_sha256)
+        }) && self.hub.flow_set_pending_amend_explore(ws_id, change, None).is_ok() {
+            if self.board_req_dispatch_state.get(&ws_id).is_some_and(|state| {
+                state.active_phase.as_deref() == Some("amend_explore")
+            }) {
             self.board_req_dispatch_state.remove(&ws_id);
+            }
             self.amend_explore_session_choices.remove(&ws_id);
         }
+    }
+
+    pub fn dismiss_pending_amend_explore_banner(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else { return };
+        let Some((_, change)) = self.resolve_active_spec_root_and_change(ws_id) else { return };
+        let Some(mut pending) = self.hub.flow_get_overlay(ws_id).pending_amend_explore else { return };
+        pending.banner_dismissed = true;
+        if let Err(error) = self.hub.flow_set_pending_amend_explore(ws_id, &change, Some(pending)) {
+            self.set_notice(true, format!("隐藏探索状态条失败: {error:#}"), cx);
+        }
+        cx.notify();
+    }
+
+    pub fn abandon_pending_amend_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws_id) = self.active_workspace_id else { return };
+        let Some((root, change)) = self.resolve_active_spec_root_and_change(ws_id) else { return };
+        if let Err(message) = validate_modal_target_context(
+            self.amend_modal_target.as_ref(),
+            ws_id,
+            Some((&root, &change)),
+            true,
+        ) {
+            self.set_notice(true, message, cx);
+            return;
+        }
+        if let Err(error) = self.hub.flow_set_pending_amend_explore(ws_id, &change, None) {
+            self.set_notice(true, format!("放弃探索失败: {error:#}"), cx);
+            return;
+        }
+        if self.board_req_dispatch_state.get(&ws_id).is_some_and(|state| {
+            state.active_phase.as_deref() == Some("amend_explore")
+        }) {
+            self.board_req_dispatch_state.remove(&ws_id);
+        }
+        self.amend_explore_session_choices.remove(&ws_id);
+        self.amend_source_bug_ids.clear();
+        self.amend_modal_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.amend_draft_has_text = false;
+        self.amend_modal_read_only = true;
+        self.amend_modal_attachments.clear();
+        self.discard_uncommitted_amend_draft_dir();
+        self.close_all_modals();
+        cx.notify();
     }
 
     pub fn open_amend_requirement_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.consume_pending_amend_input_clear(window, cx);
         self.amend_source_bug_ids.clear();
+        self.amend_modal_read_only = true;
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
         self.amend_modal_target = self.capture_modal_target_context();
         if let Some(ws_id) = self.active_workspace_id
-            && let Some(ds) = self.board_req_dispatch_state.get(&ws_id).cloned()
-            && ds.active_phase.as_deref() == Some("amend_explore")
+            && let Some(pending) = self.hub.flow_get_overlay(ws_id).pending_amend_explore
         {
-            self.amend_modal_two_phase = true;
-            if !ds.amend_source_bug_ids.is_empty() {
-                self.amend_source_bug_ids = ds.amend_source_bug_ids.clone();
-            }
-            if let Some(summary_path) = ds.explore_summary_path.as_ref()
-                && let Ok(summary_content) = fs::read_to_string(summary_path)
-                && !summary_content.trim().is_empty()
-            {
-                let trimmed = summary_content.trim().to_string();
+            let terminal = self.pending_amend_explore_terminal(ws_id, &pending);
+            let summary = fs::read_to_string(&pending.summary_path).ok();
+            let summary = summary.as_deref().map(str::trim).filter(|text| !text.is_empty());
+            self.amend_modal_read_only = terminal.is_none() && summary.is_none();
+            self.amend_source_bug_ids = pending.source_bug_ids;
+            if let Some(summary) = summary {
                 self.amend_modal_input
-                    .update(cx, |i, cx| i.set_value(&trimmed, window, cx));
-            }
-            if let Some(target_agent) = ds.target_agent.as_deref() {
-                let alive = self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
-                    t.is_alive() && t.provider_id != "shell" && t.agent_name == target_agent
-                });
-                if alive {
-                    self.amend_explore_session_choices.insert(
-                        ws_id,
-                        BoardSessionChoice::Existing(target_agent.to_string()),
-                    );
-                }
-            }
-        }
-        if self
-            .amend_modal_input
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty()
-            && let Some(ws_id) = self.active_workspace_id
-            && let Some((_, change)) = self.resolve_active_spec_root_and_change(ws_id)
-        {
-            let rev = self.hub.workspace_flow_config(ws_id).revision.max(1);
-            let prompts_root = Self::discovery_prompts_root(ws_id);
-            if let Some(trimmed) = load_disk_amend_explore_summary(&prompts_root, &change, rev) {
-                self.amend_modal_two_phase = true;
-                self.amend_modal_input
-                    .update(cx, |i, cx| i.set_value(&trimmed, window, cx));
+                    .update(cx, |input, cx| input.set_value(summary, window, cx));
             }
         }
         self.amend_draft_has_text = !self
@@ -19866,7 +20039,7 @@ impl ArbiterApp {
         self.close_all_modals();
         self.consume_pending_amend_input_clear(window, cx);
         self.amend_source_bug_ids = vec![bug_id];
-        self.amend_modal_two_phase = true;
+        self.amend_modal_read_only = true;
         self.amend_modal_view_mode = DiscoveryEditorViewMode::Edit;
         self.amend_modal_target = self.capture_modal_target_context();
         self.amend_modal_attachments = attachments;
@@ -19928,7 +20101,8 @@ impl ArbiterApp {
             return;
         }
         let target_ws_id = ws_id;
-        let prompt_dir = Self::discovery_prompts_root(target_ws_id);
+        let prompt_dir = Self::discovery_prompts_root(target_ws_id)
+            .join(format!("amend-explore-{}", Uuid::new_v4()));
         let prop_path = root
             .join("openspec")
             .join("changes")
@@ -19941,20 +20115,26 @@ impl ArbiterApp {
             .proposal_version
             .max(parse_proposal_version_header(&proposal_content).version)
             .max(1);
+        if overlay.pending_amend_explore.as_ref().is_some_and(|pending| {
+            self.amend_explore_status(target_ws_id, pending).0
+        }) {
+            self.set_notice(true, "本轮探索仍在进行中", cx);
+            return;
+        }
         let git_diff_stat = self.collect_workspace_git_diff_stat(target_ws_id);
         let tasks_summary = self.format_tasks_status_summary(target_ws_id);
         let rev = self.hub.workspace_flow_config(target_ws_id).revision.max(1);
         let source_bug_ids = if !self.amend_source_bug_ids.is_empty() {
             self.amend_source_bug_ids.clone()
         } else {
-            self.board_req_dispatch_state
-                .get(&target_ws_id)
-                .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
-                .map(|ds| ds.amend_source_bug_ids.clone())
+            overlay.pending_amend_explore
+                .as_ref()
+                .map(|pending| pending.source_bug_ids.clone())
                 .unwrap_or_default()
         };
         let choice =
             session_choice.unwrap_or_else(|| self.amend_explore_session_choice_for(target_ws_id));
+        let explore_summary_path = amend_explore_summary_file_path(&prompt_dir, &change, rev);
         let change_clone = change.clone();
         let root_for_title = root.clone();
         let change_for_title = change.clone();
@@ -19987,12 +20167,15 @@ impl ArbiterApp {
                 .await;
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
-                    Ok((prompt_path, short_msg)) => {
-                        let explore_summary_path = prompt_path
-                            .parent()
-                            .map(|dir| amend_explore_summary_file_path(dir, &change_for_title, rev));
+                    Ok((_, short_msg)) => {
+                        if app.hub.workspace_flow_config(target_ws_id).active_change.as_deref()
+                            != Some(change_for_title.as_str())
+                        {
+                            app.set_notice(true, "目标变更已切换，请重新发起探索", cx);
+                            return;
+                        }
                         let Some(res) = app
-                            .resolve_planner_or_active_non_shell(target_ws_id, &choice, window, cx)
+                            .resolve_planner_or_active_non_shell(target_ws_id, "amend_explore", &choice, window, cx)
                         else {
                             return;
                         };
@@ -20007,6 +20190,29 @@ impl ArbiterApp {
                             )
                         {
                             Ok(()) => {
+                                let persisted = if let Some(terminal) = app.hub.workspace_terminals(target_ws_id)
+                                    .into_iter()
+                                    .find(|terminal| terminal.agent_name == target_agent)
+                                {
+                                    let pending = PendingAmendExplore {
+                                        proposal_version: explore_proposal_version,
+                                        proposal_sha256: explore_proposal_sha256.clone(),
+                                        summary_path: explore_summary_path.clone(),
+                                        agent_name: target_agent.clone(),
+                                        terminal_instance_id: terminal.terminal_instance_id(),
+                                        session_id: terminal.session_id(),
+                                        source_bug_ids: source_bug_ids.clone(),
+                                        ready: false,
+                                        banner_dismissed: false,
+                                    };
+                                    app.hub.flow_set_pending_amend_explore(
+                                        target_ws_id,
+                                        &change_for_title,
+                                        Some(pending),
+                                    )
+                                } else {
+                                    Err(anyhow::anyhow!("无法定位探索终端 @{target_agent}"))
+                                };
                                 // 探索指令成功进入提示词后即解除 UI 对临时草稿目录的销毁所有权
                                 app.active_amend_draft_id = None;
                                 app.activate_workspace_terminal(
@@ -20033,14 +20239,10 @@ impl ArbiterApp {
                                         explore_proposal_sha256: Some(
                                             explore_proposal_sha256.clone(),
                                         ),
-                                        explore_summary_path,
                                         amend_source_bug_ids: source_bug_ids.clone(),
                                     },
                                 );
-                                app.amend_explore_session_choices.insert(
-                                    target_ws_id,
-                                    BoardSessionChoice::Existing(target_agent.clone()),
-                                );
+                                app.amend_explore_session_choices.remove(&target_ws_id);
                                 let zh_title = app.resolve_change_display_title(
                                     Some(&root_for_title),
                                     &change_for_title,
@@ -20054,13 +20256,9 @@ impl ArbiterApp {
                                         &zh_title,
                                     ),
                                 );
-                                app.set_notice(
-                                    false,
-                                    format!(
-                                        "已派发只读需求变更探索给 @{target_agent}，梳理完成后可拍板修订 proposal.md"
-                                    ),
-                                    cx,
-                                );
+                                if let Err(error) = persisted {
+                                    app.set_notice(true, format!("保存待拍板探索失败: {error:#}"), cx);
+                                }
                             }
                             Err(e) => app.set_notice(true, format!("派发失败: {e:#}"), cx),
                         }
@@ -20071,6 +20269,38 @@ impl ArbiterApp {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn submit_board_modal_primary(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.show_unsaved_exit_modal || self.show_busy_exit_modal || self.attachment_image_preview.is_some() {
+            return false;
+        }
+        if self.pending_bug_fix.is_some() {
+            self.submit_bug_fix(window, cx);
+        } else if self.show_amend_modal && self.bug_modal_open {
+            self.submit_bug(window, cx);
+        } else if self.show_amend_modal {
+            self.submit_amend_requirement(window, cx);
+        } else if self.show_external_drift_diff_modal && self.external_proposal_drift.is_some() {
+            self.start_external_drift_explore(window, cx);
+        } else if self.show_new_req_modal {
+            self.submit_new_requirement(window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn submit_amend_requirement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.amend_modal_read_only {
+            self.submit_amend_explore(window, cx);
+        } else {
+            self.submit_amend_proposal_only(window, cx);
+        }
     }
 
     /// 两段式需求变更 · 阶段一：派发只读影响探索（不改代码与方案/任务）
@@ -20112,24 +20342,25 @@ impl ArbiterApp {
         }
         self.consume_pending_amend_input_clear(window, cx);
         let target_ws_id = ws_id;
-        let active_explore = self
-            .board_req_dispatch_state
-            .get(&target_ws_id)
-            .filter(|ds| ds.active_phase.as_deref() == Some("amend_explore"))
-            .cloned();
-        let mut effective_source_bug_ids = std::mem::take(&mut self.amend_source_bug_ids);
+        let active_explore = self.hub.flow_get_overlay(target_ws_id).pending_amend_explore;
+        if active_explore.as_ref().is_some_and(|pending| {
+            self.amend_explore_status(target_ws_id, pending).0
+        }) {
+            self.set_notice(true, "本轮探索仍在进行中", cx);
+            return;
+        }
+        let mut effective_source_bug_ids = self.amend_source_bug_ids.clone();
         if let Some(ds) = active_explore.as_ref() {
-            for &bid in &ds.amend_source_bug_ids {
+            for &bid in &ds.source_bug_ids {
                 if !effective_source_bug_ids.contains(&bid) {
                     effective_source_bug_ids.push(bid);
                 }
             }
         }
-        let online_explore_target = self.amend_modal_two_phase
-            && self.is_amend_finalize_targeting_online_explore(target_ws_id);
+        let online_explore_target = self.is_amend_finalize_targeting_online_explore(target_ws_id);
         let explore_summary = active_explore
             .as_ref()
-            .and_then(|ds| ds.explore_summary_path.as_ref())
+            .map(|pending| &pending.summary_path)
             .and_then(|p| {
                 fs::read_to_string(p)
                     .ok()
@@ -20150,32 +20381,7 @@ impl ArbiterApp {
             }
         }
 
-        let raw_choice = if active_explore.is_some() || self.amend_modal_two_phase {
-            self.amend_explore_session_choice_for(target_ws_id)
-        } else {
-            self.board_dispatch_session_for(target_ws_id)
-        };
-        let choice = match raw_choice {
-            BoardSessionChoice::Existing(ref agent_name) => {
-                let alive = self
-                    .hub
-                    .workspace_terminals(target_ws_id)
-                    .into_iter()
-                    .any(|t| {
-                        t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent_name
-                    });
-                if alive {
-                    BoardSessionChoice::Existing(agent_name.clone())
-                } else {
-                    BoardSessionChoice::NewSession {
-                        provider_id: None,
-                        model: None,
-                        effort: None,
-                    }
-                }
-            }
-            other => other,
-        };
+        let choice = self.amend_finalize_session_choice_for(target_ws_id);
         let dispatch_context = if let Some((summary_path, summary_text)) = &explore_summary
             && !full_reason.contains(summary_text.as_str())
         {
@@ -20284,6 +20490,7 @@ impl ArbiterApp {
             self.board_req_dispatch_state.remove(&target_ws_id);
         }
         self.amend_explore_session_choices.remove(&target_ws_id);
+        self.amend_source_bug_ids.clear();
         self.show_amend_modal = false;
         self.amend_modal_target = None;
         let inline_referenced =
@@ -20313,7 +20520,7 @@ impl ArbiterApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    prepare_openspec_proposal_finalize_dispatch(
+                    prepare_openspec_proposal_amend_dispatch(
                         Some(&prompt_dir),
                         &change_clone,
                         &dispatch_context,
@@ -20330,6 +20537,7 @@ impl ArbiterApp {
                         if let Some(res) = app
                             .resolve_planner_or_active_non_shell(
                                 target_ws_id,
+                                "amend",
                                 &choice,
                                 window,
                                 cx,
@@ -20350,12 +20558,15 @@ impl ArbiterApp {
                                 );
                                 fh.focus(window, cx);
                             }
-                            let _ = app.hub.dispatch_human_message_with_pre_compact(
+                            if let Err(error) = app.hub.dispatch_human_message_with_pre_compact(
                                 target_ws_id,
                                 &target_agent,
                                 short_msg,
                                 res.reused_phase.then_some(StageSlot::Planning),
-                            );
+                            ) {
+                                app.set_notice(true, format!("需求修订派发失败: {error:#}"), cx);
+                                return;
+                            }
                             app.board_req_dispatch_state.insert(
                                 target_ws_id,
                                 OpenSpecDispatchState {
@@ -20455,6 +20666,7 @@ impl ArbiterApp {
             let overlay = self.hub.flow_get_overlay(ws_id);
             self.maybe_clear_amend_explore_on_proposal_update(
                 ws_id,
+                &slug,
                 vinfo.version,
                 Some(&sha),
                 &overlay,
@@ -20661,7 +20873,7 @@ impl ArbiterApp {
             }
         } else {
             let overlay = self.hub.flow_get_overlay(ws_id);
-            self.maybe_clear_amend_explore_on_proposal_update(ws_id, 1, None, &overlay);
+            self.maybe_clear_amend_explore_on_proposal_update(ws_id, &slug, 1, None, &overlay);
             (
                 false,
                 1,
@@ -20675,8 +20887,7 @@ impl ArbiterApp {
 
         if diff_unified.trim().is_empty()
             && let Some(probe) = prev_remote_probe.as_ref()
-            && (!probe.default_branch_proposal_diff.trim().is_empty()
-                || probe.default_branch_behind_count > 0)
+            && probe.default_branch_behind_count > 0
             && let Some(ref dref) = probe.default_branch_ref
         {
             diff_source_label = format!("远端默认分支 {dref}");
@@ -20722,8 +20933,7 @@ impl ArbiterApp {
                             && same_normalized_path(&state.spec_root, &spec_root)
                         {
                             if state.diff_unified.trim().is_empty()
-                                && (!probe.default_branch_proposal_diff.trim().is_empty()
-                                    || probe.default_branch_behind_count > 0)
+                                && probe.default_branch_behind_count > 0
                                 && let Some(ref dref) = probe.default_branch_ref
                             {
                                 state.diff_source_label = format!("远端默认分支 {dref}");
@@ -20746,15 +20956,19 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
-        let Some((spec_root, _slug)) = self
-            .external_proposal_drift
-            .as_ref()
-            .map(|d| (d.spec_root.clone(), d.change_slug.clone()))
-            .or_else(|| self.resolve_active_spec_root_and_change(ws_id))
+        let Some((spec_root, slug)) = self.resolve_active_spec_root_and_change(ws_id)
         else {
             self.set_notice(true, "当前工作区未绑定活跃 OpenSpec 规范仓库", cx);
             return;
         };
+        if !self.external_proposal_drift.as_ref().is_some_and(|drift| {
+            drift.change_slug == slug
+                && same_normalized_path(&drift.spec_root, &spec_root)
+                && drift.can_pull_upstream()
+        }) {
+            self.set_notice(true, "当前变更无可安全拉取的上游提案更新", cx);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -20835,7 +21049,10 @@ impl ArbiterApp {
                 self.external_proposal_drift
                     .as_ref()
                     .and_then(|d| d.remote_probe.as_ref())
-                    .filter(|p| !p.default_branch_proposal_diff.trim().is_empty())
+                    .filter(|p| {
+                        p.default_branch_behind_count > 0
+                            && !p.default_branch_proposal_diff.trim().is_empty()
+                    })
                     .map(|p| p.default_branch_proposal_diff.clone())
             });
 
@@ -21107,6 +21324,7 @@ impl ArbiterApp {
     /// 从远端默认分支安全同步最新 `proposal.md` 单文件至本地规范仓，并可选紧接增量重算方案与任务
     pub fn sync_proposal_from_default_branch_and_recompute(
         &mut self,
+        preview: &ExternalProposalDriftState,
         recompute_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -21115,17 +21333,29 @@ impl ArbiterApp {
             self.set_notice(true, "请先选择工作区", cx);
             return;
         };
-        let Some((spec_root, slug, git_ref)) = self.external_proposal_drift.as_ref().and_then(|d| {
-            let r = d
-                .remote_probe
-                .as_ref()
-                .and_then(|p| p.default_branch_ref.clone())?;
-            Some((d.spec_root.clone(), d.change_slug.clone(), r))
-        }) else {
-            self.set_notice(true, "未检测到远端默认分支的 proposal.md 变更", cx);
+        let Some((spec_root, slug)) = self.resolve_active_spec_root_and_change(ws_id) else {
+            self.set_notice(true, "当前工作区未绑定活跃变更", cx);
             return;
         };
-        match sync_proposal_from_git_ref(&spec_root, &slug, &git_ref) {
+        let Some((git_ref, remote_commit, probed_head)) = preview.remote_probe.as_ref()
+            .filter(|_| preview.change_slug == slug
+                && same_normalized_path(&preview.spec_root, &spec_root)
+                && preview.can_sync_default_branch())
+            .and_then(|probe| Some((
+                probe.default_branch_ref.as_deref()?,
+                probe.default_branch_commit.as_deref()?,
+                probe.local_commit.as_deref()?,
+            )))
+        else {
+            self.set_notice(true, "没有可覆盖同步的默认分支提案更新，请刷新探测", cx);
+            return;
+        };
+        if read_git_head_short(&spec_root).as_deref() != Some(probed_head) {
+            self.set_notice(true, "本地规范仓提交已变化，请重新探测并确认提案差异", cx);
+            self.check_external_proposal_drift(true, cx);
+            return;
+        }
+        match sync_proposal_from_git_ref(&spec_root, &slug, remote_commit) {
             Ok(new_content) => {
                 let new_sha = compute_sha256_hex(&new_content);
                 let vinfo = parse_proposal_version_header(&new_content);
@@ -22072,6 +22302,7 @@ impl ArbiterApp {
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
+                                "bug_triage",
                                 captured_override.as_ref(),
                                 window,
                                 cx,
@@ -22219,7 +22450,7 @@ impl ArbiterApp {
     }
 
     /// 派发 Bug 修复任务（归因未确认或方案修订未完成时由 hub 与 UI 同时拒绝）
-    pub fn bug_dispatch_fix(&mut self, bug_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn bug_dispatch_fix(&mut self, bug_id: u32, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws_id) = self.active_workspace_id else {
             return;
         };
@@ -22236,8 +22467,27 @@ impl ArbiterApp {
             self.set_notice(true, format!("BUG-{bug_id} 归因未经用户确认，不能派发修复"), cx);
             return;
         }
-        let Some(key) = bug.fix_task_key else {
+        if bug.fix_task_key.is_none() {
             self.set_notice(true, format!("BUG-{bug_id} 尚无修复任务"), cx);
+            return;
+        }
+        self.close_all_modals();
+        self.pending_bug_fix = Some((ws_id, bug_id, bug.title));
+        cx.notify();
+    }
+
+    pub fn submit_bug_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ws_id, bug_id, _)) = self.pending_bug_fix.take() else { return };
+        cx.notify();
+        if self.active_workspace_id != Some(ws_id) {
+            return;
+        }
+        let Some(key) = self.hub.flow_bugs(ws_id).0.into_iter()
+            .find(|bug| bug.id == bug_id && bug.closed_at.is_none())
+            .filter(|bug| bug.triage.as_ref().is_some_and(|triage| triage.confirmed))
+            .and_then(|bug| bug.fix_task_key)
+        else {
+            self.set_notice(true, format!("BUG-{bug_id} 当前不可派发修复"), cx);
             return;
         };
         self.board_dispatch_task(key, None, window, cx);
@@ -22322,6 +22572,7 @@ impl ArbiterApp {
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
+                                "bug_design",
                                 captured_override.as_ref(),
                                 window,
                                 cx,
@@ -22459,11 +22710,9 @@ impl ArbiterApp {
         self.new_req_modal_target = self.capture_modal_target_context();
         self.new_req_mode = mode;
         self.board_discovery_view_mode = DiscoveryEditorViewMode::Edit;
-        self.board_discovery_session = BoardSessionChoice::NewSession {
-            provider_id: None,
-            model: None,
-            effort: None,
-        };
+        self.board_discovery_session = self.active_workspace_id
+            .map(|ws_id| self.board_dispatch_session_for(ws_id))
+            .unwrap_or_default();
         self.confirming_delete_discovery_id = None;
         self.confirming_clear_discovery_history = false;
         self.show_new_req_modal = true;
@@ -22949,7 +23198,8 @@ impl ArbiterApp {
         self.show_new_req_modal = false;
         self.bug_modal_open = false;
         self.bug_pending_action = None;
-        self.amend_modal_two_phase = true;
+        self.pending_bug_fix = None;
+        self.amend_modal_read_only = true;
         self.amend_draft_has_text = false;
         self.discovery_draft_has_text = false;
         self.amend_modal_attachments.clear();
@@ -23056,10 +23306,14 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         self.board_dispatch_session.insert(ws_id, choice);
+        self.amend_explore_session_choices.remove(&ws_id);
         cx.notify();
     }
 
     pub fn amend_explore_session_choice_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
+        let Some(pending) = self.hub.flow_get_overlay(ws_id).pending_amend_explore else {
+            return self.board_dispatch_session_for(ws_id);
+        };
         if let Some(choice) = self.amend_explore_session_choices.get(&ws_id) {
             match choice {
                 BoardSessionChoice::FollowRole => {
@@ -23080,6 +23334,9 @@ impl ArbiterApp {
                 BoardSessionChoice::NewSession { .. } => return choice.clone(),
             }
         }
+        if let Some(terminal) = self.pending_amend_explore_terminal(ws_id, &pending) {
+            return BoardSessionChoice::Existing(terminal.agent_name.clone());
+        }
         self.board_dispatch_session_for(ws_id)
     }
 
@@ -23089,9 +23346,27 @@ impl ArbiterApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(ws_id) = self.active_workspace_id {
+            if self.hub.flow_get_overlay(ws_id).pending_amend_explore.is_some() {
             self.amend_explore_session_choices.insert(ws_id, choice);
+            } else {
+                self.set_board_dispatch_session(ws_id, choice, cx);
+                return;
+            }
         }
         cx.notify();
+    }
+
+    pub fn amend_finalize_session_choice_for(&self, ws_id: WorkspaceId) -> BoardSessionChoice {
+        let choice = self.amend_explore_session_choice_for(ws_id);
+        if let BoardSessionChoice::Existing(agent_name) = &choice
+            && !self.hub.workspace_terminals(ws_id).into_iter().any(|t| {
+                t.is_alive() && t.provider_id != "shell" && t.agent_name == *agent_name
+            })
+        {
+            BoardSessionChoice::default()
+        } else {
+            choice
+        }
     }
 
     pub fn is_workspace_worktree(&self, ws_id: WorkspaceId) -> bool {
@@ -23418,7 +23693,7 @@ impl ArbiterApp {
         self.collect_live_stage_snapshots(ws_id)
             .into_iter()
             .filter(|t| {
-                is_terminal_compatible_with_target_phase(
+                dispatch_phase_compatible(
                     t.phase_tag.as_deref(),
                     slot,
                     target_phase_tag,
@@ -23432,6 +23707,7 @@ impl ArbiterApp {
         &mut self,
         ws_id: WorkspaceId,
         slot: StageSlot,
+        sub_stage: &str,
         explicit_override: Option<&StageDispatchOverride>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -23441,29 +23717,7 @@ impl ArbiterApp {
             slot,
             explicit_override,
             false,
-            None,
-            Some(window),
-            cx,
-        )
-        .ok()
-    }
-
-    /// 指定目标阶段标签（如 `REQUIREMENT_PHASE_TAG`）的 4 层阶段策略解析入口
-    pub fn resolve_stage_dispatch_terminal_for_phase(
-        &mut self,
-        ws_id: WorkspaceId,
-        slot: StageSlot,
-        custom_phase_tag: Option<String>,
-        explicit_override: Option<&StageDispatchOverride>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<StageTerminalResolution> {
-        self.resolve_stage_dispatch_terminal_inner(
-            ws_id,
-            slot,
-            explicit_override,
-            false,
-            custom_phase_tag,
+            Some(format!("{}:{sub_stage}", slot.as_tag())),
             Some(window),
             cx,
         )
@@ -23474,7 +23728,7 @@ impl ArbiterApp {
         &mut self,
         ws_id: WorkspaceId,
         slot: StageSlot,
-        custom_phase_tag: Option<String>,
+        phase_tag: String,
         cx: &mut Context<Self>,
     ) -> Result<StageTerminalResolution, String> {
         self.resolve_stage_dispatch_terminal_inner(
@@ -23482,10 +23736,45 @@ impl ArbiterApp {
             slot,
             None,
             true,
-            custom_phase_tag,
+            Some(phase_tag),
             None,
             cx,
         )
+    }
+
+    pub fn resolve_dispatch_session_for_ui(
+        &self,
+        ws_id: WorkspaceId,
+        slot: StageSlot,
+        sub_stage: &str,
+        choice: Option<&BoardSessionChoice>,
+    ) -> Result<BoardSessionChoice, String> {
+        let routes = self.hub.workspace_flow_config(ws_id).stage_agent_routes;
+        let explicit = choice.and_then(BoardSessionChoice::stage_override);
+        resolve_stage_dispatch_pure(
+            slot,
+            Some(&format!("{}:{sub_stage}", slot.as_tag())),
+            explicit.as_ref().or_else(|| self.stage_dispatch_override(ws_id, slot)),
+            routes.as_ref(),
+            &self.global_stage_routes,
+            &self.selected_provider_id,
+            &self.plugin_host.available_providers(),
+            &self.collect_live_stage_snapshots(ws_id),
+            detect_native_default_model,
+        )
+        .map(|resolved| match resolved.target {
+            StageDispatchTarget::ExistingSession { agent_name, .. }
+            | StageDispatchTarget::ReusePhaseSession { agent_name, .. } => {
+                BoardSessionChoice::Existing(agent_name)
+            }
+            StageDispatchTarget::SpawnNew { provider, display_model, effort_override, .. } => {
+                BoardSessionChoice::NewSession {
+                    provider_id: Some(provider.id),
+                    model: display_model,
+                    effort: effort_override,
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -23507,7 +23796,7 @@ impl ArbiterApp {
             .collect();
         let ws_routes = self.hub.workspace_flow_config(ws_id).stage_agent_routes;
         let effective_override = if silent_background {
-            None
+            explicit_override
         } else {
             explicit_override.or_else(|| self.stage_dispatch_override(ws_id, slot))
         };
@@ -23533,7 +23822,7 @@ impl ArbiterApp {
                     let clean_agent = agent.trim().trim_start_matches('@');
                     if live.iter().any(|t| {
                         t.agent_name == clean_agent
-                            && !is_terminal_compatible_with_target_phase(
+                            && !dispatch_phase_compatible(
                                 t.phase_tag.as_deref(),
                                 slot,
                                 custom_phase_tag.as_deref(),
@@ -23673,70 +23962,20 @@ impl ArbiterApp {
         &mut self,
         ws_id: WorkspaceId,
         role: BoardDispatchRole,
+        sub_stage: &str,
         choice: &BoardSessionChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<StageTerminalResolution> {
-        let slot = role.into_stage_slot();
-        let target_phase_tag = match role {
-            BoardDispatchRole::Planner => Some(REQUIREMENT_PHASE_TAG.to_string()),
-        };
-        if let BoardSessionChoice::Existing(agent_name) = choice {
-            let clean_agent = agent_name.trim().trim_start_matches('@');
-            if let Some(term) = self
-                .hub
-                .workspace_terminals(ws_id)
-                .into_iter()
-                .find(|t| t.agent_name == clean_agent && t.is_alive())
-                && !is_terminal_compatible_with_target_phase(
-                    term.phase_tag().as_deref(),
-                    slot,
-                    target_phase_tag.as_deref(),
-                )
-            {
-                let term_label =
-                    phase_tag_display_label(term.phase_tag().as_deref()).unwrap_or("其他阶段");
-                let target_label =
-                    phase_tag_display_label(target_phase_tag.as_deref()).unwrap_or("需求");
-                self.set_notice(
-                    true,
-                    format!(
-                        "会话 @{} 当前属于「{term_label}」阶段，与目标「{target_label}」阶段不兼容，禁止跨阶段直连",
-                        term.agent_name
-                    ),
-                    cx,
-                );
-                return None;
-            }
+        let ov = choice.stage_override();
+        self.resolve_stage_dispatch_terminal(ws_id, role.into_stage_slot(), sub_stage, ov.as_ref(), window, cx)
+    }
+
+    pub fn submit_new_requirement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.new_req_mode {
+            NewRequirementMode::DirectChange => self.quick_create_change_from_ui(window, cx),
+            NewRequirementMode::Incubate => self.board_start_discovery(window, cx),
         }
-        let ov = match choice {
-            BoardSessionChoice::Existing(agent_name) => {
-                Some(StageDispatchOverride::ExistingSession(agent_name.clone()))
-            }
-            BoardSessionChoice::NewSession {
-                provider_id: Some(pid),
-                model,
-                effort,
-            } => Some(StageDispatchOverride::TempProvider {
-                provider_id: pid.clone(),
-                model: model.clone(),
-                effort: effort.clone(),
-            }),
-            BoardSessionChoice::FollowRole
-            | BoardSessionChoice::NewSession {
-                provider_id: None, ..
-            } => None,
-        };
-        self.resolve_stage_dispatch_terminal_inner(
-            ws_id,
-            slot,
-            ov.as_ref(),
-            false,
-            target_phase_tag,
-            Some(window),
-            cx,
-        )
-        .ok()
     }
 
     pub fn board_start_discovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -23799,6 +24038,7 @@ impl ArbiterApp {
         let Some(res) = self.resolve_board_dispatch_terminal(
             ws_id,
             BoardDispatchRole::Planner,
+            "discovery",
             &choice,
             window,
             cx,
@@ -23943,7 +24183,7 @@ impl ArbiterApp {
         }
 
         let Some(res) =
-            self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Critic, None, window, cx)
+            self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Critic, "design", None, window, cx)
         else {
             return;
         };
@@ -24115,7 +24355,7 @@ impl ArbiterApp {
         let critic_res = match self.resolve_stage_dispatch_terminal_silent(
             ws_id,
             StageSlot::Critic,
-            None,
+            "critic:design".to_string(),
             cx,
         ) {
             Ok(res) => res,
@@ -24497,7 +24737,7 @@ impl ArbiterApp {
             item.output_tail
         );
         let Some(res) =
-            self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Implement, None, window, cx)
+            self.resolve_stage_dispatch_terminal(ws_id, StageSlot::Implement, "apply", None, window, cx)
         else {
             return;
         };
@@ -26965,11 +27205,12 @@ impl ArbiterApp {
     fn resolve_planner_or_active_non_shell(
         &mut self,
         ws_id: WorkspaceId,
+        sub_stage: &str,
         choice: &BoardSessionChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<StageTerminalResolution> {
-        self.resolve_board_dispatch_terminal(ws_id, BoardDispatchRole::Planner, choice, window, cx)
+        self.resolve_board_dispatch_terminal(ws_id, BoardDispatchRole::Planner, sub_stage, choice, window, cx)
     }
 
     /// 延迟按需将指定工作区下最新 `proposal.md` 同步复制到各目标业务仓变更目录（同路径自动跳过）
@@ -27098,13 +27339,11 @@ impl ArbiterApp {
             let _ = wh.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| match res {
                     Ok((_, short_msg)) => {
-                        let target_phase_tag = (phase_for_state == "proposal")
-                            .then(|| REQUIREMENT_PHASE_TAG.to_string());
                         let Some(res) = app
-                            .resolve_stage_dispatch_terminal_for_phase(
+                            .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 slot,
-                                target_phase_tag,
+                                &phase_for_state,
                                 captured_override.as_ref(),
                                 window,
                                 cx,
@@ -27334,7 +27573,7 @@ impl ArbiterApp {
             StageSlot::Planning,
             effective_override,
             silent_background,
-            None,
+            Some("planning:plan".to_string()),
             window.as_deref_mut(),
             cx,
         ) {
@@ -28032,6 +28271,7 @@ impl ArbiterApp {
                             .resolve_stage_dispatch_terminal(
                                 ws_id,
                                 StageSlot::Planning,
+                                "plan",
                                 captured_override.as_ref(),
                                 window,
                                 cx,
@@ -30958,6 +31198,7 @@ impl ArbiterApp {
             .or_else(|| targets.first().map(|t| t.repo_name.clone()));
         let target_repo = repo_name.or(fallback_repo);
         self.close_all_modals();
+        self.git_ops_delete_result = None;
         self.show_git_ops_modal = true;
         self.git_ops_repo_name = target_repo.clone();
         self.git_ops_dirty_prompt = false;
@@ -31135,6 +31376,7 @@ impl ArbiterApp {
         target: PendingDeleteBranchTarget,
         cx: &mut Context<Self>,
     ) {
+        self.git_ops_delete_result = None;
         self.git_ops_pending_delete = Some(PendingDeleteBranch {
             target,
             needs_force: false,
@@ -31342,23 +31584,17 @@ impl ArbiterApp {
                             app.git_ops_unified_remote_branch = None;
                         }
                         if errs.is_empty() {
-                            app.set_notice(
-                                false,
-                                format!("已删除 {full_rb}（共 {} 仓）", ok_repos.len()),
-                                cx,
-                            );
+                            app.git_ops_delete_result = Some(format!(
+                                "已删除 {full_rb}（共 {} 仓）",
+                                ok_repos.len()
+                            ));
                         } else {
-                            let err_detail = errs.join("\n");
-                            app.git_ops_error = Some(err_detail);
-                            app.set_notice(
-                                true,
-                                format!(
-                                    "删除 {full_rb} 完成：成功 {} 仓，失败 {} 仓",
+                            app.git_ops_error = Some(format!(
+                                "删除 {full_rb} 完成：成功 {} 仓，失败 {} 仓\n{}",
                                     ok_repos.len(),
-                                    errs.len()
-                                ),
-                                cx,
-                            );
+                                errs.len(),
+                                errs.join("\n")
+                            ));
                         }
                         cx.notify();
                     });
@@ -32233,7 +32469,6 @@ impl ArbiterApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let rel_ret = rel_path.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -32252,7 +32487,6 @@ impl ArbiterApp {
                             resolver.active_chunk_id = None;
                             app.merge_editor_ranges.set(Vec::new(), cx);
                             app.refresh_diffs(cx);
-                            app.set_notice(false, format!("已保存并暂存 {rel_ret}"), cx);
                         }
                         Err(e) => {
                             resolver.error = Some(format!("保存并暂存失败: {e:#}"));
@@ -32279,7 +32513,6 @@ impl ArbiterApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let rel_ret = rel_path.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -32307,11 +32540,9 @@ impl ArbiterApp {
                         Ok(conflicts) => {
                             resolver.session.conflicts = conflicts;
                             app.refresh_diffs(cx);
-                            app.set_notice(false, format!("人工复核通过，已暂存 {rel_ret}"), cx);
                         }
                         Err(e) => {
                             resolver.error = Some(format!("{e:#}"));
-                            app.set_notice(true, format!("复核失败: {e:#}"), cx);
                         }
                     }
                     cx.notify();
@@ -32400,6 +32631,7 @@ impl ArbiterApp {
         let Some(res) = self.resolve_stage_dispatch_terminal(
             ws_id,
             StageSlot::Implement,
+            "apply",
             None,
             window,
             cx,
@@ -32407,7 +32639,6 @@ impl ArbiterApp {
             return;
         };
         let target_agent = res.agent_name;
-        let newly_spawned = res.newly_spawned;
 
         let short_msg = format!(
             "[Git 冲突智能合并 · {repo_name}] 请先读取上下文指引 `{}`，仅编辑解决 `{}` 下冲突文件中的冲突标记并保存，切勿自行 git add / commit（等待人工复核确认）。",
@@ -32439,16 +32670,7 @@ impl ArbiterApp {
                 self.activate_workspace_terminal(ws_id, Some(target_agent.clone()));
                 let fh = self.ensure_terminal_focus_handle(ws_id, &target_agent, cx);
                 fh.focus(window, cx);
-                let prefix = if newly_spawned {
-                    "已自动启动"
-                } else {
-                    "已派发"
-                };
-                self.set_notice(
-                    false,
-                    format!("{prefix} @{target_agent} 处理冲突合并（解决器已挂起，可在终端查看进度）"),
-                    cx,
-                );
+
             }
             Err(e) => {
                 if let Some(ref mut r) = self.merge_resolver {
@@ -32806,6 +33028,65 @@ impl ArbiterApp {
         }
     }
 
+    pub(crate) fn clear_updater_feedback(&mut self) {
+        self.updater_inline_feedback = None;
+        self.updater_feedback_expires_at = None;
+        self.updater_feedback_seq = self.updater_feedback_seq.wrapping_add(1);
+    }
+
+    fn updater_settings_visible(&self) -> bool {
+        self.active_global_view == Some(GlobalCanvasView::Settings(SettingsSection::AboutAndUpdates))
+    }
+
+    pub(crate) fn observe_background_update_download(&mut self) {
+        if let Some(feedback) = self.updater_background_download_feedback.as_mut() {
+            *feedback = BackgroundDownloadFeedback::Observed(self.updater_feedback_seq);
+        }
+    }
+
+    fn begin_updater_feedback(&mut self) -> u64 {
+        self.clear_updater_feedback();
+        self.updater_feedback_seq
+    }
+
+    fn set_updater_feedback(
+        &mut self,
+        is_error: bool,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.begin_updater_feedback();
+        self.publish_updater_feedback(seq, is_error, message, cx);
+    }
+
+    fn publish_updater_feedback(
+        &mut self,
+        seq: u64,
+        is_error: bool,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if seq != self.updater_feedback_seq || !self.updater_settings_visible() {
+            return;
+        }
+        let ttl = Duration::from_secs(8);
+        let expires_at = Instant::now() + ttl;
+        self.updater_inline_feedback = Some((is_error, message.into()));
+        self.updater_feedback_expires_at = Some(expires_at);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.updater_feedback_expires_at == Some(expires_at) {
+                    app.updater_inline_feedback = None;
+                    app.updater_feedback_expires_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn effective_updater_channel_and_slug(&self) -> (ReleaseChannel, Option<String>) {
         if is_test_flavor() {
             let slug = self
@@ -32852,20 +33133,24 @@ impl ArbiterApp {
     }
 
     pub fn prepare_updater_settings(&mut self, force_check: bool, cx: &mut Context<Self>) {
-        if force_check || (self.updater_result.is_none() && self.updater_busy.is_none()) {
-            self.check_github_update_async(!force_check, cx);
-        } else {
-            cx.notify();
-        }
         if (is_test_flavor() || self.updater_test_panel_expanded)
             && self.updater_test_releases.is_none()
             && !self.updater_test_releases_loading
         {
             self.refresh_test_releases_async(cx);
         }
+        if self.updater_busy.is_none() {
+            if force_check {
+                self.check_github_update_async(false, cx);
+            } else if self.updater_result.is_none() {
+                self.check_github_update_with_cursor_internal(UpdateCheckSource::SettingsOpen, 0, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub fn toggle_updater_test_panel(&mut self, cx: &mut Context<Self>) {
+        self.clear_updater_feedback();
         self.updater_test_panel_expanded = !self.updater_test_panel_expanded;
         if self.updater_test_panel_expanded
             && self.updater_test_releases.is_none()
@@ -32878,19 +33163,21 @@ impl ArbiterApp {
     }
 
     pub fn toggle_auto_check_update(&mut self, cx: &mut Context<Self>) {
+        self.clear_updater_feedback();
         self.updater_config.auto_check = !self.updater_config.auto_check;
         if !self.updater_config.auto_check {
             self.updater_config.auto_download = false;
         }
         let _ = save_updater_config(&self.updater_config);
         if self.updater_config.auto_check && self.updater_result.is_none() {
-            self.check_github_update_async(true, cx);
+            self.check_github_update_with_cursor_internal(UpdateCheckSource::SettingsOpen, 0, cx);
         } else {
             cx.notify();
         }
     }
 
     pub fn toggle_auto_download_update(&mut self, cx: &mut Context<Self>) {
+        self.clear_updater_feedback();
         self.updater_config.auto_download = !self.updater_config.auto_download;
         if self.updater_config.auto_download {
             self.updater_config.auto_check = true;
@@ -32921,10 +33208,11 @@ impl ArbiterApp {
             };
             if let Some(tag) = pending_tag {
                 self.updater_auto_downloaded_tag = Some(tag);
-                self.start_github_update_download(true, cx);
+                let seq = self.updater_feedback_seq;
+                self.start_github_update_download_internal(true, false, Some(seq), cx);
                 return;
             } else if self.updater_result.is_none() {
-                self.check_github_update_async(true, cx);
+                self.check_github_update_with_cursor_internal(UpdateCheckSource::SettingsOpen, 0, cx);
                 return;
             }
         }
@@ -32932,6 +33220,7 @@ impl ArbiterApp {
     }
 
     pub fn ignore_update_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        self.clear_updater_feedback();
         self.updater_config.dismissed_tag = Some(tag.clone());
         self.updater_session_dismissed_tag = Some(tag);
         let _ = save_updater_config(&self.updater_config);
@@ -32939,8 +33228,12 @@ impl ArbiterApp {
     }
 
     pub fn check_github_update_async(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.updater_busy.is_some() || (silent && self.updater_pending_switch_target.is_some()) {
+            return;
+        }
         self.updater_pending_switch_target = None;
-        self.check_github_update_with_cursor_internal(silent, 0, cx);
+        let source = if silent { UpdateCheckSource::Background } else { UpdateCheckSource::Manual };
+        self.check_github_update_with_cursor_internal(source, 0, cx);
     }
 
     pub fn continue_probe_update_async(&mut self, cx: &mut Context<Self>) {
@@ -32950,12 +33243,12 @@ impl ArbiterApp {
             .and_then(|r| r.as_ref().ok())
             .and_then(|info| info.probe_truncated.then_some(info.next_probe_cursor).flatten())
             .unwrap_or(self.updater_probe_cursor);
-        self.check_github_update_with_cursor_internal(false, next_cursor, cx);
+        self.check_github_update_with_cursor_internal(UpdateCheckSource::Manual, next_cursor, cx);
     }
 
     fn check_github_update_with_cursor_internal(
         &mut self,
-        silent: bool,
+        source: UpdateCheckSource,
         cursor: usize,
         cx: &mut Context<Self>,
     ) {
@@ -32969,9 +33262,12 @@ impl ArbiterApp {
                 let (ch, slug) = self.effective_updater_channel_and_slug();
                 (ch, slug, false)
             };
-        self.updater_probe_cursor = cursor;
         self.updater_last_check_at = Some(Instant::now());
-        self.updater_channel_switch_error = None;
+        let feedback_seq = if source == UpdateCheckSource::Background {
+            None
+        } else {
+            Some(self.begin_updater_feedback())
+        };
         self.updater_busy = Some(if cursor > 0 || is_pending_switch {
             format!("正在继续探测更早的{}版本...", channel.label())
         } else {
@@ -33002,14 +33298,16 @@ impl ArbiterApp {
                                 slug_expected,
                                 info,
                                 true,
+                                feedback_seq,
                                 cx,
                             );
                             return;
                         }
                         Err(e) => {
                             let msg = format!("继续探测{}失败: {e:#}", channel.label());
-                            app.updater_channel_switch_error = Some(msg.clone());
-                            app.set_notice(true, msg, cx);
+                            if let Some(seq) = feedback_seq {
+                                app.publish_updater_feedback(seq, true, msg, cx);
+                            }
                             cx.notify();
                             return;
                         }
@@ -33045,7 +33343,7 @@ impl ArbiterApp {
                             app.updater_ready_tag = None;
                         }
 
-                        if !silent && effective_has_update {
+                        if source == UpdateCheckSource::Manual && effective_has_update {
                             app.updater_session_dismissed_tag = None;
                             if app.updater_config.dismissed_tag.as_deref()
                                 == Some(info.latest_tag.as_str())
@@ -33069,13 +33367,13 @@ impl ArbiterApp {
                             && app.updater_auto_downloaded_tag.as_deref()
                                 != Some(info.latest_tag.as_str());
 
-                        if !silent {
-                            if let Some(ref blocked) = info.blocked_reason {
-                                app.set_notice(true, blocked.clone(), cx);
-                            } else if let Some(ref hint) = info.empty_repo_hint {
-                                app.set_notice(false, hint.clone(), cx);
+                        if let Some(seq) = feedback_seq {
+                            let (is_error, message) = if let Some(reason) = &info.blocked_reason {
+                                (true, reason.clone())
+                            } else if let Some(hint) = &info.empty_repo_hint {
+                                (false, hint.clone())
                             } else if effective_has_update {
-                                app.set_notice(
+                                (
                                     false,
                                     format!(
                                         "发现{}新版本 {}（当前 v{}）",
@@ -33083,30 +33381,24 @@ impl ArbiterApp {
                                         info.latest_tag,
                                         info.current_version
                                     ),
-                                    cx,
-                                );
+                                )
                             } else if info.probe_truncated {
-                                let reason = info
-                                    .truncation_reason
-                                    .as_deref()
-                                    .unwrap_or("本次探测页数/耗时已达上限");
-                                app.set_notice(
-                                    false,
-                                    format!("{reason}，可点击「继续探测更早版本」"),
-                                    cx,
-                                );
+                                let reason = info.truncation_reason.as_deref()
+                                    .unwrap_or("本次探测页数或耗时已达上限");
+                                (false, reason.to_string())
                             } else {
-                                app.set_notice(
+                                (
                                     false,
                                     format!(
                                         "当前 v{} 已是{}最新版本",
                                         info.current_version,
                                         info.channel.label()
                                     ),
-                                    cx,
-                                );
-                            }
-                        } else if !should_auto_dl
+                                )
+                            };
+                            app.publish_updater_feedback(seq, is_error, message, cx);
+                        } else if !app.updater_settings_visible()
+                            && !should_auto_dl
                             && effective_has_update
                             && !is_ignored
                             && !already_ready
@@ -33130,15 +33422,14 @@ impl ArbiterApp {
                         app.updater_result = Some(Ok(info));
                         if should_auto_dl {
                             app.updater_auto_downloaded_tag = Some(latest_tag);
-                            app.start_github_update_download(true, cx);
+                            app.start_github_update_download_internal(true, false, feedback_seq, cx);
                             return;
                         }
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        if !silent {
-                            app.set_notice(true, format!("检查更新失败: {msg}"), cx);
-                            app.updater_result = Some(Err(msg));
+                        if let Some(seq) = feedback_seq {
+                            app.publish_updater_feedback(seq, true, format!("检查更新失败: {msg}"), cx);
                         }
                     }
                 }
@@ -33152,8 +33443,8 @@ impl ArbiterApp {
         if self.updater_test_releases_loading {
             return;
         }
+        let feedback_seq = self.begin_updater_feedback();
         self.updater_test_releases_loading = true;
-        self.updater_test_releases_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -33165,11 +33456,14 @@ impl ArbiterApp {
                 app.updater_test_releases_loading = false;
                 match res {
                     Ok(list) => {
-                        app.updater_test_releases_error = None;
+                        let reason = list.truncation_reason.clone();
                         app.updater_test_releases = Some(list);
+                        if let Some(reason) = reason {
+                            app.publish_updater_feedback(feedback_seq, false, reason, cx);
+                        }
                     }
                     Err(e) => {
-                        app.updater_test_releases_error = Some(format!("加载需求测试版失败: {e:#}"));
+                        app.publish_updater_feedback(feedback_seq, true, format!("加载需求测试版失败: {e:#}"), cx);
                     }
                 }
                 cx.notify();
@@ -33212,8 +33506,8 @@ impl ArbiterApp {
             return;
         }
 
+        let feedback_seq = self.begin_updater_feedback();
         self.updater_test_releases_loading = true;
-        self.updater_test_releases_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -33297,26 +33591,19 @@ impl ArbiterApp {
                     list.probe_truncated = false;
                     list.next_probe_cursor = None;
                     list.truncation_reason = None;
-                    app.updater_test_releases_error = None;
-                    app.set_notice(false, "已完成全部需求测试线探测", cx);
+                    app.publish_updater_feedback(feedback_seq, false, "已完成全部需求测试线探测", cx);
                 } else {
                     list.probe_truncated = true;
                     if let Some(err) = last_error {
-                        app.updater_test_releases_error = Some(err.clone());
-                        app.set_notice(true, err, cx);
+                        app.publish_updater_feedback(feedback_seq, true, err, cx);
                     } else {
-                        list.truncation_reason = Some(last_trunc_reason.unwrap_or_else(|| {
+                        let reason = last_trunc_reason.unwrap_or_else(|| {
                             format!(
                                 "本轮已补充探测 {hydrated_count} 条测试线，仍有 {remaining} 条较早测试线待继续探测"
                             )
-                        }));
-                        app.set_notice(
-                            false,
-                            format!(
-                                "已补充探测 {hydrated_count} 条测试线，剩余 {remaining} 条可点击「继续探测更早版本」继续"
-                            ),
-                            cx,
-                        );
+                        });
+                        list.truncation_reason = Some(reason.clone());
+                        app.publish_updater_feedback(feedback_seq, false, reason, cx);
                     }
                 }
                 cx.notify();
@@ -33331,6 +33618,7 @@ impl ArbiterApp {
         target_slug: Option<String>,
         info: ReleaseCheckResult,
         is_continuation: bool,
+        feedback_seq: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         self.updater_probe_cursor = info.next_probe_cursor.unwrap_or(0);
@@ -33340,16 +33628,18 @@ impl ArbiterApp {
                 self.updater_result = None;
                 self.updater_result_test_slug = None;
             }
-            self.updater_channel_switch_error = Some(hint.clone());
-            self.set_notice(true, hint.clone(), cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, hint.clone(), cx);
+            }
         } else if let Some(ref reason) = info.blocked_reason {
             self.updater_pending_switch_target = None;
             if is_continuation {
                 self.updater_result = None;
                 self.updater_result_test_slug = None;
             }
-            self.updater_channel_switch_error = Some(reason.clone());
-            self.set_notice(true, reason.clone(), cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, reason.clone(), cx);
+            }
         } else if info.probe_truncated {
             let reason = info
                 .truncation_reason
@@ -33368,8 +33658,9 @@ impl ArbiterApp {
             self.updater_pending_switch_target = Some((target_channel, target_slug.clone()));
             self.updater_result_test_slug = target_slug;
             self.updater_result = Some(Ok(info));
-            self.updater_channel_switch_error = Some(msg.clone());
-            self.set_notice(true, msg, cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, msg, cx);
+            }
         } else if !info.has_update {
             self.updater_pending_switch_target = None;
             self.updater_config.channel = target_channel;
@@ -33378,7 +33669,6 @@ impl ArbiterApp {
             } else {
                 None
             };
-            self.updater_channel_switch_error = None;
             let _ = save_updater_config(&self.updater_config);
             self.updater_result_test_slug = target_slug.clone();
             self.updater_result = Some(Ok(info));
@@ -33387,7 +33677,9 @@ impl ArbiterApp {
             } else {
                 format!("已切换为{}通道（当前版本一致）", target_channel.label())
             };
-            self.set_notice(false, notice, cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, false, notice, cx);
+            }
         } else if info.matched_asset.is_none() {
             self.updater_pending_switch_target = None;
             if is_continuation {
@@ -33406,8 +33698,9 @@ impl ArbiterApp {
                     info.latest_tag
                 )
             };
-            self.updater_channel_switch_error = Some(msg.clone());
-            self.set_notice(true, msg, cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, msg, cx);
+            }
         } else {
             self.updater_pending_switch_target = None;
             self.updater_session_dismissed_tag = None;
@@ -33418,10 +33711,9 @@ impl ArbiterApp {
             self.updater_install_outcome = None;
             self.updater_pending_install_intent = None;
             self.updater_auto_downloaded_tag = None;
-            self.updater_channel_switch_error = None;
             self.updater_result_test_slug = target_slug;
             self.updater_result = Some(Ok(info));
-            self.start_github_update_download_internal(false, true, cx);
+            self.start_github_update_download_internal(false, true, feedback_seq, cx);
             return;
         }
         cx.notify();
@@ -33434,31 +33726,25 @@ impl ArbiterApp {
     ) {
         if is_test_flavor() {
             let msg = "当前为需求测试版应用，请在测试通道内选择跟踪需求分支".to_string();
-            self.updater_channel_switch_error = Some(msg.clone());
-            self.set_notice(true, msg, cx);
+            self.set_updater_feedback(true, msg, cx);
             cx.notify();
             return;
         }
         if target_channel == ReleaseChannel::Test {
             let msg = "标准版不支持直接切换为需求测试版通道，请在折叠区旁路安装测试版".to_string();
-            self.updater_channel_switch_error = Some(msg.clone());
-            self.set_notice(true, msg, cx);
+            self.set_updater_feedback(true, msg, cx);
             cx.notify();
             return;
         }
         if self.updater_busy.is_some() {
             return;
         }
-        if target_channel == self.updater_config.channel {
-            if self.updater_pending_switch_target.is_some() {
+        let feedback_seq = self.begin_updater_feedback();
                 self.updater_pending_switch_target = None;
-                self.updater_channel_switch_error = None;
+        if target_channel == self.updater_config.channel {
                 self.check_github_update_async(false, cx);
-            }
             return;
         }
-        self.updater_pending_switch_target = None;
-        self.updater_channel_switch_error = None;
         self.updater_busy = Some(format!("正在校验{}通道目标版本...", target_channel.label()));
         cx.notify();
 
@@ -33471,12 +33757,11 @@ impl ArbiterApp {
                 app.updater_busy = None;
                 match res {
                     Ok(info) => {
-                        app.apply_channel_switch_probe_result(target_channel, None, info, false, cx);
+                        app.apply_channel_switch_probe_result(target_channel, None, info, false, Some(feedback_seq), cx);
                     }
                     Err(e) => {
                         let msg = format!("校验{}通道失败: {e:#}", target_channel.label());
-                        app.updater_channel_switch_error = Some(msg.clone());
-                        app.set_notice(true, msg, cx);
+                        app.publish_updater_feedback(feedback_seq, true, msg, cx);
                         cx.notify();
                     }
                 }
@@ -33487,7 +33772,7 @@ impl ArbiterApp {
 
     pub fn switch_tracked_test_slug_async(&mut self, target_slug: String, cx: &mut Context<Self>) {
         if !is_test_flavor() {
-            self.set_notice(true, "仅需求测试版支持切换跟踪需求分支", cx);
+            self.set_updater_feedback(true, "仅需求测试版支持切换跟踪需求分支", cx);
             return;
         }
         let slug = target_slug.trim().to_string();
@@ -33495,7 +33780,7 @@ impl ArbiterApp {
             return;
         }
         self.updater_pending_switch_target = None;
-        self.updater_channel_switch_error = None;
+        let feedback_seq = self.begin_updater_feedback();
         self.updater_busy = Some(format!("正在校验需求测试版 {slug}..."));
         cx.notify();
 
@@ -33514,13 +33799,13 @@ impl ArbiterApp {
                             Some(slug),
                             info,
                             false,
+                            Some(feedback_seq),
                             cx,
                         );
                     }
                     Err(e) => {
                         let msg = format!("校验需求测试版 {slug} 失败: {e:#}");
-                        app.updater_channel_switch_error = Some(msg.clone());
-                        app.set_notice(true, msg, cx);
+                        app.publish_updater_feedback(feedback_seq, true, msg, cx);
                         cx.notify();
                     }
                 }
@@ -33530,38 +33815,35 @@ impl ArbiterApp {
     }
 
     pub fn install_github_update_async(&mut self, cx: &mut Context<Self>) {
-        self.start_github_update_download(false, cx);
-    }
-
-    fn start_github_update_download(&mut self, silent_bg: bool, cx: &mut Context<Self>) {
-        self.start_github_update_download_internal(silent_bg, false, cx);
+        let feedback_seq = self.begin_updater_feedback();
+        self.start_github_update_download_internal(false, false, Some(feedback_seq), cx);
     }
 
     fn start_github_update_download_internal(
         &mut self,
         silent_bg: bool,
         is_channel_switch: bool,
+        feedback_seq: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if self.updater_busy.is_some() {
             return;
         }
         let Some(Ok(rel)) = self.updater_result.clone() else {
-            if !silent_bg {
-                self.set_notice(true, "请先检查更新", cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, "请先检查更新", cx);
             }
             return;
         };
         if let Some(ref reason) = rel.blocked_reason {
-            self.updater_channel_switch_error = Some(reason.clone());
-            if !silent_bg {
-                self.set_notice(true, reason.clone(), cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, reason.clone(), cx);
             }
             return;
         }
         if rel.matched_asset.is_none() {
-            if !silent_bg {
-                self.set_notice(true, "未找到适用于当前系统架构的安装包", cx);
+            if let Some(seq) = feedback_seq {
+                self.publish_updater_feedback(seq, true, "未找到适用于当前系统架构的安装包", cx);
             }
             return;
         }
@@ -33584,6 +33866,12 @@ impl ArbiterApp {
         };
         self.updater_busy = Some(init_prog.phase.clone());
         self.updater_download_progress = Some(init_prog.clone());
+        if feedback_seq.is_none() {
+            self.updater_background_download_feedback = Some(BackgroundDownloadFeedback::Unobserved);
+            if self.updater_settings_visible() {
+                self.observe_background_update_download();
+            }
+        }
         cx.notify();
 
         let prog_arc = Arc::new(Mutex::new(init_prog));
@@ -33626,6 +33914,7 @@ impl ArbiterApp {
                     let _ = this.update(cx, |app, cx| {
                         app.updater_busy = None;
                         app.updater_download_progress = None;
+                        let background_feedback = app.updater_background_download_feedback.take();
                         match res {
                             Ok(outcome) => {
                                 app.updater_ready_tag = Some(tag.clone());
@@ -33658,7 +33947,9 @@ impl ArbiterApp {
                                         } else {
                                             format!("已安装 {tag}，请点击「立即重启」")
                                         };
+                                        if feedback_seq.is_none() && !app.updater_settings_visible() {
                                         app.set_notice(false, notice, cx);
+                                    }
                                     }
                                     InstallOutcome::WindowsRelaunchReady { pkg_path } => {
                                         app.updater_installed_app = Some(pkg_path);
@@ -33678,7 +33969,9 @@ impl ArbiterApp {
                                                 "已就绪 {tag} 安装包，点击「立即重启完成更新」即可安装并重启"
                                             )
                                         };
+                                        if feedback_seq.is_none() && !app.updater_settings_visible() {
                                         app.set_notice(false, notice, cx);
+                                    }
                                     }
                                     InstallOutcome::ManualPackageReady {
                                         pkg_path,
@@ -33709,16 +34002,14 @@ impl ArbiterApp {
                                                 pkg_path.display()
                                             )
                                         };
+                                        if feedback_seq.is_none() && !app.updater_settings_visible() {
                                         app.set_notice(false, notice, cx);
+                                    }
                                     }
                                     InstallOutcome::SideBySideInstalled { app_path } => {
                                         app.updater_side_by_side_app = Some(app_path);
                                         app.updater_side_by_side_tag = Some(tag.clone());
-                                        app.set_notice(
-                                            false,
-                                            format!("已旁路安装测试版 {tag}"),
-                                            cx,
-                                        );
+
                                     }
                                 }
                             }
@@ -33728,15 +34019,20 @@ impl ArbiterApp {
                                         "下载或安装失败，已保留当前{}通道: {e:#}",
                                         app.updater_config.channel.label()
                                     );
-                                    app.updater_channel_switch_error = Some(msg.clone());
-                                    app.set_notice(true, msg, cx);
-                                } else if !silent_bg
-                                    || app.active_global_view
-                                        == Some(GlobalCanvasView::Settings(
-                                            SettingsSection::AboutAndUpdates,
-                                        ))
-                                {
-                                    app.set_notice(true, format!("下载安装失败: {e:#}"), cx);
+                                    if let Some(seq) = feedback_seq {
+                                        app.publish_updater_feedback(seq, true, msg, cx);
+                                    }
+                                } else {
+                                    let message = format!("下载安装失败: {e:#}");
+                                    if let Some(seq) = feedback_seq {
+                                        app.publish_updater_feedback(seq, true, message, cx);
+                                    } else if app.updater_settings_visible() {
+                                        if let Some(BackgroundDownloadFeedback::Observed(seq)) = background_feedback {
+                                            app.publish_updater_feedback(seq, true, message, cx);
+                                        }
+                                    } else {
+                                        app.set_notice(true, message, cx);
+                                    }
                                 }
                             }
                         }
@@ -33770,6 +34066,7 @@ impl ArbiterApp {
         if slug.is_empty() || self.updater_busy.is_some() {
             return;
         }
+        let feedback_seq = self.begin_updater_feedback();
         self.updater_side_by_side_app = None;
         self.updater_side_by_side_tag = None;
         self.updater_side_by_side_manual = None;
@@ -33847,11 +34144,6 @@ impl ArbiterApp {
                                 app.updater_side_by_side_app = Some(app_path);
                                 app.updater_side_by_side_tag = Some(tag.clone());
                                 app.updater_side_by_side_manual = None;
-                                app.set_notice(
-                                    false,
-                                    format!("已旁路安装需求测试版 {tag}，可点击「立即启动 Arbiter Test」"),
-                                    cx,
-                                );
                             }
                             Ok((
                                 tag,
@@ -33866,17 +34158,12 @@ impl ArbiterApp {
                                 app.updater_side_by_side_manual =
                                     Some((pkg_path.clone(), install_cmd, hint.clone()));
                                 app.open_path_in_os(pkg_path.parent().unwrap_or(&pkg_path), cx);
-                                app.set_notice(
-                                    false,
-                                    format!("需求测试版 {tag} 安装包已下载，{hint}"),
-                                    cx,
-                                );
                             }
                             Ok((tag, _)) => {
                                 app.updater_side_by_side_tag = Some(tag);
                             }
                             Err(e) => {
-                                app.set_notice(true, format!("旁路安装测试版失败: {e:#}"), cx);
+                                app.publish_updater_feedback(feedback_seq, true, format!("旁路安装测试版失败: {e:#}"), cx);
                             }
                         }
                         cx.notify();
@@ -33901,13 +34188,13 @@ impl ArbiterApp {
 
     pub fn launch_side_by_side_test_app_action(&mut self, cx: &mut Context<Self>) {
         let Some(app_path) = self.updater_side_by_side_app.clone() else {
-            self.set_notice(true, "尚未就绪已安装的 Arbiter Test 应用", cx);
+            self.set_updater_feedback(true, "尚未就绪已安装的 Arbiter Test 应用", cx);
             return;
         };
         if let Err(e) = launch_installed_app(&app_path) {
-            self.set_notice(true, format!("启动 Arbiter Test 失败: {e:#}"), cx);
+            self.set_updater_feedback(true, format!("启动 Arbiter Test 失败: {e:#}"), cx);
         } else {
-            self.set_notice(false, "已启动 Arbiter Test", cx);
+            self.set_updater_feedback(false, "已启动 Arbiter Test", cx);
         }
         cx.notify();
     }
@@ -35454,6 +35741,7 @@ pub(crate) fn should_clear_apply_dispatch(
 }
 
 /// 判断当前 `amend_explore` 进行态对应的 `proposal.md` 是否已相对探索起点更新（版本递增或内容摘要变化）
+#[cfg(test)]
 pub(crate) fn amend_explore_proposal_updated(
     ds: &OpenSpecDispatchState,
     current_version: u32,
@@ -35884,6 +36172,7 @@ pub(crate) fn should_auto_replan_on_critic_block(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn load_disk_amend_explore_summary(
     prompts_root: &Path,
     change: &str,
@@ -36120,7 +36409,6 @@ mod tests {
             seen_busy: false,
             explore_proposal_version: Some(1),
             explore_proposal_sha256: Some("abc".to_string()),
-            explore_summary_path: Some(PathBuf::from("/tmp/amend-explore-chg-rev1-summary.md")),
             amend_source_bug_ids: Vec::new(),
         };
 
@@ -36692,7 +36980,7 @@ mod tests {
                 provider_id: "codex".to_string(),
                 provider_name: "Codex CLI".to_string(),
                 model: Some("o3".to_string()),
-                phase_tag: Some("critic".to_string()),
+                phase_tag: Some("critic:design".to_string()),
             },
             LiveStageTerminalSnapshot {
                 agent_name: "claude-1".to_string(),
@@ -36700,7 +36988,7 @@ mod tests {
                 provider_id: "claude".to_string(),
                 provider_name: "Claude Code".to_string(),
                 model: Some("claude-sonnet-4-5".to_string()),
-                phase_tag: Some("planning".to_string()),
+                phase_tag: Some("planning:plan".to_string()),
             },
         ];
 
@@ -36708,7 +36996,7 @@ mod tests {
         // 1. 最底层默认回退：首选 Agent + detect_native_default_model（不强注 model_override）
         let d_default = resolve_stage_dispatch_pure(
             StageSlot::Planning,
-            None,
+            Some("planning:plan"),
             None,
             None,
             &empty_global,
@@ -36746,7 +37034,7 @@ mod tests {
         };
         let d_global_no_flag = resolve_stage_dispatch_pure(
             StageSlot::Planning,
-            None,
+            Some("planning:plan"),
             None,
             None,
             &global,
@@ -36781,7 +37069,7 @@ mod tests {
         };
         let d_ws = resolve_stage_dispatch_pure(
             StageSlot::Critic,
-            None,
+            Some("critic:design"),
             None,
             Some(&ws_routes),
             &global,

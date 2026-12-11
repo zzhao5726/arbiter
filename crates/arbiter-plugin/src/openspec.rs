@@ -2138,8 +2138,21 @@ fn openspec_proposal_skeleton_section() -> &'static str {
           - 含图片或文件附件时遵循图文引用规范；\n\
        4. `## Capabilities`（固定分 `### New Capabilities` 与 `### Modified Capabilities`，严格匹配 OpenSpec 校验契约）；\n\
        5. `## 验收标准`（固定 Markdown 表：`| # | 场景 | 前置条件 | 预期结果 |`）；\n\
-       6. `## Impact`（影响范围 / 历史数据处理 / Non-Goals / 待确认问题表）；\n\
-       7. 可选通用 `## 变更记录` 表格（`| 版本 | 日期 | 变更说明 |`；若文件已有该表则保留历史行并追加新行）。"
+       6. `## Impact`（影响范围 / 历史数据处理 / Non-Goals / 待确认问题表）。"
+}
+
+fn openspec_proposal_mode_section(is_amend: bool) -> &'static str {
+    if is_amend {
+        "\n## 后续需求修订 · 终态整体融合（Single Cohesive PRD）\n\n\
+         - 读取既有 `proposal.md`，以拍板确认后的需求为唯一终态真相源，将变更融入连续的业务章节；原地改写或删除已经失效的旧条款，保留仍然有效的要求。\n\
+         - 全文只保留一个 `# 需求标题` 和一张统一、完整的 `## 验收标准` 表，业务规则、能力列表与验收场景相互一致。\n\
+         - 正文、标题、能力列表与验收标准严禁出现版本补丁标签（如 `[v4]`、`v5 新增`）或内部探索代号。\n\
+         - 文末必须保留唯一的 `## 变更记录` 表（`| 版本 | 日期 | 变更说明 |`）。如无该表，创建一张。保留已有历史行并追加本轮修订，所有版本演进历史均归入此表。"
+    } else {
+        "\n## 首次立项定稿\n\n\
+         - 将已确认的立项目标、业务规则与验收标准归入一份完整的初始提案；展开已有草稿时逐节完善正文。\n\
+         - 首稿可在文末用一张 `## 变更记录` 表（`| 版本 | 日期 | 变更说明 |`）记录首次定稿。"
+    }
 }
 
 fn openspec_design_skeleton_section() -> &'static str {
@@ -2303,7 +2316,19 @@ pub fn prepare_openspec_stage_dispatch_ex_with_scope(
         md_sections.push(openspec_repo_scope_audit_section(ctx));
     }
     match stage {
-        "proposal" => md_sections.push(openspec_proposal_skeleton_section().to_string()),
+        "proposal" => {
+            let proposal_path = change_dir.join("proposal.md");
+            let is_amend = match fs::read_to_string(&proposal_path) {
+                Ok(proposal) => !proposal.trim().is_empty(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("读取需求提案失败: {}", proposal_path.display()));
+                }
+            };
+            md_sections.push(openspec_proposal_skeleton_section().to_string());
+            md_sections.push(openspec_proposal_mode_section(is_amend).to_string());
+        }
         "overall-design" => {
             if business_repos.len() >= 2 || can_auto_expand_to_multi {
                 md_sections.push(openspec_overall_design_skeleton_section().to_string());
@@ -2998,7 +3023,7 @@ fn resolve_effective_spec_root(spec_root: Option<&Path>) -> Option<&Path> {
     spec_root.filter(|p| has_openspec_dir(p) || !p.file_name().is_some_and(|n| n == "prompts"))
 }
 
-/// 孵化拍板后生成「纯需求文档 (`proposal.md`)」派发指令（严禁越权生成技术方案与任务）
+/// 孵化拍板后首次定稿 `proposal.md`。
 pub fn prepare_openspec_proposal_finalize_dispatch(
     spec_root: Option<&Path>,
     change: &str,
@@ -3008,8 +3033,54 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
     summary: &str,
     date_str: &str,
 ) -> Result<(PathBuf, String)> {
+    prepare_openspec_proposal_dispatch(
+        spec_root,
+        change,
+        discussion_context,
+        target_spec_root,
+        next_version,
+        summary,
+        date_str,
+        false,
+    )
+}
+
+/// 对已有 `proposal.md` 执行拍板修订。
+pub fn prepare_openspec_proposal_amend_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    discussion_context: &str,
+    target_spec_root: &Path,
+    next_version: u32,
+    summary: &str,
+    date_str: &str,
+) -> Result<(PathBuf, String)> {
+    prepare_openspec_proposal_dispatch(
+        spec_root,
+        change,
+        discussion_context,
+        target_spec_root,
+        next_version,
+        summary,
+        date_str,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_openspec_proposal_dispatch(
+    spec_root: Option<&Path>,
+    change: &str,
+    discussion_context: &str,
+    target_spec_root: &Path,
+    next_version: u32,
+    summary: &str,
+    date_str: &str,
+    is_amend: bool,
+) -> Result<(PathBuf, String)> {
     let prompt_dir = resolve_dispatch_prompt_dir(spec_root);
     fs::create_dir_all(&prompt_dir)?;
+    let action = if is_amend { "后续需求修订" } else { "首次立项定稿" };
     let prompt_path = prompt_dir.join(format!("finalize-proposal-{change}.md"));
     let proposal_path = target_spec_root
         .join("openspec")
@@ -3030,13 +3101,13 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
         clean_date
     };
     let table_summary = if clean_summary.is_empty() {
-        "初始需求定型"
+        if is_amend { "修订需求" } else { "初始需求定型" }
     } else {
         clean_summary
     };
 
     let mut md = vec![
-        format!("# OpenSpec 拍板生成完整需求文档 · {change}\n"),
+        format!("# OpenSpec {action} · {change}\n"),
         openspec_rule_priority_header().to_string(),
     ];
     md.push(format!("- 选定规范根目录: `{}`", target_spec_root.display()));
@@ -3055,7 +3126,7 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
 
     if !discussion_context.trim().is_empty() {
         md.push(format!(
-            "\n## 孵化探讨上下文与拍板结论\n\n{}",
+            "\n## 拍板上下文与结论\n\n{}",
             discussion_context.trim()
         ));
     }
@@ -3069,17 +3140,20 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
     md.push(format!(
         "\n## 文档格式与零私有头要求（写入 `{}`）\n\
          - **首行直接输出 `# 需求标题`**（H1 须为简洁中文标题，可参考 `# {suggested_title}`）；**严禁在首行注入 `arbiter:proposal-version` 私有 HTML 注释头或私有版本与变更记录块**。\n\
-         - **尊重外部规范仓原生格式**：若目标仓库已有原生 `proposal.md` 模板或既有章节结构，保持尊重不强行改写风格。\n\
-         - **可选通用变更记录**：如需在文末记录版本历史，仅可使用标准 Markdown 表格 `## 变更记录`（若已有历史行请保留并追加）：\n\n\
+         - **尊重外部规范仓原生格式**：若目标仓库已有原生 `proposal.md` 模板或既有章节结构，保持尊重不强行改写风格。",
+        proposal_path.display()
+    ));
+    md.push(openspec_proposal_skeleton_section().to_string());
+    md.push(openspec_proposal_mode_section(is_amend).to_string());
+    md.push(format!(
+        "\n### 变更记录格式及本轮记录行\n\n\
          ```markdown\n\
          ## 变更记录\n\n\
          | 版本 | 日期 | 变更说明 |\n\
          | --- | --- | --- |\n\
          | v{next_version} | {table_date} | {table_summary} |\n\
-         ```",
-        proposal_path.display()
+         ```"
     ));
-    md.push(openspec_proposal_skeleton_section().to_string());
 
     md.push(format!(
         "\n## 执行范围与严格禁令\n\
@@ -3093,7 +3167,7 @@ pub fn prepare_openspec_proposal_finalize_dispatch(
     fs::write(&prompt_path, md.join("\n"))?;
 
     let short_msg = format!(
-        "[OpenSpec 拍板生成纯需求 · Change: {change} · v{next_version}]\n\
+        "[OpenSpec {action} · Change: {change} · v{next_version}]\n\
          请阅读完整指令 `{}`，仅在 `{}` 生成或更新完整需求文档 `proposal.md`（首行直接 `# 需求标题`，不写入私有版本注释头；严禁生成或修改 `design.md`、`specs/`、`tasks.md`、`test-plan.md`）。\n\
          完成后请汇报摘要并执行 `arbiter-ctl spec status`。",
         prompt_path.display(),
@@ -3971,7 +4045,8 @@ context: |
 rules:
   proposal:
     - 首行直接输出 `# 需求标题`，禁止注入私有版本注释头。
-    - 坚持需求描述与技术实现分离，按标准骨架包含 `## Why`、`## What Changes`、`## Capabilities`、`## 验收标准` 表格与 `## Impact`（可选文末 `## 变更记录` 表格）。
+    - 坚持需求描述与技术实现分离，按标准骨架包含 `## Why`、`## What Changes`、`## Capabilities`、`## 验收标准` 表格与 `## Impact`。
+    - 首稿可在文末记录首次定稿。增量修订必须在文末保留唯一的 `## 变更记录` 表格并追加本轮记录，缺表时新建。
     - 条件化 Mermaid 图表：存在多步分支/流转时附 `flowchart TD`；存在状态枚举流转时附 `stateDiagram-v2` + 状态说明表；纯配置/纯字段类显式注明「不涉及流程/状态流转」。
   design:
     - 先读取仓库 `docs/architecture.md`（若存在）并声明一致性或冲突点。
@@ -7587,6 +7662,7 @@ pub struct GitRemoteProbeResult {
     pub remote_commits: Vec<String>,
     pub error: Option<String>,
     pub default_branch_ref: Option<String>,
+    pub default_branch_commit: Option<String>,
     pub default_branch_behind_count: usize,
     pub default_branch_commits: Vec<String>,
     pub default_branch_proposal_diff: String,
@@ -7819,17 +7895,25 @@ pub fn probe_spec_repo_remote_proposal(
     };
 
     let mut default_branch_ref = None;
+    let mut default_branch_commit = None;
     let mut default_branch_behind_count = 0usize;
     let mut default_branch_commits = Vec::new();
     let mut default_branch_proposal_diff = String::new();
 
     if let Some(def_ref) = resolve_default_branch_ref(spec_root)
         && upstream_ref.as_deref() != Some(def_ref.as_str())
+        && let Some(def_commit) = run_git_spec_cmd(
+            spec_root, &["rev-parse", "--verify", "--quiet", &format!("{def_ref}^{{commit}}")],
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|commit| !commit.is_empty())
     {
-        let range = format!("HEAD..{def_ref}");
+        let range = format!("HEAD..{def_commit}");
         let (def_count, def_commits) =
             probe_range_proposal_commits(spec_root, &range, &proposal_rel, &mut error);
-        let remote_text = git_show_text(spec_root, &def_ref, &repo_rel);
+        let remote_text = git_show_text(spec_root, &def_commit, &repo_rel);
         if remote_text.is_some() || def_count > 0 {
             let local_text = fs::read_to_string(spec_root.join(&proposal_rel))
                 .ok()
@@ -7848,6 +7932,7 @@ pub fn probe_spec_repo_remote_proposal(
             };
             if !diff_unified.is_empty() || (remote_is_none && def_count > 0) {
                 default_branch_ref = Some(def_ref);
+                default_branch_commit = Some(def_commit);
                 default_branch_behind_count = def_count;
                 default_branch_commits = def_commits;
                 default_branch_proposal_diff = diff_unified;
@@ -7864,6 +7949,7 @@ pub fn probe_spec_repo_remote_proposal(
         remote_commits,
         error,
         default_branch_ref,
+        default_branch_commit,
         default_branch_behind_count,
         default_branch_commits,
         default_branch_proposal_diff,
@@ -7918,7 +8004,8 @@ pub fn sync_proposal_from_git_ref(spec_root: &Path, slug: &str, git_ref: &str) -
     }
 
     let (proposal_rel, repo_rel) = resolve_repo_relative_proposal_path(spec_root, clean_slug);
-    let show_spec = format!("{clean_ref}:{repo_rel}");
+    let commit = String::from_utf8_lossy(&ref_check.stdout);
+    let show_spec = format!("{}:{repo_rel}", commit.trim());
     let show_out = run_git_spec_cmd(spec_root, &["show", &show_spec])
         .with_context(|| format!("读取 {show_spec} 失败"))?;
     if !show_out.status.success() {

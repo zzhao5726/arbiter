@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{OpenSpecTaskItem, normalize_task_text};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::protocol::SwarmTaskStatus;
 
@@ -77,7 +78,9 @@ impl StageSlot {
     }
 
     pub fn from_tag(tag: &str) -> Option<Self> {
-        match tag.trim().to_ascii_lowercase().as_str() {
+        let tag = tag.trim();
+        let slot = tag.split_once(':').map_or(tag, |(slot, _)| slot);
+        match slot.to_ascii_lowercase().as_str() {
             "planning" => Some(Self::Planning),
             "critic" => Some(Self::Critic),
             "implement" => Some(Self::Implement),
@@ -729,6 +732,37 @@ pub struct DeliveryRecord {
     pub pushed: bool,
 }
 
+/// 提案影响探索的待拍板上下文。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAmendExplore {
+    pub proposal_version: u32,
+    pub proposal_sha256: String,
+    pub summary_path: PathBuf,
+    pub agent_name: String,
+    pub terminal_instance_id: Uuid,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub source_bug_ids: Vec<u32>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub banner_dismissed: bool,
+}
+
+impl PendingAmendExplore {
+    pub fn matches_session(
+        &self,
+        agent_name: &str,
+        terminal_instance_id: Uuid,
+        session_id: Option<&str>,
+    ) -> bool {
+        self.agent_name == agent_name
+            && (self.terminal_instance_id == terminal_instance_id
+                || self.session_id.as_deref().is_some_and(|id| Some(id) == session_id))
+    }
+}
+
 /// 编排运行时叠加层（~/.arbiter/workspaces/<ws>/flows/<slug>.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowRuntimeOverlay {
@@ -752,6 +786,8 @@ pub struct FlowRuntimeOverlay {
     pub tasks_synced_design_rev: u32,
     #[serde(default)]
     pub proposal_baseline: Option<ProposalBaseline>,
+    #[serde(default)]
+    pub pending_amend_explore: Option<PendingAmendExplore>,
     #[serde(default)]
     pub proposal_content_drifted: bool,
     #[serde(skip)]
@@ -1057,6 +1093,7 @@ impl Default for FlowRuntimeOverlay {
             design_docs_sha256: None,
             tasks_synced_design_rev: 0,
             proposal_baseline: None,
+            pending_amend_explore: None,
             proposal_content_drifted: false,
             design_sync_in_progress: false,
             last_drift_alert_sha256: None,

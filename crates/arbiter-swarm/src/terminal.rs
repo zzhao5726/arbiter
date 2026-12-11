@@ -590,6 +590,7 @@ struct TermState {
     first_message_sent: bool,
     has_stop_hook: bool,
     explicit_ready: bool,
+    revalidate_amend_explore: bool,
     ctrl_c_interrupt_at: Option<Instant>,
     stop_idle_at: Option<Instant>,
 }
@@ -1564,6 +1565,7 @@ pub struct HostedAttachConfig {
     pub fallback_cwd: PathBuf,
     pub approval_patterns: Vec<String>,
     pub has_stop_hook: bool,
+    pub revalidate_amend_explore: bool,
     pub scrollback_lines: usize,
     pub palette: Option<TerminalPalette>,
     pub on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1690,6 +1692,7 @@ fn build_term_runtime(
         first_message_sent,
         has_stop_hook,
         explicit_ready: false,
+        revalidate_amend_explore: false,
         ctrl_c_interrupt_at: None,
         stop_idle_at: None,
     }));
@@ -2245,6 +2248,7 @@ impl ManagedTerminal {
                 guard.triggers = TriggerEngine::new(&effective_approval_patterns, &[]);
                 guard.last_output_at = restored_last_output_at;
                 guard.explicit_ready = effective_alive;
+                guard.revalidate_amend_explore = effective_alive && cfg.revalidate_amend_explore;
                 guard.state = if !effective_alive {
                     AgentState::Exited
                 } else if guard.triggers.approval_matches(&screen_lines(&guard.term)) {
@@ -2252,7 +2256,7 @@ impl ManagedTerminal {
                 } else if meta.provider_id == "shell" {
                     // shell 初始保持 Busy，由后台巡检线程按子进程树精确结算 Idle
                     AgentState::Busy
-                } else if last_output_age_ms < 3500 {
+                } else if guard.revalidate_amend_explore || last_output_age_ms < 3500 {
                     AgentState::Busy
                 } else {
                     AgentState::Idle
@@ -2894,6 +2898,7 @@ impl ManagedTerminal {
                     guard.stop_idle_at = None;
                 }
                 AgentState::Idle => {
+                    guard.revalidate_amend_explore = false;
                     guard.explicit_ready = true;
                     guard.last_output_at = Instant::now();
                     guard.ctrl_c_interrupt_at = None;
@@ -3023,7 +3028,18 @@ impl ManagedTerminal {
             return false;
         }
         let elapsed = guard.last_output_at.elapsed();
-        let settled = if self.provider_id == "shell" {
+        let settled = if guard.revalidate_amend_explore {
+            // 恢复中的探索会话需确认没有工具子进程，且有输入提示或满足无 Hook 的静默阈值。
+            let known_process = self
+                .child_pid
+                .is_some_and(|pid| sys.process(Pid::from_u32(pid)).is_some());
+            known_process
+                && !has_children
+                && !guard.synchronized_output
+                && ((!guard.has_stop_hook && elapsed >= Duration::from_secs(15))
+                    || (elapsed >= Duration::from_millis(silence_ms)
+                        && has_restored_explore_idle_prompt(&guard)))
+        } else if self.provider_id == "shell" {
             !has_children && elapsed >= Duration::from_millis(silence_ms)
         } else if guard.state == AgentState::Starting {
             if guard.explicit_ready {
@@ -3048,6 +3064,7 @@ impl ManagedTerminal {
         };
         if settled {
             guard.state = AgentState::Idle;
+            guard.revalidate_amend_explore = false;
             guard.explicit_ready = true;
             guard.ctrl_c_interrupt_at = None;
             self.cold_start_timed_out.store(false, Ordering::Release);
@@ -4712,6 +4729,46 @@ fn capture_tail_logical_lines<T>(term: &Term<T>, max_lines: usize) -> Vec<String
     logical_lines.split_off(keep_from)
 }
 
+fn has_restored_explore_idle_prompt(state: &TermState) -> bool {
+    if state.osc.progress.is_some_and(|progress| {
+        progress.state == ProgressState::Indeterminate
+            || (progress.state == ProgressState::Normal && progress.percent < 100)
+    }) {
+        return false;
+    }
+
+    let grid = state.term.grid();
+    let cursor = grid.cursor.point;
+    let cursor_row = cursor.line.0.max(0) as usize;
+    let abs_line = state.evicted_lines as usize + grid.history_size() + cursor_row;
+    let marked_prompt = state.osc.prompt_marks.back().is_some_and(|mark| {
+        mark.kind == PromptMarkKind::PromptStart && mark.abs_line == abs_line
+    });
+    let lines = screen_lines(&state.term);
+    let prompt_at_cursor = lines.get(cursor_row).is_some_and(|line| {
+        let text = line.trim_start();
+        text.starts_with(['❯', '›', '>', '»', '➜'])
+            && text
+                .chars()
+                .nth(1)
+                .is_none_or(char::is_whitespace)
+            && cursor.column.0 <= line.len() - text.len() + 2
+    });
+    (marked_prompt || prompt_at_cursor)
+        && !lines
+            .iter()
+            .rev()
+            .filter(|line| !line.is_empty())
+            .take(20)
+            .any(|line| {
+                let text = line.trim_start().to_ascii_lowercase();
+                text.contains("esc to interrupt")
+                    || text.contains("esc to cancel")
+                    || text.contains("ctrl+c to interrupt")
+                    || text.starts_with(|ch: char| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            })
+}
+
 fn matches_screen_tail_patterns<T: EventListener>(term: &Term<T>, regexes: &[Regex]) -> bool {
     if regexes.is_empty() {
         return false;
@@ -5770,6 +5827,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             first_message_sent: false,
             has_stop_hook: false,
             explicit_ready: false,
+            revalidate_amend_explore: false,
             ctrl_c_interrupt_at: None,
             stop_idle_at: None,
         }

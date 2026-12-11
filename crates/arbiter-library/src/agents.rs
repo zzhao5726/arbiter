@@ -27,6 +27,7 @@ pub enum ConfigAsset {
 #[derive(Clone, Debug)]
 pub struct ConfigTarget {
     pub path: PathPattern,
+    pub(crate) additional_path: Option<PathPattern>,
     pub format: ConfigFormat,
     pub namespace: &'static [&'static str],
 }
@@ -58,11 +59,13 @@ impl ConfigTarget {
     }
 
     fn route(&self, agent: &str, name: String, content: Vec<u8>) -> WriteRoute {
-        route(
+        let mut route = route(
             self.path.clone(),
             &[agent],
             Some(NativePlacement { name, content }),
-        )
+        );
+        route.additional_path.clone_from(&self.additional_path);
+        route
     }
 }
 
@@ -78,6 +81,11 @@ struct Profile {
 }
 
 const MCP_SERVERS: &[&str] = &["mcpServers"];
+pub(crate) const AGY_CLI_CONFIG: &str = ".gemini/config";
+pub(crate) const AGY_IDE_CONFIG: &str = ".gemini/antigravity";
+const AGY_IDE_RULES: &str = ".gemini/antigravity/rules/arbiter.md";
+pub(crate) const AGY_IDE_SKILLS: &str = ".gemini/antigravity/skills";
+const AGY_IDE_MCP: &str = ".gemini/antigravity/mcp_config.json";
 const PROFILES: &[Profile] = &[
     Profile {
         id: "claude",
@@ -99,13 +107,10 @@ const PROFILES: &[Profile] = &[
     },
     Profile {
         id: "agy",
-        dir: ".gemini/antigravity",
-        rules: (
-            ".gemini/antigravity/rules/arbiter.md",
-            Some(".agent/rules/arbiter.md"),
-        ),
-        skills: (".gemini/antigravity/skills", Some(".agent/skills")),
-        mcp: (".gemini/antigravity/mcp_config.json", None),
+        dir: AGY_CLI_CONFIG,
+        rules: (".gemini/config/AGENTS.md", Some(".agent/rules/arbiter.md")),
+        skills: (".gemini/config/skills", Some(".agent/skills")),
+        mcp: (".gemini/config/mcp_config.json", None),
         hooks: Some((".gemini/config/hooks.json", None)),
         mcp_key: MCP_SERVERS,
     },
@@ -181,6 +186,7 @@ fn scoped(scope: SyncScope, (global, project): ScopedPaths) -> Option<PathPatter
 fn route(path: PathPattern, agents: &[&str], projection: Option<NativePlacement>) -> WriteRoute {
     WriteRoute {
         path,
+        additional_path: None,
         agents: agents.iter().map(|id| (*id).to_owned()).collect(),
         projection,
     }
@@ -233,6 +239,7 @@ impl Profile {
         };
         Some(ConfigTarget {
             path,
+            additional_path: None,
             format,
             namespace,
         })
@@ -240,7 +247,7 @@ impl Profile {
 }
 
 /// AGENTS.md 是 Codex/Hermes 的项目候选；OpenCode 只在同一规则覆盖全部读者时复用它。
-pub fn rule_routes(scope: SyncScope, targets: &BTreeSet<String>) -> Vec<WriteRoute> {
+pub fn rule_routes(ctx: &PathCtx, scope: SyncScope, targets: &BTreeSet<String>) -> Vec<WriteRoute> {
     let mut routes = Vec::new();
     for profile in PROFILES.iter().filter(|p| targets.contains(p.id)) {
         if scope == SyncScope::Global && profile.id == "opencode" {
@@ -253,7 +260,14 @@ pub fn rule_routes(scope: SyncScope, targets: &BTreeSet<String>) -> Vec<WriteRou
             continue;
         }
         if let Some(path) = scoped(scope, profile.rules) {
-            routes.push(route(path, &[profile.id], None));
+            let mut route = route(path, &[profile.id], None);
+            if profile.id == "agy"
+                && scope == SyncScope::Global
+                && ctx.home.join(AGY_IDE_CONFIG).is_dir()
+            {
+                route.additional_path = Some(PathPattern::home(AGY_IDE_RULES));
+            }
+            routes.push(route);
         }
     }
     if scope == SyncScope::Project {
@@ -312,6 +326,13 @@ pub fn config_target(
             target.path = jsonc;
         }
     }
+    if agent == "agy"
+        && scope == SyncScope::Global
+        && asset == ConfigAsset::Mcp
+        && ctx.home.join(AGY_IDE_CONFIG).is_dir()
+    {
+        target.additional_path = Some(PathPattern::home(AGY_IDE_MCP));
+    }
     Ok(Some(target))
 }
 
@@ -353,7 +374,17 @@ pub(crate) fn read_specs() -> Vec<AgentReadSpec> {
                     p(".codex/config.toml"),
                 ]),
                 "agy" => auto.extend([
+                    h(".gemini/AGENTS.md"),
+                    h(".gemini/GEMINI.md"),
+                    h(".gemini/config/rules").tree(),
                     h(".gemini/antigravity/rules").tree(),
+                    h(AGY_IDE_SKILLS).tree(),
+                    h(".gemini/antigravity-cli/skills").tree(),
+                    h(".gemini/skills").tree(),
+                    h(AGY_IDE_MCP),
+                    p("AGENTS.md"),
+                    p("GEMINI.md"),
+                    p(".agents/skills").tree(),
                     p(".agent/rules").tree(),
                     h(".gemini/config/plugins").tree(),
                     p(".agents/plugins").tree(),
@@ -424,6 +455,7 @@ impl NativeAdapter {
         for path in [
             PathPattern::home(".hermes/mcp.json"),
             PathPattern::home(".mimo/settings.json"),
+            PathPattern::home(AGY_IDE_MCP),
             opencode_home_path("opencode.jsonc"),
             PathPattern::project("opencode.jsonc"),
         ] {

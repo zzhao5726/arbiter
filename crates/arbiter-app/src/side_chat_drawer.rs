@@ -33,7 +33,7 @@ struct SideChatSession {
     independent: bool,
     pending: bool,
     uncertain: bool,
-    error: Option<String>,
+    feedback: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl ArbiterApp {
             .is_some_and(|session| session.pending)
         {
             self.side_chat.visible = true;
-            self.set_notice(true, "当前旁聊仍在处理", cx);
+            cx.notify();
             return;
         }
         let workspace = target
@@ -101,7 +101,7 @@ impl ArbiterApp {
                 independent: false,
                 pending: false,
                 uncertain: false,
-                error: None,
+                feedback: None,
             }),
         };
         cx.notify();
@@ -174,7 +174,7 @@ impl ArbiterApp {
         let workspace = session.workspace.map(|id| id.to_string());
 
         session.pending = true;
-        session.error = None;
+        session.feedback = None;
         let app = cx.weak_entity();
         let executor = cx.background_executor().clone();
         window
@@ -225,20 +225,20 @@ impl ArbiterApp {
                         session.pending = false;
                         match result {
                             SideChatResult::Native(SideChatDelivery::Confirmed) => {
-                                if !returning {
+                                if returning {
+                                    session.feedback = Some("主终端已确认接收原生旁聊".into());
+                                } else {
                                     app.side_chat.visible = false;
                                 }
-                                app.set_notice(false, "主终端已确认接收原生旁聊", cx);
                             }
                             SideChatResult::Native(SideChatDelivery::DrawerOnly(reason)) => {
-                                session.error = Some(reason);
+                                session.feedback = Some(reason);
                             }
                             SideChatResult::Native(SideChatDelivery::DeliveryUncertain(reason)) => {
                                 session.uncertain = true;
-                                session.error =
+                                session.feedback =
                                     Some(format!("投递状态未知，请人工核查主终端输入框。{reason}"));
                                 app.side_chat.visible = true;
-                                app.set_notice(true, "旁聊投递状态未知，请核查主终端输入框", cx);
                             }
                             SideChatResult::Independent(Ok(answer), _) => {
                                 session.independent = true;
@@ -258,7 +258,7 @@ impl ArbiterApp {
                             }
                             SideChatResult::Independent(Err(error), fallback_reason) => {
                                 session.independent = true;
-                                session.error = Some(if let Some(reason) = fallback_reason {
+                                session.feedback = Some(if let Some(reason) = fallback_reason {
                                     format!("{reason}。独立旁聊请求失败：{error:#}")
                                 } else {
                                     format!("{error:#}")
@@ -437,9 +437,9 @@ pub(crate) fn render(
         )
         .children(
             session
-                .error
+                .feedback
                 .as_ref()
-                .map(|error| div().text_sm().child(error.clone())),
+                .map(|feedback| div().text_sm().child(feedback.clone())),
         )
         .child(Input::new(&session.input).disabled(session.pending))
         .child(

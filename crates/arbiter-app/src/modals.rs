@@ -8,7 +8,7 @@ use arbiter_plugin::{
     resolve_openspec_upgrade_cmd,
 };
 use arbiter_swarm::{
-    AgentState, FlowMode, REQUIREMENT_PHASE_TAG, StageSessionPolicy, StageSlot, SwarmTaskStatus,
+    AgentState, FlowMode, StageSessionPolicy, StageSlot, SwarmTaskStatus,
 };
 use arbiter_workspace::{
     BranchNamingConfig, SpecHubMode, app_display_name, is_test_flavor, normalize_user_path,
@@ -20,6 +20,7 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::{FrontmatterPlugin, TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_flex, v_flex};
@@ -171,6 +172,7 @@ pub fn render_modal_overlay(
         && app.pending_specs_modal_project_id.is_none()
         && !app.show_new_req_modal
         && !app.show_amend_modal
+        && app.pending_bug_fix.is_none()
         && !app.show_create_task_modal
         && !app.show_external_drift_diff_modal
         && !app.show_full_regenerate_confirm_modal
@@ -218,6 +220,8 @@ pub fn render_modal_overlay(
         Some(render_rename_modal(app, cx))
     } else if app.pending_specs_modal_project_id.is_some() {
         Some(render_pending_specs_modal(app, cx))
+    } else if let Some((_, bug_id, title)) = &app.pending_bug_fix {
+        Some(render_bug_fix_modal(*bug_id, title, cx))
     } else if app.show_amend_modal && app.bug_modal_open {
         Some(render_bug_modal(app, cx))
     } else if app.show_amend_modal {
@@ -2740,6 +2744,7 @@ pub(crate) fn render_cli_settings_content(
         rendered_rows += 1;
 
         let p_for_edit = provider.clone();
+        let pid_auto_approve = provider.id.clone();
         let pid_toggle = provider.id.clone();
         let pid_del = provider.id.clone();
         let pid_install = provider.id.clone();
@@ -2941,6 +2946,33 @@ pub(crate) fn render_cli_settings_content(
                                                 .text_color(theme.muted_foreground)
                                                 .truncate()
                                                 .child(provider.description.clone()),
+                                        )
+                                    })
+                                    .when(provider.id != "shell", |el| {
+                                        el.child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Switch::new(format!("cli-auto-approve-{}", provider.id))
+                                                        .with_size(Size::XSmall)
+                                                        .checked(provider.auto_approve)
+                                                        .label("免审批启动")
+                                                        .on_change(cx.listener(move |this, enabled: &bool, _, cx| {
+                                                            this.set_cli_auto_approve(&pid_auto_approve, *enabled, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .truncate()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(if provider.auto_approve_args.is_empty() {
+                                                            "未配置免审批参数".to_string()
+                                                        } else {
+                                                            provider.auto_approve_args.join(" ")
+                                                        }),
+                                                ),
                                         )
                                     }),
                             ),
@@ -3596,11 +3628,11 @@ fn render_global_stage_routes_card(
             .unwrap_or_default();
         let policy_label = match slot_cfg.session_policy {
             StageSessionPolicy::NewSession => "新建干净会话",
-            StageSessionPolicy::ReusePhase => "复用同阶段会话",
+            StageSessionPolicy::ReusePhase => "按子阶段复用",
         };
         let policy_tooltip = match slot_cfg.session_policy {
-            StageSessionPolicy::NewSession => "每次派发新建独立干净会话；点击切换为复用同阶段在线会话",
-            StageSessionPolicy::ReusePhase => "优先复用同阶段标签的最近活跃在线会话；点击切换为新建干净会话",
+            StageSessionPolicy::NewSession => "每次派发新建独立会话，点击切换为按子阶段复用",
+            StageSessionPolicy::ReusePhase => "复用相同子阶段中最近活跃的在线会话，重命名不影响复用",
         };
         let pre_compact = slot_cfg.pre_compact_on_reuse;
         let pre_compact_tooltip = match slot {
@@ -4827,6 +4859,20 @@ fn render_cli_edit_submodal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) 
                     Input::new(&app.cli_args_input).small().into_any_element(),
                 ))
                 .child(
+                    Switch::new("modal-cli-auto-approve")
+                        .with_size(Size::Small)
+                        .checked(app.cli_auto_approve)
+                        .label("免审批启动")
+                        .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.cli_auto_approve = *enabled;
+                            cx.notify();
+                        })),
+                )
+                .child(labeled_field(
+                    "免审批启动参数（JSON 字符串数组）",
+                    Input::new(&app.cli_auto_approve_args_input).small().into_any_element(),
+                ))
+                .child(
                     h_flex()
                         .gap_2()
                         .child(
@@ -5661,6 +5707,20 @@ fn render_git_ops_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         .text_color(tokens.warning.fg)
                         .child(warn_msg.clone()),
                 ),
+        );
+    }
+
+    if let Some(message) = &app.git_ops_delete_result {
+        right_panel = right_panel.child(
+            div()
+                .flex_shrink_0()
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(tokens.success.bg)
+                .text_xs()
+                .text_color(tokens.success.fg)
+                .child(message.clone()),
         );
     }
 
@@ -7305,76 +7365,31 @@ enum ProbeContinueTarget {
 }
 
 /// 公共探测截断提示横幅（展示截断原因、已跳过候选数量与续探测按钮）
-fn render_probe_truncated_banner(
-    btn_id: &'static str,
+fn render_continue_probe_button(
+    id: &'static str,
     skipped_incomplete_count: usize,
-    truncation_reason: Option<&str>,
     busy: bool,
     target: ProbeContinueTarget,
-    theme: &Theme,
     cx: &mut Context<ArbiterApp>,
-) -> Div {
-    let warn_color = ui_tokens::semantic_warning(theme);
-    let reason = truncation_reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("本次探测已达上限，可能还有更早版本");
-    let msg = if skipped_incomplete_count > 0
-        && !reason.contains(&skipped_incomplete_count.to_string())
-    {
-        format!("{reason}（已跳过 {skipped_incomplete_count} 个不完整/缺少本平台资产的候选版本）")
-    } else {
-        reason.to_string()
-    };
-
-    h_flex()
-        .w_full()
-        .min_w(px(0.))
-        .p_2()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .rounded_sm()
-        .bg(ui_tokens::banner_warning_bg(theme))
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w(px(0.))
-                .gap_1p5()
-                .items_center()
-                .child(
-                    Icon::new(LucideIcon::TriangleAlert)
-                        .size(px(13.))
-                        .flex_shrink_0()
-                        .text_color(warn_color),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(warn_color)
-                        .child(msg),
-                ),
-        )
-        .child(
-            Button::new(btn_id)
+) -> Button {
+    Button::new(id)
                 .secondary()
                 .with_size(Size::XSmall)
                 .flex_shrink_0()
                 .disabled(busy)
                 .icon(LucideIcon::RefreshCw)
                 .label("继续探测更早版本")
+        .tooltip(if skipped_incomplete_count > 0 {
+            format!("已跳过 {skipped_incomplete_count} 个不完整或缺少本平台安装包的版本")
+        } else {
+            "继续查询更早的发布版本".to_string()
+        })
                 .on_click(cx.listener(move |this, _, _, cx| match target {
                     ProbeContinueTarget::ReleaseUpdate => this.continue_probe_update_async(cx),
-                    ProbeContinueTarget::TestReleaseList => {
-                        this.continue_probe_test_releases_async(cx);
-                    }
-                })),
-        )
+            ProbeContinueTarget::TestReleaseList => this.continue_probe_test_releases_async(cx),
+        }))
 }
 
-/// 公共手工安装交付卡片（Linux / Windows 降级包：展示提示、安装命令复制与打开目录）
 fn render_manual_package_card(
     id_prefix: &'static str,
     title: &str,
@@ -7854,43 +7869,14 @@ pub(crate) fn render_updater_settings_content(
                 ),
         );
 
-        if let Some(err) = &app.updater_test_releases_error {
-            summary_box = summary_box.child(
-                h_flex()
-                    .w_full()
-                    .min_w(px(0.))
-                    .p_2()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(ui_tokens::banner_danger_bg(&theme))
-                    .child(
-                        Icon::new(LucideIcon::TriangleAlert)
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(ui_tokens::semantic_danger(&theme)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_xs()
-                            .text_color(ui_tokens::semantic_danger(&theme))
-                            .child(err.clone()),
-                    ),
-            );
-        }
-
         if let Some(test_list) = &app.updater_test_releases
             && test_list.probe_truncated
         {
-            summary_box = summary_box.child(render_probe_truncated_banner(
+            summary_box = summary_box.child(render_continue_probe_button(
                 "modal-updater-test-continue-probe",
                 test_list.skipped_incomplete_count,
-                test_list.truncation_reason.as_deref(),
                 busy || test_loading,
                 ProbeContinueTarget::TestReleaseList,
-                &theme,
                 cx,
             ));
         }
@@ -7989,29 +7975,44 @@ pub(crate) fn render_updater_settings_content(
         );
     }
 
-    if let Some(switch_err) = &app.updater_channel_switch_error {
+    if let Some((is_error, message)) = &app.updater_inline_feedback {
+        let color = if *is_error {
+            ui_tokens::semantic_danger(&theme)
+        } else {
+            theme.primary
+        };
+        let background = if *is_error {
+            ui_tokens::banner_danger_bg(&theme)
+        } else {
+            theme.primary.opacity(0.12)
+        };
         summary_box = summary_box.child(
             h_flex()
                 .w_full()
                 .min_w(px(0.))
                 .p_2()
                 .gap_1p5()
-                .items_center()
+                .items_start()
                 .rounded_sm()
-                .bg(ui_tokens::banner_danger_bg(&theme))
-                .child(
-                    Icon::new(LucideIcon::TriangleAlert)
-                        .size(px(13.))
-                        .flex_shrink_0()
-                        .text_color(ui_tokens::semantic_danger(&theme)),
-                )
+                .bg(background)
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .text_xs()
-                        .text_color(ui_tokens::semantic_danger(&theme))
-                        .child(switch_err.clone()),
+                        .text_color(color)
+                        .child(message.clone()),
+                )
+                .child(
+                    Button::new("updater-dismiss-feedback")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::X)
+                        .tooltip("关闭提示")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_updater_feedback();
+                            cx.notify();
+                        })),
                 ),
         );
     }
@@ -8153,34 +8154,15 @@ pub(crate) fn render_updater_settings_content(
 
     match &app.updater_result {
         Some(Ok(rel)) => {
-            if let Some(hint) = &rel.empty_repo_hint {
-                fallback_msg = Some((false, hint.clone()));
-                if rel.probe_truncated {
-                    summary_box = summary_box.child(render_probe_truncated_banner(
+            if rel.probe_truncated && (rel.empty_repo_hint.is_some() || !rel.has_update) {
+                summary_box = summary_box.child(render_continue_probe_button(
                         "modal-updater-continue-probe",
                         rel.skipped_incomplete_count,
-                        rel.truncation_reason.as_deref(),
                         busy,
                         ProbeContinueTarget::ReleaseUpdate,
-                        &theme,
                         cx,
                     ));
-                }
-            } else if rel.probe_truncated && !rel.has_update {
-                summary_box = summary_box.child(render_probe_truncated_banner(
-                    "modal-updater-continue-probe",
-                    rel.skipped_incomplete_count,
-                    rel.truncation_reason.as_deref(),
-                    busy,
-                    ProbeContinueTarget::ReleaseUpdate,
-                    &theme,
-                    cx,
-                ));
-                fallback_msg = Some((
-                    false,
-                    "本轮探测在找到完整可用版本前已暂停，可点击「继续探测更早版本」向更早历史版本继续搜索。".to_string(),
-                ));
-            } else {
+            } else if rel.empty_repo_hint.is_none() {
                 let is_ready_for_this = app.updater_installed_app.is_some()
                     && app.updater_ready_tag.as_deref() == Some(rel.latest_tag.as_str());
                 let is_manual_ready = matches!(
@@ -8204,28 +8186,10 @@ pub(crate) fn render_updater_settings_content(
                             ),
                             ui_tokens::semantic_success(&theme),
                         )
-                    } else if rel.blocked_reason.is_some() {
-                        (
-                            LucideIcon::TriangleAlert,
-                            format!(
-                                "{} {} 当前不可切换（当前版本 v{}）",
-                                ch_label, rel.latest_tag, rel.current_version
-                            ),
-                            ui_tokens::semantic_danger(&theme),
-                        )
-                    } else if rel.has_update {
-                        (
-                            LucideIcon::Sparkles,
-                            format!(
-                                "发现{}新版本 {}（当前版本 v{}）",
-                                ch_label, rel.latest_tag, rel.current_version
-                            ),
-                            ui_tokens::semantic_success(&theme),
-                        )
                     } else {
                         (
-                            LucideIcon::CircleCheck,
-                            format!("当前 v{} 已是{}最新版本", rel.current_version, ch_label),
+                            LucideIcon::Tag,
+                            format!("可用版本 {}", rel.latest_tag),
                             theme.foreground,
                         )
                     };
@@ -8236,11 +8200,11 @@ pub(crate) fn render_updater_settings_content(
                         .justify_between()
                         .items_start()
                         .gap_2()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .items_start()
+                        .when(
+                            is_ready_for_this
+                                || (rel.has_update && rel.blocked_reason.is_none()
+                                    && app.updater_inline_feedback.is_none()),
+                            |el| el.child(h_flex()
                                 .gap_1p5()
                                 .child(
                                     Icon::new(status_icon)
@@ -8258,6 +8222,7 @@ pub(crate) fn render_updater_settings_content(
                                         .text_color(status_color)
                                         .child(status_line),
                                 ),
+                            ),
                         )
                         .when(!rel.published_at.trim().is_empty(), |el| {
                             let raw_published_at = rel.published_at.clone();
@@ -8278,13 +8243,11 @@ pub(crate) fn render_updater_settings_content(
                         }),
                 );
                 if rel.probe_truncated {
-                    summary_box = summary_box.child(render_probe_truncated_banner(
+                    summary_box = summary_box.child(render_continue_probe_button(
                         "modal-updater-continue-probe",
                         rel.skipped_incomplete_count,
-                        rel.truncation_reason.as_deref(),
                         busy,
                         ProbeContinueTarget::ReleaseUpdate,
-                        &theme,
                         cx,
                     ));
                 } else if rel.skipped_incomplete_count > 0 {
@@ -8298,32 +8261,6 @@ pub(crate) fn render_updater_settings_content(
                                 "已跳过 {} 个不完整或缺少本平台资产的候选版本",
                                 rel.skipped_incomplete_count
                             )),
-                    );
-                }
-                if let Some(reason) = &rel.blocked_reason {
-                    summary_box = summary_box.child(
-                        h_flex()
-                            .w_full()
-                            .min_w(px(0.))
-                            .p_2()
-                            .gap_1p5()
-                            .items_center()
-                            .rounded_sm()
-                            .bg(ui_tokens::banner_danger_bg(&theme))
-                            .child(
-                                Icon::new(LucideIcon::TriangleAlert)
-                                    .size(px(13.))
-                                    .flex_shrink_0()
-                                    .text_color(ui_tokens::semantic_danger(&theme)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_xs()
-                                    .text_color(ui_tokens::semantic_danger(&theme))
-                                    .child(reason.clone()),
-                            ),
                     );
                 }
                 if let Some(asset) = &rel.matched_asset {
@@ -8373,10 +8310,7 @@ pub(crate) fn render_updater_settings_content(
                 }
             }
         }
-        Some(Err(err)) => {
-            fallback_msg = Some((true, format!("检查更新出错:\n{err}")));
-        }
-        None => {
+        Some(Err(_)) | None => {
             fallback_msg = Some((false, "点击「检查更新」获取最新版本".to_string()));
         }
     }
@@ -8554,28 +8488,13 @@ pub(crate) fn render_updater_settings_content(
                         .child("正在加载需求测试版列表..."),
                 );
             }
-            if let Some(err) = &app.updater_test_releases_error {
-                body = body.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .p_2()
-                        .rounded_sm()
-                        .bg(ui_tokens::banner_danger_bg(&theme))
-                        .text_xs()
-                        .text_color(ui_tokens::semantic_danger(&theme))
-                        .child(err.clone()),
-                );
-            }
             if let Some(test_list) = &app.updater_test_releases {
                 if test_list.probe_truncated {
-                    body = body.child(render_probe_truncated_banner(
+                    body = body.child(render_continue_probe_button(
                         "modal-updater-sbs-continue-probe",
                         test_list.skipped_incomplete_count,
-                        test_list.truncation_reason.as_deref(),
                         busy || test_loading,
                         ProbeContinueTarget::TestReleaseList,
-                        &theme,
                         cx,
                     ));
                 }
@@ -11982,6 +11901,15 @@ fn render_rich_brief_editor(
         .child(att_scroll)
 }
 
+pub(crate) fn modal_primary_shortcut(event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    #[cfg(target_os = "macos")]
+    let primary = key.modifiers.platform && !key.modifiers.control;
+    #[cfg(not(target_os = "macos"))]
+    let primary = key.modifiers.control;
+    primary && !key.modifiers.alt && !key.modifiers.shift && key.key == "enter"
+}
+
 /// 统一「+ 新建需求」弹窗（支持只读孵化与直接建变更无缝切换，并直出当前工作区孵化历史、拍板生成需求与一键转正）
 fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
     let theme = cx.theme().clone();
@@ -12578,14 +12506,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .items_center()
                 .gap_2()
                 .when_some(target_ws_id, |el, ws_id| {
-                    let choice = app.board_discovery_session.clone();
+                    let sub_stage = if is_direct { "proposal" } else { "discovery" };
+                    let choice = app.resolve_dispatch_session_for_ui(
+                        ws_id, StageSlot::Planning, sub_stage, Some(&app.board_discovery_session),
+                    );
                     el.child(render_board_session_selector(
                         "modal-new-req-session",
                         Size::Small,
                         app,
                         ws_id,
                         StageSlot::Planning,
-                        Some(REQUIREMENT_PHASE_TAG),
+                        Some(&format!("planning:{sub_stage}")),
                         &choice,
                         |this, c, cx| {
                             this.board_discovery_session = c;
@@ -12604,68 +12535,17 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                             cx.notify();
                         })),
                 )
-                .when(!is_direct, |el| {
-                    el.child(
-                        Button::new("modal-new-req-finalize-proposal")
-                            .secondary()
+                .child(
+                    Button::new("modal-new-req-submit")
+                        .primary()
                             .with_size(Size::Small)
-                            .icon(LucideIcon::FileCheck)
-                            .label("定稿需求")
-                            .tooltip("拍板生成完整需求文档")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(expected_ws) = target_ws_id
-                                    && this.active_workspace_id != Some(expected_ws)
-                                {
-                                    this.set_notice(
-                                        true,
-                                        "目标工作区上下文已变更，请重新打开弹窗确认",
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                this.finalize_discovery_to_proposal(None, window, cx);
+                        .icon(LucideIcon::Sparkles)
+                        .label(if is_direct { "创建提案" } else { "开始孵化" })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_new_requirement(window, cx);
                             })),
-                    )
-                })
-                .child(if is_direct {
-                    Button::new("modal-new-req-submit-direct")
-                        .primary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::Sparkles)
-                        .label("创建提案")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(expected_ws) = target_ws_id
-                                && this.active_workspace_id != Some(expected_ws)
-                            {
-                                this.set_notice(
-                                    true,
-                                    "目标工作区上下文已变更，请重新打开弹窗确认",
-                                    cx,
-                                );
-                                return;
-                            }
-                            this.quick_create_change_from_ui(window, cx);
-                        }))
-                } else {
-                    Button::new("modal-new-req-submit-incubate")
-                        .primary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::Sparkles)
-                        .label("开始孵化")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(expected_ws) = target_ws_id
-                                && this.active_workspace_id != Some(expected_ws)
-                            {
-                                this.set_notice(
-                                    true,
-                                    "目标工作区上下文已变更，请重新打开弹窗确认",
-                                    cx,
-                                );
-                                return;
-                            }
-                            this.board_start_discovery(window, cx);
-                        }))
-                }),
+                ),
+
         );
 
     let history_col = v_flex()
@@ -12942,7 +12822,7 @@ fn render_amend_requirement_modal(
     let theme = cx.theme().clone();
     let tokens = ui_tokens::UiTokens::from_theme(&theme);
     let (w, h) = app.box_size("amend-req", 820.0, 560.0);
-    let two_phase = app.amend_modal_two_phase;
+    let read_only = app.amend_modal_read_only;
     let target_ctx = app.amend_modal_target.clone();
     let target_ws_id = target_ctx
         .as_ref()
@@ -12980,18 +12860,11 @@ fn render_amend_requirement_modal(
     let target_badge_tip = target_spec_root
         .as_ref()
         .map(|p| format!("规范根目录: {}", p.display()));
-    let mut linked_bug_ids = app.amend_source_bug_ids.clone();
-    if let Some(ws_id) = target_ws_id
-        && let Some(ds) = app.board_req_dispatch_state.get(&ws_id)
-        && ds.active_phase.as_deref() == Some("amend_explore")
-        && !ds.amend_source_bug_ids.is_empty()
-    {
-        for &bid in &ds.amend_source_bug_ids {
-            if !linked_bug_ids.contains(&bid) {
-                linked_bug_ids.push(bid);
-            }
-        }
-    }
+    let pending = target_ws_id
+        .and_then(|ws_id| app.hub.flow_get_overlay(ws_id).pending_amend_explore);
+    let explore_running = target_ws_id.zip(pending.as_ref())
+        .is_some_and(|(ws_id, pending)| app.amend_explore_status(ws_id, pending).0);
+    let linked_bug_ids = &app.amend_source_bug_ids;
     let bug_badge_label = (!linked_bug_ids.is_empty()).then(|| {
         let joined = linked_bug_ids
             .iter()
@@ -13000,7 +12873,7 @@ fn render_amend_requirement_modal(
             .join(", ");
         format!("关联缺陷 {joined}")
     });
-    let online_explore_target = two_phase
+    let online_explore_target = !read_only
         && target_ws_id
             .is_some_and(|ws_id| app.is_amend_finalize_targeting_online_explore(ws_id));
 
@@ -13124,12 +12997,12 @@ fn render_amend_requirement_modal(
                             ui_tokens::segmented_item_with_icon(
                                 "amend-mode-two-phase",
                                 LucideIcon::Compass,
-                                "先探索后更新",
-                                two_phase,
+                                "只读探索",
+                                read_only,
                                 &theme,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.amend_modal_two_phase = true;
+                                this.amend_modal_read_only = true;
                                 cx.notify();
                             })),
                         )
@@ -13137,12 +13010,12 @@ fn render_amend_requirement_modal(
                             ui_tokens::segmented_item_with_icon(
                                 "amend-mode-direct",
                                 LucideIcon::FileCheck,
-                                "直接更新需求",
-                                !two_phase,
+                                "修订需求",
+                                !read_only,
                                 &theme,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.amend_modal_two_phase = false;
+                                this.amend_modal_read_only = false;
                                 cx.notify();
                             })),
                         ),
@@ -13151,12 +13024,23 @@ fn render_amend_requirement_modal(
                     div()
                         .text_xs()
                         .text_color(tokens.text_secondary)
-                        .child(if two_phase {
-                            "阶段一由所选 AI 会话只读排查对现网代码与已完成任务的影响项；拍板更新 proposal.md 后再前往「方案」页增量重算方案与任务。"
+                        .child(if read_only {
+                            "由选定会话分析需求对现有代码与任务的影响并保存探索摘要。"
                         } else {
-                            "直接递增 proposal.md 版本号并记录变更简述、标脏进行中/待审任务并向全员发送变更告警（不自动覆写技术方案与 tasks.md）。"
+                            "派发会话更新 proposal.md，并在看板记录需求版本。"
                         }),
                 )
+                .when(pending.is_some(), |el| {
+                    el.child(
+                        Button::new("modal-amend-abandon-explore")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .label("放弃本轮探索")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.abandon_pending_amend_explore(window, cx);
+                            })),
+                    )
+                })
                 .when(online_explore_target, |el| {
                     el.child(
                         h_flex()
@@ -13206,13 +13090,20 @@ fn render_amend_requirement_modal(
                     h_flex()
                         .items_center()
                         .gap_1p5()
-                        .when_some(target_ws_id.filter(|_| two_phase), |el, ws_id| {
-                            let choice = app.amend_explore_session_choice_for(ws_id);
+                        .when_some(target_ws_id, |el, ws_id| {
+                            let (sub_stage, selection) = if read_only {
+                                ("amend_explore", app.amend_explore_session_choice_for(ws_id))
+                            } else {
+                                ("amend", app.amend_finalize_session_choice_for(ws_id))
+                            };
+                            let choice = app.resolve_dispatch_session_for_ui(
+                                ws_id, StageSlot::Planning, sub_stage, Some(&selection),
+                            );
                             el.child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("探索会话:"),
+                                    .child("派发会话"),
                             )
                             .child(render_board_session_selector(
                                 "modal-amend-explore-session",
@@ -13220,7 +13111,7 @@ fn render_amend_requirement_modal(
                                 app,
                                 ws_id,
                                 StageSlot::Planning,
-                                Some(REQUIREMENT_PHASE_TAG),
+                                Some(&format!("planning:{sub_stage}")),
                                 &choice,
                                 |this, c, cx| {
                                     this.set_amend_explore_session_choice(c, cx);
@@ -13245,77 +13136,23 @@ fn render_amend_requirement_modal(
                                     cx.notify();
                                 })),
                         )
-                        .when(two_phase, |el| {
-                            el.child(
-                                Button::new("modal-amend-finalize-only")
-                                    .secondary()
-                                    .with_size(Size::Small)
-                                    .icon(LucideIcon::FileCheck)
-                                    .label("更新需求")
-                                    .tooltip(if online_explore_target {
-                                        "沿用当前探索会话上下文直接更新 proposal.md（允许正文留空）"
-                                    } else {
-                                        "依据上方变更说明直接更新 proposal.md（递增版本号，不覆写方案）"
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(expected_ws) = target_ws_id
-                                            && this.active_workspace_id != Some(expected_ws)
-                                        {
-                                            this.set_notice(
-                                                true,
-                                                "目标工作区上下文已变更，请重新打开弹窗确认",
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        this.submit_amend_proposal_only(window, cx);
-                                    })),
-                            )
                             .child(
-                                Button::new("modal-amend-explore")
+                            Button::new("modal-amend-submit")
                                     .primary()
                                     .with_size(Size::Small)
-                                    .icon(LucideIcon::Compass)
-                                    .label("影响探索")
-                                    .tooltip("先只读探索对现网代码与已完成任务的影响项")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(expected_ws) = target_ws_id
-                                            && this.active_workspace_id != Some(expected_ws)
-                                        {
-                                            this.set_notice(
-                                                true,
-                                                "目标工作区上下文已变更，请重新打开弹窗确认",
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        this.submit_amend_explore(window, cx);
-                                    })),
-                            )
+                                .disabled(explore_running)
+                                .icon(if read_only { LucideIcon::Compass } else { LucideIcon::FileCheck })
+                                .label(if read_only {
+                                    "开始探索"
+                                } else if pending.is_some() {
+                                    "拍板更新"
+                                } else {
+                                    "更新文档"
                         })
-                        .when(!two_phase, |el| {
-                            el.child(
-                                Button::new("modal-amend-submit-direct")
-                                    .primary()
-                                    .with_size(Size::Small)
-                                    .icon(LucideIcon::FileCheck)
-                                    .label("更新需求")
-                                    .tooltip("直接递增 proposal.md 版本号并记录变更")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(expected_ws) = target_ws_id
-                                            && this.active_workspace_id != Some(expected_ws)
-                                        {
-                                            this.set_notice(
-                                                true,
-                                                "目标工作区上下文已变更，请重新打开弹窗确认",
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        this.submit_amend_proposal_only(window, cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_amend_requirement(window, cx);
                                     })),
-                            )
-                        }),
+                        ),
                 ),
         )
         .child(render_box_resize_grip(
@@ -13679,6 +13516,64 @@ fn render_bug_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyEl
         .into_any_element()
 }
 
+fn render_bug_fix_modal(
+    bug_id: u32,
+    title: &str,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    v_flex()
+        .id("modal-bug-fix-card")
+        .occlude()
+        .w(px(480.))
+        .p_5()
+        .gap_3()
+        .rounded_xl()
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_xl()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child("BUG 修复"),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(format!("BUG-{bug_id} · {title}")),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("modal-bug-fix-cancel")
+                        .ghost()
+                        .with_size(Size::Small)
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_bug_fix = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("modal-bug-fix-submit")
+                        .primary()
+                        .with_size(Size::Small)
+                        .label("开始修复")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_bug_fix(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
 /// 通用需求变更 Diff 预览弹窗（兼容站内版本漂移、外部规范仓本地/上游/远端默认分支变更）
 fn render_external_drift_diff_modal(
     app: &mut ArbiterApp,
@@ -13747,14 +13642,16 @@ fn render_external_drift_diff_modal(
     };
 
     let remote_probe = drift.remote_probe.clone();
-    let can_safe_pull = remote_probe
-        .as_ref()
-        .is_some_and(|p| p.behind_count > 0 && !p.dirty_worktree);
+    let can_safe_pull = drift.can_pull_upstream();
+    let can_sync_default = drift.can_sync_default_branch();
     let dirty_worktree = remote_probe.as_ref().is_some_and(|p| p.dirty_worktree);
     let behind_count = remote_probe.as_ref().map(|p| p.behind_count).unwrap_or(0);
     let default_branch_ref = remote_probe
         .as_ref()
         .and_then(|p| p.default_branch_ref.clone());
+    let default_commit = remote_probe.as_ref()
+        .and_then(|p| p.default_branch_commit.as_deref())
+        .and_then(|commit| commit.get(..12));
     let default_behind = remote_probe
         .as_ref()
         .map(|p| p.default_branch_behind_count)
@@ -13767,8 +13664,7 @@ fn render_external_drift_diff_modal(
         .as_ref()
         .map(|p| p.default_branch_proposal_diff.clone())
         .unwrap_or_default();
-    let has_default_branch_drift = default_branch_ref.is_some()
-        && (default_behind > 0 || !default_diff.trim().is_empty());
+    let has_default_branch_drift = drift.has_default_branch_update();
 
     let overlay_drifted = app.active_workspace_id.is_some_and(|ws_id| {
         let ov = app.hub.flow_get_overlay(ws_id);
@@ -13879,6 +13775,10 @@ fn render_external_drift_diff_modal(
         }
         if has_def_diff {
             let ref_lbl = default_branch_ref.as_deref().unwrap_or("默认分支");
+            let ref_lbl = match default_commit {
+                Some(commit) => format!("{ref_lbl} @ {commit}"),
+                None => ref_lbl.to_string(),
+            };
             diff_rows = append_diff_section(
                 diff_rows,
                 "drift-diff-default-branch",
@@ -14083,6 +13983,70 @@ fn render_external_drift_diff_modal(
         format!("v{}", drift.current_version)
     };
 
+    let weak = cx.weak_entity();
+    let remote_preview = can_sync_default.then(|| drift.clone());
+    let tools = Button::new("modal-drift-tools")
+        .ghost()
+        .with_size(Size::XSmall)
+        .icon(LucideIcon::Ellipsis)
+        .tooltip("需求对比工具")
+        .dropdown_menu(move |mut menu, _, _| {
+            if can_safe_pull {
+                let weak = weak.clone();
+                menu = menu.item(PopupMenuItem::new("安全拉取").on_click(move |_, _, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |app, cx| app.safe_pull_external_spec_repo(cx));
+                    }
+                }));
+            }
+            if has_default_branch_drift {
+                let weak = weak.clone();
+                let remote_preview = remote_preview.clone();
+                menu = menu.item(PopupMenuItem::new("用远端提案覆盖并增量同步")
+                    .disabled(!can_sync_default)
+                    .on_click(move |_, window, cx| {
+                        if let Some(entity) = weak.upgrade()
+                            && let Some(preview) = &remote_preview
+                        {
+                            entity.update(cx, |app, cx| {
+                                app.sync_proposal_from_default_branch_and_recompute(preview, true, window, cx);
+                            });
+                        }
+                    }));
+            }
+            if is_drifted {
+                let goto_weak = weak.clone();
+                let mark_weak = weak.clone();
+                menu = menu
+                    .item(PopupMenuItem::new("前往方案").on_click(move |_, _, cx| {
+                        if let Some(entity) = goto_weak.upgrade() {
+                            entity.update(cx, |app, cx| {
+                                app.show_external_drift_diff_modal = false;
+                                app.set_active_board_sub_view(crate::state::BoardSubView::Design);
+                                app.switch_main_tab(crate::state::MainTab::Board, false, cx);
+                            });
+                        }
+                    }))
+                    .item(PopupMenuItem::new("标为已同步").on_click(move |_, _, cx| {
+                        if let Some(entity) = mark_weak.upgrade() {
+                            entity.update(cx, |app, cx| {
+                                app.show_external_drift_diff_modal = false;
+                                app.confirm_mark_design_synced(cx);
+                            });
+                        }
+                    }));
+            }
+            let weak = weak.clone();
+            menu.item(PopupMenuItem::new("增量同步").on_click(move |_, window, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |app, cx| {
+                        app.show_external_drift_diff_modal = false;
+                        app.trigger_incremental_design_recompute(window, cx);
+                    });
+                }
+            }))
+        });
+
     v_flex()
         .id("modal-external-drift-diff-card")
         .relative()
@@ -14157,6 +14121,11 @@ fn render_external_drift_diff_modal(
                         ),
                 )
                 .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(tools)
+                        .child(
                     Button::new("modal-drift-close-x")
                         .ghost()
                         .with_size(Size::XSmall)
@@ -14165,6 +14134,7 @@ fn render_external_drift_diff_modal(
                             this.show_external_drift_diff_modal = false;
                             cx.notify();
                         })),
+                ),
                 ),
         )
         .child(
@@ -14185,47 +14155,18 @@ fn render_external_drift_diff_modal(
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .when(can_safe_pull, |el| {
-                    el.child(
-                        Button::new("modal-drift-safe-pull")
-                            .secondary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::ArrowDownToLine)
-                            .label("安全拉取")
-                            .tooltip("执行 git pull --ff-only 拉取远端更新")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.safe_pull_external_spec_repo(cx);
-                            })),
-                    )
-                })
-                .when(has_default_branch_drift, |el| {
-                    let btn = Button::new("modal-drift-sync-default-branch")
-                        .primary()
-                        .with_size(Size::Small)
-                        .disabled(dirty_worktree)
-                        .icon(LucideIcon::GitBranch)
-                        .label("同步并更新")
-                        .tooltip(if dirty_worktree {
-                            "本地规范仓存在未提交改动，已禁用覆盖同步；请先处理本地改动后再试"
-                        } else {
-                            "仅从远端默认分支检出最新 proposal.md 写入本地，并衔接方案增量更新"
-                        });
-                    el.child(btn.on_click(cx.listener(move |this, _, window, cx| {
-                        if !dirty_worktree {
-                            this.show_external_drift_diff_modal = false;
-                            this.sync_proposal_from_default_branch_and_recompute(true, window, cx);
-                        }
-                    })))
-                })
                 .when_some(app.active_workspace_id, |el, ws_id| {
-                    let choice = app.amend_explore_session_choice_for(ws_id);
+                    let selection = app.amend_explore_session_choice_for(ws_id);
+                    let choice = app.resolve_dispatch_session_for_ui(
+                        ws_id, StageSlot::Planning, "amend_explore", Some(&selection),
+                    );
                     el.child(render_board_session_selector(
                         "modal-drift-explore-session",
                         Size::Small,
                         app,
                         ws_id,
                         StageSlot::Planning,
-                        Some(REQUIREMENT_PHASE_TAG),
+                        Some("planning:amend_explore"),
                         &choice,
                         |this, c, cx| {
                             this.set_amend_explore_session_choice(c, cx);
@@ -14234,68 +14175,23 @@ fn render_external_drift_diff_modal(
                     ))
                 })
                 .child(
-                    Button::new("modal-drift-explore")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::Compass)
-                        .label("影响探索")
-                        .tooltip("发起只读影响探索，梳理变更影响范围")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_external_drift_diff_modal = false;
-                            if let Some(ws_id) = this.active_workspace_id {
-                                let choice = this.amend_explore_session_choice_for(ws_id);
-                                this.trigger_external_drift_explore_with_choice(choice, window, cx);
-                            } else {
-                                this.start_external_drift_explore(window, cx);
-                            }
-                        })),
-                )
-                .when(is_drifted, |el| {
-                    el.child(
-                        Button::new("modal-drift-goto-design")
-                            .secondary()
-                            .with_size(Size::Small)
-                            .label("前往方案")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_external_drift_diff_modal = false;
-                                this.set_active_board_sub_view(crate::state::BoardSubView::Design);
-                                this.switch_main_tab(crate::state::MainTab::Board, false, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("modal-drift-mark-synced")
-                            .ghost()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Check)
-                            .label("标为已同步")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_external_drift_diff_modal = false;
-                                this.confirm_mark_design_synced(cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("modal-drift-recompute")
-                        .with_size(Size::Small)
-                        .when(!has_default_branch_drift, |b| b.primary())
-                        .when(has_default_branch_drift, |b| b.secondary())
-                        .icon(LucideIcon::Sparkles)
-                        .label("增量同步")
-                        .tooltip("同步业务仓并增量更新方案与任务")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_external_drift_diff_modal = false;
-                            this.trigger_incremental_design_recompute(window, cx);
-                        })),
-                )
-                .child(
                     Button::new("modal-drift-close")
                         .ghost()
                         .with_size(Size::Small)
-                        .label("关闭")
+                        .label("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_external_drift_diff_modal = false;
                             cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("modal-drift-explore")
+                        .primary()
+                        .with_size(Size::Small)
+                        .icon(LucideIcon::Compass)
+                        .label("开始探索")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_external_drift_explore(window, cx);
                         })),
                 ),
         )

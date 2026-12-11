@@ -33,6 +33,8 @@ pub enum SyncScope {
 #[derive(Clone)]
 pub struct WriteRoute {
     pub path: PathPattern,
+    /// 同一 Agent 共存的另一套原生安装，独立记录写入和撤销。
+    pub additional_path: Option<PathPattern>,
     pub agents: BTreeSet<String>,
     /// 不同 Agent 的原生格式可能需要不同的键及载荷；Fence 通常沿用条目正文。
     pub projection: Option<NativePlacement>,
@@ -456,9 +458,23 @@ impl<A: TargetAdapter> SyncEngine<A> {
                 let agents: BTreeSet<_> =
                     route.agents.intersection(&item.targets).cloned().collect();
                 if !agents.is_empty() {
+                    let path = physical_path(&route.path.resolve(request.ctx))?;
+                    if let Some(additional) = &route.additional_path {
+                        let additional = physical_path(&additional.resolve(request.ctx))?;
+                        if additional != path {
+                            paths.push((
+                                additional,
+                                agents.clone(),
+                                false,
+                                true,
+                                route.projection.as_ref(),
+                            ));
+                        }
+                    }
                     paths.push((
-                        physical_path(&route.path.resolve(request.ctx))?,
+                        path,
                         agents,
+                        false,
                         false,
                         route.projection.as_ref(),
                     ));
@@ -477,6 +493,7 @@ impl<A: TargetAdapter> SyncEngine<A> {
                                     physical_path(&pattern.resolve(request.ctx))?,
                                     BTreeSet::from([agent.clone()]),
                                     true,
+                                    false,
                                     None,
                                 ));
                             }
@@ -517,7 +534,7 @@ impl<A: TargetAdapter> SyncEngine<A> {
                 let mut remaining = item.targets.clone();
                 let mut denied = BTreeMap::new();
                 let mut skipped = BTreeSet::new();
-                for (path, agents, exclusive_only, projection) in candidates {
+                for (path, agents, exclusive_only, additional, projection) in candidates {
                     let readers = view.readers(path, &projected_exists);
                     let agents: BTreeSet<_> = agents
                         .iter()
@@ -528,7 +545,7 @@ impl<A: TargetAdapter> SyncEngine<A> {
                         })
                         .cloned()
                         .collect();
-                    if agents.is_disjoint(&remaining) {
+                    if agents.is_empty() || (!additional && agents.is_disjoint(&remaining)) {
                         continue;
                     }
                     if *exclusive_only && readers != agents {
@@ -545,7 +562,7 @@ impl<A: TargetAdapter> SyncEngine<A> {
                         continue;
                     }
                     // 一条规则不重复投放给已经覆盖的实际读取者。
-                    if !readers.is_subset(&remaining) {
+                    if !additional && !readers.is_subset(&remaining) {
                         continue;
                     }
                     let link = if item.kind == ManagedKind::Fence {
@@ -630,7 +647,9 @@ impl<A: TargetAdapter> SyncEngine<A> {
                     if foreign_fence || unmanaged || occupied(&name) {
                         match choices.get(&(path.clone(), item.id.as_str())) {
                             Some(ConflictDecision::Skip) => {
-                                skipped.extend(agents.iter().cloned());
+                                if !additional {
+                                    skipped.extend(agents.iter().cloned());
+                                }
                                 continue;
                             }
                             Some(ConflictDecision::BackupAndTakeover) if !occupied(&name) => {
@@ -662,7 +681,7 @@ impl<A: TargetAdapter> SyncEngine<A> {
                     }
                     let owners: BTreeSet<_> = agents
                         .union(&readers)
-                        .filter(|id| remaining.remove(*id))
+                        .filter(|id| *additional || remaining.remove(*id))
                         .cloned()
                         .collect();
                     if let Some(link) = link {
