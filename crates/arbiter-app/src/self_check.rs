@@ -637,7 +637,8 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
 
     if let Some(codex_p) = all_loaded_providers.iter().find(|p| p.id == "codex") {
         let cmd = build_terminal_resume_shell_cmd(codex_p, &project.root_path, &[], "test-sid-123");
-        if !cmd.contains("codex resume") || !cmd.contains("test-sid-123") {
+        // Codex 的全局参数位于可执行文件与 resume 子命令之间。
+        if !cmd.ends_with(" resume test-sid-123") {
             anyhow::bail!("codex 一键恢复命令格式异常: {cmd}");
         }
     }
