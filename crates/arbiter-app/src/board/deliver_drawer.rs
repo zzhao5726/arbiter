@@ -214,7 +214,10 @@ pub(crate) fn render_deliver_view(
                 this.deliver_drawer_tab = DeliverDrawerTab::Archive;
                 let already_archived = this.has_executed_irreversible_archive_action()
                     || this.active_workspace_id.is_some_and(|id| {
-                        crate::board::is_overlay_archived(&this.hub.flow_get_overlay(id))
+                        this.is_workspace_archive_completed(
+                            &this.hub.flow_get_overlay(id),
+                            &this.hub.workspace_flow_config(id),
+                        )
                     });
                 this.archive_modal_confirm_step = if already_archived {
                     ArchiveConfirmStep::ArchivedPushed
@@ -306,9 +309,7 @@ pub(crate) fn render_deliver_view(
                 .iter()
                 .filter(|t| !is_manual_acceptance_task(t) && t.status == SwarmTaskStatus::Done)
                 .count();
-            let archived = app.has_executed_irreversible_archive_action()
-                || crate::board::is_overlay_archived(&overlay);
-            if archived {
+            if app.is_workspace_archive_completed(&overlay, &cfg) {
                 "已归档".to_string()
             } else if !has_active_change {
                 "未绑定变更 · 仅支持仓库检查与清理".to_string()
@@ -2718,6 +2719,27 @@ fn render_archive_base_picker(
         .into_any_element()
 }
 
+fn archive_spec_sync_summary(message: &str) -> Option<String> {
+    let mut synced = 0;
+    let mut archived = false;
+    for line in message.lines().map(str::trim) {
+        if line.starts_with("Skipping spec updates") {
+            return Some("跳过规范同步".into());
+        }
+        if line == "Specs already in sync; no files changed." {
+            return Some("规范已同步".into());
+        }
+        if (line.starts_with("Applying changes to ") && line.ends_with("/spec.md:"))
+            || (line.starts_with("Retiring ")
+                && line.ends_with("/spec.md: all requirements removed."))
+        {
+            synced += 1;
+        }
+        archived |= line.starts_with("Change '") && line.contains("' archived as '");
+    }
+    (synced > 0 || archived).then(|| format!("同步 {synced} 项规范"))
+}
+
 fn render_archive_tab(
     app: &mut ArbiterApp,
     proj: &arbiter_workspace::RootProject,
@@ -2816,7 +2838,9 @@ fn render_archive_tab(
     let busy_del = app.busy_delete_ws.contains(&ws_id);
     let busy_git_repos = app.busy_git_repos.clone();
     let last_archive_report = app.last_archive_report.clone();
-    let irreversible = app.has_executed_irreversible_archive_action()
+    let archive_completed = app.is_workspace_archive_completed(&overlay, &cfg);
+    let irreversible = archive_completed
+        || app.has_executed_irreversible_archive_action()
         || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed;
 
     let irreversible_banner = if irreversible {
@@ -2951,7 +2975,7 @@ fn render_archive_tab(
         );
     }
 
-    if !has_active_change {
+    if !has_active_change && !archive_completed {
         step1 = step1.child(
             div()
                 .p_2()
@@ -3180,7 +3204,7 @@ fn render_archive_tab(
         .gap_2()
         .rounded(px(ui_tokens::RADIUS_LG))
         .border_1()
-        .border_color(if has_invalid_target {
+        .border_color(if has_invalid_target && !archive_completed {
             tokens.danger.border
         } else {
             tokens.border_default
@@ -3207,12 +3231,15 @@ fn render_archive_tab(
                         .when_some(slug.clone(), |el, chg| {
                             el.child(ui_tokens::status_pill(chg, &tokens.info))
                         })
-                        .when(!has_active_change, |el| {
+                        .when(archive_completed, |el| {
+                            el.child(ui_tokens::status_pill("已归档", &tokens.success))
+                        })
+                        .when(!has_active_change && !archive_completed, |el| {
                             el.child(ui_tokens::status_pill("未绑定活跃变更", &tokens.warning))
                         }),
                 )
-                .child(
-                    Button::new("drawer-archive-run-all")
+                .when(!archive_completed, |el| {
+                    el.child(Button::new("drawer-archive-run-all")
                         .primary()
                         .with_size(Size::XSmall)
                         .icon(LucideIcon::Archive)
@@ -3245,14 +3272,16 @@ fn render_archive_tab(
                             {
                                 this.ship_archive_workspace_specs(cx);
                             }
-                        })),
-                ),
+                        })))
+                }),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(if !has_active_change {
+                .child(if archive_completed {
+                    "归档已完成，可在下方确认归档分支与 MR，或清理 Worktree。"
+                } else if !has_active_change {
                     "当前工作区未绑定活跃变更（或处于 Scratch 模式），已禁点归档；可直接检查归档分支或清理 Worktree。"
                 } else if is_multi_spec_archive {
                     "按「业务子仓 → 需求总仓 (SpecHub)」顺序归档、沉淀 openspec/knowledge/ 并生成 openspec-archive/ 分支。"
@@ -3261,7 +3290,7 @@ fn render_archive_tab(
                 }),
         );
 
-    if has_invalid_target {
+    if has_invalid_target && !archive_completed {
         step2 = step2.child(
             div()
                 .p_2()
@@ -3276,7 +3305,7 @@ fn render_archive_tab(
                     invalid_target_reasons.join("；")
                 )),
         );
-    } else if any_probe_busy {
+    } else if any_probe_busy && !archive_completed {
         step2 = step2.child(
             div()
                 .p_2()
@@ -3290,7 +3319,7 @@ fn render_archive_tab(
         );
     }
 
-    if !archive_repo_views.is_empty() {
+    if !archive_completed && !archive_repo_views.is_empty() {
         let mut repo_list = v_flex().gap_1p5();
         for view in &archive_repo_views {
             let r = &view.summary;
@@ -3515,10 +3544,20 @@ fn render_archive_tab(
             } else if needs_base_confirm {
                 card = card.child(
                     div()
+                        .id(SharedString::from(format!(
+                            "drawer-archive-base-note-{}",
+                            r.repo_name
+                        )))
+                        .min_w(px(0.))
+                        .truncate()
                         .text_xs()
                         .text_color(tokens.warning.fg)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("可能复用了已有本地分支，或当前是未记录建树基准的存量工作区。请确认推导的目标分支，或点击右侧改选。")
+                                .build(window, cx)
+                        })
                         .child(format!(
-                            "确认提示：未记录建树基准（可能为复用已有本地分支或存量工作区），当前按「{}」推导目标分支，请确认无误或点击右侧改选。",
+                            "未记录建树基准，当前按「{}」推导（可右侧改选）",
                             r.base_branch_source.label()
                         )),
                 );
@@ -3529,7 +3568,7 @@ fn render_archive_tab(
         step2 = step2.child(repo_list);
     }
 
-    if archive_targets.len() > 1 && has_active_change {
+    if !archive_completed && archive_targets.len() > 1 && has_active_change {
         let mut single_row = h_flex().gap_1().items_center().flex_wrap().child(
             div()
                 .text_xs()
@@ -3587,10 +3626,12 @@ fn render_archive_tab(
                     } else {
                         tokens.danger.fg
                     })
-                    .child(if rep.all_ok {
+                    .child(if archive_completed {
                         "归档全部成功"
+                    } else if rep.all_ok {
+                        "单仓归档成功，可继续归档剩余仓库"
                     } else {
-                        "部分仓库归档失败，后续仓库与总仓已保护性中止"
+                        "归档未全部完成，请查看失败详情"
                     }),
             );
 
@@ -3599,6 +3640,13 @@ fn render_archive_tab(
                 &tokens.success
             } else {
                 &tokens.danger
+            };
+            let has_log = !item.message.trim().is_empty();
+            let show_log = !item.ok || app.archive_report_expanded_logs.contains(&item.repo_name);
+            let sync_summary = if item.ok {
+                archive_spec_sync_summary(&item.message)
+            } else {
+                None
             };
             rep_box = rep_box.child(
                 v_flex()
@@ -3610,7 +3658,6 @@ fn render_archive_tab(
                     .bg(theme.background)
                     .child(
                         h_flex()
-                            .justify_between()
                             .items_center()
                             .gap_1p5()
                             .flex_wrap()
@@ -3646,9 +3693,39 @@ fn render_archive_tab(
                                         .text_color(theme.foreground)
                                         .child(kpath),
                                 )
+                            })
+                            .when_some(sync_summary, |el, summary| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(summary),
+                                )
+                            })
+                            .when(item.ok && has_log, |el| {
+                                let repo_name = item.repo_name.clone();
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "drawer-archive-log-{repo_name}"
+                                    )))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .label(if show_log {
+                                        "收起日志 ▾"
+                                    } else {
+                                        "查看日志 ▸"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.archive_report_expanded_logs.remove(&repo_name) {
+                                            this.archive_report_expanded_logs
+                                                .insert(repo_name.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
                             }),
                     )
-                    .when(!item.message.trim().is_empty(), |el| {
+                    .when(show_log && has_log, |el| {
                         el.child(
                             div()
                                 .font_family("Menlo")

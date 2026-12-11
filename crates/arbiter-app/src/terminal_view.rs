@@ -8,8 +8,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arbiter_swarm::terminal::{
-    MouseTrackingMode, ProgressState, PromptMarkKind, TerminalRow, UnderlineStyle as TerminalUnderline,
-    local_file_uri_path,
+    CopyLineJoinMode, MouseTrackingMode, ProgressState, PromptMarkKind, TerminalRow,
+    UnderlineStyle as TerminalUnderline, local_file_uri_path,
 };
 use arbiter_swarm::{
     ManagedTerminal, SwarmHub, TerminalCursorShape, TerminalSearchMatch, TerminalSearchOptions,
@@ -64,8 +64,8 @@ const TERMINAL_PAD_Y: f32 = 10.0;
 const INNER_EDGE_BAND_PX: f32 = 8.0;
 const SCROLLBAR_GUTTER_W: f32 = 10.0;
 const SCROLLBAR_MIN_THUMB_H: f32 = 24.0;
-const CONTEXT_MENU_W: f32 = 184.0;
-const CONTEXT_MENU_H: f32 = 330.0;
+const CONTEXT_MENU_W: f32 = 224.0;
+const CONTEXT_MENU_H: f32 = 360.0;
 
 #[derive(Default)]
 pub(crate) struct TerminalBroadcast {
@@ -202,6 +202,7 @@ pub struct TerminalView {
     last_mouse_pos: Option<Point<Pixels>>,
     link_modifier_held: bool,
     reported_mouse: Option<(usize, usize, u8)>,
+    right_mouse_pressed_in_pty: bool,
     kitty_pressed: HashMap<String, Keystroke>,
     last_modifiers: Modifiers,
     caps_lock: bool,
@@ -266,6 +267,7 @@ impl TerminalView {
             last_mouse_pos: None,
             link_modifier_held: false,
             reported_mouse: None,
+            right_mouse_pressed_in_pty: false,
             kitty_pressed: Default::default(),
             last_modifiers: Modifiers::default(),
             caps_lock: false,
@@ -308,6 +310,7 @@ impl TerminalView {
         self.search_error = None;
         self.search_last_revision = 0;
         self.context_menu_pos = None;
+        self.right_mouse_pressed_in_pty = false;
         cx.notify();
     }
 
@@ -529,8 +532,18 @@ impl TerminalView {
         }
     }
 
-    fn copy_selection_with_toast(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
+    fn copy_selection_with_toast(&mut self, preserve_line_breaks: bool, cx: &mut Context<Self>) {
+        let mode = if !preserve_line_breaks
+            && self
+                .app
+                .upgrade()
+                .is_none_or(|app| app.read(cx).terminal_prefs.smart_copy_unwrap)
+        {
+            CopyLineJoinMode::Smart
+        } else {
+            CopyLineJoinMode::Raw
+        };
+        if let Some(text) = self.selected_text_with_mode(mode) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.clear_selection();
             if let Some(app) = self.app.upgrade() {
@@ -870,6 +883,10 @@ impl TerminalView {
     }
 
     fn selected_text(&self) -> Option<String> {
+        self.selected_text_with_mode(CopyLineJoinMode::Raw)
+    }
+
+    fn selected_text_with_mode(&self, mode: CopyLineJoinMode) -> Option<String> {
         let ((r0, c0), (r1, c1)) = self.normalized_selection()?;
         if self.column_selection {
             let (c0, c1) = (c0.min(c1), c0.max(c1));
@@ -884,16 +901,23 @@ impl TerminalView {
                     .join("\n"),
             );
         }
-        self.term.extract_grid_text(r0, c0, r1, c1)
+        self.term.extract_grid_text_with_mode(r0, c0, r1, c1, mode)
     }
 
     fn copy_on_select(&self, cx: &mut Context<Self>) {
-        if self
-            .app
-            .upgrade()
-            .is_some_and(|app| app.read(cx).terminal_prefs.copy_on_select)
-            && let Some(text) = self.selected_text()
-        {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let prefs = &app.read(cx).terminal_prefs;
+        if !prefs.copy_on_select {
+            return;
+        }
+        let mode = if prefs.smart_copy_unwrap {
+            CopyLineJoinMode::Smart
+        } else {
+            CopyLineJoinMode::Raw
+        };
+        if let Some(text) = self.selected_text_with_mode(mode) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -1210,7 +1234,9 @@ impl TerminalView {
         };
         let col = col.min(snap.cols.saturating_sub(1)) + 1;
         let row = row.min(snap.rows.saturating_sub(1)) + 1;
-        let modifiers = (u8::from(modifiers.alt) * 8) | (u8::from(modifiers.control) * 16);
+        // 在 Agent 窗格里 Alt 是右键透传的修饰键，PTY 收到普通右键。
+        let alt = modifiers.alt && (button & 3 != 2 || self.term.provider_id == "shell");
+        let modifiers = (u8::from(alt) * 8) | (u8::from(modifiers.control) * 16);
         let code = button | modifiers;
         if snap.sgr_mouse {
             let suffix = if release { 'm' } else { 'M' };
@@ -1363,10 +1389,16 @@ impl TerminalView {
         }
 
         // 复制快捷键始终由终端界面处理，避免无选区时误发中断。
-        let is_copy = (ks.modifiers.platform && ks.key.eq_ignore_ascii_case("c"))
-            || (ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("c"));
-        if is_copy {
-            self.copy_selection_with_toast(cx);
+        let m = raw_key.modifiers;
+        let preserve_line_breaks = if cfg!(target_os = "macos") {
+            m.platform && m.shift && !m.control && !m.alt
+        } else {
+            m.control && m.alt && !m.shift && !m.platform
+        };
+        if ks.key.eq_ignore_ascii_case("c")
+            && (preserve_line_breaks || m.platform || (m.control && m.shift))
+        {
+            self.copy_selection_with_toast(preserve_line_breaks, cx);
             cx.stop_propagation();
             return;
         }
@@ -2148,6 +2180,11 @@ impl TerminalView {
         } else {
             "Ctrl+Shift+C"
         };
+        let raw_copy_sc = if cfg!(target_os = "macos") {
+            "⌘⇧C"
+        } else {
+            "Ctrl+Alt+C"
+        };
         let paste_sc = if cfg!(target_os = "macos") {
             "⌘V"
         } else {
@@ -2188,7 +2225,19 @@ impl TerminalView {
                 tokens,
                 |this, _, cx| {
                     this.close_context_menu(cx);
-                    this.copy_selection_with_toast(cx);
+                    this.copy_selection_with_toast(false, cx);
+                },
+                cx,
+            ))
+            .child(self.render_context_menu_item(
+                "terminal-ctx-copy-raw",
+                "原样复制（保留换行）",
+                raw_copy_sc,
+                !has_selection,
+                tokens,
+                |this, _, cx| {
+                    this.close_context_menu(cx);
+                    this.copy_selection_with_toast(true, cx);
                 },
                 cx,
             ))
@@ -2434,7 +2483,7 @@ impl Render for TerminalView {
             }))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
-                    this.copy_selection_with_toast(cx);
+                    this.copy_selection_with_toast(false, cx);
                 }),
             )
             .on_action(
@@ -2529,13 +2578,17 @@ impl Render for TerminalView {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     fh_right.focus(window, cx);
-                    if this.report_mouse(
-                        &this.term.snapshot_arc(),
-                        ev.position,
-                        ev.modifiers,
-                        2,
-                        false,
-                    ) {
+                    this.right_mouse_pressed_in_pty =
+                        (this.term.provider_id == "shell" || ev.modifiers.alt)
+                            && this.report_mouse(
+                                &this.term.snapshot_arc(),
+                                ev.position,
+                                ev.modifiers,
+                                2,
+                                false,
+                            );
+                    if this.right_mouse_pressed_in_pty {
+                        this.close_context_menu(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -2572,6 +2625,9 @@ impl Render for TerminalView {
                 } else {
                     let snap = this.term.snapshot_arc();
                     let button = ev.pressed_button.and_then(terminal_mouse_button);
+                    if button == Some(2) && !this.right_mouse_pressed_in_pty {
+                        return;
+                    }
                     if this.link_modifier_held && button.is_none() {
                         this.refresh_hovered_link(cx);
                         if this.hovered_link.is_some() {
@@ -2681,13 +2737,20 @@ impl Render for TerminalView {
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
                     this.reported_mouse = None;
-                    if this.report_mouse(
-                        &this.term.snapshot_arc(),
-                        ev.position,
-                        ev.modifiers,
-                        2,
-                        true,
-                    ) {
+                    if std::mem::take(&mut this.right_mouse_pressed_in_pty) {
+                        let modifiers = Modifiers {
+                            shift: false,
+                            ..ev.modifiers
+                        };
+                        this.report_mouse(
+                            &this.term.snapshot_arc(),
+                            ev.position,
+                            modifiers,
+                            2,
+                            true,
+                        );
+                        cx.stop_propagation();
+                    } else if this.context_menu_pos.is_some() {
                         cx.stop_propagation();
                     }
                 }),
@@ -3625,6 +3688,10 @@ fn terminal_row_hash(row: &TerminalRow, style: u64) -> u64 {
         span.hidden.hash(&mut hash);
         span.strikethrough.hash(&mut hash);
     }
+    if row.spans.iter().any(|span| !span.text.is_ascii()) {
+        row.cells.hash(&mut hash);
+        row.cell_suffixes.hash(&mut hash);
+    }
     hash.finish()
 }
 
@@ -3679,31 +3746,67 @@ fn prepare_row(
         };
         let mut text = Vec::new();
         let mut graphics = Vec::new();
-        if span.text.chars().any(is_cell_graphic) {
+        if span.text.is_ascii() && span.text.len() == span.col_len {
+            text.push((span.start_col, shape(span.text.clone())));
+        } else {
             let mut run_start = span.start_col;
             let mut run = String::new();
-            for col in span.start_col..(span.start_col + span.col_len).min(row.cells.len()) {
-                let (ch, width) = row.cells[col];
+            let suffix_start = row
+                .cell_suffixes
+                .partition_point(|(col, _)| *col < span.start_col);
+            let mut suffixes = row.cell_suffixes[suffix_start..].iter().peekable();
+            let end = (span.start_col + span.col_len).min(row.cells.len());
+            let mut col = span.start_col;
+            while col < end {
+                let start = col;
+                let (ch, width) = row.cells[start];
+                col += usize::from(width.max(1));
                 if width == 0 {
                     continue;
                 }
-                if is_cell_graphic(ch) {
-                    if !run.is_empty() {
-                        text.push((run_start, shape(std::mem::take(&mut run))));
-                    }
-                    graphics.push((col, ch));
-                } else if let Some(cell) = row.cell_text(col) {
+                let suffix = suffixes.next_if(|(suffix_col, _)| *suffix_col == start);
+                if ch.is_ascii() && width == 1 && suffix.is_none() {
                     if run.is_empty() {
-                        run_start = col;
+                        run_start = start;
                     }
-                    run.push_str(&cell);
+                    run.push(ch);
+                    continue;
                 }
+                if !run.is_empty() {
+                    text.push((run_start, shape(std::mem::take(&mut run))));
+                }
+                if is_cell_graphic(ch) && suffix.is_none() {
+                    graphics.push((start, ch));
+                    continue;
+                }
+                let mut cell = ch.to_string();
+                if let Some((_, suffix)) = suffix {
+                    cell.push_str(suffix);
+                }
+                // 肤色修饰符可独占一格，零宽连接符则保存在前一格的后缀中。
+                while col < end {
+                    let (next, next_width) = row.cells[col];
+                    let skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&next);
+                    if next_width == 0
+                        || next.is_whitespace()
+                        || is_cell_graphic(next)
+                        || !(skin_tone || cell.ends_with('\u{200d}'))
+                    {
+                        break;
+                    }
+                    cell.push(next);
+                    if let Some((_, suffix)) =
+                        suffixes.next_if(|(suffix_col, _)| *suffix_col == col)
+                    {
+                        cell.push_str(suffix);
+                    }
+                    col += usize::from(next_width);
+                }
+                text.push((start, shape(cell)));
             }
             if !run.is_empty() {
                 text.push((run_start, shape(run)));
             }
-        } else {
-            text.push((span.start_col, shape(span.text.clone())));
         }
         prepared.push(PreparedSpan {
             start: span.start_col,

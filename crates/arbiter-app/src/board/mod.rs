@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 use crate::board::subbar::render_board_session_selector_weak;
 use crate::state::{
-    is_critic_ok, is_manual_acceptance_task, ArbiterApp, ArchiveConfirmStep, BoardSubView,
+    is_critic_ok, is_manual_acceptance_task, same_normalized_path, ArbiterApp, BoardSubView,
     NewRequirementMode, ReqSubTab,
 };
 use crate::ui_tokens;
@@ -60,11 +60,55 @@ fn format_flow_ts(ts: i64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// 判断运行时 overlay 的阶段历史中是否已包含归档完成记录
-pub(crate) fn is_overlay_archived(overlay: &FlowRuntimeOverlay) -> bool {
-    overlay.stage_history.iter().any(|e| {
-        e.stage == "archive" && matches!(e.kind, StageFlowKind::Advance | StageFlowKind::StageDeliver)
-    })
+/// 判断当前规范根和变更是否已归档。旧事件只有当前根的归档目录能证明其归属。
+pub(crate) fn is_overlay_archived(overlay: &FlowRuntimeOverlay, cfg: &WorkspaceFlowConfig) -> bool {
+    let Some(root) = cfg.spec_root.as_deref() else {
+        return false;
+    };
+    let mut has_legacy_event = false;
+    for event in &overlay.stage_history {
+        if event.stage != "archive"
+            || !matches!(event.kind, StageFlowKind::Advance | StageFlowKind::StageDeliver)
+        {
+            continue;
+        }
+        if let Some(source) = &event.archive_source {
+            let same_change = cfg.active_change.as_deref() == Some(source.change.as_str())
+                || (cfg.mode == FlowMode::Scratch && cfg.active_change.is_none());
+            if same_change
+                && (source.spec_root == root || same_normalized_path(&source.spec_root, root))
+            {
+                return true;
+            }
+        } else {
+            has_legacy_event = true;
+        }
+    }
+    let Some(change) = cfg.active_change.as_deref().filter(|_| has_legacy_event) else {
+        return false;
+    };
+    let changes_dir = root.join("openspec").join("changes");
+    !changes_dir.join(change).exists()
+        && fs::read_dir(changes_dir.join("archive")).is_ok_and(|mut entries| {
+            entries.any(|entry| {
+                let Ok(entry) = entry else { return false };
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    return false;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return false;
+                };
+                name == change
+                    || name
+                        .strip_suffix(change)
+                        .and_then(|prefix| prefix.strip_suffix('-'))
+                        .is_some_and(|date| {
+                            date.len() == 10
+                                && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+                        })
+            })
+        })
 }
 
 /// 判断顶栏交付按钮是否应提示「交付 · 可归档」
@@ -572,9 +616,7 @@ pub fn render_board_view(
         !tasks.is_empty() && tasks.iter().all(|t| t.status == SwarmTaskStatus::Done);
 
     let deliver_count = app.deliver_pending_repo_count();
-    let already_archived = app.has_executed_irreversible_archive_action()
-        || app.archive_modal_confirm_step == ArchiveConfirmStep::ArchivedPushed
-        || is_overlay_archived(&overlay);
+    let already_archived = app.is_workspace_archive_completed(&overlay, &cfg);
     let archive_ready_hint = is_archive_ready_hint(
         &tasks,
         &overlay.bugs,
@@ -1577,7 +1619,7 @@ pub fn render_board_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbiter_swarm::StageFlowEvent;
+    use arbiter_swarm::{flow::ArchiveSource, StageFlowEvent};
 
     fn make_task(key: &str, title: &str, status: SwarmTaskStatus) -> FlowTask {
         serde_json::from_value(serde_json::json!({
@@ -1608,13 +1650,23 @@ mod tests {
             kind,
             actor: String::new(),
             note: String::new(),
+            archive_source: (stage == "archive").then(|| ArchiveSource {
+                spec_root: PathBuf::from("/spec-a"),
+                change: "same-slug".to_string(),
+            }),
         }
     }
 
     #[::core::prelude::v1::test]
     fn overlay_archived_checks_archive_advance_or_stage_deliver() {
+        let mut cfg = WorkspaceFlowConfig {
+            mode: FlowMode::SpecDriven,
+            spec_root: Some(PathBuf::from("/spec-a")),
+            active_change: Some("same-slug".to_string()),
+            ..WorkspaceFlowConfig::default()
+        };
         let mut overlay = FlowRuntimeOverlay::default();
-        assert!(!is_overlay_archived(&overlay));
+        assert!(!is_overlay_archived(&overlay, &cfg));
 
         overlay
             .stage_history
@@ -1625,19 +1677,22 @@ mod tests {
         overlay
             .stage_history
             .push(make_stage_event("archive", StageFlowKind::Skip));
-        assert!(!is_overlay_archived(&overlay));
+        assert!(!is_overlay_archived(&overlay, &cfg));
 
         let mut advance_overlay = FlowRuntimeOverlay::default();
         advance_overlay
             .stage_history
             .push(make_stage_event("archive", StageFlowKind::Advance));
-        assert!(is_overlay_archived(&advance_overlay));
+        assert!(is_overlay_archived(&advance_overlay, &cfg));
 
         let mut deliver_overlay = FlowRuntimeOverlay::default();
         deliver_overlay
             .stage_history
             .push(make_stage_event("archive", StageFlowKind::StageDeliver));
-        assert!(is_overlay_archived(&deliver_overlay));
+        assert!(is_overlay_archived(&deliver_overlay, &cfg));
+
+        cfg.spec_root = Some(PathBuf::from("/spec-b"));
+        assert!(!is_overlay_archived(&advance_overlay, &cfg));
     }
 
     #[::core::prelude::v1::test]

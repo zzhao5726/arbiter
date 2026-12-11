@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: 双击单格/选词、三击选行与右键菜单 Esc 拦截
-终端视图 MUST 支持双击选词（含单字符词及基于 Smart Selection 的 `path:line:col`/SHA/UUID/URL/`--flag` 识别，分隔符可配置）与三击按 `WRAPLINE` 选完整逻辑行；右键点击保留既有选区并阻止容器冒泡，右键菜单新增「投递给指定 Agent」「导出/代码视图只读打开」与「重置终端状态 (`RIS`)」；右键菜单打开时按 `Esc` 优先关闭菜单，严禁向 PTY 发送 `0x1b`。
+终端视图 MUST 支持双击选词（含单字符词及基于 Smart Selection 的 `path:line:col`/SHA/UUID/URL/`--flag` 识别，分隔符可配置）与三击按 `WRAPLINE` 选完整逻辑行；右键点击保留既有选区并阻止容器冒泡，右键菜单新增「原样复制（保留换行）」「投递给指定 Agent」「导出/代码视图只读打开」与「重置终端状态 (`RIS`)」；右键菜单打开时按 `Esc` 优先关闭菜单，严禁向 PTY 发送 `0x1b`。
 
 #### Scenario: 双击单字符词、右键菜单焦点隔离与 Esc 绝不透传 PTY
 - **WHEN** 用户双击单字符词 `x` 或三击单字符行，随后右键点击画布弹出菜单并直接按下 `Esc`
@@ -23,7 +23,7 @@
 - **THEN** `OSC 8` 文本直接高亮并打开内嵌 URI；`./app.rs:15` 基于最新 `OSC 7` 动态 `cwd` 正确解析为 `<cwd>/subdir/app.rs` 并跳转第 15 行
 
 ### Requirement: 终端字号动态缩放持久化、非 macOS 快捷键放行与真清屏清历史
-系统 MUST 支持字号快捷键动态缩放（`9.0..=28.0`，非 macOS 放行不误发 `0x1f`）与 `~/.arbiter/terminal.json` 持久化（覆盖字体族、Nerd/CJK 回退、行高倍率、连字开关、配色主题、Minimum Contrast、光标与操作偏好），`⌘K` 或右键在主屏真清屏清历史（`alt_screen` 仅发 `\x0c`）。
+系统 MUST 支持字号快捷键动态缩放（`9.0..=28.0`，非 macOS 放行不误发 `0x1f`）与 `~/.arbiter/terminal.json` 持久化（覆盖字体族、Nerd/CJK 回退、行高倍率、连字开关、配色主题、Minimum Contrast、`smart_copy_unwrap` 智能跨行复制开关[默认开启]、光标与操作偏好），`⌘K` 或右键在主屏真清屏清历史（`alt_screen` 仅发 `\x0c`）。
 
 #### Scenario: 非 macOS 缩放不被吞、跨重启恢复与真清屏清历史
 - **WHEN** 非 macOS 用户按下 `Ctrl+` / `Ctrl-` / `Ctrl0`（或 macOS 按 `⌘+` 等）调整字号后重启应用，随后在存在历史的主屏执行 `⌘K`
@@ -47,11 +47,15 @@
 ## ADDED Requirements
 
 ### Requirement: 完整鼠标事件透传与 Shift 本地选区回退
-当 `TerminalSnapshot.mouse_tracking` 非空且用户未按住 `Shift` 时，终端视图 MUST 将鼠标左/中/右键按下、移动拖拽（按 1002/1003 模式过滤）与释放按 `SGR 1006` 或 `X10` 格式编码为 1-based 坐标写入 PTY；用户按住 `Shift` 时 MUST 屏蔽透传并执行本地文本框选。
+当 `TerminalSnapshot.mouse_tracking` 非空且用户未按住 `Shift` 时，终端视图 MUST 将鼠标左键、中键以及 Shell 窗格的右键按下、移动拖拽（按 1002/1003 模式过滤）与释放按 `SGR 1006` 或 `X10` 格式编码为 1-based 坐标写入 PTY。Agent 窗格普通右击 MUST 打开 Arbiter 终端菜单并保留本地选区。`Option/Alt + 右击` MUST 将该右键手势作为普通右键透传。用户按住 `Shift` 开始操作时 MUST 屏蔽鼠标透传，支持本地文本框选与右键菜单。
 
 #### Scenario: TUI 开启鼠标模式下的透传操作与 Shift 强制选区
 - **WHEN** `vim` 或 `htop` 开启 SGR 1006 鼠标模式，用户先直接左键点击标签/拖拽分栏，再按住 `Shift` 左键拖选屏幕文本
 - **THEN** 无 `Shift` 时的点击与拖拽向 PTY 发送 `\x1b[<...M/m` 序列并被 TUI 正常响应；按住 `Shift` 时不发送鼠标序列而执行本地文本选区
+
+#### Scenario: Agent TUI 开启鼠标追踪时右击打开选区旁聊
+- **WHEN** Agent TUI 开启鼠标追踪，用户按住 `Shift` 拖选文本后普通右击，随后选择「选区旁聊」
+- **THEN** Arbiter 保留选区并打开旁聊，右键按下、拖动和释放均不写入 PTY。使用 `Option/Alt + 右击` 时，PTY 收到普通右键手势。
 
 ### Requirement: Kitty Keyboard Protocol 编码与 DEC 1004 焦点上报
 `TerminalView` MUST 最先放行 Arbiter 应用快捷键，再严格遵循 Kitty 5 位协商依赖编码：bit 0 仅消歧义键；bit 1 上报释放（无修饰 `Enter`/`Tab`/`Backspace` 仅同开 bit 3 才报释放）；bit 2 替代键；bit 3 全文本键 CSI u（方向键与遗留功能键始终遵循官方功能键表）；bit 4 关联文本仅随 bit 3 生效；`FOCUS_IN_OUT` 下发送 `\x1b[I`/`\x1b[O`。
@@ -74,12 +78,16 @@
 - **WHEN** CLI 输出 `OSC 9;4;1;65` 及高速全屏 TUI 在 DEC 2026 同步块内重绘界面，同时窗口尺寸变化触发 resize
 - **THEN** 窗格顶缘与侧栏同步显示 65% 极细进度条；画面仅在同步块结束或合帧周期整帧刷新无半帧撕裂；`PtySize` 携带有非零真实 `pixel_width`/`pixel_height`
 
-### Requirement: 零宽组合字符渲染、非 ASCII 连续合并与行级 Shaping 缓存
-`extract_snapshot_rows` MUST 完整读取并拼接 `cell.zerowidth()` 字符解决组合字符与 Emoji ZWJ 截断；合并连续同样式可显示 Span（含 CJK 与符号）并建立行级 `ShapedLine` LRU 缓存避免未变更行每帧重复整形。
+### Requirement: 零宽组合字符渲染、网格列对齐整形与行级 Shaping 缓存
+`extract_snapshot_rows` MUST 完整读取并拼接 `cell.zerowidth()` 字符解决组合字符与 Emoji ZWJ 截断，并保留连续同样式 `TerminalSpan` 合并与行级 `ShapedLine` LRU 缓存；渲染整形阶段 `prepare_row` MUST 采用「连续 ASCII 合并整形 + 非 ASCII/宽字符/零宽后缀单元格逐格按 `col * cell_w` 锚定」绘制，根治 CJK 回退字体步进窄于 `2 * cell_w` 引发的跨 Span 链接、光标、IME 预编辑前异常空白及鼠标点击/框选列错位。
 
 #### Scenario: Emoji ZWJ 与重音组合字符完整渲染及高吞吐缓存命中
 - **WHEN** 终端输出含 ZWJ 序列的 Emoji、带组合变音符的 Unicode 文本及连续多页中文日志
 - **THEN** 组合字符与 Emoji 完整渲染不丢失；连续非 ASCII 同样式字符合并为最少 Span 且未变动行直接命中行级 `ShapedLine` 缓存
+
+#### Scenario: 中英混排、跨 Span 链接与 IME 预编辑网格列精确对齐
+- **WHEN** 终端输出中文与英文混排、含带链接/样式切换的行并在中文后开启 IME 预编辑，同时执行鼠标点击或框选
+- **THEN** 中文与光标、IME 预编辑及跨 Span 链接之间无异常空白间隔，每个非 ASCII/宽字符精准锚定于 `col * cell_w`，鼠标点击与框选列位准确
 
 ### Requirement: 最小文字对比度校正、下划线全样式与真反色光标
 渲染层 MUST 提供可配置 WCAG 阈值（默认 `3.0`）的 Minimum Contrast 前景色自动校正；支持渲染波浪/双/点/虚下划线及 SGR 58 独立下划线色；块状光标采用实体填充加反色重绘字符，并对 Box-Drawing / Block Elements 字符执行像素级对齐消除行间缝隙。
@@ -101,3 +109,14 @@
 #### Scenario: 双屏变暗、广播输入红框警示与自定义 Trigger 高亮通知
 - **WHEN** 双屏布局下用户开启广播输入并向聚焦终端输入命令，且另一窗格输出命中自定义正则 Trigger（如 `ERROR:`）
 - **THEN** 广播期间双窗格均亮起醒目红框与告警条并将输入同步写入双 PTY；命中 `ERROR:` 的行实时按规则着色高亮并可触发全局通知
+
+### Requirement: 宽字符起点边界对齐与跨行选区保守智能合并复制
+选区文本提取 MUST 在起点落于 `Flags::WIDE_CHAR_SPACER` 时向左对齐至完整全角字符主格；开启 `smart_copy_unwrap`（默认开启）时，常规复制（`⌘C`/右键「复制」/选中即复制）MUST 在 `WRAPLINE` 之外对 TUI 自然语言软折行执行保守智能合并（剥离续行公共左缩进、CJK 直接拼接、ASCII 词间补单空格，遇空行/代码块围栏/列表/表格框线/命令提示符/短行保留换行），同时 MUST 在右键菜单与快捷键（`⌘⇧C` / `Ctrl+Alt+C`）提供「原样复制（保留换行）」入口。
+
+#### Scenario: TUI 自然语言软折行智能合并、结构化内容保留换行与原样复制入口
+- **WHEN** 终端内 TUI 将一句话自行折为两行且行尾无 `WRAPLINE`，随后另有代码块围栏与列表多行输出，用户分别执行默认 `⌘C`、右键「原样复制（保留换行）」/`⌘⇧C` 及关闭设置开关后复制
+- **THEN** 默认 `⌘C` 将自然语言软折行合并为一句并去除续行缩进，代码块围栏与列表保留原有换行；「原样复制」与关闭开关后完整保留原始物理换行
+
+#### Scenario: 选区起点落于全角字符右半占位格不丢失首字
+- **WHEN** 用户框选文本的起始列恰好落于全角汉字右侧 `WIDE_CHAR_SPACER` 占位格并触发复制
+- **THEN** 提取起点自动对齐至左侧主格，复制结果包含完整首字，不截断丢字

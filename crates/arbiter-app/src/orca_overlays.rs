@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use arbiter_swarm::{
@@ -38,22 +39,10 @@ impl From<&ManagedTerminal> for TerminalInstance {
     }
 }
 
-/// Capture at source; an agent name alone can be reused after a terminal closes.
-#[derive(Clone)]
-pub(crate) struct TerminalDestination {
-    pub workspace_id: WorkspaceId,
-    pub agent_name: String,
-    pub instance: TerminalInstance,
-}
-
-impl From<&ManagedTerminal> for TerminalDestination {
-    fn from(term: &ManagedTerminal) -> Self {
-        Self {
-            workspace_id: term.workspace_id(),
-            agent_name: term.agent_name.clone(),
-            instance: term.into(),
-        }
-    }
+struct NotificationWorkspace {
+    id: WorkspaceId,
+    project_name: Option<String>,
+    workspace_name: String,
 }
 
 /// Wave 2 PTY producer and Wave 4 Inspector subscriber feed this bounded App inbox.
@@ -109,6 +98,7 @@ pub(crate) struct OrcaState {
     observations: HashMap<(WorkspaceId, String), TerminalObservation>,
     source_tx: SyncSender<OrcaSourceEvent>,
     source_rx: Receiver<OrcaSourceEvent>,
+    #[cfg(target_os = "macos")]
     last_sound: Option<Instant>,
 }
 
@@ -124,6 +114,7 @@ impl Default for OrcaState {
             observations: HashMap::new(),
             source_tx,
             source_rx,
+            #[cfg(target_os = "macos")]
             last_sound: None,
         }
     }
@@ -153,8 +144,8 @@ fn notification(
     kind: NotificationKind,
     title: String,
     body: String,
-    workspace_id: Option<WorkspaceId>,
-    terminal: Option<TerminalDestination>,
+    workspace: Option<&NotificationWorkspace>,
+    terminal: Option<&ManagedTerminal>,
     severity: NotificationSeverity,
 ) -> AppNotification {
     AppNotification {
@@ -162,60 +153,42 @@ fn notification(
         kind,
         title: visible_text(&title, 180),
         body: visible_text(&body, 1400),
-        workspace_id: terminal.as_ref().map(|t| t.workspace_id).or(workspace_id),
-        terminal_instance: terminal.as_ref().map(|t| t.instance),
+        workspace_id: workspace.map(|w| w.id),
+        project_name: workspace.and_then(|w| w.project_name.clone()),
+        workspace_name: workspace.map(|w| w.workspace_name.clone()),
+        session_title: terminal.and_then(ManagedTerminal::resolved_session_title),
+        terminal_instance: terminal.map(TerminalInstance::from),
         gateway_terminal_instance_id: None,
-        agent_name: terminal.map(|t| t.agent_name),
+        agent_name: terminal.map(|t| t.agent_name.clone()),
         created_at_unix: crate::state::orca_now(),
         read: false,
         severity,
     }
 }
 
-fn decision_summary(term: &ManagedTerminal, approval: bool) -> String {
-    let snap = term.snapshot_arc();
-    let lines: Vec<String> = snap
-        .lines
-        .iter()
-        .rev()
-        .take(16)
+fn terminal_excerpt(term: &ManagedTerminal, fallback: &str) -> String {
+    let mut lines: Vec<String> = term
+        .recent_output_lines(16)
+        .into_iter()
         .filter_map(|row| {
-            let line: String = row
-                .spans
-                .iter()
-                .filter(|s| !s.hidden)
-                .map(|s| s.text.as_str())
-                .collect();
-            let line = line.trim();
-            (!line.is_empty()).then(|| visible_text(line, 200))
+            let text = visible_text(row.trim(), 200);
+            let line = text.trim();
+            let separator = line.chars().all(|ch| {
+                ch.is_whitespace() || matches!(ch, '-' | '=' | '_' | '~' | '\u{2500}'..='\u{259f}')
+            });
+            let prompt = matches!(line, "$" | "#" | "%" | ">" | "❯" | "›" | "➜" | "❯❯❯")
+                || (!line.contains(char::is_whitespace)
+                    && line.ends_with(['$', '#', '%'])
+                    && (line.contains('@') || line.contains('/') || line.starts_with('~')));
+            (!separator && !prompt).then_some(text)
         })
-        .collect();
-    lines
-        .iter()
         .take(4)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .nonempty_or(if approval {
-            "终端等待审批"
-        } else {
-            "终端等待人工输入"
-        })
-}
-
-trait NonemptyString {
-    fn nonempty_or(self, fallback: &str) -> String;
-}
-
-impl NonemptyString for String {
-    fn nonempty_or(self, fallback: &str) -> String {
-        if self.is_empty() {
-            fallback.to_string()
-        } else {
-            self
-        }
+        .collect();
+    if lines.is_empty() {
+        return fallback.to_owned();
     }
+    lines.reverse();
+    lines.join("\n")
 }
 
 impl ArbiterApp {
@@ -233,7 +206,16 @@ impl ArbiterApp {
                 s.registry
                     .workspaces
                     .iter()
-                    .map(|w| (w.id, w.name.clone()))
+                    .map(|w| NotificationWorkspace {
+                        id: w.id,
+                        project_name: s
+                            .registry
+                            .projects
+                            .iter()
+                            .find(|p| p.id == w.project_id)
+                            .map(|p| p.name.clone()),
+                        workspace_name: w.name.clone(),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -251,58 +233,68 @@ impl ArbiterApp {
                     route,
                     reason,
                 } => {
+                    let workspace = workspaces.iter().find(|w| Some(w.id) == workspace_id);
+                    let terminal = workspace_id.zip(terminal_instance_id).and_then(|(ws, id)| {
+                        self.hub
+                            .workspace_terminals(ws)
+                            .into_iter()
+                            .find(|term| term.terminal_instance_id() == id)
+                    });
                     let mut notice = notification(
                         GatewayFailover,
                         "网关节点熔断 / 冷却".into(),
                         format!("{route}\n{reason}"),
-                        workspace_id,
-                        None,
+                        workspace,
+                        terminal.as_deref(),
                         Warning,
                     );
+                    notice.workspace_id = workspace_id;
                     notice.gateway_terminal_instance_id = terminal_instance_id;
-                    notice.agent_name = agent_name;
+                    notice.agent_name = notice.agent_name.or(agent_name);
                     notice
                 }
             });
         }
-        for (workspace_id, workspace_name) in workspaces {
+        for workspace in &workspaces {
+            let workspace_id = workspace.id;
             for term in self.hub.workspace_terminals(workspace_id) {
                 let key = (workspace_id, term.agent_name.clone());
-                let terminal = TerminalDestination::from(term.as_ref());
-                if terminal.workspace_id != workspace_id {
+                if term.workspace_id() != workspace_id {
                     continue;
                 }
                 for event in term.take_pending_notifications() {
-                    use NotificationSeverity::Info;
-                    notices.push(match event {
-                        TerminalNotification::Bell => notification(
+                    let (kind, title, body) = match event {
+                        TerminalNotification::Bell => (
                             NotificationKind::TerminalBell,
-                            format!("@{} 终端响铃", terminal.agent_name),
-                            String::new(),
-                            None,
-                            Some(terminal.clone()),
-                            Info,
+                            "终端响铃".into(),
+                            "终端触发 BEL 响铃".into(),
                         ),
-                        TerminalNotification::Osc { title, body, .. } => notification(
+                        TerminalNotification::Osc { code, title, body } => (
                             NotificationKind::TerminalOscNotify,
-                            title.unwrap_or_else(|| "终端通知".into()),
-                            body,
-                            None,
-                            Some(terminal.clone()),
-                            Info,
+                            title
+                                .filter(|t| !t.trim().is_empty())
+                                .unwrap_or_else(|| "终端通知".into()),
+                            if body.trim().is_empty() {
+                                format!("终端发出 OSC {code} 通知")
+                            } else {
+                                body
+                            },
                         ),
-                        TerminalNotification::Trigger { title, body } => notification(
-                            NotificationKind::TerminalOscNotify,
-                            title,
-                            body,
-                            None,
-                            Some(terminal.clone()),
-                            Info,
-                        ),
-                    });
+                        TerminalNotification::Trigger { title, body } => {
+                            (NotificationKind::TerminalOscNotify, title, body)
+                        }
+                    };
+                    notices.push(notification(
+                        kind,
+                        title,
+                        body,
+                        Some(workspace),
+                        Some(&term),
+                        NotificationSeverity::Info,
+                    ));
                 }
                 let curr = TerminalObservation {
-                    instance: terminal.instance,
+                    instance: TerminalInstance::from(term.as_ref()),
                     state: term.agent_state(),
                     alive: term.is_alive(),
                     stop: term.provider_id != "shell" && term.is_in_stop_idle_grace(),
@@ -330,21 +322,30 @@ impl ArbiterApp {
                             Some(p) if old.is_some_and(|old| old.revision == curr.revision) => {
                                 p.summary_line.clone()
                             }
-                            _ => decision_summary(&term, approval),
+                            _ => terminal_excerpt(
+                                &term,
+                                if approval {
+                                    "终端等待审批"
+                                } else {
+                                    "终端等待人工输入"
+                                },
+                            ),
                         };
                         if approval && previous.is_none() {
                             notices.push(notification(
                                 NotificationKind::ApprovalRequired,
-                                format!("@{} 等待审批", term.agent_name),
+                                "等待审批".into(),
                                 summary_line.clone(),
-                                None,
-                                Some(terminal.clone()),
+                                Some(workspace),
+                                Some(&term),
                                 NotificationSeverity::Warning,
                             ));
                         }
                         queue.push(DecisionQueueItem {
                             workspace_id,
-                            workspace_name: workspace_name.clone(),
+                            project_name: workspace.project_name.clone(),
+                            workspace_name: workspace.workspace_name.clone(),
+                            session_title: term.resolved_session_title(),
                             agent_name: term.agent_name.clone(),
                             provider_id: term.provider_id.clone(),
                             state: curr.state,
@@ -365,20 +366,17 @@ impl ArbiterApp {
                         if curr.stop && old.is_some_and(|p| !p.stop) {
                             self.distill_completed(&term, cx);
                         }
+                        let status = if curr.stop {
+                            "任务已完成响应"
+                        } else {
+                            "终端已恢复空闲"
+                        };
                         notices.push(notification(
                             NotificationKind::AgentCompleted,
-                            format!(
-                                "@{} {}",
-                                term.agent_name,
-                                if curr.stop {
-                                    "已完成响应"
-                                } else {
-                                    "已恢复空闲"
-                                }
-                            ),
-                            workspace_name.clone(),
-                            None,
-                            Some(terminal),
+                            status.into(),
+                            terminal_excerpt(&term, status),
+                            Some(workspace),
+                            Some(&term),
                             NotificationSeverity::Info,
                         ));
                     }
@@ -391,10 +389,10 @@ impl ArbiterApp {
                         );
                         notices.push(notification(
                             NotificationKind::ProcessExited,
-                            format!("@{} 终端退出", term.agent_name),
+                            "终端异常退出".into(),
                             body,
-                            None,
-                            Some(terminal),
+                            Some(workspace),
+                            Some(&term),
                             NotificationSeverity::Error,
                         ));
                     }
@@ -405,6 +403,7 @@ impl ArbiterApp {
             (
                 a.priority,
                 a.waiting_since_unix,
+                &a.project_name,
                 &a.workspace_name,
                 &a.agent_name,
                 a.workspace_id,
@@ -412,6 +411,7 @@ impl ArbiterApp {
                 .cmp(&(
                     b.priority,
                     b.waiting_since_unix,
+                    &b.project_name,
                     &b.workspace_name,
                     &b.agent_name,
                     b.workspace_id,
@@ -429,69 +429,83 @@ impl ArbiterApp {
         notices: Vec<AppNotification>,
         cx: &mut Context<Self>,
     ) {
-        let mut fresh = Vec::new();
-        for n in notices {
-            if n.kind == NotificationKind::ProcessExited
-                && n.terminal_instance.is_some()
-                && let Some(existing) = self.orca.notifications.iter_mut().find(|p| {
+        if notices.is_empty() {
+            return;
+        }
+        let focused = self
+            .active_workspace_id
+            .filter(|_| self.active_global_view.is_none())
+            .and_then(|ws| {
+                let visible = self.active_ws_visible_terminal_names(ws);
+                self.hub
+                    .workspace_terminals(ws)
+                    .into_iter()
+                    .find(|term| visible.contains(&term.agent_name) && term.is_focused())
+                    .map(|term| (ws, TerminalInstance::from(term.as_ref())))
+            });
+        let mut latest_popup = None;
+        for mut n in notices {
+            let prior = if n.terminal_instance.is_some()
+                && matches!(
+                    n.kind,
+                    NotificationKind::AgentCompleted | NotificationKind::ProcessExited
+                ) {
+                self.orca.notifications.iter().position(|p| {
                     p.kind == n.kind
                         && p.workspace_id == n.workspace_id
                         && p.agent_name == n.agent_name
                         && p.terminal_instance == n.terminal_instance
                 })
-            {
-                if n.severity == NotificationSeverity::Error && existing.severity != n.severity {
-                    existing.title = n.title.clone();
-                    existing.body = n.body.clone();
-                    existing.severity = n.severity;
-                    existing.read = false;
-                } else {
-                    continue;
-                }
             } else {
-                self.orca.notifications.push_front(n.clone());
+                None
+            };
+            let mut announce = true;
+            if let Some(index) = prior {
+                let existing = &self.orca.notifications[index];
+                match n.kind {
+                    NotificationKind::AgentCompleted if !existing.read => announce = false,
+                    NotificationKind::ProcessExited if existing.severity == n.severity => continue,
+                    _ => {}
+                }
+                if !announce || n.kind == NotificationKind::ProcessExited {
+                    n.id = existing.id;
+                    self.orca.notifications.remove(index);
+                }
             }
-            fresh.push(n);
-        }
-        if fresh.is_empty() {
-            return;
+            let target_focused =
+                focused.is_some() && focused == n.workspace_id.zip(n.terminal_instance);
+            if announce && !target_focused {
+                let title = n.agent_name.as_ref().map_or_else(
+                    || n.title.clone(),
+                    |agent| format!("@{agent} · {}", n.title),
+                );
+                latest_popup = Some((n.severity == NotificationSeverity::Error, title));
+            }
+            self.orca.notifications.push_front(n);
         }
         self.orca.notifications.truncate(200);
+        #[cfg(target_os = "macos")]
+        if latest_popup.is_some()
+            && self.app_prefs.notification_sound
+            && self
+                .orca
+                .last_sound
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.orca.last_sound = Some(Instant::now());
+            cx.background_executor()
+                .spawn(async {
+                    let _ = std::process::Command::new("/usr/bin/afplay")
+                        .arg("/System/Library/Sounds/Glass.aiff")
+                        .output();
+                })
+                .detach();
+        }
         if self.app_prefs.notification_popup
             && self.status_banner.is_none()
-            && let Some(n) = fresh.last()
+            && let Some((is_error, title)) = latest_popup
         {
-            self.set_notice(
-                n.severity == NotificationSeverity::Error,
-                n.title.clone(),
-                cx,
-            );
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let native = self.app_prefs.system_notifications;
-            let sound = self.app_prefs.notification_sound
-                && self
-                    .orca
-                    .last_sound
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-            if sound {
-                self.orca.last_sound = Some(Instant::now());
-            }
-            if native || sound {
-                cx.background_executor().spawn(async move {
-                    if sound {
-                        let _ = std::process::Command::new("/usr/bin/afplay")
-                            .arg("/System/Library/Sounds/Glass.aiff").output();
-                    }
-                    if native && let Some(n) = fresh.last() {
-                        let title = if fresh.len() == 1 { n.title.clone() } else { format!("{}（另 {} 条通知）", n.title, fresh.len() - 1) };
-                        // Pass payload as argv, not interpolated AppleScript source.
-                        let _ = std::process::Command::new("/usr/bin/osascript")
-                            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", &title, &n.body]).output();
-                    }
-                }).detach();
-            }
+            self.set_notice(is_error, title, cx);
         }
         cx.notify();
     }
@@ -577,6 +591,26 @@ pub(crate) fn render_header(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> i
         ))
 }
 
+fn notification_origin(
+    project: Option<&str>,
+    workspace: Option<&str>,
+    agent: Option<&str>,
+) -> String {
+    let mut label = match (project, workspace) {
+        (Some(project), Some(workspace)) => format!("{project} / {workspace}"),
+        (Some(name), None) | (None, Some(name)) => name.to_owned(),
+        (None, None) => String::new(),
+    };
+    if let Some(agent) = agent {
+        if !label.is_empty() {
+            label.push_str(" · ");
+        }
+        label.push('@');
+        label.push_str(agent);
+    }
+    label
+}
+
 pub(crate) fn render_overlay(
     app: &ArbiterApp,
     theme: &Theme,
@@ -607,6 +641,11 @@ pub(crate) fn render_overlay(
                     item.agent_name.clone(),
                     item.terminal_instance,
                 );
+                let origin = notification_origin(
+                    item.project_name.as_deref(),
+                    Some(&item.workspace_name),
+                    Some(&item.agent_name),
+                );
                 rows = rows.child(
                     v_flex()
                         .id(SharedString::from(format!("{ws}:{agent}")))
@@ -627,10 +666,17 @@ pub(crate) fn render_overlay(
                                 cx,
                             )
                         }))
-                        .child(div().text_sm().child(format!(
-                            "{} · @{} · {}",
-                            item.workspace_name, item.agent_name, item.provider_id
-                        )))
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("{origin} · {}", item.provider_id)),
+                        )
+                        .children(item.session_title.as_ref().map(|title| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(title.clone())
+                        }))
                         .child(
                             div()
                                 .text_xs()
@@ -656,64 +702,66 @@ pub(crate) fn render_overlay(
             }
             for n in &app.orca.notifications {
                 let id = n.id;
-                let origin = n
-                    .workspace_id
-                    .and_then(|id| app.workspace_by_id(id))
-                    .map(|ws| ws.name);
-                rows =
-                    rows.child(
-                        v_flex()
-                            .id(SharedString::from(id.to_string()))
-                            .p_2()
-                            .gap_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.border)
-                            .cursor_pointer()
-                            .hover(|el| el.bg(theme.accent))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if let Some(n) =
-                                    app.orca.notifications.iter_mut().find(|n| n.id == id)
-                                {
-                                    n.read = true;
-                                    let (ws, instance, gateway_instance) = (
-                                        n.workspace_id,
-                                        n.terminal_instance,
-                                        n.gateway_terminal_instance_id,
-                                    );
-                                    let agent = n
-                                        .agent_name
-                                        .clone()
-                                        .filter(|_| n.kind != NotificationKind::GatewayFailover);
-                                    app.locate_orca_destination(
-                                        ws,
-                                        agent.as_deref(),
-                                        instance,
-                                        gateway_instance,
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }
-                            }))
-                            .child(div().text_sm().child(format!(
-                                "{}{}",
-                                if n.read { "" } else { "● " },
-                                n.title
-                            )))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!(
-                                    "{}{}{} 秒前",
-                                    origin.map(|w| format!("{w} · ")).unwrap_or_default(),
-                                    n.agent_name
-                                        .as_ref()
-                                        .map(|a| format!("@{a} · "))
-                                        .unwrap_or_default(),
-                                    crate::state::orca_now().saturating_sub(n.created_at_unix)
-                                ),
-                            ))
-                            .child(div().text_xs().child(n.body.clone())),
-                    );
+                let origin = notification_origin(
+                    n.project_name.as_deref(),
+                    n.workspace_name.as_deref(),
+                    n.agent_name.as_deref(),
+                );
+                let elapsed = crate::state::orca_now().saturating_sub(n.created_at_unix);
+                rows = rows.child(
+                    v_flex()
+                        .id(SharedString::from(id.to_string()))
+                        .p_2()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|el| el.bg(theme.accent))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(n) = app.orca.notifications.iter_mut().find(|n| n.id == id)
+                            {
+                                n.read = true;
+                                let (ws, instance, gateway_instance) = (
+                                    n.workspace_id,
+                                    n.terminal_instance,
+                                    n.gateway_terminal_instance_id,
+                                );
+                                let agent = n
+                                    .agent_name
+                                    .clone()
+                                    .filter(|_| n.kind != NotificationKind::GatewayFailover);
+                                app.locate_orca_destination(
+                                    ws,
+                                    agent.as_deref(),
+                                    instance,
+                                    gateway_instance,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                        }))
+                        .child(div().text_sm().child(format!(
+                            "{}{}",
+                            if n.read { "" } else { "● " },
+                            n.title
+                        )))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            if origin.is_empty() {
+                                format!("{elapsed} 秒前")
+                            } else {
+                                format!("{origin} · {elapsed} 秒前")
+                            },
+                        ))
+                        .children(n.session_title.as_ref().map(|title| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(title.clone())
+                        }))
+                        .child(div().text_xs().child(n.body.clone())),
+                );
             }
         }
         OrcaOverlay::Review => rows = rows.child(render_review(app, theme, cx)?),

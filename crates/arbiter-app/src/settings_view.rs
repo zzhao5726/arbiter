@@ -564,19 +564,6 @@ fn render_general(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
                     },
                 ))
                 .child(toggle(
-                    "app-system-notifications",
-                    "系统通知",
-                    prefs.system_notifications,
-                    cx,
-                    |app, window, cx| {
-                        app.change_app_prefs(
-                            |p| p.system_notifications = !p.system_notifications,
-                            window,
-                            cx,
-                        );
-                    },
-                ))
-                .child(toggle(
                     "app-notification-sound",
                     "通知提示音",
                     prefs.notification_sound,
@@ -716,6 +703,7 @@ fn render_terminal(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
                     ),
                 ))
                 .child(terminal_toggle!(copy_on_select, "选中即复制"))
+                .child(terminal_toggle!(smart_copy_unwrap, "智能合并跨行复制"))
                 .child(terminal_toggle!(scroll_on_keystroke, "键入时滚动到底部"))
                 .child(terminal_toggle!(
                     shell_integration,
@@ -752,6 +740,14 @@ fn render_terminal(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Div {
                         "⌘= / ⌘- / ⌘0"
                     } else {
                         "Ctrl+= / Ctrl+- / Ctrl+0"
+                    },
+                ))
+                .child(setting_row(
+                    "原样复制（保留换行）",
+                    if cfg!(target_os = "macos") {
+                        "⌘⇧C"
+                    } else {
+                        "Ctrl+Alt+C"
                     },
                 )),
         )

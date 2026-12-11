@@ -261,9 +261,8 @@ struct PreLaunchOutput {
 
 /// 13 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案表（design §4.2.3）
 ///
-/// 仅 `claude` 基线（`>= 2.1.72`）已实测达标，直接启用 `SingleFrameBracketedCr`
-/// 与专属确认/报错特征；其余 12 款随任务 `3.5` 在 Wave 1 逐款核验后写入版本门限
-/// 与专属特征并达标启用，核验前一律保守 `DrawerOnly`（fail-closed 零写入兜底），严禁盲开。
+/// 仅实测达标的 Provider 填写版本门限与专属回执规则并启用单帧提交。
+/// 其余 Provider 保持 `DrawerOnly`，按任务 `3.5` 记录核验结果。
 pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatProfile> {
     static PROFILES: OnceLock<HashMap<&'static str, SideChatProfile>> = OnceLock::new();
     PROFILES.get_or_init(|| {
@@ -283,14 +282,28 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
                 side_chat_command: "/btw",
                 side_chat_min_version: Some("2.1.72"),
                 side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
-                // `/btw` 旁问浮层专属消费信号（任务 3.5 实测后可微调）
+                // `/btw` 旁问浮层专属消费信号
                 side_chat_confirm_patterns: &["Side question", "side question"],
                 // 旧版把 `/btw` 当未知 skill/命令拒绝，或按普通文本执行的报错
                 side_chat_error_patterns: &["no such skill", "unknown skill", "Unknown command"],
             },
         );
-        // 其余 12 款待任务 3.5 在 Wave 1 逐款核验（含 codex：0.114.0 上游无 `/btw`，
-        // `/btw` 别名于 2026-05-20 PR #23592 才合入，核验前严格保持 DrawerOnly）
+        profiles.insert(
+            "grok",
+            SideChatProfile {
+                side_chat_command: "/btw",
+                side_chat_min_version: Some("1.0.106"),
+                side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
+                // Inline 模式的旁聊面板边框，普通消息与主输入框回显均无此标题。
+                side_chat_confirm_patterns: &[r"(?m)^[ \t]*╭─[ \t]+/btw[ \t]"],
+                side_chat_error_patterns: &[
+                    r"(?i)Unknown\s*command:",
+                    r"(?i)Session\s*creation\s*failed:",
+                    r"(?i)sending\s*requests\s*too\s*quickly",
+                ],
+            },
+        );
+        // Codex 新会话拒绝 /btw 并留下问题文本，当前 Idle 门禁无法区分该状态。
         for id in [
             "agy",
             "codex",
@@ -301,7 +314,6 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
             "kimi",
             "kiro",
             "droid",
-            "grok",
             "mimo",
             "hermes",
         ] {

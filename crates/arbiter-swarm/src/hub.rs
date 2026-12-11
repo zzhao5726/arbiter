@@ -8285,6 +8285,7 @@ impl SwarmHub {
             kind: StageFlowKind::Rollback,
             actor: actor_display.to_string(),
             note: note_text,
+            archive_source: None,
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -8354,6 +8355,7 @@ impl SwarmHub {
             kind,
             actor: actor_display.to_string(),
             note: note_text,
+            archive_source: None,
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -8453,6 +8455,7 @@ impl SwarmHub {
             kind: StageFlowKind::Rollback,
             actor: actor_display.to_string(),
             note: note_text.clone(),
+            archive_source: None,
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -10249,6 +10252,7 @@ impl SwarmHub {
             } else {
                 verdict.summary.clone()
             },
+            archive_source: None,
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -10727,6 +10731,7 @@ impl SwarmHub {
             kind: StageFlowKind::StageDeliver,
             actor: "user".to_string(),
             note,
+            archive_source: None,
         });
         let snap = overlay.clone();
         Self::save_overlay_disk(&self.arbiter_home, workspace_id, &skey, &snap);
@@ -12864,6 +12869,7 @@ mod tests {
                 kind: StageFlowKind::Advance,
                 actor: "user".to_string(),
                 note: "需求定稿".to_string(),
+                archive_source: None,
             },
         )
         .unwrap();

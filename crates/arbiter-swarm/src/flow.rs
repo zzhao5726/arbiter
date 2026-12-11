@@ -538,6 +538,12 @@ pub enum StageFlowKind {
     StageDeliver,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveSource {
+    pub spec_root: PathBuf,
+    pub change: String,
+}
+
 /// 阶段流转历史事件记录
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StageFlowEvent {
@@ -550,6 +556,8 @@ pub struct StageFlowEvent {
     pub actor: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_source: Option<ArchiveSource>,
 }
 
 /// 多轮交付检查点记录
@@ -1507,6 +1515,7 @@ mod tests {
             kind: StageFlowKind::StageDeliver,
             actor: "user".to_string(),
             note: "交付方案".to_string(),
+            archive_source: None,
         });
         let raw = serde_json::to_string(&full_overlay).unwrap();
         assert!(raw.contains("\"stage_deliver\""));

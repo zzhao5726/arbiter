@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Row, Scroll};
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{
     ClipboardType, Config as TermConfig, Osc52, TermMode, point_to_viewport,
@@ -23,6 +23,12 @@ use alacritty_terminal::vte::ansi::{
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 30_000;
 const OSC52_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyLineJoinMode {
+    Raw,
+    Smart,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TerminalSearchOptions {
@@ -2272,24 +2278,17 @@ impl ManagedTerminal {
     }
 
     pub fn display_title(&self) -> String {
-        if let Ok(g) = self.title_state.lock() {
-            if let Some(c) = &g.custom_title
-                && !c.trim().is_empty()
-            {
-                return c.clone();
-            }
-            if let Some(s) = &g.session_title
-                && !s.trim().is_empty()
-            {
-                return s.clone();
-            }
-            if let Some(o) = &g.osc_title
-                && !o.trim().is_empty()
-            {
-                return o.clone();
-            }
-        }
-        self.agent_name.clone()
+        self.resolved_session_title()
+            .unwrap_or_else(|| self.agent_name.clone())
+    }
+
+    pub fn resolved_session_title(&self) -> Option<String> {
+        let title = self.title_state.lock().ok()?;
+        [&title.custom_title, &title.session_title, &title.osc_title]
+            .into_iter()
+            .filter_map(Option::as_deref)
+            .find(|title| !title.trim().is_empty())
+            .map(str::to_owned)
     }
 
     pub fn session_title(&self) -> Option<String> {
@@ -3077,6 +3076,23 @@ impl ManagedTerminal {
         end_abs: isize,
         end_col: usize,
     ) -> Option<String> {
+        self.extract_grid_text_with_mode(
+            start_abs,
+            start_col,
+            end_abs,
+            end_col,
+            CopyLineJoinMode::Raw,
+        )
+    }
+
+    pub fn extract_grid_text_with_mode(
+        &self,
+        start_abs: isize,
+        start_col: usize,
+        end_abs: isize,
+        end_col: usize,
+        mode: CopyLineJoinMode,
+    ) -> Option<String> {
         let guard = self.state.lock().ok()?;
         extract_grid_text_from_term(
             &guard.term,
@@ -3085,7 +3101,41 @@ impl ManagedTerminal {
             start_col,
             end_abs,
             end_col,
+            mode,
         )
+    }
+
+    /// 从活动网格和紧邻的历史行按最新优先读取非空可见文本，不受滚动位置影响。
+    pub fn recent_output_lines(&self, max_rows: usize) -> Vec<String> {
+        let Ok(guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let grid = guard.term.grid();
+        let rows = grid.screen_lines();
+        (0..rows + max_rows.min(grid.history_size()))
+            .filter_map(|offset| {
+                let line = &grid[Line(rows as i32 - 1 - offset as i32)];
+                let mut text = String::new();
+                for col in 0..line.line_length().0 {
+                    let cell = &line[Column(col)];
+                    if cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        continue;
+                    }
+                    if cell.flags.contains(Flags::HIDDEN) {
+                        text.push(' ');
+                    } else {
+                        text.push(cell.c);
+                        text.extend(cell.zerowidth().into_iter().flatten().copied());
+                    }
+                }
+                text.truncate(text.trim_end().len());
+                (!text.is_empty()).then_some(text)
+            })
+            .take(max_rows)
+            .collect()
     }
 
     /// 跨历史与可见屏检索文本（按 WRAPLINE 合并逻辑行，返回左闭右开物理列区间）
@@ -3587,6 +3637,7 @@ fn extract_grid_text_from_term<T>(
     start_col: usize,
     end_abs: isize,
     end_col: usize,
+    mode: CopyLineJoinMode,
 ) -> Option<String> {
     let grid = term.grid();
     let history_size = grid.history_size();
@@ -3616,39 +3667,215 @@ fn extract_grid_text_from_term<T>(
         std::mem::swap(&mut c0, &mut c1);
     }
 
+    let smart = mode == CopyLineJoinMode::Smart && r0 != r1;
     let mut out = String::new();
+    let mut previous_wrap = false;
+    let mut previous_keeps_break = false;
+    let mut continuation: Option<(usize, bool)> = None;
+    let mut structure = CopyLineStructure::default();
+    if smart {
+        // 围栏与列表头可能在选区外，从保留历史重建选区起点的结构状态。
+        for abs_line in 0..r0 {
+            let row = &grid[Line((abs_line - history_size as isize) as i32)];
+            previous_keeps_break = structure.keeps_break(row, previous_wrap);
+            previous_wrap = row[Column(max_col)].flags.contains(Flags::WRAPLINE);
+        }
+    }
     for abs_line in r0..=r1 {
         let grid_line = &grid[Line((abs_line - history_size as isize) as i32)];
-        let col_start = if abs_line == r0 { c0 } else { 0 };
+        let mut col_start = if abs_line == r0 { c0 } else { 0 };
+        if col_start > 0
+            && grid_line[Column(col_start)]
+                .flags
+                .contains(Flags::WIDE_CHAR_SPACER)
+        {
+            col_start -= 1;
+        }
         let col_end = if abs_line == r1 { c1 } else { max_col };
 
-        let mut row_text = String::new();
-        for col in col_start..=col_end {
+        let mut line = String::new();
+        let mut byte_start = 0;
+        let mut byte_end = 0;
+        let mut first_cell = None;
+        let mut last_cell = (0, ' ', false);
+        let columns = if smart {
+            0..=max_col
+        } else {
+            col_start..=col_end
+        };
+        for col in columns {
             let cell = &grid_line[Column(col)];
-            if cell
+            if col == col_start {
+                byte_start = line.len();
+            }
+            if !cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
             {
-                continue;
+                line.push(cell.c);
+                line.extend(cell.zerowidth().into_iter().flatten().copied());
+                if smart && !cell.c.is_whitespace() {
+                    let wide = cell.flags.contains(Flags::WIDE_CHAR);
+                    first_cell.get_or_insert((col, wide || is_cjk_char(cell.c)));
+                    last_cell = (
+                        col + 1 + usize::from(wide),
+                        cell.c,
+                        wide || is_cjk_char(cell.c),
+                    );
+                }
             }
-            row_text.push(cell.c);
-            for z in cell.zerowidth().into_iter().flatten() {
-                row_text.push(*z);
+            if col == col_end {
+                byte_end = line.len();
             }
         }
 
         let is_wrapped = grid_line[Column(max_col)].flags.contains(Flags::WRAPLINE);
-        if is_wrapped {
-            out.push_str(&row_text);
-        } else {
-            out.push_str(row_text.trim_end());
-            if abs_line < r1 {
-                out.push('\n');
+        let mut selected = &line[byte_start..byte_end];
+        if !is_wrapped {
+            selected = selected.trim_end();
+        }
+
+        let mut join = false;
+        if smart {
+            let trimmed = line.trim();
+            let keeps_break = structure.keeps_break(grid_line, previous_wrap)
+                || (previous_wrap && previous_keeps_break)
+                || smart_copy_keeps_break(trimmed);
+            previous_keeps_break = keeps_break;
+
+            let (text_end, last_char, ends_wide) = last_cell;
+            if let Some((indent, starts_wide)) = first_cell.filter(|_| !keeps_break) {
+                if let Some((previous_indent, previous_ends_wide)) = continuation
+                    && !previous_wrap
+                    && indent >= previous_indent
+                    && indent - previous_indent <= 3
+                    && selected.trim_start().starts_with(char::is_alphanumeric)
+                {
+                    join = true;
+                    if !previous_ends_wide && !starts_wide {
+                        out.push(' ');
+                    }
+                    selected = selected.trim_start();
+                }
+                // 词折行通常只留下容纳不下一个词的空间。明显短于视口的行保留换行。
+                let near_right_edge = cols.saturating_sub(text_end) <= (cols / 4).min(8)
+                    && text_end.saturating_sub(indent) >= cols * 3 / 4;
+                let ends_mid_sentence = last_char.is_alphanumeric()
+                    || matches!(last_char, ',' | '，' | '、' | ';' | '；');
+                continuation = (near_right_edge && ends_mid_sentence && !selected.is_empty())
+                    .then_some((indent, ends_wide));
+            } else {
+                continuation = None;
             }
         }
+        if abs_line != r0 && !previous_wrap && !join {
+            out.push('\n');
+        }
+        out.push_str(selected);
+        previous_wrap = is_wrapped;
     }
 
     if out.is_empty() { None } else { Some(out) }
+}
+
+#[derive(Default)]
+struct CopyLineStructure {
+    fence: Option<(char, usize)>,
+    list_indent: Option<usize>,
+}
+
+impl CopyLineStructure {
+    fn keeps_break(&mut self, row: &Row<Cell>, wrapped: bool) -> bool {
+        if wrapped {
+            return self.fence.is_some() || self.list_indent.is_some();
+        }
+        let cells = &row[..];
+        let Some(indent) = cells.iter().position(|cell| !cell.c.is_whitespace()) else {
+            // 松散列表的段落之间允许空行，下一非空行才决定是否退出列表。
+            return true;
+        };
+        let cells = &cells[indent..];
+        let first = cells[0].c;
+        let fence_width = if matches!(first, '`' | '~') {
+            cells.iter().take_while(|cell| cell.c == first).count()
+        } else {
+            0
+        };
+        if let Some((opener, width)) = self.fence {
+            if first == opener
+                && fence_width >= width
+                && cells[fence_width..]
+                    .iter()
+                    .all(|cell| cell.c.is_whitespace())
+            {
+                self.fence = None;
+            }
+            return true;
+        }
+        if fence_width >= 3
+            && (first != '`' || cells[fence_width..].iter().all(|cell| cell.c != '`'))
+        {
+            self.fence = Some((first, fence_width));
+            return true;
+        }
+
+        let mut rest = cells[1..].iter().map(|cell| cell.c);
+        let list_item = match first {
+            '-' | '*' | '+' | '•' => rest.next().is_some_and(char::is_whitespace),
+            '[' => matches!(rest.next(), Some(' ' | 'x' | 'X')) && rest.next() == Some(']'),
+            '0'..='9' => {
+                matches!(rest.find(|ch| !ch.is_ascii_digit()), Some('.' | ')'))
+                    && rest.next().is_some_and(char::is_whitespace)
+            }
+            _ => false,
+        };
+        if list_item {
+            self.list_indent = Some(
+                self.list_indent
+                    .map_or(indent, |current| current.min(indent)),
+            );
+            return true;
+        }
+        if self
+            .list_indent
+            .is_some_and(|list_indent| indent > list_indent)
+        {
+            return true;
+        }
+        self.list_indent = None;
+        false
+    }
+}
+
+fn smart_copy_keeps_break(line: &str) -> bool {
+    let Some(first) = line.chars().next() else {
+        return true;
+    };
+    if "-*+•#>[$%❯➜λ»<{}@".contains(first)
+        || line.contains('|')
+        || line
+            .chars()
+            .any(|ch| ('\u{2500}'..='\u{259f}').contains(&ch))
+    {
+        return true;
+    }
+
+    let mut words = line.split_whitespace();
+    let prefix = words.next().unwrap_or_default();
+    let prompt_prefix = prefix.contains('@') || prefix.starts_with(['~', '/']);
+    let after_digits = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let numbered_or_timestamped = after_digits.len() != line.len()
+        && (after_digits.starts_with(". ")
+            || after_digits.starts_with(") ")
+            || after_digits.starts_with(':')
+            || after_digits.starts_with('-'));
+    numbered_or_timestamped
+        || (prompt_prefix && prefix.ends_with(['$', '#', '%', '>']))
+        || words.take(3).any(|word| {
+            matches!(word, "$" | "❯" | "➜") || (prompt_prefix && matches!(word, "#" | "%" | ">"))
+        })
+        || line.starts_with("diff --git ")
+        || line.starts_with("PS ")
 }
 
 fn has_visible_text_change(chunk: &[u8]) -> bool {
@@ -4407,15 +4634,18 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         proc.advance(&mut term, b"hist0\r\nhist1\r\nact0\r\nact1\r\nact2");
 
         assert_eq!(term.grid().history_size(), 2);
-        let extracted = extract_grid_text_from_term(&term, 0, 0, 0, 4, 11).unwrap();
+        let extracted =
+            extract_grid_text_from_term(&term, 0, 0, 0, 4, 11, CopyLineJoinMode::Raw).unwrap();
         assert_eq!(extracted, "hist0\nhist1\nact0\nact1\nact2");
 
         // 起止倒序与越界夹紧
-        let reversed = extract_grid_text_from_term(&term, 0, 99, 99, -5, 4).unwrap();
+        let reversed =
+            extract_grid_text_from_term(&term, 0, 99, 99, -5, 4, CopyLineJoinMode::Raw).unwrap();
         assert_eq!(reversed, "hist0\nhist1\nact0\nact1\nact2");
 
         // 局部列范围截取
-        let partial = extract_grid_text_from_term(&term, 0, 1, 2, 3, 2).unwrap();
+        let partial =
+            extract_grid_text_from_term(&term, 0, 1, 2, 3, 2, CopyLineJoinMode::Raw).unwrap();
         assert_eq!(partial, "st1\nact0\nact");
     }
 
@@ -4428,8 +4658,16 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         proc.advance(&mut term, payload.as_bytes());
 
         let total = term.grid().history_size() + term.grid().screen_lines();
-        let extracted =
-            extract_grid_text_from_term(&term, 0, 0, 0, (total - 1) as isize, 7).unwrap();
+        let extracted = extract_grid_text_from_term(
+            &term,
+            0,
+            0,
+            0,
+            (total - 1) as isize,
+            7,
+            CopyLineJoinMode::Raw,
+        )
+        .unwrap();
         assert_eq!(extracted, "1234567 abcdefg\nXYZ中文AB测试end\ntail");
     }
 
@@ -4609,7 +4847,16 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         assert_eq!(state.term.grid().history_size(), 3);
 
         // 验证越顶选区安全夹紧到当前最早保留行 (0, 0)（当前最早保留行是 r1）
-        let clamped = extract_grid_text_from_term(&state.term, state.evicted_lines, 0, 0, 2, 9).unwrap();
+        let clamped = extract_grid_text_from_term(
+            &state.term,
+            state.evicted_lines,
+            0,
+            0,
+            2,
+            9,
+            CopyLineJoinMode::Raw,
+        )
+        .unwrap();
         assert_eq!(clamped, "r1\nr2");
 
         // 列宽变更触发 reflow，递增 layout_epoch
@@ -4701,7 +4948,16 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         let path_word = word_range_in_term(&state.term, state.evicted_lines, 2, 1).unwrap();
         assert_eq!(path_word, ((2, 0), (3, 4)));
         assert_eq!(
-            extract_grid_text_from_term(&state.term, state.evicted_lines, 2, 0, 3, 4).as_deref(),
+            extract_grid_text_from_term(
+                &state.term,
+                state.evicted_lines,
+                2,
+                0,
+                3,
+                4,
+                CopyLineJoinMode::Raw,
+            )
+            .as_deref(),
             Some("foo_bar/baz:1")
         );
 
@@ -4709,7 +4965,16 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
         let cjk_word = word_range_in_term(&state.term, state.evicted_lines, 4, 4).unwrap();
         assert_eq!(cjk_word, ((4, 3), (4, 6)));
         assert_eq!(
-            extract_grid_text_from_term(&state.term, state.evicted_lines, 4, 3, 4, 6).as_deref(),
+            extract_grid_text_from_term(
+                &state.term,
+                state.evicted_lines,
+                4,
+                3,
+                4,
+                6,
+                CopyLineJoinMode::Raw,
+            )
+            .as_deref(),
             Some("中文")
         );
 
