@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use crate::code_view::render_review_target_picker;
 use crate::modals::render_modern_checkbox;
-use crate::state::{ArbiterApp, CommitAiSurface, InlineReviewDraft};
+use crate::state::{ArbiterApp, CommitAiSurface};
 use crate::ui_tokens;
 
 /// 单仓更多操作下拉菜单按钮
@@ -1341,23 +1341,13 @@ fn render_diff_reader_pane(
                     )
                 })
                 .child(render_review_target_picker(picker_id, ws_id, app, cx))
-                .child(Button::new("diff-review-drafts").secondary().with_size(Size::XSmall)
-                    .label("评审草稿")
-                    .on_click(cx.listener(|app, _, window, cx| { app.open_inline_reviews(window, cx); })))
-                .children(app.diff_sel_start.is_some().then(|| Button::new("diff-side-chat")
-                    .secondary().with_size(Size::XSmall).label("选区旁聊")
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        if let Some((selected, context)) = diff_side_chat_text(app) {
-                            app.open_side_chat(app.active_side_chat_target(), selected, context, window, cx);
-                        }
-                    }))))
                 .child({
                     let review_tasks: Vec<_> = app
                         .active_flow_tasks(ws_id)
                         .into_iter()
                         .filter(|t| t.status == SwarmTaskStatus::Review)
                         .collect();
-                    let cur_key = app.inline_review_task(ws_id).map(str::to_owned);
+                    let cur_key = app.diff_reject_task_key.clone();
                     let weak_diff = cx.weak_entity();
                     if review_tasks.is_empty() && cur_key.is_none() {
                         div().into_any_element()
@@ -1378,7 +1368,8 @@ fn render_diff_reader_pane(
                                         .on_click(move |_, _, cx| {
                                             if let Some(ent) = w0.upgrade() {
                                                 ent.update(cx, |this, cx| {
-                                                    this.set_inline_review_task(ws_id, None, cx);
+                                                    this.diff_reject_task_key = None;
+                                                    cx.notify();
                                                 });
                                             }
                                         }),
@@ -1392,7 +1383,9 @@ fn render_diff_reader_pane(
                                             .on_click(move |_, _, cx| {
                                                 if let Some(ent) = w.upgrade() {
                                                     ent.update(cx, |this, cx| {
-                                                        this.set_inline_review_task(ws_id, Some(tk.clone()), cx);
+                                                        this.diff_reject_task_key =
+                                                            Some(tk.clone());
+                                                        cx.notify();
                                                     });
                                                 }
                                             }),
@@ -1410,7 +1403,7 @@ fn render_diff_reader_pane(
                         .child(Input::new(&app.diff_comment_input).small()),
                 )
                 .child({
-                    let send_lbl = if app.inline_review_task(ws_id).is_some() {
+                    let send_lbl = if app.diff_reject_task_key.is_some() {
                         "批注并打回"
                     } else {
                         "发送"
@@ -1473,29 +1466,6 @@ fn render_diff_reader_pane(
                 .map(|n| format!("{n:>4}"))
                 .unwrap_or_else(|| "    ".to_string());
 
-            let review_gutter = |old_side: bool, label: String, cx: &mut Context<ArbiterApp>| {
-                let line_no = if old_side { line.old_line } else { line.new_line };
-                let draft = line_no.zip(app.selected_diff_file.as_ref()).map(|(number, (repo, _, rel_path))| {
-                    InlineReviewDraft {
-                        id: uuid::Uuid::new_v4(), workspace_id: ws_id, repo: repo.clone(),
-                        rel_path: rel_path.clone(), start_line: number, end_line: number,
-                        snippet: line.text.trim_end_matches('\n').to_owned(), comment: String::new(),
-                        created_at_unix: crate::state::orca_now(),
-                        diff_origin: Some(crate::orca_overlays::DiffReviewOrigin {
-                            old_side, commit: app.viewing_commit_diff.clone(),
-                        }),
-                    }
-                });
-                div().id(("diff-gutter", usize::from(!old_side))).w(px(36.)).text_xs()
-                    .text_color(theme.muted_foreground).child(label)
-                    .when_some(draft, |el, draft| el
-                        .hover(|el| el.bg(theme.accent))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            cx.stop_propagation();
-                            let initial = app.diff_comment_input.read(cx).value().to_string();
-                            app.begin_inline_review(draft.clone(), &initial, window, cx);
-                        })))
-            };
             lines_box = lines_box.child(
                 h_flex()
                     .id(SharedString::from(format!("diff-ln-{idx}")))
@@ -1516,8 +1486,20 @@ fn render_diff_reader_pane(
                         }
                         cx.notify();
                     }))
-                    .child(review_gutter(true, old_s, cx))
-                    .child(review_gutter(false, new_s, cx))
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(old_s),
+                    )
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(new_s),
+                    )
                     .child(
                         div()
                             .w(px(12.))
@@ -1551,20 +1533,4 @@ fn render_diff_reader_pane(
     }
 
     diff_pane.into_any_element()
-}
-
-pub(crate) fn diff_side_chat_text(app: &ArbiterApp) -> Option<(String, String)> {
-    let start = app.diff_sel_start?;
-    let end = app.diff_sel_end.unwrap_or(start);
-    let (first, last) = (start.min(end), start.max(end));
-    let (mut selected, mut context) = (Vec::new(), Vec::new());
-    for line in &app.current_diff.as_ref()?.lines {
-        let Some(n) = line.new_line.or(line.old_line) else { continue };
-        if (first.saturating_sub(20)..=last.saturating_add(20)).contains(&n) {
-            let entry = line.text.trim_end_matches('\n');
-            context.push(entry);
-            if (first..=last).contains(&n) { selected.push(entry); }
-        }
-    }
-    Some((selected.join("\n"), context.join("\n")))
 }
