@@ -20,9 +20,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, Theme, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::modals::{render_box_resize_grip, render_modern_checkbox};
+use crate::modals::render_modern_checkbox;
 use crate::state::{
-    ArbiterApp, LspSettingsTab, LspTaskKey, OpenFileKind, collect_batch_upgrade_langs,
+    ArbiterApp, LspSettingsTab, LspTaskKey, OpenFileKind, SettingsSection, collect_batch_upgrade_langs,
 };
 use crate::ui_tokens;
 
@@ -720,7 +720,7 @@ pub fn render_lsp_toolbar_popover(
                             this.lsp_toolbar_menu_open = false;
                             this.lsp_diag_expanded = true;
                             this.lsp_settings_tab = LspSettingsTab::Diagnostics;
-                            this.open_lsp_settings(window, cx);
+                            this.open_settings_section(SettingsSection::Lsp, window, cx);
                         })),
                 )
                 .child(
@@ -731,7 +731,7 @@ pub fn render_lsp_toolbar_popover(
                         .label("多语言 LSP 设置")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.lsp_toolbar_menu_open = false;
-                            this.open_lsp_settings(window, cx);
+                            this.open_settings_section(SettingsSection::Lsp, window, cx);
                         })),
                 ),
         );
@@ -1055,18 +1055,7 @@ fn render_lsp_modal_header(
                     btn.on_click(cx.listener(|this, _, _, cx| {
                         this.run_lsp_batch_upgrade(cx);
                     }))
-                })
-                .child(
-                    Button::new("modal-lsp-close")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_lsp_settings = false;
-                            this.pending_uninstall_lsp = None;
-                            cx.notify();
-                        })),
-                ),
+                }),
         )
         .into_any_element()
 }
@@ -3822,13 +3811,12 @@ fn render_scheduling_tab(
         .into_any_element()
 }
 
-/// 独立顶级模态框：LSP 语言服务管理中心
-pub fn render_lsp_settings_modal(
+/// 设置中心右栏：LSP 语言服务管理。
+pub fn render_lsp_settings_content(
     app: &ArbiterApp,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
-    let (w, h) = app.box_size("lsp-settings", 900.0, 640.0);
     let synced_cfg = synced_multi_lsp_config(app);
 
     let all_statuses = app.lsp.all_statuses();
@@ -3846,19 +3834,11 @@ pub fn render_lsp_settings_modal(
         .count();
 
     let mut card = v_flex()
-        .id("modal-lsp-settings-card")
-        .relative()
-        .occlude()
-        .w(px(w))
-        .h(px(h))
+        .id("lsp-settings-content")
+        .size_full()
+        .min_h(px(0.))
         .p_4()
         .gap_2p5()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(render_lsp_modal_header(
             app,
             &all_statuses,
@@ -4107,13 +4087,6 @@ pub fn render_lsp_settings_modal(
         cx,
     ))
     .child(body)
-    .child(render_box_resize_grip(
-        "lsp-settings",
-        (900.0, 640.0),
-        (680.0, 460.0),
-        &theme,
-        cx,
-    ))
     .into_any_element()
 }
 

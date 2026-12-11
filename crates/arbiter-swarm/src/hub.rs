@@ -52,8 +52,9 @@ use crate::protocol::{
 };
 use crate::terminal::{
     BACKGROUND_SCROLLBACK_LINES, BACKGROUND_TRIM_GRACE_SECS, DEFAULT_SCROLLBACK_LINES,
-    HostedAttachConfig, ManagedTerminal, PasteCommitToken, PasteInjectError, TerminalSpawnConfig,
-    collect_descendant_pids, empty_process_tree, refresh_process_tree,
+    HostedAttachConfig, ManagedTerminal, PasteCommitToken, PasteInjectError, TerminalPalette,
+    TerminalSpawnConfig, TerminalTriggerRule, collect_descendant_pids, empty_process_tree,
+    refresh_process_tree,
 };
 
 pub const MAX_AUTO_HOPS: u32 = 6;
@@ -326,6 +327,9 @@ pub struct SwarmHub {
     pty_host_bin: RwLock<Option<PathBuf>>,
     pty_host_degraded: AtomicBool,
     provider_approval_patterns: RwLock<HashMap<String, Vec<String>>>,
+    shell_integration: AtomicBool,
+    terminal_trigger_rules: RwLock<Vec<TerminalTriggerRule>>,
+    terminal_palette: RwLock<Option<TerminalPalette>>,
     compact_cmds_by_provider: RwLock<HashMap<String, String>>,
     restored_workspaces: Mutex<HashSet<Uuid>>,
     self_weak: OnceLock<Weak<Self>>,
@@ -368,6 +372,9 @@ impl SwarmHub {
             pty_host_bin: RwLock::new(None),
             pty_host_degraded: AtomicBool::new(false),
             provider_approval_patterns: RwLock::new(HashMap::new()),
+            shell_integration: AtomicBool::new(true),
+            terminal_trigger_rules: RwLock::new(Vec::new()),
+            terminal_palette: RwLock::new(None),
             compact_cmds_by_provider: RwLock::new(HashMap::new()),
             restored_workspaces: Mutex::new(HashSet::new()),
             self_weak: OnceLock::new(),
@@ -398,6 +405,34 @@ impl SwarmHub {
     pub fn set_provider_approval_patterns(&self, patterns: HashMap<String, Vec<String>>) {
         if let Ok(mut g) = self.provider_approval_patterns.write() {
             *g = patterns;
+        }
+    }
+
+    pub fn set_terminal_shell_integration(&self, enabled: bool) {
+        self.shell_integration.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_terminal_palette(&self, palette: TerminalPalette) {
+        if let Ok(workspaces) = self.workspaces.lock()
+            && let Ok(mut stored) = self.terminal_palette.write()
+            && *stored != Some(palette)
+        {
+            *stored = Some(palette);
+            for term in workspaces.values().flat_map(|ws| &ws.terminals) {
+                term.set_palette(palette);
+            }
+        }
+    }
+
+    pub fn set_terminal_trigger_rules(&self, rules: &[TerminalTriggerRule]) {
+        if let Ok(workspaces) = self.workspaces.lock()
+            && let Ok(mut stored) = self.terminal_trigger_rules.write()
+            && stored.as_slice() != rules
+        {
+            *stored = rules.to_vec();
+            for term in workspaces.values().flat_map(|ws| &ws.terminals) {
+                term.set_trigger_rules(rules);
+            }
         }
     }
 
@@ -1382,6 +1417,24 @@ impl SwarmHub {
             migrated,
             None,
             0,
+            None,
+        )
+    }
+
+    pub fn spawn_shell_with_cwd(
+        &self,
+        workspace_id: Uuid,
+        agent_name: String,
+        provider: &CliProvider,
+        cwd: Option<PathBuf>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<ManagedTerminal>> {
+        anyhow::ensure!(provider.id == "shell", "只有交互式 Shell 可以继承终端工作目录");
+        self.spawn_terminal_inner(
+            workspace_id, agent_name, AgentRole::Worker.as_str().to_string(), provider,
+            false, None, cols, rows, None, None, None, None, None, false, None, 0,
+            cwd.filter(|path| path.is_absolute() && path.is_dir()),
         )
     }
 
@@ -1427,6 +1480,7 @@ impl SwarmHub {
                 normalized.auto_titled,
             )),
             normalized.created_at_unix,
+            None,
         )
     }
 
@@ -1449,6 +1503,7 @@ impl SwarmHub {
         phase_tag_migrated: bool,
         saved_title_meta: Option<(Option<String>, Option<String>, bool)>,
         created_at_unix: u64,
+        cwd_override: Option<PathBuf>,
     ) -> Result<Arc<ManagedTerminal>> {
         let clean_name = agent_name.trim().trim_start_matches('@').to_string();
         if clean_name.is_empty() {
@@ -1523,10 +1578,10 @@ impl SwarmHub {
                         .collect()
                 })
                 .unwrap_or_default();
-            let cwd = arbiter_workspace::strip_windows_verbatim_prefix(match mounted.as_slice() {
+            let cwd = arbiter_workspace::strip_windows_verbatim_prefix(cwd_override.unwrap_or_else(|| match mounted.as_slice() {
                 [repo] => repo.clone(),
                 _ => ws.effective_dir(proj).to_path_buf(),
-            });
+            }));
             let flow_cfg = self.workspace_flow_config(workspace_id);
             let spec_role = describe_terminal_spec_role(
                 clean_phase_tag.as_deref(),
@@ -1536,6 +1591,7 @@ impl SwarmHub {
             let (change_id, spec_hub_path, primary_repo, mounted_repos_summary) =
                 extract_ws_prompt_extras(ws, proj, &flow_cfg);
             let ctx = WorkspacePromptContext {
+                workspace_id: Some(workspace_id.to_string()),
                 project_name: proj.name.clone(),
                 workspace_name: ws.name.clone(),
                 is_virtual: matches!(ws.kind, WorkspaceKind::Virtual),
@@ -1624,6 +1680,20 @@ impl SwarmHub {
                 .insert("PATH".to_string(), joined.to_string_lossy().to_string());
         }
 
+        let version_probe = if provider.side_chat_submit_mode
+            == arbiter_plugin::provider::SideChatSubmitMode::SingleFrameBracketedCr
+            && let Some(bin) = arbiter_plugin::provider::resolve_executable_in_env(&launch.bin)
+            && let Ok(metadata) = fs::metadata(&bin)
+        {
+            // 启动与版本探测使用同一可执行路径。历史会话不得拿升级后的版本解锁。
+            launch.bin = bin.to_string_lossy().into_owned();
+            let mut probe = provider.clone();
+            probe.bin.clone_from(&launch.bin);
+            Some((probe, metadata))
+        } else {
+            None
+        };
+
         let endpoint = self
             .ipc_endpoint
             .read()
@@ -1688,7 +1758,11 @@ impl SwarmHub {
                 .insert("ARBITER_WORKTREE_REPOS".to_string(), joined_repos);
         }
 
-        let first_hint = build_first_message_hint(&clean_name, parsed_role, &ws_ctx);
+        let mut first_hint = build_first_message_hint(&clean_name, parsed_role, &ws_ctx);
+        if launch.use_first_message_hint && !launch.library_session_context.is_empty() {
+            first_hint.push_str("\n\n");
+            first_hint.push_str(&launch.library_session_context);
+        }
         let is_resuming = resume_continue || clean_session_id.is_some();
 
         let seq_ref = self.pty_activity_seq.clone();
@@ -1745,9 +1819,12 @@ impl SwarmHub {
         }
 
         let has_stop_hook = provider_has_stop_hook(&provider.id);
+        let shell_integration = self.shell_integration.load(Ordering::Relaxed);
+        let palette = self.terminal_palette.read().ok().and_then(|palette| *palette);
         let term = if let Some(client) = self.connect_or_start_pty_host() {
             let hosted_cfg = TerminalSpawnConfig {
                 workspace_id,
+                terminal_instance_id: launch.terminal_instance_id,
                 agent_name: clean_name.clone(),
                 role: role_str.clone(),
                 provider_id: provider.id.clone(),
@@ -1765,6 +1842,8 @@ impl SwarmHub {
                 cwd: cwd.clone(),
                 env: launch.env.clone(),
                 approval_patterns: launch.approval_patterns.clone(),
+                shell_integration,
+                palette,
                 use_first_message_hint: launch.use_first_message_hint,
                 first_message_hint: first_hint.clone(),
                 initial_first_message_sent: is_resuming,
@@ -1783,6 +1862,7 @@ impl SwarmHub {
                     ManagedTerminal::spawn(
                         TerminalSpawnConfig {
                             workspace_id,
+                            terminal_instance_id: launch.terminal_instance_id,
                             agent_name: clean_name.clone(),
                             role: role_str,
                             provider_id: provider.id.clone(),
@@ -1800,6 +1880,8 @@ impl SwarmHub {
                             cwd,
                             env: launch.env,
                             approval_patterns: launch.approval_patterns,
+                            shell_integration,
+                            palette,
                             use_first_message_hint: launch.use_first_message_hint,
                             first_message_hint: first_hint,
                             initial_first_message_sent: is_resuming,
@@ -1816,6 +1898,7 @@ impl SwarmHub {
             ManagedTerminal::spawn(
                 TerminalSpawnConfig {
                     workspace_id,
+                    terminal_instance_id: launch.terminal_instance_id,
                     agent_name: clean_name.clone(),
                     role: role_str,
                     provider_id: provider.id.clone(),
@@ -1833,6 +1916,8 @@ impl SwarmHub {
                     cwd,
                     env: launch.env,
                     approval_patterns: launch.approval_patterns,
+                    shell_integration,
+                    palette,
                     use_first_message_hint: launch.use_first_message_hint,
                     first_message_hint: first_hint,
                     initial_first_message_sent: is_resuming,
@@ -1869,6 +1954,12 @@ impl SwarmHub {
                         true
                     }
                 });
+                if let Ok(rules) = self.terminal_trigger_rules.read() && !rules.is_empty() {
+                    term.set_trigger_rules(&rules);
+                }
+                if let Some(palette) = self.terminal_palette.read().ok().and_then(|palette| *palette) {
+                    term.set_palette(palette);
+                }
                 ws_state.terminals.push(term.clone());
                 if !is_active_ws && ws_state.backgrounded_at.is_none() {
                     ws_state.backgrounded_at = Some(Instant::now());
@@ -1901,6 +1992,20 @@ impl SwarmHub {
             if !killed_ptrs.contains(&ptr) {
                 old.kill();
             }
+        }
+
+        if let Some((provider, before)) = version_probe {
+            let term = Arc::downgrade(&term);
+            std::thread::spawn(move || {
+                if let Some(version) = arbiter_plugin::probe_provider_version(&provider)
+                    && let Ok(after) = fs::metadata(&provider.bin)
+                    && before.len() == after.len()
+                    && before.modified().ok() == after.modified().ok()
+                    && let Some(term) = term.upgrade()
+                {
+                    term.record_cli_version_at_spawn(version);
+                }
+            });
         }
 
         self.notify_ui();
@@ -2188,7 +2293,10 @@ impl SwarmHub {
             let next_focus = if to_kill.iter().any(|term| term.is_focused())
                 && !remaining.iter().any(|term| term.is_focused())
             {
-                remaining.first()
+                remaining
+                    .iter()
+                    .find(|term| term.is_selected())
+                    .or_else(|| remaining.first())
             } else {
                 None
             };
@@ -2212,6 +2320,7 @@ impl SwarmHub {
                     ws_state.saved_terminals = Some(entries);
                     if let Some(term) = next_focus {
                         term.set_focused(true);
+                        term.set_selected(true);
                     }
                 }
                 Err(err) => {
@@ -4265,6 +4374,7 @@ impl SwarmHub {
             let role = AgentRole::from_str_lossy(&term.role);
             let phase_tag = term.phase_tag();
             let ctx = WorkspacePromptContext {
+                workspace_id: Some(workspace_id.to_string()),
                 project_name: project_name.clone(),
                 workspace_name: workspace_name.clone(),
                 is_virtual,
@@ -4286,11 +4396,19 @@ impl SwarmHub {
                 mounted_repos_summary: mounted_repos_summary.clone(),
                 commit_template: proj_snap.commit_template.clone(),
             };
-            let collab_prompt = build_collab_prompt(&term.agent_name, &ctx);
+            let mut collab_prompt = build_collab_prompt(&term.agent_name, &ctx);
+            let mut first_hint = build_first_message_hint(&term.agent_name, role, &ctx);
+            let library_context = arbiter_plugin::provider::build_library_session_context(&term.provider_id, &ctx);
+            if !library_context.is_empty() {
+                collab_prompt.push_str("\n\n");
+                collab_prompt.push_str(&library_context);
+                first_hint.push_str("\n\n");
+                first_hint.push_str(&library_context);
+            }
             let _ = fs::create_dir_all(&tmp_dir);
             let prompt_file = tmp_dir.join(format!("prompt-{}.md", term.agent_name));
             let _ = fs::write(prompt_file, &collab_prompt);
-            term.set_first_message_hint(build_first_message_hint(&term.agent_name, role, &ctx));
+            term.set_first_message_hint(first_hint);
         }
     }
 
@@ -4402,6 +4520,7 @@ impl SwarmHub {
                 let (change_id, spec_hub_path, primary_repo, mounted_repos_summary) =
                     extract_ws_prompt_extras(ws_snap, proj_snap, &flow_cfg);
                 let ctx = WorkspacePromptContext {
+                    workspace_id: Some(workspace_id.to_string()),
                     project_name: proj_name.clone(),
                     workspace_name: ws_name.clone(),
                     is_virtual: *is_virtual,
@@ -6387,7 +6506,7 @@ impl SwarmHub {
                 session_title: t.session_title(),
                 custom_title: t.custom_title(),
                 auto_titled: t.auto_titled(),
-                is_active: next_focus == Some(t.agent_name.as_str()) || t.is_focused(),
+                is_active: next_focus.map_or_else(|| t.is_selected(), |name| name == t.agent_name),
                 created_at_unix: t.created_at_unix,
                 host_terminal_id: t.host_terminal_id(),
             })
@@ -13585,6 +13704,7 @@ impl SwarmHub {
                 approval_patterns,
                 has_stop_hook: attach_stop_hook,
                 scrollback_lines,
+                palette: self.terminal_palette.read().ok().and_then(|palette| *palette),
                 on_wakeup: wakeup_cb.clone(),
             }) {
                 Ok(term) => {
@@ -13594,6 +13714,12 @@ impl SwarmHub {
                         if ws_state.terminals.iter().any(|t| t.agent_name == agent_name) {
                             duplicate_raced = true;
                         } else {
+                            if let Ok(rules) = self.terminal_trigger_rules.read() && !rules.is_empty() {
+                                term.set_trigger_rules(&rules);
+                            }
+                            if let Some(palette) = self.terminal_palette.read().ok().and_then(|palette| *palette) {
+                                term.set_palette(palette);
+                            }
                             ws_state.terminals.push(term);
                             if !is_active_ws && ws_state.backgrounded_at.is_none() {
                                 ws_state.backgrounded_at = Some(Instant::now());
@@ -13683,15 +13809,15 @@ impl SwarmHub {
         }
         self.running.store(true, Ordering::SeqCst);
 
-        let mut focused_by_ws: HashMap<Uuid, String> = HashMap::new();
+        let mut selected_by_ws: HashMap<Uuid, String> = HashMap::new();
         if let Ok(mut map) = self.workspaces.lock() {
             for (&ws_id, ws_state) in map.iter_mut() {
-                if let Some(focused) = ws_state
+                if let Some(selected) = ws_state
                     .terminals
                     .iter()
-                    .find(|t| t.is_hosted() && t.is_focused())
+                    .find(|t| t.is_hosted() && t.is_selected())
                 {
-                    focused_by_ws.insert(ws_id, focused.agent_name.clone());
+                    selected_by_ws.insert(ws_id, selected.agent_name.clone());
                 }
                 ws_state.terminals.retain(|t| !t.is_hosted());
             }
@@ -13706,17 +13832,17 @@ impl SwarmHub {
 
         self.attach_all_live_host_terminals();
 
-        if !focused_by_ws.is_empty()
+        if !selected_by_ws.is_empty()
             && let Ok(map) = self.workspaces.lock()
         {
-            for (ws_id, agent_name) in focused_by_ws {
+            for (ws_id, agent_name) in selected_by_ws {
                 if let Some(ws_state) = map.get(&ws_id)
                     && let Some(term) = ws_state
                         .terminals
                         .iter()
                         .find(|t| t.agent_name == agent_name)
                 {
-                    term.set_focused(true);
+                    term.set_selected(true);
                 }
             }
         }
@@ -15924,6 +16050,7 @@ mod tests {
         ManagedTerminal::spawn(
             TerminalSpawnConfig {
                 workspace_id: ws_id,
+                terminal_instance_id: None,
                 agent_name: agent_name.to_string(),
                 role: role.to_string(),
                 provider_id: provider_id.to_string(),
@@ -15941,6 +16068,8 @@ mod tests {
                 cwd: cwd.clone(),
                 env: HashMap::new(),
                 approval_patterns: Vec::new(),
+                shell_integration: false,
+                palette: None,
                 use_first_message_hint: false,
                 first_message_hint: String::new(),
                 initial_first_message_sent: true,

@@ -182,16 +182,12 @@ pub fn render_modal_overlay(
         && app.rename_target.is_none()
         && app.pending_rail_delete_sessions.is_empty()
         && app.pending_rail_close_sessions.is_none()
-        && !app.show_cli_settings
-        && !app.show_lsp_settings
         && !app.show_cli_edit_modal
         && app.provider_models_editor.is_none()
         && !app.show_usage_modal
         && !app.show_sessions_modal
         && !app.show_git_ops_modal
         && app.batch_merge_summary.is_none()
-        && !app.show_updater_modal
-        && !app.show_about_modal
         && !app.show_import_standard_modal
         && !app.show_unsaved_exit_modal
         && !app.show_busy_exit_modal
@@ -246,16 +242,8 @@ pub fn render_modal_overlay(
         Some(render_new_workspace_modal(app, cx))
     } else if app.show_git_ops_modal {
         Some(render_git_ops_modal(app, cx))
-    } else if app.show_updater_modal {
-        Some(render_updater_modal(app, cx))
-    } else if app.show_about_modal {
-        Some(render_about_modal(app, cx))
     } else if app.show_import_standard_modal && is_test_flavor() {
         Some(render_import_standard_modal(app, cx))
-    } else if app.show_cli_settings {
-        Some(render_cli_settings_modal(app, window, cx))
-    } else if app.show_lsp_settings {
-        Some(crate::lsp_ui::render_lsp_settings_modal(app, cx))
     } else if let Some(results) = app.batch_merge_summary.clone() {
         Some(render_batch_merge_summary_modal(&results, cx))
     } else {
@@ -2713,13 +2701,12 @@ fn render_provider_models_editor_modal(
 }
 
 /// Agent 与 CLI 工具管理弹窗（内置 16 种工具 + 自定义扩展 + 新版本识别 + 原生安装/升级/卸载）
-fn render_cli_settings_modal(
+pub(crate) fn render_cli_settings_content(
     app: &mut ArbiterApp,
     window: &mut Window,
     cx: &mut Context<ArbiterApp>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
-    let (w, h) = app.box_size("cli-settings", 780.0, 600.0);
     let mut statuses = app.plugin_host.all_providers_status();
     statuses.sort_by(|(pa, path_a), (pb, path_b)| {
         path_b
@@ -3266,19 +3253,10 @@ fn render_cli_settings_modal(
         });
 
     let mut card = v_flex()
-        .id("modal-cli-settings-card")
-        .relative()
-        .occlude()
-        .w(px(w))
-        .h(px(h))
+        .size_full()
+        .min_h(px(0.))
         .p_5()
         .gap_2p5()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .w_full()
@@ -3289,22 +3267,21 @@ fn render_cli_settings_modal(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Agent 与 CLI 工具管理"),
-                )
-                .child(
-                    div().flex_shrink_0().child(
-                        Button::new("modal-cli-close")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::X)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_cli_settings = false;
-                                cx.notify();
-                            })),
-                    ),
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Agent 与 CLI 工具管理"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child("支持新版本自动识别、按需升级与一键卸载"),
+                        ),
                 ),
         )
         .child(
@@ -3558,22 +3535,14 @@ fn render_cli_settings_modal(
     let body_scroll = v_flex()
         .id("modal-cli-body-scroll")
         .flex_1()
-        .min_h(px(120.))
+        .min_h(px(0.))
         .overflow_y_scroll()
         .gap_2p5()
         .child(render_openspec_engine_card(app, &theme, cx))
         .child(render_global_stage_routes_card(app, window, &theme, cx))
         .child(list_box);
 
-    card.child(body_scroll)
-        .child(render_box_resize_grip(
-            "cli-settings",
-            (780.0, 600.0),
-            (540.0, 360.0),
-            &theme,
-            cx,
-        ))
-        .into_any_element()
+    card.child(body_scroll).into_any_element()
 }
 
 /// 核心协同引擎 OpenSpec CLI 一键安装 / 升级 / 卸载卡片
@@ -7021,108 +6990,6 @@ fn render_rename_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> An
     .into_any_element()
 }
 
-fn render_about_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let (w, h) = app.box_size("about", 440.0, 260.0);
-
-    v_flex()
-        .id("modal-about-card")
-        .relative()
-        .occlude()
-        .w(px(w))
-        .h(px(h))
-        .p_5()
-        .gap_3()
-        .justify_between()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.foreground)
-                                .child(app_display_name()),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.primary.opacity(0.15))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.primary)
-                                .child(format!(
-                                    "v{CURRENT_VERSION} · {}",
-                                    current_actual_channel().label()
-                                )),
-                        ),
-                )
-                .child(
-                    Button::new("modal-about-close")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_about_modal = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("https://github.com/{DEFAULT_GITHUB_REPO}")),
-        )
-        .child(
-            h_flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("modal-about-check-updates")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .icon(LucideIcon::RefreshCw)
-                        .label("检查更新...")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_updater_modal(true, cx);
-                        })),
-                )
-                .child(
-                    Button::new("modal-about-ok")
-                        .primary()
-                        .with_size(Size::Small)
-                        .label("关闭")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_about_modal = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(render_box_resize_grip(
-            "about",
-            (440.0, 260.0),
-            (360.0, 220.0),
-            &theme,
-            cx,
-        ))
-        .into_any_element()
-}
-
-/// 测试版从正式版导入工作区与会话弹窗
 fn render_import_standard_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
     let theme = cx.theme().clone();
     let tokens = ui_tokens::UiTokens::from_theme(&theme);
@@ -7819,9 +7686,11 @@ fn updater_release_notes_text_style() -> TextViewStyle {
 }
 
 /// GitHub Release 更新检查与覆盖升级弹窗
-fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> AnyElement {
+pub(crate) fn render_updater_settings_content(
+    app: &ArbiterApp,
+    cx: &mut Context<ArbiterApp>,
+) -> AnyElement {
     let theme = cx.theme().clone();
-    let (w, h) = app.box_size("updater", 720.0, 580.0);
 
     let busy = app.updater_busy.is_some();
     let test_flavor = is_test_flavor();
@@ -8590,7 +8459,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     let side_by_side_card: Option<AnyElement> = if !test_flavor {
         let expanded = app.updater_test_panel_expanded;
         let test_loading = app.updater_test_releases_loading;
-        let test_list_max_h = if h < 520.0 { 72.0 } else { 110.0 };
+        let test_list_max_h = 110.0;
         let mut card = v_flex()
             .w_full()
             .min_w(px(0.))
@@ -8979,20 +8848,11 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
     );
 
     v_flex()
-        .id("modal-updater-card")
-        .relative()
-        .occlude()
-        .overflow_hidden()
-        .w(px(w))
-        .h(px(h))
-        .p_4()
-        .gap_2p5()
-        .rounded_xl()
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .shadow_xl()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .id("updater-settings-content")
+        .size_full()
+        .overflow_y_scroll()
+        .p_5()
+        .gap_3()
         .child(
             h_flex()
                 .w_full()
@@ -9014,7 +8874,7 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(format!("检查更新 · {}", app_display_name())),
+                                .child(format!("关于与更新 · {}", app_display_name())),
                         )
                         .child(
                             div()
@@ -9099,17 +8959,6 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_auto_download_update(cx);
                                 })),
-                        )
-                        .child(
-                            Button::new("modal-updater-close")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .flex_shrink_0()
-                                .icon(LucideIcon::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_updater_modal = false;
-                                    cx.notify();
-                                })),
                         ),
                 ),
         )
@@ -9162,8 +9011,6 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                                     .label("忽略此版本")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.ignore_update_tag(ig_tag.clone(), cx);
-                                        this.show_updater_modal = false;
-                                        cx.notify();
                                     })),
                             )
                         }),
@@ -9255,13 +9102,6 @@ fn render_updater_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                         ),
                 ),
         )
-        .child(render_box_resize_grip(
-            "updater",
-            (720.0, 580.0),
-            (580.0, 460.0),
-            &theme,
-            cx,
-        ))
         .into_any_element()
 }
 
