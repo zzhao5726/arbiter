@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use arbiter_workspace::env_probe::{collect_search_paths, resolve_executable_in_paths};
+
 use crate::layout::{physical_path, user_home};
 
 /// 路径模式：`<proj>`（项目根）/ `~`（用户主目录）/ 绝对字面量
@@ -123,6 +125,7 @@ impl HostInstalledOrDetectedReaders {
     }
 
     pub fn detect_at(home: &Path) -> Self {
+        let search_paths = collect_search_paths();
         let xdg = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
@@ -130,17 +133,25 @@ impl HostInstalledOrDetectedReaders {
             specs: builtin_agent_read_specs()
                 .into_iter()
                 .filter_map(|spec| {
-                    let xdg_opencode = xdg
-                        .as_ref()
-                        .filter(|_| spec.agent_id == "opencode")
-                        .map(|p| p.join("opencode"));
-                    let detected = xdg_opencode.is_some_and(|p| p.is_dir())
-                        || resolve_executable(&spec.agent_id).is_some()
-                        || (spec.agent_id == "cursor-agent"
-                            && resolve_executable("agent").is_some())
-                        || crate::agents::config_dir(&spec.agent_id)
-                            .is_some_and(|dir| home.join(dir).is_dir())
-                        || (spec.agent_id == "claude" && home.join(".claude.json").is_file());
+                    let id = spec.agent_id.as_str();
+                    let detected = resolve_executable_in_paths(id, &search_paths).is_some()
+                        || match id {
+                            "gemini" => false,
+                            "agy" => [
+                                crate::agents::AGY_CLI_CONFIG,
+                                crate::agents::AGY_IDE_CONFIG,
+                                ".gemini/antigravity-cli",
+                            ]
+                            .iter()
+                            .any(|dir| home.join(dir).is_dir()),
+                            _ => (id == "cursor-agent"
+                                && resolve_executable_in_paths("agent", &search_paths).is_some())
+                                || (id == "opencode"
+                                    && xdg.as_ref().is_some_and(|path| path.join("opencode").is_dir()))
+                                || (id == "claude" && home.join(".claude.json").is_file())
+                                || crate::agents::config_dir(id)
+                                    .is_some_and(|dir| home.join(dir).is_dir()),
+                        };
                     detected.then(|| (spec.agent_id.clone(), spec))
                 })
                 .collect(),

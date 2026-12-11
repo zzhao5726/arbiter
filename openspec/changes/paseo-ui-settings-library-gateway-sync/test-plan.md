@@ -26,7 +26,7 @@
 
 ### 任务 3.5 版本与 PTY 核验记录（2026-12-11）
 
-在独立临时工作目录和 PTY 中，待空闲后单次写入 `ESC[200~/btw <固定短问题>ESC[201~CR`，观察 2 秒。Grok Inline、Qwen Code 普通屏与 Kimi 旧版独立 CLI 通过单帧旁聊确认。未通过或缺少 PTY 证据的档案继续使用 `DrawerOnly`。
+在独立临时工作目录和 PTY 中，待空闲后单次写入 `ESC[200~/btw <固定短问题>ESC[201~CR`，观察 2 秒。Grok Inline、Qwen Code 普通屏、Kimi 旧版独立 CLI 与 Hermes Classic 普通屏通过单帧旁聊确认。未通过或缺少 PTY 证据的档案继续使用 `DrawerOnly`。
 
 | Provider | 本机版本 | PTY 核验结果 | 上游命令证据 |
 | :--- | :--- | :--- | :--- |
@@ -34,14 +34,34 @@
 | `codex` | PATH 为 `0.177.1`，独立安装目录另验 `0.177.0` | `0.177.1` 使用可写隔离配置及本地模拟模型服务。已有主对话时单帧命中 `Side 1/1 from main thread`，但新会话报 `'/side' is unavailable until the current conversation has started. Send a message first, then try /side again.`，并在输入框留下问题文本。当前门禁无法区别这两个空闲状态 | [0.114.0 命令表无 /btw](https://github.com/openai/codex/blob/rust-v0.114.0/codex-rs/tui/src/slash_command.rs)、[后续加入 /btw 别名的 PR](https://github.com/openai/codex/pull/23592) |
 | `opencode` | 官方 macOS ARM64 `1.19.6` | 用隔离 HOME 与本机模拟模型服务，在空白和已有主对话的 PTY 单次写入 53 字节。2 秒内均把 `/btw …` 作为主会话用户消息提交并显示主回答，无专属旁聊回执 | [1.19.6 发布页](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)、[OpenCode TUI 命令](https://opencode.ai/docs/cli/tui) |
 | `cursor-agent` | `2026.12.02-5c6ebdc` | 将 Socket 和会话数据重定向至隔离目录后进入 Ask 会话。单帧写入 67 字节，2 秒内仅见 `→ /btw …` 回显，无专属回执 | [Cursor CLI /btw 发布公告](https://cursor.com/changelog/04-14-26) |
-| `copilot` | 官方 macOS ARM64 `1.0.124` 待安装 | npm 与 GitHub 下载均出现 `curl (28)`。npm 八段重试共收到 40,064,701 / 165,003,464 字节，无完整产物。官方 CLI 确认 `/btw` 为 `/ask` 别名，单帧门槛仍待实测 | [GitHub Copilot CLI 旁聊](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/ask-a-side-question) |
+| `copilot` | 官方 macOS ARM64 `1.0.124` | npm 包续传完成并通过 SHA-512 校验。隔离 BYOK 使用本机模拟服务，在空白会话单次写入 49 字节后，2 秒内出现 `/ask` 独立面板、模拟回答及 `esc to dismiss · ctrl+e to expand · ctrl+y to copy answer`。默认进入备用屏，尝试 `--no-alt-screen` 返回 `error: unexpected argument '--no-alt-screen' found`，保持 `DrawerOnly` | [GitHub Copilot CLI 旁聊](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/ask-a-side-question) |
 | `qwen` | 官方 macOS ARM64 `0.29.9` | 默认启用备用屏，继续由安全门禁拒写；隔离配置 `ui.useTerminalBuffer=false` 时在 Bracketed Paste 普通屏下单次写入 53 字节。2 秒内出现专属 `│ /btw … │` 面板，固定回答与 HTTP 400 均经本机模拟服务复核，错误轮出现框内 `API error`，主输入保持空白 | [0.29.9 发布页](https://github.com/QwenLM/qwen-code/releases/tag/v0.29.9)、[Qwen Code 命令](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/) |
 | `kimi` | 官方 macOS ARM64 独立包 `1.52.0` | 普通屏启用 Bracketed Paste，两次单次写入 35 字节后均在 2 秒内独立显示 `╭─ btw · answering <1s`，本机模拟服务收到专用旁聊请求。普通消息无该面板；模拟 401 同窗出现 `Error code: 401`，未知命令返回 `Unknown slash command`。Native 门禁限制 `>=1.52.0, <2.0.0`；当前 Kimi Code 2.x 独立发行线继续走抽屉 | [1.52.0 独立包](https://github.com/MoonshotAI/kimi-cli/releases/tag/1.52.0)、[Kimi Code 现行发行](https://github.com/MoonshotAI/kimi-code/releases) |
-| `kiro`（`kiro-cli`） | 官方 macOS `3.10.2` 待安装 | 八段下载出现 `curl (28)`，共收到 39,828,629 / 274,844,044 字节。独立 CLI 命令文档尚无 `/btw`，PTY 待实测 | [独立 CLI 命令](https://kiro.dev/docs/cli/reference/slash-commands/)、[Crew Side Chat](https://kiro.dev/changelog/crew/0-7/) |
+| `kiro`（`kiro-cli`） | 官方 macOS `3.10.2` | 续传完整并通过官方 SHA-256 校验，`--version` 返回 `kiro-cli 3.10.2`。隔离 PTY 原文 `You are not logged in. Login now?`，选项为 `Yes` 和 `No`。未启用 Bracketed Paste，未写入 `/btw`，保持 `DrawerOnly` | [独立 CLI 命令](https://kiro.dev/docs/cli/reference/slash-commands/)、[Crew Side Chat](https://kiro.dev/changelog/crew/0-7/) |
 | `droid` | 官方 macOS ARM64 `0.174.0` | 断点续传完成并通过官方 SHA-256 校验，`--version` 返回 `0.174.0`。隔离 PTY 启用 Bracketed Paste 且保持普通屏，随后提示 `Please login with your Factory account to continue.`，未进入聊天输入区，单帧旁聊待实测 | [Droid CLI 命令](https://docs.factory.com/droid-cli/cli-reference) |
 | `grok` | `1.0.106` | 两次在 `--no-alt-screen` 的空白新会话单帧写入 67 字节，独立显示 `╭─ /btw … [Esc]╮` 与 `Answering…`，2 秒内无报错，120 列回放通过 Arbiter 同款 Alacritty 终端解析。普通消息未出现旁聊面板，未知命令返回 `Unknown command:`，另一次旁聊触发服务端 `You are sending requests too quickly` 并纳入否定规则。默认备用屏幕继续零写入，存量 TOML 中已声明的旁聊配置继续优先 | [Grok Build 原生命令](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/04-slash-commands.md) |
 | `mimo` | 官方 macOS ARM64 `0.1.18` | 默认备用屏在已有主对话时可用单次 53 字节打开独立旁聊并发起一条本机请求，新会话 5 秒无回执。使用 `MIMOCODE_TUI_PLAIN=1` 切换普通屏后，Bracketed Paste 已启用，空白及尝试建立主对话的会话均无独立旁聊确认，保持 `DrawerOnly` | [0.1.18 发布页](https://github.com/XiaomiMiMo/MiMo-Code/releases/tag/v0.1.18)、[普通屏配置](https://github.com/XiaomiMiMo/MiMo-Code/blob/v0.1.18/packages/cli/src/cli/cmd/tui/util/terminal.ts) |
-| `hermes` | 官方源码发行版 `v1.0.2` 待安装 | 隔离环境成功安装 Python 3.14.7。源码包下载超时 `curl (28)`，收到 32,662,742 / 115,357,603 字节，未运行 CLI | [v1.0.2 发布页](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.2)、[Hermes Agent CLI 命令](https://hermesagent.com/docs/reference/slash-commands) |
+| `hermes` | 官方源码发行版 `v1.0.2`（`750c82d8c6ea29fe0d431cd71d4baef86692eb64`） | 浅检出后在隔离 Python 3.14.7 环境运行正式 CLI 入口，裸启动和 `--cli` 均进入开启 Bracketed Paste 的 Classic 普通屏。空白会话单次写入 49 字节，2 秒内出现 `💬 Side question:` 并发出一条独立旁聊请求。模拟 HTTP 400 出现 `❌ /btw failed:`，无 `/btw` 的同文对照只收到主问答。`>=1.0.2` 启用原生旁聊，备用屏仍由运行时拒写 | [v1.0.2 发布页](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.2)、[Hermes Agent CLI 命令](https://hermesagent.com/docs/reference/slash-commands) |
+
+Copilot 1.0.124 的两条官方下载路径最初均以 HTTP 200 开始传输，随后超时。续传取得完整 npm 包后，按 GitHub 的[离线 BYOK 配置](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli)完成上表的本机 PTY 核验。
+
+```text
+npm: curl: (28) Operation timed out after 50006 milliseconds with 14052024 out of 165003464 bytes received
+GitHub: curl: (28) Operation timed out after 49510 milliseconds with 13858368 out of 163910615 bytes received
+```
+
+上游文档复核确认 Droid 已发布 `/btw`，但标准构件仍停在登录提示，官方免登录能力属于独立 Airgap 构件。Kiro 独立 CLI 当前公开 `/tangent`，实际 PTY 也停在登录提示。两款仍缺登录后的单帧证据，继续使用 `DrawerOnly`。[Droid 命令](https://docs.factory.com/droid-cli/cli-reference) · [Factory Airgap](https://docs.factory.com/enterprise/airgapped-deployment) · [Kiro 命令](https://kiro.dev/docs/cli/reference/slash-commands/)
+
+Hermes 裸启动在独立 PTY 的成功轮与 HTTP 400 轮均于 2 秒内输出以下回执。普通消息对照无这些行。
+
+```text
+  💬 Side question: "Reply with BTWPING marker only."
+  Answering from a snapshot of this conversation — the current work continues.
+```
+
+```text
+  ❌ /btw failed: Error code: 400 - {'error': {'message': 'LOCAL_BTW_PROBE_FORCED_ERROR', 'type': 'invalid_request_error', 'code': 'probe_error'}}
+```
 
 ## 3. Wave 2：PTY 终端内核与原生级渲染强化验收
 
@@ -53,7 +73,7 @@
 | TC-W2-04 | 滚动防打断、多行粘贴防护、防误关与广播红框 | 1. 终端正在输出且上翻至 `display_offset > 0`<br>2. 打开双屏分栏 | 1. 上翻回看历史同时后台持续输出，再按键盘输入<br>2. 在普通 Shell 粘贴 3 行命令<br>3. 开启多终端广播输入<br>4. 尝试关闭正在执行 `sleep 30` 的终端 | 上翻历史期间视口锁死不跳底，按键后按开关回底；多行粘贴弹出二次确认；广播输入开启时窗格周围强显醒目红框与状态告警条；关闭运行中子进程终端弹出二次确认 |
 | TC-W2-05 | Kitty 5 位依赖组合、功能键表与 OSC 52 约束回归 | 分别开启 Kitty bit 0、bit 0+1、bit 1+3、仅 bit 4 与 bit 3+4 的 TUI；另备后台 B 与活跃 A | 1. 在各协商组合下按及松开 `a`、普通 `Enter`、`Shift+Enter`、方向键 `Up` 与非 macOS `Ctrl+Shift+F`/`Ctrl+=`<br>2. 后台 B 与活跃 A 分别输出 `OSC 52`（含 `Selection` 与 `>1MB` 载荷） | 应用快捷键优先放行；bit 0+1 下普通 `Enter` 无释放而 `Up` 发 `\x1b[1;1:3A`；bit 1+3 下普通 `Enter` 释放发 `\x1b[13;1:3u` 且 `Up` 仍走功能键表非 CSI u；仅 bit 4 无效果，bit 3+4 附加关联码位；`Selection` 与 `>1MB` 忽略且后台不污染剪贴板 |
 | TC-W2-06 | 终端中英混排、跨 Span 链接、光标与 IME 预编辑网格列对齐 | 终端内输出中英文混排文本及带 `OSC 8` 超链接/样式切换行 | 1. 在中文字符后点击定位、开启 IME 输入中文预编辑并切换光标位置<br>2. 鼠标点击或框选混排字符与跨 Span 链接 | 中文与光标、IME 预编辑及跨 Span 链接之间无异常大段空白，非 ASCII/宽字符精准锚定 `col * cell_w`；鼠标点击与框选列位准确且保持行级 LRU 缓存高命中收益 |
-| TC-W2-07 | 终端跨行复制保守智能合并、原样复制开关与宽字符起点选区对齐 | 终端内 TUI 将自然语言一句话自行折为两行（行尾无 `WRAPLINE`）；另有代码块围栏、列表与全角汉字文本 | 1. 默认 `⌘C` 分别复制 TUI 软折行与代码块/列表，再通过右键「原样复制（保留换行）」与 `⌘⇧C` 复制软折行，并在「设置 → 终端与快捷键」切换「智能合并跨行复制」开关<br>2. 使选区起点精确落于全角汉字右半 `WIDE_CHAR_SPACER` 占位格并复制 | 默认 `⌘C` 自动合并软折行并剥离续行公共左缩进（CJK 直接拼接、ASCII 补单空格），代码块/列表保留换行；原样复制与关闭开关后保留物理换行；起点落于全角右半占位格时复制结果包含完整首字不丢字 |
+| TC-W2-07 | 终端跨行复制 v4 智能合并（列表内续行/词宽/标点与特殊符号/中英词距）、原样复制与宽字符起点对齐 | 终端内 TUI 输出同一列表项内软折行、逗号/括号/行内 `@` / `|` 正文与 `使用 Codex 模型` 中英词边界（行尾无 `WRAPLINE`）；另有新列表项、代码块围栏、真表格行与全角汉字文本 | 1. 默认 `⌘C` 分别复制同一列表项内软折行、逗号/括号/中英边界文本，以及新列表项/代码块/表格，再通过右键「原样复制（保留换行）」/`⌘⇧C` 与关闭开关复制<br>2. 使选区起点精确落于全角汉字右半 `WIDE_CHAR_SPACER` 占位格并复制 | 默认 `⌘C` 合并同一列表项内词宽软折行且保留中英词边界单空格、不再被普通逗号/括号/`@` 误断行，同时在新列表项/代码块/真表格前严格保留换行；原样复制与关闭开关后保留物理换行；起点落于全角右半占位格时复制结果包含完整首字不丢字 |
 
 ## 4. Wave 3：资源库五件套与纯文件记忆引擎验收
 
@@ -96,3 +116,39 @@
 | TC-V3-05 | RTK 结构化 KPI 卡片、用量页清理与供应商与网关第 6 页签 | 本机已安装 `rtk`（`rtk gain --format json` 返回数据） | 1. 打开「资源库 → RTK」与「用量」页对比查看 KPI 与对比条<br>2. 切至「资源库 → 供应商与网关」依次操作预设模板、结构化凭据、5 策略路由组与 Agent 一键接管开关 | RTK 展示 4 张 KPI 卡片与输入/输出对比条，「用量」页无原始 JSON 与「尚未接入 RTK 采集」矛盾占位；第 6 页签全程图形化组件完成配置无需手写 JSON |
 | TC-V3-06 | A1+B1 包体积瘦身与运行时 5 处内存/空转治理 | Release 构建完成并启动 Arbiter 观测未开网关与未开资源库待机态、及多终端滚动后切换工作区 | 1. 检查 Release 安装包体积及 `cargo tree -p arbiter-app -e features` / `cargo tree -p arbiter-library` / `cargo tree -p arbiter-ctl -e features`<br>2. 观测未开网关与资源库待机时的 CPU/轮询行为<br>3. 在多终端大量滚动后隐藏/切换工作区并退出全画布设置页 | 包体积显著回落（无 ONNX/`yaml-rust2`，`arbiter-library` 无 `reqwest`，`arbiter-app` 无 `arbiter-gateway feature "server"`/`hyper feature "server"`/`mlua feature "async"`，Release `strip` 生效）；待机无 2s 网关与 10s 资源库空转扫描、无每次探活重建 `sysinfo`；隐藏终端（缓存<=512行）与离开画布后内存及时回落 |
 | TC-V3-07 | `grok` Worktree 启动去除 `--add-dir` 与正常回车发送消息 | 准备含老版本 `extra_dir_args = ["--add-dir", "{{dir}}"]` 的 `~/.arbiter/providers/grok.toml` 与 Worktree 工作区 | 1. 启动 Arbiter（触发配置加载与自检 `--self-check`），核查 `~/.arbiter/providers/grok.toml`<br>2. 在 Worktree 工作区拉起 `grok` 终端，输入文本或命令按回车发送 | 老配置 `--add-dir` 被自动清理写回，`--self-check` 断言启动参数不含 `--add-dir`；`grok` 会话正常建立且回车消息立即发送并收到响应 |
+
+## 8. v4 / v5 增量修订验收（免审批启动、权限态与排队投递、看板全流程交互与细分阶段复用）
+
+| 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| TC-V4V5-01 | 内置 Agent 免审批启动模式、Codex `resume` 参数位置与设置开关 | 配置默认加载（`auto_approve = true`）及测试 `auto_approve = false`、手动传同类参数与 Codex 恢复会话 | 1. 分别启动全新 `claude`/`agy`/`codex`/`grok`/`cursor-agent`/`gemini`/`opencode` 终端并核查实传命令<br>2. 对存在 `session_id` 的 Codex 执行恢复启动<br>3. 在 `extra_args` 填入已有同类免审批标志，或在「设置 → Agent 与协同」关闭 `auto_approve` 后重启测试 | 默认注入各自内置 `auto_approve_args`（`claude`/`agy` 为 `--dangerously-skip-permissions`、`codex` 为 `-a never -s workspace-write`、`grok` 为 `--always-approve`、`cursor-agent` 为 `--yolo --trust`、`gemini` 为 `--yolo`、`opencode` 与未验证 CLI 保持空）；Codex 恢复命令将 `-a never -s workspace-write` 严格插在 `resume <id>` 之前；手动传同名标志不重复拼接；关闭后跳过注入 |
+| TC-V4V5-02 | 顶层 `approval_patterns` 修正、`{{arbiter_ctl}}` 展开与存量 Claude/Gemini Hook 自愈迁移 | 构造把 `approval_patterns` 错置于 `[resume]`/`[session_config]` 子表及旧版 `claude`/`gemini` Hook 模板的存量 `providers/*.toml`，且移除系统 `PATH` 中的 `arbiter-ctl` 别名依赖 | 1. 重启 Arbiter 触发 `ensure_and_load_providers` 回填并核查 7 款内置 Provider（`agy`/`claude`/`codex`/`gemini`/`grok`/`opencode`/`cursor-agent`）落盘 TOML 与生成 Hook 文件<br>2. 在 Claude/Gemini 触发权限审批弹窗与放行工具恢复 | 7 款 `approval_patterns` 均自动回填迁移至顶层；生成 Hook 命令中的 `{{arbiter_ctl}}` 展开为绝对真实路径；Claude `Notification(permission_prompt|elicitation_dialog)`、`PreToolUse`/`PostToolUse` 及时同步 `WaitingApproval`/`Busy`，Gemini `Notification` 正常上报 |
+| TC-V4V5-03 | 权限态尾屏 20 行扫描、单键/Esc 退出及非 Turn `Busy` 静默兜底 | 构造下半屏大面积留白的审批屏幕、单键确认（`1`/`y`/`Esc`）终端与执行系统信任弹窗后无 Stop Hook 的静默 `Busy` 终端 | 1. 在底部存在多行留白的终端触发审批提示词<br>2. 在 `WaitingApproval` 终端依次按下 `y`/`1` 与 `Esc`<br>3. 在 Stop-Hook Agent 执行一次非 Turn 命令或内部弹窗并观察静默等待 | 底部 20 行非空窗口准确识别为 `WaitingApproval`；按 `y`/`1` 立即切入 `Busy`、按 `Esc` 立即退回 `Idle`；非 Turn 静默超时且屏幕提示符就绪时自动降级回 `Idle` 不卡死 |
+| TC-V4V5-04 | `WaitingApproval` 排队防抢写、`inject_bracketed_paste` 协商包封与出队回插队头 | 准备处于 `WaitingApproval`、`!BRACKETED_PASTE` 与开启 Kitty `bit 3` 的终端；另模拟 `sysinfo` 暂不可用与 PTY 写入一次失败异常 | 1. 在 `WaitingApproval` 态通过看板协同与人工发送分别投递消息<br>2. 用户审批通过使终端回归 `Idle` 后观察投递字节与写入异常重试 | `WaitingApproval` 期间消息严禁抢写 PTY 而是稳妥入队；恢复 `Idle` 后不依赖 `sysinfo` 自动出队，按是否协商 `BRACKETED_PASTE` 包封、按长度等待并用 Kitty `bit 3` 发送 `\x1b[13u` 或 `\r`；若首次写失败立刻回插队列头部不丢消息 |
+| TC-V4V5-05 | 看板单模式弹窗（`⌘+Enter`）、5 阶段状态驱动主 CTA + 派发目标胶囊与详情头收口 | 打开存在空白/未探索/探索摘要就绪/既有变更的工作区看板 | 1. 分别在无探索与探索就绪/原探索会话在线态打开「发起变更」、切换「只读探索」（`开始探索`）/「修订需求」（`更新文档`/`拍板更新`）、检查「新建需求」（`开始孵化`/`创建提案`），按 `⌘+Enter` 提交<br>2. 依次浏览 `需求 | 方案 | 开发 | BUG | 交付` 5 阶段主 CTA（`处理中...`/`拍板更新`/`发起变更`、`增量同步`/`进入开发`/`生成任务`、`开始执行 (N)`/`前往交付`）与左侧「派发目标胶囊」、任务/BUG 详情头（5 组自然动词 + `1 主 + 1 次 + ···`）、「挑刺与校验」分流（「标为通过」/「重新挑刺」vs「重新校验」）、「变更记录」、「交付」纯图标刷新按钮及空闲提示条 | 弹窗底栏仅「取消」+ 唯一蓝色主按钮且 `⌘+Enter` 严格等价触发，探索就绪智能预选「修订需求」+「拍板更新」并优先锁定原会话；`需求`/`方案`/`开发` 主 CTA 左侧外露派发目标胶囊且状态切换准确；详情头仅 `1 主 + 1 次 + ···` 并统一 5 组自然动词、无横幅重复；「挑刺与校验」按左选精确分流，「交付」顶栏仅留纯图标刷新按钮，空闲条仅留「查看终端」与「× 忽略」 |
+| TC-V4V5-06 | 15 个细分 `<slot>:<sub_stage>` 阶段复用、重命名解耦与旧粗标签隔离 | 准备重命名后的 `planning:proposal` 终端与遗留仅含 `"planning"` 粗标签历史终端 | 1. 在看板依次触发「更新需求」（`planning:proposal`）、「生成方案/按挑刺修订」（`planning:plan`）与「AI 挑刺」（`critic:design`） | 仅同为 `planning:proposal`（含用户已重命名标题）或同属 `planning:plan` 的多轮执行精确复用对应终端；不同子阶段互不串台；遗留仅带 `"planning"` 粗标签旧会话不被自动误复用；`StageSlot::from_tag("code_review:*")` 仍保持 `None` 隔离 |
+| TC-V4V5-07 | OpenSpec `proposal.md` 终态整体融合生成与修订规范 | 通过 `arbiter-plugin/src/openspec.rs` 触发 `proposal.md` 首次立项定稿与增量修订提示词构造 | 检查提示词对「首次立项定稿」与「后续需求修订」的区分，及实测增量修订一份已有 `proposal.md` | 修订时以唯一终态真相源整体融通改写正文（单一 `# 需求标题`、连贯业务章节与一张统一 `## 验收标准` 表），被推翻条款原地改写或删除；无版本补丁标签与探索代号，版本历史严格收口于文末唯一 `## 变更记录` 表格 |
+
+### 需人工接手的复核场景
+
+- `12.1`（TC-W2-07）先按表头和分隔符等列识别表格，再允许含竖线的缺列正文。24 列终端中复制 `name | value | note`、`--- | --- | ---`、`alpha | value-near-end`、`second` 四行，末行仍会被并入上一行。表格后紧接的 `# Changelog | Notes` 也会被当成表格正文。两轮复核均发现有效表格行丢换行，已重开并停止返工。[GFM 表格边界与单单元格示例](https://github.github.com/gfm/#example-202)
+- `14.3`（TC-V4V5-03）从比较审批文案近邻改为比较实际改写的动作行，已覆盖 `Command: make first` 到 `Command: make second`。无 Hook 的审批框如果使用固定 `Do you want to proceed` 且只将 `$ make first` 改为 `$ make second`，仍可能保持 `Busy` 并允许人工协同投递写入审批框。两轮复核均发现连续同文审批漏判，已重开并停止返工。
+- `14.4`（TC-V4V5-04）完整正文已获回执后，若审批或人工输入使提交状态不明，原文会留在队首待确认。长正文分片时，第一片已获 PTY 写入回执、后续片报错或超时，`PtyWriteReceipt::wait` 仍会丢掉已确认的分片进度，队列会自动重发整条正文。第五轮复审仍有该缺陷，已重开并停止返工。
+
+## 9. v6 增量修订验收（单通道反馈、看板探索闭环与横幅治理、资源库探测与 PTY 原生贴图）
+
+| 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| TC-V6-01 | 全应用行内与全局 Toast 单通道反馈及「关于与更新」告警自动消退 | 打开「关于与更新」（含正式版与测试版通道）、旁聊抽屉、Git 批量删分支弹窗或三方合并冲突 UI | 1. 点击「正式版」及在测试版探测失败/切通道拒切/手动检查更新时观测反馈通道<br>2. 在旁聊抽屉/批量删分支弹窗/冲突界面触发行内状态或错误<br>3. 分别测试点击 `×`、等待 ~8s、切离页面与发起下次操作 | 「正式版」保留实时版本检查；所有含行内提示容器的可见界面均仅在行内显示 1 次，右下角无重复 `set_notice` Toast；「关于与更新」提示条支持 `×` 关闭且 8s/离页/下次操作自动清空；仅后台静默更新检查/下载完成保留全局 Toast |
+| TC-V6-02 | 待拍板探索上下文跨重启闭环、状态条去重、冗余横幅清理与开发页单横幅互斥 | 准备存在既有 `proposal.md` 的变更、未消费探索摘要及同时存在活跃派发与方案修订漂移的「开发」页 | 1. 触发影响探索观察运行中主按钮与状态条，待摘要就绪后点击状态条 `×` 并重启 Arbiter<br>2. 点击顶栏「拍板更新」核查弹窗预选与「放弃本轮探索」，再完成一轮提案更新<br>3. 在无远端新提交下修改本地 `proposal.md` 核查「需求 → 提案」与「方案」顶部；并在「开发」页并发活跃派发态核查横幅互斥 | 探索中禁用主按钮显 `处理中...`、就绪仅显示 `探索结论已就绪 · @agent`（仅点击跳转+`×` 折起且 `×` 不销毁上下文）；重启后仍可从 `FlowRuntimeOverlay.pending_amend_explore` 自动切换「修订需求 / 拍板更新」并回填摘要/预选会话与 BUG；「需求 → 提案」无本地黄色漂移条（「变更记录」子 Tab 亮圆点、版本可点击跳转），「方案」页移除 `design-proposal-drift-banner`，「开发」页仅显活跃派发横幅而互斥隐藏 `tasks-design-revision-banner` |
+| TC-V6-03 | 登录 Shell 统一本机 Agent 探测、去 `~/.gemini/` 误判与 Antigravity CLI `~/.gemini/config/` 路径校正 | 测试机仅存在 `~/.gemini/`（来自 `agy` 数据目录 `~/.gemini/antigravity-cli/` 与 `~/.gemini/config/`），未安装 `gemini` 可执行文件，且另有一个 CLI 仅位于登录 Shell `PATH` | 1. 打开「资源库 → 指令」，勾选「仅已安装」过滤芯片与点击「扫描本机配置」<br>2. 为 `agy`（及共存 `~/.gemini/antigravity/` 场景）同步一条指令、Skill 与 MCP，核查真实写入路径 | `Gemini` 不因 `~/.gemini/` 目录存在而误判为已安装；非系统默认目录但在登录 Shell `PATH` 中的 CLI 正确计入「仅已安装」；`scan_local_agent_configs()` 覆盖并导入 `~/.gemini/config/`；`agy` 指令/Skills/MCP 精准同步至真实 Antigravity CLI 路径 `~/.gemini/config/` 且兼容 IDE 目录 |
+| TC-V6-04 | PTY 纯图片粘贴回归 AI CLI 原生交互与 `shell` / 右键路径兜底 | 打开任意交互式 AI CLI 终端（如 `claude`/`codex`/`agy`）与一个普通 `shell` 终端；使用系统截图工具截图至剪贴板 | 1. 在 AI CLI 终端按 `⌘V`/`Ctrl+V` 粘贴纯截图并观察 `~/.arbiter/clipboard/` 与终端行为<br>2. 在 AI CLI 终端右键点击「粘贴图片为路径」与直接在 `shell` 终端按 `⌘V`/`Ctrl+V`<br>3. 从 Finder 复制文件粘贴及拖拽图片进入终端 | AI CLI 直接按 `⌘V`/`Ctrl+V` 不生成 `paste-*.png` 路径文本，而是透传原生贴图按键信号（Kitty Keyboard 兼容）触发 CLI 原生图片读取；`shell` 终端及右键「粘贴图片为路径」正常落盘 `paste-*.png` 并插入路径；Finder 文件复制与拖拽不受影响 |
+
+## 10. v7 增量修订验收（冷启动跨信任静音就绪、流式 ANSI/DEC 2026 与条件超时自愈）
+
+| 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| TC-V7-01 | 已信任目录静音就绪、无正向证据慢启动边界与真实 `Stop` 恢复 | 准备存量旧版 `claude.toml` 及已信任 Worktree；另备无 Hook 1.5s 提示符对照组及“无任何正向就绪信号/模式/提示符”慢启动进程 | 1. 重启 Arbiter 核查 `claude.toml` 增量合并迁移及 `SessionStart` 与未信任特征写入<br>2. 在已信任目录冷启动 `claude`（含欢迎页动画与无 Hook 1.5s 对照）并派发队列，随后完成一轮真实对话触发 `Stop`<br>3. 观察无任何正向证据的慢启动进程（静默 `> 3.5s`） | 有 Hook 与 1.5s 提示符组保留 `Starting` 守卫经 `ColdStartReady` + `silent_idle = true` 进入 `Idle`：放行出队与会话探测/同步，**不置 Stop Hint、不发 `AgentCompleted`、不蒸馏**；真实后续 `Stop` 走 `TurnIdle` 正常触发；当前分支无正向证据慢启动在 `> 3.5s` 后仍维持 `Starting` 不提前 `Idle`/不出队 |
+| TC-V7-02 | 跨信任统一投递门控（Esc/确认后强投递拦截）、显式 SessionStart 无提示符结算与 DEC 2026 `150ms/2MiB` | 准备未信任目录 Worktree（触发 `Quick safety check`/`trust this folder`）；准备分包截断 CSI/OSC 与 60ms～140ms / >512KiB 的 DEC 2026 同步帧；另备「确认后触发 `SessionStart` 但暂无可识别提示符」的测试夹具 | 1. 验证截断 CSI/OSC 与 `<150ms` / `<2MiB` DEC 2026 提交时机与 `last_output_at`<br>2. 冷启动信任弹窗期间按 `Esc` 且不发任何正向就绪信号，检查队列与状态<br>3. 重新命中弹窗并单键确认转 `Busy`，在首次就绪前立即以空队列发起**人工发送**（及强制注入调用）；随后分别测「确认后 `SessionStart`（暂无可识别空闲提示符）」与「无 Hook 5s 稳定提示符」两条路径首次就绪<br>4. 就绪后在正常 `Busy` Turn 期间再测试**人工强投递**，直至收到真实 `Stop` | 截断 ANSI 不误判；DEC 2026 保持 `150ms / 2 MiB` 不提前拆帧且纯控制帧不刷新 `last_output_at`；冷启动 `Esc` 回退 `Starting` 且待发消息**继续留队不出队**；确认后首次就绪前的人工发送**不置 `forced_deliveries` 且继续留队**（`try_inject_bracketed_paste` 同样拦截）；确认后收到 `SessionStart` 时即便暂无可识别提示符仍经显式路径静音结算 `ColdStartReady` 出队，无 Hook 组经 5s 稳定提示符兜底同样 `ColdStartReady` 出队，两条路径均**无 Stop Hint 且 `orca_overlays.rs` 不发 `AgentCompleted`**；已就绪终端在后续正常 `Busy` 期间保留人工强投递，真实 `Stop` 恢复 Stop Hint 与 `AgentCompleted` |
+| TC-V7-03 | 当前分支慢启动门控边界与已启用超时保护预览基线条件自愈 | 环境 A：当前分支（不含 `cold_start_timed_out`）；环境 B：已启用 25s 冷启动超时保护及 `CancelScope::ColdStartTimedOut` 取消机制的预览合流基线（置位超时取消自动评审且存在在队普通派发） | 1. 环境 A 启动无正向证据慢启动进程持续观测，随后注入正向就绪信号<br>2. 环境 B 触发 25s 超时并取消回滚 auto code-review packet 后，分别验证「直通 `Starting -> Idle` / 显式 `SessionStart`/首个有效 `Stop`」与「命中信任弹窗确认后经 5s 稳定提示符恢复 `Idle`」 | 环境 A 未收正向信号前维持 `Starting` 不提前放行，收到正向信号后正常就绪出队；环境 B 任一首次就绪路径（含确认信任后 5s 稳定提示符恢复与首个有效 `Stop`）均自动清除 `cold_start_timed_out`，**仅恢复仍在队列中的普通派发出队**，已被 `CancelScope::ColdStartTimedOut` 取消回滚的自动评审任务绝不复活 |
+| TC-V7-04 | 三态宿主挂接恢复（含无证据慢启动与旧宿主预分配ID/resume初值留队）& 无 `SessionStart` 首个有效 `Stop` 原子清标 | 准备四类托管宿主终端（① `initial_ready_confirmed=Some(true)` 已进入 `Idle` 与仍在审批弹窗；② `Some(false)` 无正向证据慢启动进程且静默 `>= 3.5s`；③ 缺失 `initial_ready_confirmed` 即 `None` 的旧宿主记录拆两组——**3a 确有当前进程正向屏显/模式证据**[`has_idle_input_prompt` / `BRACKETED_PASTE` / `ready_patterns`]，**3b Claude 仅有预分配 `session_id` 或 `resume` 预置 `first_message_sent=true`、重放尚无正向证据且静默 `>= 3.5s`**）；另备禁用 `SessionStart` 仅留 `Stop` Hook 的新拉起终端（均带普通待发消息） | 1. 触发桌面端重启并经 `attach_hosted` 分别恢复 ①②③ 类宿主终端：对 ② 与 ③b 核验留队后再注入有效就绪信号（`SessionStart`/正向提示符/有效 `Stop`）<br>2. 在无 `SessionStart` 新拉起终端尾屏仍存在弹窗时发送 `NotifyState { Idle, silent: false }`，弹窗消退后再发首个有效 `Stop`；就绪后再走一轮真实 Turn 发 `Stop` | ① `Some(true)` 已空闲宿主 `awaiting_initial_ready == false` 并**立即正常出队**，审批弹窗者保持 `WaitingApproval` 阻塞；② `Some(false)` 无正向证据慢启动跨重启维持 `Starting` + `awaiting_initial_ready = true` 且**普通队列继续留存不出队**，直至收到有效就绪同步 `Some(true)` 后才出队；③ 旧宿主记录（`None`）**3a 确有正向证据组**恢复 `Idle` 立即出队并回写 `Some(true)`（弹窗则保持 `WaitingApproval` + `awaiting_initial_ready = true`），**3b 仅带预分配 `session_id` 或 `resume` `first_message_sent=true` 且尚无正向证据组虽静默 `>= 3.5s` 跨重启仍保持 `Starting` + `awaiting_initial_ready = true` 队列留存不出队**，收到有效就绪同步 `Some(true)` 后才出队；无 `SessionStart` 新拉起终端在场弹窗拒转拦截，消退后首个 `Stop` 原子转 `Idle` 清标、同步 `Some(true)` 经 1s 宽限出队，已就绪终端真实 `Stop` 保留正常 Hint/通知/蒸馏 |

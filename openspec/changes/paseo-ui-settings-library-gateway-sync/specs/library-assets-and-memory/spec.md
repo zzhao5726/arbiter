@@ -45,3 +45,10 @@ MCP 页签 MUST 支持清晰分段切换「直写各 Agent 配置」与「MCP Ro
 #### Scenario: 渲染 RTK 结构化 KPI、使用第 6 页签图形化网关及运行 library CLI
 - **WHEN** 本机已安装 `rtk`，用户在资源库开启 `claude` RTK Hook、查看 RTK 4 张 KPI 卡片并切至第 6 页签「供应商与网关」使用预设模板与可视化路由组保存接管配置
 - **THEN** RTK 清晰展示结构化 KPI 卡片与对比条；第 6 页签无裸 JSON 主编辑器即可完成模板、路由策略与接管开关配置；`arbiter-ctl library rtk gain` 与 `status` 返回正确 JSON 统计与追踪状态
+
+### Requirement: 登录 Shell 统一本机已安装 Agent 探测、去共享目录误判与 Antigravity CLI 路径校正
+资源库「仅已安装」检测（`arbiter-library/src/scope.rs`、`library_view.rs`）MUST 与「设置 → Agent 与协同」共用基于完整登录 Shell `PATH` 的可执行探测机制（消除桌面 GUI 精简 `PATH` 盲区）；由于 `~/.gemini/` 为共享父目录，系统 MUST 禁止仅凭 `~/.gemini/` 存在就将 `Gemini` 判为已安装（必须命中 `gemini` 可执行二进制）；`Antigravity (agy)` 探测 MUST 覆盖 `agy` 可执行二进制与 `~/.gemini/antigravity-cli/`、`~/.gemini/config/`、`~/.gemini/antigravity/` 目录，并将 `arbiter-library/src/agents.rs` 中 Antigravity CLI 的指令、Skills 与 MCP 目标路径校正为 `~/.gemini/config/`（按共存情况兼容 IDE 目录 `~/.gemini/antigravity/`），同时将 `~/.gemini/config/` 纳入 `scan_local_agent_configs()` 扫描目录范围。
+
+#### Scenario: 统一登录 Shell 探测、Gemini 不因 ~/.gemini 误判与 Antigravity CLI 真实路径写入及扫描
+- **WHEN** 本机安装了 Antigravity CLI（存在 `~/.gemini/config/` 与 `~/.gemini/antigravity-cli/`）但未安装 `gemini` CLI，且某 Agent 可执行文件仅存在于登录 Shell `PATH`（非桌面 GUI 默认 `PATH`）时，用户在资源库筛选「仅已安装」、扫描本机配置并向 `agy` 同步指令/Skills/MCP
+- **THEN** `Gemini` 不被误判为已安装；通过登录 Shell `PATH` 装在非系统默认目录的 Agent 与 `agy` 均被正确纳入「仅已安装」列表；`scan_local_agent_configs()` 成功发现 `~/.gemini/config/` 下资产；向 `agy` 同步精准落盘至真实 Antigravity CLI 路径 `~/.gemini/config/`（IDE 目录共存时保持兼容）

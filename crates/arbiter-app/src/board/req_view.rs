@@ -6,17 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
 use arbiter_swarm::{
     is_proposal_design_drifted, FlowMode, FlowRuntimeOverlay, WorkspaceFlowConfig,
-    REQUIREMENT_PHASE_TAG, StageSlot,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, Size, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::board::subbar::{
-    render_active_dispatch_bar, render_board_session_selector, render_board_subbar,
+    render_active_dispatch_bar, render_board_subbar,
     render_compact_list_row, render_drift_banner, render_dual_pane_workspace, SubbarItem,
 };
 use crate::state::{
@@ -265,6 +266,29 @@ pub(crate) fn render_req_view(
         .and_then(|p| fs::read_to_string(p).ok())
         .unwrap_or_default();
 
+    let drift_opt = app
+        .external_proposal_drift
+        .as_ref()
+        .filter(|d| {
+            active_slug.as_deref() == Some(d.change_slug.as_str())
+                && active_spec_root.as_deref().is_some_and(|root| {
+                    crate::state::same_normalized_path(root, &d.spec_root)
+                })
+        })
+        .cloned();
+    let has_local_drift = drift_opt
+        .as_ref()
+        .is_some_and(|d| d.local_drifted || !d.diff_unified.trim().is_empty());
+    let mut history_tab = SubbarItem::new(
+        "req-subtab-history",
+        "变更记录",
+        subtab == ReqSubTab::History,
+        move |this, _, cx| {
+            this.board_req_subtab.insert(ws_id, ReqSubTab::History);
+            cx.notify();
+        },
+    );
+    history_tab.status_dot = has_local_drift.then_some(tokens.danger.fg);
     let subbar_items = vec![
         SubbarItem::new(
             "req-subtab-proposal",
@@ -284,15 +308,7 @@ pub(crate) fn render_req_view(
                 cx.notify();
             },
         ),
-        SubbarItem::new(
-            "req-subtab-history",
-            "变更记录",
-            subtab == ReqSubTab::History,
-            move |this, _, cx| {
-                this.board_req_subtab.insert(ws_id, ReqSubTab::History);
-                cx.notify();
-            },
-        ),
+        history_tab,
     ];
 
     let collab_slot = h_flex()
@@ -324,26 +340,66 @@ pub(crate) fn render_req_view(
     let dispatch_bar = render_active_dispatch_bar(
         app,
         ws_id,
-        &["proposal_finalize", "proposal", "amend_explore"],
+        &["proposal_finalize", "proposal"],
         &theme,
         cx,
-    );
-
-    let drift_opt = app
-        .external_proposal_drift
-        .as_ref()
-        .filter(|d| active_slug.as_deref() == Some(d.change_slug.as_str()))
-        .cloned();
-    let probe = drift_opt.as_ref().and_then(|d| d.remote_probe.as_ref());
-    let can_safe_pull = probe.is_some_and(|p| p.behind_count > 0 && !p.dirty_worktree);
-    let has_remote_update = probe.is_some_and(|p| {
-        p.behind_count > 0
-            || p.default_branch_behind_count > 0
-            || !p.default_branch_proposal_diff.trim().is_empty()
+    )
+    .or_else(|| {
+        let pending = overlay.pending_amend_explore.as_ref()?;
+        let (running, ready, live) = app.amend_explore_status(ws_id, pending);
+        if pending.banner_dismissed || !(running || ready) {
+            return None;
+        }
+        let agent_name = pending.agent_name.clone();
+        let text = if running {
+            format!("影响探索中 · @{agent_name}（运行中）")
+        } else {
+            format!("探索结论已就绪 · @{agent_name}")
+        };
+        Some(
+            h_flex()
+                .id("req-amend-explore-status")
+                .w_full()
+                .h(px(crate::board::subbar::DRIFT_BANNER_H))
+                .flex_shrink_0()
+                .justify_between()
+                .items_center()
+                .px_4()
+                .border_b_1()
+                .border_color(tokens.info.border)
+                .bg(tokens.info.bg)
+                .child(
+                    div()
+                        .id("req-amend-explore-terminal")
+                        .text_xs()
+                        .text_color(tokens.info.fg)
+                        .when(live, |el| {
+                            el.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_workspace_terminal(ws_id, &agent_name, window, cx);
+                                }))
+                        })
+                        .child(text),
+                )
+                .when(!running, |el| {
+                    el.child(
+                        Button::new("req-amend-explore-dismiss")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .icon(LucideIcon::X)
+                            .tooltip("隐藏探索状态")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_pending_amend_explore_banner(cx);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
     });
-    let has_local_drift = drift_opt
-        .as_ref()
-        .is_some_and(|d| d.local_drifted || !d.diff_unified.trim().is_empty());
+    let can_safe_pull = drift_opt.as_ref().is_some_and(|drift| drift.can_pull_upstream());
+    let has_remote_update = drift_opt.as_ref().is_some_and(|drift| {
+        drift.has_upstream_update() || drift.has_default_branch_update()
+    });
 
     let drift_banner = if can_safe_pull
         && dispatch_bar.is_none()
@@ -364,18 +420,6 @@ pub(crate) fn render_req_view(
             "req-external-drift-banner",
             &tokens.warning,
             "检测到外部需求更新",
-            "查看变更",
-            move |this, _, cx| {
-                this.board_req_subtab.insert(ws_id, ReqSubTab::History);
-                cx.notify();
-            },
-            cx,
-        ))
-    } else if has_local_drift && subtab != ReqSubTab::History && dispatch_bar.is_none() {
-        Some(render_drift_banner(
-            "req-external-drift-banner",
-            &tokens.warning,
-            "需求文档与基线有差异",
             "查看变更",
             move |this, _, cx| {
                 this.board_req_subtab.insert(ws_id, ReqSubTab::History);
@@ -604,9 +648,18 @@ fn render_proposal_subtab(
                 )
                 .child(
                     div()
+                        .id("req-proposal-version-history")
                         .text_xs()
                         .text_color(tokens.text_secondary)
                         .truncate()
+                        .when(has_active_change, |el| {
+                            el.cursor_pointer()
+                                .tooltip(|window, cx| Tooltip::new("查看变更记录").build(window, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.board_req_subtab.insert(ws_id, ReqSubTab::History);
+                                    cx.notify();
+                                }))
+                        })
                         .child(meta_text),
                 ),
         )
@@ -1311,21 +1364,6 @@ fn render_history_subtab(
     let selected_key = selected_entry.as_ref().map(|e| e.key.clone());
 
     let list_title = format!("变更记录 ({})", entries.len());
-    let header_extra = Button::new("req-hist-probe-refresh")
-        .ghost()
-        .with_size(Size::XSmall)
-        .icon(LucideIcon::RefreshCw)
-        .label(if app.external_drift_probing {
-            "探测中"
-        } else {
-            "刷新探测"
-        })
-        .disabled(app.external_drift_probing)
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.check_external_proposal_drift(true, cx);
-        }))
-        .into_any_element();
-
     let list_body = if entries.is_empty() {
         div()
             .p_4()
@@ -1375,16 +1413,14 @@ fn render_history_subtab(
 
     let has_active_change = cfg.mode != FlowMode::Scratch && slug_opt.is_some();
     let probe = drift_opt.and_then(|d| d.remote_probe.as_ref());
-    let dirty_worktree = probe.is_some_and(|p| p.dirty_worktree);
     let behind_count = probe.map_or(0, |p| p.behind_count);
-    let can_safe_pull = behind_count > 0 && !dirty_worktree;
+    let can_safe_pull = drift_opt.is_some_and(|drift| drift.can_pull_upstream());
     let default_branch_ref = probe.and_then(|p| p.default_branch_ref.clone());
-    let default_behind = probe.map_or(0, |p| p.default_branch_behind_count);
     let default_diff = probe
         .map(|p| p.default_branch_proposal_diff.clone())
         .unwrap_or_default();
     let has_default_branch_drift =
-        default_branch_ref.is_some() && (default_behind > 0 || !default_diff.trim().is_empty());
+        drift_opt.is_some_and(|drift| drift.has_default_branch_update());
     let has_local_diff =
         drift_opt.is_some_and(|d| d.local_drifted || !d.diff_unified.trim().is_empty());
     let is_drifted = is_proposal_design_drifted(overlay)
@@ -1393,7 +1429,18 @@ fn render_history_subtab(
         || behind_count > 0
         || has_default_branch_drift;
 
-    let explore_choice = app.amend_explore_session_choice_for(ws_id);
+    let compare_default = has_default_branch_drift && !can_safe_pull;
+    let explore_pending = overlay
+        .pending_amend_explore
+        .as_ref()
+        .is_some_and(|pending| {
+            let (running, ready, _) = app.amend_explore_status(ws_id, pending);
+            running || ready
+        });
+    let probing = app.external_drift_probing;
+    let design_sync_in_progress = overlay.design_sync_in_progress;
+    let app_weak = cx.weak_entity();
+
     let detail_header_title = selected_entry
         .as_ref()
         .map(|e| e.title.clone())
@@ -1449,75 +1496,96 @@ fn render_history_subtab(
                             })),
                     )
                 })
-                .when(has_default_branch_drift, |el| {
+                .when(compare_default, |el| {
                     el.child(
-                        Button::new("req-hist-sync-default")
-                            .secondary()
+                        Button::new("req-hist-compare-default")
+                            .primary()
                             .with_size(Size::XSmall)
-                            .disabled(dirty_worktree)
                             .icon(LucideIcon::GitBranch)
-                            .label("同步默认分支")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if !dirty_worktree {
-                                    this.sync_proposal_from_default_branch_and_recompute(
-                                        true, window, cx,
-                                    );
-                                }
-                            })),
-                    )
-                })
-                .when(has_active_change, |el| {
-                    el.child(render_board_session_selector(
-                        "req-hist-explore-session",
-                        Size::XSmall,
-                        app,
-                        ws_id,
-                        StageSlot::Planning,
-                        Some(REQUIREMENT_PHASE_TAG),
-                        &explore_choice,
-                        |this, choice, cx| {
-                            this.set_amend_explore_session_choice(choice, cx);
-                        },
-                        cx,
-                    ))
-                    .child(
-                        Button::new("req-hist-explore-btn")
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Compass)
-                            .label("影响探索")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(ws_id) = this.active_workspace_id {
-                                    let choice = this.amend_explore_session_choice_for(ws_id);
-                                    this.trigger_external_drift_explore_with_choice(
-                                        choice, window, cx,
-                                    );
-                                }
-                            })),
-                    )
-                })
-                .when(is_drifted && has_active_change, |el| {
-                    el.child(
-                        Button::new("req-hist-mark-synced")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Check)
-                            .label("标记已同步")
+                            .label("查看远端提案")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_mark_design_synced(cx);
+                                this.show_external_drift_diff_modal = true;
+                                cx.notify();
                             })),
                     )
-                    .child(
+                })
+                .when(has_active_change && is_drifted && !can_safe_pull && !compare_default, |el| {
+                    el.child(
                         Button::new("req-hist-recompute")
-                            .secondary()
+                            .primary()
                             .with_size(Size::XSmall)
                             .icon(LucideIcon::Sparkles)
                             .label("增量同步")
+                            .disabled(overlay.design_sync_in_progress)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_incremental_design_recompute(window, cx);
                             })),
                     )
+                })
+                .child(
+                    Button::new("req-hist-tools")
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Ellipsis)
+                        .tooltip("变更记录工具")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let app = app_weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(if probing { "探测中" } else { "刷新探测" })
+                                    .disabled(probing)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(app) = app.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.check_external_proposal_drift(true, cx);
+                                            });
+                                        }
                 }),
+        );
+                            if has_active_change && !explore_pending {
+                                let app = app_weak.clone();
+                                menu = menu.item(PopupMenuItem::new("影响探索").on_click(
+                                    move |_, window, cx| {
+                                        if let Some(app) = app.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                let choice =
+                                                    this.amend_explore_session_choice_for(ws_id);
+                                                this.trigger_external_drift_explore_with_choice(
+                                                    choice, window, cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ));
+                            }
+                            if has_active_change && is_drifted {
+                                let app = app_weak.clone();
+                                menu = menu.item(PopupMenuItem::new("标记已同步").on_click(
+                                    move |_, _, cx| {
+                                        if let Some(app) = app.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.confirm_mark_design_synced(cx);
+                                            });
+                                        }
+                                    },
+                                ));
+                            }
+                            if has_active_change && is_drifted && (can_safe_pull || compare_default) {
+                                let app = app_weak.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("增量同步")
+                                        .disabled(design_sync_in_progress)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(app) = app.upgrade() {
+                                                app.update(cx, |this, cx| {
+                                                    this.trigger_incremental_design_recompute(window, cx);
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                ),
         );
 
     let mut scroll_col = v_flex()
@@ -1637,7 +1705,7 @@ fn render_history_subtab(
 
     render_dual_pane_workspace(
         list_title,
-        Some(header_extra),
+        None,
         list_body,
         detail_pane,
         theme,
@@ -1699,7 +1767,7 @@ fn render_probe_status_card(
                 div()
                     .text_xs()
                     .text_color(tokens.text_secondary)
-                    .child("点击左侧列表顶部的「刷新探测」可检查远端上游分支与默认分支的需求更新。"),
+                    .child("通过「···」中的「刷新探测」可检查远端上游分支与默认分支的需求更新。"),
             )
             .into_any_element();
     };
@@ -1759,7 +1827,7 @@ fn render_probe_status_card(
                 .text_xs()
                 .text_color(tokens.info.fg)
                 .child(format!(
-                    "远端 {ref_lbl} 存在更新（领先 {} 个提交），可点击「同步默认分支」同步提案",
+                    "远端 {ref_lbl} 有 {} 个提案更新提交，可查看差异后决定是否同步",
                     probe.default_branch_behind_count
                 )),
         );
