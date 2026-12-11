@@ -16,7 +16,7 @@
 - **THEN** 列表严格按 `created_at_unix` 倒序稳定排列，活跃行非悬停右侧常驻弱化等宽 `@agent_name`，悬停时展示 `标题 (@agent_name · Provider · 模型)` Tooltip 首行
 
 ### Requirement: 主画布统一设置中心与全配置项收口
-系统 MUST 通过 `ArbiterApp.active_global_view: Option<GlobalCanvasView>` 在主内容区全画布承载统一「设置中心」（左侧 7 分组导航 + 右侧内容区：`通用与外观`、`终端与快捷键`、`Agent 与协同`、`供应商与网关`、`LSP 语言服务`、`同步与备份`、`关于与更新`）；切换全局视图时 MUST 保留当前工作区 `MainTab` 记忆，`⌘,` 与 macOS 菜单栏入口 MUST 精准直达对应设置分组。
+系统 MUST 通过 `ArbiterApp.active_global_view: Option<GlobalCanvasView>` 在主内容区全画布承载统一「设置中心」（左侧 7 分组导航 + 右侧内容区：`通用与外观`、`终端与快捷键`、`Agent 与协同`、`供应商与网关`、`LSP 语言服务`、`同步与备份`、`关于与更新`；其中「通用与外观」仅保留应用内弹窗与提示音开关并移除不可跳转的系统通知开关，「终端与快捷键」包含默认开启的「智能合并跨行复制」开关）；切换全局视图时 MUST 保留当前工作区 `MainTab` 记忆，`⌘,` 与 macOS 菜单栏入口 MUST 精准直达对应设置分组。
 
 #### Scenario: 按快捷键与菜单直达设置中心并无损切回工作区
 - **WHEN** 用户在看板「开发」Tab 下按下 `⌘,` 打开设置中心切换至「终端与快捷键」，修改配置后再点击顶栏「看板」或侧栏当前工作区

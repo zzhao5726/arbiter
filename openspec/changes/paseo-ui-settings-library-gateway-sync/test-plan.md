@@ -21,23 +21,39 @@
 | TC-W1-06 | 旧内置 TOML 按 13 款能力档案回填、显式 `""` 关闭与版本/特征守卫 | 准备旧 `claude.toml`（无 `side_chat_*`）、旧 `codex.toml`（0.114.0）、Wave 1 其他 11 款旧 TOML、`opencode.toml`（显式 `""`）、`pi.toml`（`"/btw"` 无确认模式）与低版本模拟 | 启动 Arbiter 读取 `providers/*.toml` 并对上述 Agent 触发选区旁聊 | 13 款内置均按 `builtin_side_chat_profiles` 回填（实测达标款含 `side_chat_min_version` + `SingleFrameBracketedCr` + `side_chat_confirm_patterns`；未达标/低版本保守 `DrawerOnly`）；显式 `""` 禁用不覆写；缺确认模式 `pi.toml` 兜底抽屉 |
 | TC-W1-07 | 缺确认特征/`DrawerOnly`/超 4096B/突变零写入与裸 Busy 禁误判确认 | 准备缺 `side_chat_confirm_patterns` 或 `DrawerOnly` Agent、超 `4096B` 选区、`WaitingApproval`、`alt_screen`、`@claude-1`（模拟写后仅裸 Busy+普通回显或 `Unknown command`） | 1. 对缺确认特征/`DrawerOnly`/低版本、无 `BRACKETED_PASTE`、`alt_screen` 及超 `4096B` 选区触发直通与回流<br>2. 在 `Idle` 写前 180ms 窗口键入或切审批态<br>3. 模拟写出后仅见裸 `Busy` 无 `side_chat_confirm_patterns` 命中、命中 `side_chat_error_patterns` 或 2s 超时 | 1 与 2 均 0 字节写入 PTY 转抽屉（回流无强发入口）；3 中即使终端进 `Busy` 或普通回显只要未匹配专属确认特征或见报错即标 `DeliveryUncertain` 告警核查并绝不重发 |
 | TC-W1-08 | LSP 迁入设置中心后 Java/JDK 21 双守卫与过期探测回归 | 设置中心「LSP 语言服务」页同时触发 `JavaJdk21` 与 `Lang(Java)` | 并发执行 `install_jdk21` 与 `install_jdtls`（`JDK 21` 先落盘 `selected_java_home`），期间尝试点选覆盖控件及制造过期探测 | `execute_lsp_plan_task(Java)` 复核双守卫不误清 `selected_java_home`；`install_jdk21` 不写脏 `lsp_version_status.json`；`started_java_epoch` 与 `java_lsp_check_seq` 有效拦截过期探测覆写 |
+| TC-W1-09 | 全局通知与决策队列上下文补全、同会话去噪及下线 `osascript` 系统通知 | 存在多个均含「默认」工作区的不同项目及各自终端会话；另备含旧 `system_notifications` 字段的 `app-prefs.json` | 1. 触发后台不同项目「默认」工作区审批阻塞与连续完成通知，并聚焦其中一终端触发完成<br>2. 检查设置页「通用与外观」与通知抽屉/决策队列展示，并验证是否调用 `osascript` | 决策队列与通知卡片清晰展示 `项目名 / 工作区名 · @agent` 与会话标题，正文为终端末尾有效输出摘录（不重复显示「默认」）；同终端连续未读完成原地合并去噪，聚焦当前终端抑制弹窗/提示音打扰；不调用 `osascript` 系统桌面通知且设置页已移除「系统通知」开关；旧 `app-prefs.json` 兼容加载 |
+| TC-W1-10 | 交付归档结果成功态默认折叠与过时提示收起 | 工作区存在未记录建树基准提示，准备归档成功与失败对比场景 | 1. 归档前观察黄色「未记录建树基准」提示与 Tooltip<br>2. 执行 OpenSpec 归档至全部成功，点击某仓库「查看日志 ▸」，再对比部分仓库归档失败场景 | 未归档前压缩为单行短文案且 Tooltip 含详因；成功态默认折叠英文 CLI 原始日志仅显紧凑摘要、知识路径与同步计数，点击可按需展开；失败态默认展开错误详情；归档全部成功后自动收起黄色「未记录建树基准」确认条并更新顶部已归档状态与说明 |
 
-任务 3.5 本机版本探测（2026-12-11）
+### 任务 3.5 版本与 PTY 核验记录（2026-12-11）
 
-| 探测范围 | 本机结果 | 原生旁聊状态 |
-| :--- | :--- | :--- |
-| `agy`、`codex`、`opencode`、`cursor-agent`、`grok` | 分别为 `1.5.28`、`0.177.0`、`1.19.6`、`2026.12.02-5c6ebdc`、`1.0.106` | 已读取版本。PTY 单帧、专属消费回执和主会话草稿隔离待验，保持 `DrawerOnly` |
-| `copilot`、`qwen`、`kimi`、`kiro`、`droid`、`mimo`、`hermes` | 当前 `PATH` 未找到可执行文件 | 待在具备对应 CLI 的环境完成 PTY 验收，保持 `DrawerOnly` |
+在独立临时工作目录和 PTY 中，待空闲后单次写入 `ESC[200~/btw <固定短问题>ESC[201~CR`，观察 2 秒。Grok Inline 通过单帧旁聊确认，其他待核验档案继续使用 `DrawerOnly`。
+
+| Provider | 本机版本 | PTY 核验结果 | 上游命令证据 |
+| :--- | :--- | :--- | :--- |
+| `agy` | `1.5.29`，前次 `1.5.28` | 以 `altScreenMode=never` 进入空闲会话，单帧写入 67 字节。2 秒内仅见回显及 `Thinking... (Enter/Esc to cancel)`。延长观察后收到旁聊回答及 `Tab to expand · Enter/Esc to dismiss`，超出门限 | [CLI 命令](https://antigravity.google/docs/cli/reference/)、[渲染模式](https://antigravity.google/docs/settings/) |
+| `codex` | PATH 为 `0.177.1`，独立安装目录另验 `0.177.0` | `0.177.1` 使用可写隔离配置及本地模拟模型服务。已有主对话时单帧命中 `Side 1/1 from main thread`，但新会话报 `'/side' is unavailable until the current conversation has started. Send a message first, then try /side again.`，并在输入框留下问题文本。当前门禁无法区别这两个空闲状态 | [0.114.0 命令表无 /btw](https://github.com/openai/codex/blob/rust-v0.114.0/codex-rs/tui/src/slash_command.rs)、[后续加入 /btw 别名的 PR](https://github.com/openai/codex/pull/23592) |
+| `opencode` | 早期探测值 `1.19.6`，本轮未定位可执行文件 | 待复核版本并验证单帧 | [1.19.6 发布页](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)、[OpenCode TUI 命令](https://opencode.ai/docs/cli/tui) |
+| `cursor-agent` | `2026.12.02-5c6ebdc` | 将 Socket 和会话数据重定向至隔离目录后进入 Ask 会话。单帧写入 67 字节，2 秒内仅见 `→ /btw …` 回显，无专属回执 | [Cursor CLI /btw 发布公告](https://cursor.com/changelog/04-14-26) |
+| `copilot` | 未定位可执行文件 | 待实测 | [GitHub Copilot CLI 命令](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
+| `qwen` | 未定位可执行文件 | 待实测 | [Qwen Code CLI 命令](https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/) |
+| `kimi` | 未定位可执行文件 | 待实测 | [Kimi Code CLI 交互指南](https://github.com/MoonshotAI/kimi-cli/blob/main/docs/en/guides/interaction.md) |
+| `kiro`（`kiro-cli`） | 未定位可执行文件 | 待实测。Crew Side Chat 文档不足以确认独立 CLI 可单帧消费 | [独立 CLI 命令](https://kiro.dev/docs/cli/reference/slash-commands/)、[Crew Side Chat](https://kiro.dev/changelog/crew/0-7/) |
+| `droid` | 未定位可执行文件 | 待实测 | [Droid CLI 命令](https://docs.factory.com/droid-cli/cli-reference) |
+| `grok` | `1.0.106` | 两次在 `--no-alt-screen` 的空白新会话单帧写入 67 字节，独立显示 `╭─ /btw … [Esc]╮` 与 `Answering…`，2 秒内无报错，120 列回放通过 Arbiter 同款 Alacritty 终端解析。普通消息未出现旁聊面板，未知命令返回 `Unknown command:`，另一次旁聊触发服务端 `You are sending requests too quickly` 并纳入否定规则。默认备用屏幕继续零写入，存量 TOML 中已声明的旁聊配置继续优先 | [Grok Build 原生命令](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/04-slash-commands.md) |
+| `mimo` | 未定位可执行文件 | 待实测 | [MiMo Code /btw 上游实现讨论](https://github.com/XiaomiMiMo/MiMo-Code/pull/2051) |
+| `hermes` | 未定位可执行文件 | 待实测 | [Hermes Agent CLI 命令](https://hermesagent.com/docs/reference/slash-commands) |
 
 ## 3. Wave 2：PTY 终端内核与原生级渲染强化验收
 
 | 用例编号 | 场景 | 前置条件 | 操作步骤 | 预期结果 |
 | :--- | :--- | :--- | :--- | :--- |
-| TC-W2-01 | 鼠标全透传、Kitty 协议与 DEC 1004 | 终端内运行 `vim` / `htop` / Claude Code | 1. 开启鼠标模式下直接点击与拖拽分栏，再按住 `Shift` 拖选文本<br>2. 在开启 Kitty 协议的 CLI 中按 `Shift+Enter` 与 `Ctrl+I`<br>3. 切换焦点观察终端 | 无 `Shift` 鼠标操作完整透传 SGR 1006，按 `Shift` 回退本地选区；`Shift+Enter` 发 `\x1b[13;2u` 不误提交；焦点切换时 PTY 收到 `\x1b[I` / `\x1b[O` |
+| TC-W2-01 | 鼠标透传、Kitty 协议与 DEC 1004 | Shell 窗格运行开启鼠标追踪的 `vim` / `htop`，另开启鼠标追踪的 Agent TUI | 1. 在 Shell 内点击、拖拽和右击，在 Agent 窗格按住 `Shift` 拖选后普通右击，再试 `Option/Alt + 右击`<br>2. 在开启 Kitty 协议的 CLI 中按 `Shift+Enter` 与 `Ctrl+I`<br>3. 切换焦点观察终端 | Shell 鼠标操作正常透传，Agent 普通右击保留选区并可打开「选区旁聊」，组合右击透传普通右键；`Shift+Enter` 发 `\x1b[13;2u` 不误提交；焦点切换时 PTY 收到 `\x1b[I` / `\x1b[O` |
 | TC-W2-02 | OSC 7/8/9;4/133、零配置 Shell Integration 与动态主题色 | 默认 `zsh` 未手改 `~/.zshrc` | 1. 新建交互式 `zsh` 执行 `cd src`（验证 OSC 7）并输出长列表与 `OSC 8` 超链接、`OSC 9;4;1;50` 进度条、`false`（触发失败退出码）<br>2. 按 `⌘↑` 回跳命令块<br>3. 切亮色终端主题并运行 TUI `OSC 10/11` 查询 | `~/.zshrc` 未被修改；`OSC 8` 优先高亮点击打开；`cd` 后相对路径 `./main.rs:1` 精准解析；窗格顶缘与侧栏呈现 50% 进度条；`⌘↑` 跳至上一命令块；亮色主题下 `OSC 10/11` 返回亮色真实 RGB |
 | TC-W2-03 | 零宽字符、Shaping 缓存、Minimum Contrast 与样式/光标 | 输出含 ZWJ Emoji、组合音标、低对比度灰字与 SGR 4:3 波浪线 | 1. 执行高吞吐日志输出观察 CPU 占用<br>2. 开启 Minimum Contrast `3.0` 与自定义字体/连字<br>3. 观察块状光标覆盖字符与方框绘制 | ZWJ Emoji 与组合字符完整无截断；暗灰字自动提亮至清晰可读；波浪/双/虚下划线及独立颜色准确；反色块光标清晰可读；Box-Drawing 无缝对齐 |
 | TC-W2-04 | 滚动防打断、多行粘贴防护、防误关与广播红框 | 1. 终端正在输出且上翻至 `display_offset > 0`<br>2. 打开双屏分栏 | 1. 上翻回看历史同时后台持续输出，再按键盘输入<br>2. 在普通 Shell 粘贴 3 行命令<br>3. 开启多终端广播输入<br>4. 尝试关闭正在执行 `sleep 30` 的终端 | 上翻历史期间视口锁死不跳底，按键后按开关回底；多行粘贴弹出二次确认；广播输入开启时窗格周围强显醒目红框与状态告警条；关闭运行中子进程终端弹出二次确认 |
 | TC-W2-05 | Kitty 5 位依赖组合、功能键表与 OSC 52 约束回归 | 分别开启 Kitty bit 0、bit 0+1、bit 1+3、仅 bit 4 与 bit 3+4 的 TUI；另备后台 B 与活跃 A | 1. 在各协商组合下按及松开 `a`、普通 `Enter`、`Shift+Enter`、方向键 `Up` 与非 macOS `Ctrl+Shift+F`/`Ctrl+=`<br>2. 后台 B 与活跃 A 分别输出 `OSC 52`（含 `Selection` 与 `>1MB` 载荷） | 应用快捷键优先放行；bit 0+1 下普通 `Enter` 无释放而 `Up` 发 `\x1b[1;1:3A`；bit 1+3 下普通 `Enter` 释放发 `\x1b[13;1:3u` 且 `Up` 仍走功能键表非 CSI u；仅 bit 4 无效果，bit 3+4 附加关联码位；`Selection` 与 `>1MB` 忽略且后台不污染剪贴板 |
+| TC-W2-06 | 终端中英混排、跨 Span 链接、光标与 IME 预编辑网格列对齐 | 终端内输出中英文混排文本及带 `OSC 8` 超链接/样式切换行 | 1. 在中文字符后点击定位、开启 IME 输入中文预编辑并切换光标位置<br>2. 鼠标点击或框选混排字符与跨 Span 链接 | 中文与光标、IME 预编辑及跨 Span 链接之间无异常大段空白，非 ASCII/宽字符精准锚定 `col * cell_w`；鼠标点击与框选列位准确且保持行级 LRU 缓存高命中收益 |
+| TC-W2-07 | 终端跨行复制保守智能合并、原样复制开关与宽字符起点选区对齐 | 终端内 TUI 将自然语言一句话自行折为两行（行尾无 `WRAPLINE`）；另有代码块围栏、列表与全角汉字文本 | 1. 默认 `⌘C` 分别复制 TUI 软折行与代码块/列表，再通过右键「原样复制（保留换行）」与 `⌘⇧C` 复制软折行，并在「设置 → 终端与快捷键」切换「智能合并跨行复制」开关<br>2. 使选区起点精确落于全角汉字右半 `WIDE_CHAR_SPACER` 占位格并复制 | 默认 `⌘C` 自动合并软折行并剥离续行公共左缩进（CJK 直接拼接、ASCII 补单空格），代码块/列表保留换行；原样复制与关闭开关后保留物理换行；起点落于全角右半占位格时复制结果包含完整首字不丢字 |
 
 ## 4. Wave 3：资源库五件套与纯文件记忆引擎验收
 

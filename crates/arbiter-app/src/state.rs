@@ -86,6 +86,7 @@ use arbiter_plugin::{
     sync_proposal_from_git_ref, sync_proposal_to_target_repos, amend_explore_summary_file_path,
     RepoValidateTarget, validate_openspec_workspace_ex, workspace_session_match_score,
 };
+use arbiter_swarm::flow::ArchiveSource;
 use arbiter_swarm::{
     AgentRole, AgentState, BugKind, BugRecord, BugReqChangeSource, BugReqChangeStatus, BugSeverity,
     CriticOutcome, DeliveryRecord, FlowCheckItem, FlowCheckKind, FlowCheckStatus, FlowMode,
@@ -1676,6 +1677,8 @@ pub struct TerminalPrefsConfig {
     #[serde(default)]
     pub copy_on_select: bool,
     #[serde(default = "default_true")]
+    pub smart_copy_unwrap: bool,
+    #[serde(default = "default_true")]
     pub scroll_on_keystroke: bool,
     #[serde(default = "default_true")]
     pub shell_integration: bool,
@@ -1724,6 +1727,7 @@ impl Default for TerminalPrefsConfig {
             cursor_blink: true,
             option_as_meta: OptionAsMeta::None,
             copy_on_select: false,
+            smart_copy_unwrap: true,
             scroll_on_keystroke: true,
             shell_integration: true,
             confirm_close_active: true,
@@ -1790,8 +1794,6 @@ pub struct AppPrefsConfig {
     pub notification_popup: bool,
     #[serde(default = "default_true")]
     pub notification_sound: bool,
-    #[serde(default = "default_true")]
-    pub system_notifications: bool,
     #[serde(default)]
     pub decision_queue_hotkey: String,
 }
@@ -1803,7 +1805,6 @@ impl Default for AppPrefsConfig {
             interface_font_size: None,
             notification_popup: true,
             notification_sound: true,
-            system_notifications: true,
             decision_queue_hotkey: String::new(),
         }
     }
@@ -1882,7 +1883,11 @@ pub fn save_model_pricing(cfg: &ModelPricingConfig) -> anyhow::Result<()> {
 #[allow(dead_code)]
 pub struct DecisionQueueItem {
     pub workspace_id: Uuid,
+    #[serde(default)]
+    pub project_name: Option<String>,
     pub workspace_name: String,
+    #[serde(default)]
+    pub session_title: Option<String>,
     pub agent_name: String,
     pub provider_id: String,
     pub state: AgentState,
@@ -1942,6 +1947,12 @@ pub struct AppNotification {
     pub body: String,
     #[serde(default)]
     pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub session_title: Option<String>,
     #[serde(default)]
     pub agent_name: Option<String>,
     pub created_at_unix: u64,
@@ -3191,6 +3202,7 @@ pub struct ArbiterApp {
     pub running_check_ids: HashSet<String>,
     pub ship_commit_inputs: HashMap<(WorkspaceId, String), Entity<InputState>>,
     pub last_archive_report: Option<WorkspaceArchiveReport>,
+    pub archive_report_expanded_logs: HashSet<String>,
     pub force_delete_ws_confirm: Option<ForceDeleteWorkspacePrompt>,
     pub busy_git_repos: HashSet<String>,
     pub busy_archive_ws: HashSet<WorkspaceId>,
@@ -4707,6 +4719,7 @@ impl ArbiterApp {
             running_check_ids: HashSet::new(),
             ship_commit_inputs: HashMap::new(),
             last_archive_report: None,
+            archive_report_expanded_logs: HashSet::new(),
             force_delete_ws_confirm: None,
             busy_git_repos: HashSet::new(),
             busy_archive_ws: HashSet::new(),
@@ -6034,6 +6047,7 @@ impl ArbiterApp {
             self.openspec_selected_change = flow_cfg.active_change.clone();
             self.new_req_selected_spec_root = None;
             self.last_archive_report = None;
+            self.archive_report_expanded_logs.clear();
             self.tasks_checks_expanded = false;
             self.stage_history_expanded = false;
             self.pending_repo_remove_confirm = None;
@@ -17362,6 +17376,7 @@ impl ArbiterApp {
         self.archive_modal_confirm_step = ArchiveConfirmStep::default();
         self.archive_irreversible_executed = false;
         self.last_archive_report = None;
+        self.archive_report_expanded_logs.clear();
         self.show_baseline_restore_confirm = false;
         self.baseline_restore_preview = None;
         if self
@@ -17448,6 +17463,7 @@ impl ArbiterApp {
         self.archive_modal_confirm_step = ArchiveConfirmStep::default();
         self.archive_irreversible_executed = false;
         self.last_archive_report = None;
+        self.archive_report_expanded_logs.clear();
         self.show_baseline_restore_confirm = false;
         self.baseline_restore_preview = None;
         if self
@@ -20859,6 +20875,7 @@ impl ArbiterApp {
             kind,
             actor: "user".to_string(),
             note: note.into(),
+            archive_source: None,
         };
         if let Err(e) = self.hub.flow_record_stage_event(ws_id, event) {
             self.set_notice(true, format!("记录阶段流转事件失败: {e:#}"), cx);
@@ -25120,7 +25137,10 @@ impl ArbiterApp {
         if focus_archive {
             self.deliver_drawer_tab = DeliverDrawerTab::Archive;
             let already_archived = self.has_executed_irreversible_archive_action()
-                || crate::board::is_overlay_archived(&self.hub.flow_get_overlay(ws_id));
+                || self.is_workspace_archive_completed(
+                    &self.hub.flow_get_overlay(ws_id),
+                    &self.hub.workspace_flow_config(ws_id),
+                );
             self.archive_modal_confirm_step = if already_archived {
                 ArchiveConfirmStep::ArchivedPushed
             } else {
@@ -25313,6 +25333,17 @@ impl ArbiterApp {
                         .iter()
                         .any(|x| x.ok && (x.archive_branch.is_some() || x.mr_url.is_some()))
             })
+    }
+
+    pub(crate) fn is_workspace_archive_completed(
+        &self,
+        overlay: &FlowRuntimeOverlay,
+        cfg: &WorkspaceFlowConfig,
+    ) -> bool {
+        self.last_archive_report
+            .as_ref()
+            .is_none_or(|report| report.all_ok)
+            && crate::board::is_overlay_archived(overlay, cfg)
     }
 
     /// 切换阶段交付自动 AI 生成提交说明开关并持久化至 `editor-prefs.json`
@@ -25759,6 +25790,12 @@ impl ArbiterApp {
         if self.busy_git_repos.contains(&repo_name) {
             return;
         }
+        let Some(ws_id) = self.active_workspace_id else {
+            return;
+        };
+        let cfg = self.hub.workspace_flow_config(ws_id);
+        let original_spec_root = cfg.spec_root;
+        let original_active_change = cfg.active_change;
         let proj_opt = self.active_project();
         let ws_opt = self.active_workspace();
         let mounted = ws_opt.as_ref().and_then(|w| {
@@ -25769,6 +25806,8 @@ impl ArbiterApp {
             self.resolve_repo_effective_archive_target(&repo_name, mounted, proj_opt.as_ref());
         let repo_name_bg = repo_name.clone();
         self.busy_git_repos.insert(repo_name.clone());
+        self.last_archive_report = None;
+        self.archive_report_expanded_logs.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -25787,30 +25826,49 @@ impl ArbiterApp {
                         target_base_branch: eff_branch,
                         target_base_origin: eff_origin,
                     };
-                    archive_openspec_repo_with_branch_and_mr(&input)
+                    archive_openspec_repo_with_branch_and_mr(&input).unwrap_or_else(|err| {
+                        arbiter_plugin::RepoArchiveResult {
+                            repo_name: input.repo_name,
+                            change_dir_name: input.change_slug,
+                            is_spec_hub: input.is_spec_hub,
+                            ok: false,
+                            message: format!("{err:#}"),
+                            source_branch: None,
+                            archive_branch: None,
+                            knowledge_path: None,
+                            mr_url: None,
+                        }
+                    })
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_git_repos.remove(&repo_name);
-                match res {
-                    Ok(item) => {
-                        let summary = item.message.clone();
-                        let item_ok = item.ok;
-                        app.last_archive_report = Some(WorkspaceArchiveReport {
-                            all_ok: item_ok,
-                            results: vec![item],
-                        });
-                        if item_ok {
-                            app.archive_irreversible_executed = true;
-                            app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
-                        }
-                        app.refresh_openspec_snapshot(cx);
-                        app.refresh_rail_spec_overview(cx);
-                        app.refresh_diffs(cx);
-                        app.set_notice(false, format!("[{repo_name}] {summary}"), cx);
-                    }
-                    Err(e) => app.set_notice(true, format!("[{repo_name}] 归档失败: {e:#}"), cx),
+                let cfg = app.hub.workspace_flow_config(ws_id);
+                if app.active_workspace_id != Some(ws_id)
+                    || cfg.spec_root != original_spec_root
+                    || cfg.active_change != original_active_change
+                {
+                    cx.notify();
+                    return;
                 }
+                let item_ok = res.ok;
+                app.last_archive_report = Some(WorkspaceArchiveReport {
+                    all_ok: item_ok,
+                    results: vec![res],
+                });
+                if item_ok {
+                    app.archive_irreversible_executed = true;
+                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
+                }
+                app.refresh_openspec_snapshot(cx);
+                app.refresh_rail_spec_overview(cx);
+                app.refresh_diffs(cx);
+                let status = if item_ok {
+                    "归档成功"
+                } else {
+                    "归档失败，请查看归档详情"
+                };
+                app.set_notice(!item_ok, format!("[{repo_name}] {status}"), cx);
                 cx.notify();
             });
         })
@@ -26383,6 +26441,12 @@ impl ArbiterApp {
         let flow_cfg = self.hub.workspace_flow_config(ws_id);
         let ws_opt = self.active_workspace();
         let proj_opt = self.active_project();
+        let original_spec_root = flow_cfg.spec_root.clone();
+        let original_active_change = flow_cfg.active_change.clone();
+        let archive_source = ArchiveSource {
+            spec_root: root.clone(),
+            change: change.clone(),
+        };
         let change_id = ws_opt
             .as_ref()
             .and_then(|w| w.worktree_spec())
@@ -26467,6 +26531,7 @@ impl ArbiterApp {
 
         self.busy_archive_ws.insert(ws_id);
         self.last_archive_report = None;
+        self.archive_report_expanded_logs.clear();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -26573,29 +26638,30 @@ impl ArbiterApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.busy_archive_ws.remove(&ws_id);
+                let mut cfg = app.hub.workspace_flow_config(ws_id);
+                if cfg.spec_root != original_spec_root || cfg.active_change != original_active_change {
+                    cx.notify();
+                    return;
+                }
+                let current = app.active_workspace_id == Some(ws_id);
                 let all_ok = report.all_ok;
-                app.last_archive_report = Some(report.clone());
                 if all_ok {
-                    app.archive_irreversible_executed = true;
-                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
-                    let _ = app.hub.flow_record_stage_event(
-                        ws_id,
-                        StageFlowEvent {
-                            timestamp: 0,
-                            stage: "archive".to_string(),
-                            from_step: 1,
-                            to_step: 2,
-                            kind: StageFlowKind::Advance,
-                            actor: "user".to_string(),
-                            note: format!(
-                                "完成 {} 个仓库 OpenSpec 归档与知识沉淀",
-                                report.results.len()
-                            ),
-                        },
-                    );
+                    let archive_event = StageFlowEvent {
+                        timestamp: 0,
+                        stage: "archive".to_string(),
+                        from_step: 1,
+                        to_step: 2,
+                        kind: StageFlowKind::Advance,
+                        actor: "user".to_string(),
+                        note: format!(
+                            "完成 {} 个仓库 OpenSpec 归档与知识沉淀",
+                            report.results.len()
+                        ),
+                        archive_source: Some(archive_source.clone()),
+                    };
+                    let _ = app.hub.flow_record_stage_event(ws_id, archive_event.clone());
                     // 非 Git 目录原地归档已移走 changes/<slug> 时重置为 Scratch；Git 分支归档保留原分支上下文
                     if !main_change_dir_check.is_dir() {
-                        app.openspec_selected_change = None;
                         app.board_validate_reports.remove(&ws_id);
                         app.board_req_dispatch_state.remove(&ws_id);
                         app.board_dispatch_state.remove(&ws_id);
@@ -26611,17 +26677,32 @@ impl ArbiterApp {
                         app.last_design_docs_sha256.retain(|(w, _), _| *w != ws_id);
                         app.last_validate_docs_sha256.remove(&ws_id);
                         app.last_change_dir_fingerprint.remove(&ws_id);
-                        app.board_selected_artifact_id = None;
-                        app.board_selected_artifact_file = None;
-                        let mut cfg = app.hub.workspace_flow_config(ws_id);
                         cfg.active_change = None;
                         cfg.mode = FlowMode::Scratch;
+                        cfg.spec_root = Some(archive_source.spec_root);
                         app.hub.set_workspace_flow_config(ws_id, cfg);
-                        app.archive_target_base_overrides.clear();
-                        app.cached_archive_base_probes.clear();
-                        app.busy_archive_ahead_recompute.clear();
-                        app.cached_archive_auto_bases.clear();
+                        // 原地归档后当前视图从 Scratch overlay 读取历史，也需保留完成记录。
+                        let _ = app.hub.flow_record_stage_event(ws_id, archive_event);
+                        if current {
+                            app.openspec_selected_change = None;
+                            app.board_selected_artifact_id = None;
+                            app.board_selected_artifact_file = None;
+                            app.archive_target_base_overrides.clear();
+                            app.cached_archive_base_probes.clear();
+                            app.busy_archive_ahead_recompute.clear();
+                            app.cached_archive_auto_bases.clear();
+                        }
                     }
+                }
+                if !current {
+                    app.refresh_rail_spec_overview(cx);
+                    cx.notify();
+                    return;
+                }
+                app.last_archive_report = Some(report.clone());
+                if all_ok {
+                    app.archive_irreversible_executed = true;
+                    app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
                     app.refresh_openspec_snapshot(cx);
                     app.refresh_rail_spec_overview(cx);
                     app.refresh_diffs(cx);
@@ -30422,6 +30503,9 @@ impl ArbiterApp {
         }
         let target_ws_id = self.active_workspace_id;
         let push_origin = self.capture_push_origin();
+        let archive_flow = target_ws_id
+            .filter(|_| matches!(push_origin, PushOrigin::Archive))
+            .map(|ws_id| self.hub.workspace_flow_config(ws_id));
         let label = match repo_filter.as_deref() {
             Some(r) => format!("正在推送 {r}..."),
             None => format!("正在推送 {} 个仓库...", targets.len()),
@@ -30465,6 +30549,13 @@ impl ArbiterApp {
                     .unwrap_or_default();
                 match push_origin {
                     PushOrigin::Archive => {
+                        let cfg = app.hub.workspace_flow_config(ws_id);
+                        if archive_flow.as_ref().is_some_and(|original| {
+                            cfg.spec_root != original.spec_root
+                                || cfg.active_change != original.active_change
+                        }) {
+                            return;
+                        }
                         if app.active_workspace_id == Some(ws_id) {
                             app.archive_irreversible_executed = true;
                             app.archive_modal_confirm_step = ArchiveConfirmStep::ArchivedPushed;
@@ -30479,6 +30570,7 @@ impl ArbiterApp {
                                 kind: StageFlowKind::StageDeliver,
                                 actor: "user".to_string(),
                                 note: format!("{target_label}推送 {ok_cnt} 个归档仓库至远端"),
+                                archive_source: None,
                             },
                         );
                     }
@@ -30499,6 +30591,7 @@ impl ArbiterApp {
                                 kind: StageFlowKind::StageDeliver,
                                 actor: "user".to_string(),
                                 note: format!("{target_label}推送 {ok_cnt} 个仓库至远端"),
+                                archive_source: None,
                             },
                         );
                     }
@@ -34673,7 +34766,7 @@ fn sync_bug_proposal_link_via_hub(
     }
 }
 
-fn same_normalized_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_normalized_path(a: &Path, b: &Path) -> bool {
     let ca = fs::canonicalize(a).unwrap_or_else(|_| normalize_lexical_path(a));
     let cb = fs::canonicalize(b).unwrap_or_else(|_| normalize_lexical_path(b));
     ca == cb
