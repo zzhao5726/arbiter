@@ -72,7 +72,10 @@ pub(crate) fn render_review_target_picker(
                             if let Some(ent) = w.upgrade() {
                                 ent.update(cx, |this, cx| {
                                     this.review_target = Some(n.clone());
-                                    this.activate_workspace_terminal(ws_id, Some(n.clone()));
+                                    this.active_terminal = Some(n.clone());
+                                    for t in this.hub.workspace_terminals(ws_id) {
+                                        t.set_focused(t.agent_name == n);
+                                    }
                                     cx.notify();
                                 });
                             }
@@ -642,13 +645,9 @@ pub fn render_code_view(
                                         .ghost()
                                         .with_size(Size::XSmall)
                                         .icon(LucideIcon::Settings)
-                                        .tooltip("配置 jdtls 与 JDK（设置中心 → LSP 语言服务）")
+                                        .tooltip("配置 jdtls 与 JDK（打开 LSP 语言服务管理中心）")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_settings_section(
-                                                crate::state::SettingsSection::Lsp,
-                                                window,
-                                                cx,
-                                            );
+                                            this.open_lsp_settings(window, cx);
                                         })),
                                 )
                             })
@@ -1921,7 +1920,7 @@ fn render_code_embedded_terminal(
         let agent_name = term.agent_name.clone();
         let term_view = app.ensure_terminal_view(ws_id, &term, cx);
         let fh = term_view.read(cx).focus_handle.clone();
-        term.set_focused(window.is_window_active() && fh.is_focused(window));
+        term.set_focused(fh.is_focused(window));
         div()
             .id("code-embedded-term-canvas")
             .flex_1()
@@ -2664,45 +2663,11 @@ pub(crate) fn render_code_editor_workspace(
                     .into_any_element()
             }
             OpenFileKind::Text => {
-                let editor_box = v_flex()
+                let editor_box = div()
                     .size_full()
                     .overflow_hidden()
                     .p_1()
-                    .child(h_flex().gap_2().pb_1()
-                        .child(Button::new("code-review-current-line").ghost().with_size(Size::XSmall).label("批注当前行")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                let row = app.code_editor.read(cx).cursor_position().line as usize;
-                                app.review_code_line(row, window, cx);
-                            })))
-                        .child(Button::new("code-review-drafts").ghost().with_size(Size::XSmall).label("评审草稿")
-                            .on_click(cx.listener(|app, _, window, cx| { app.open_inline_reviews(window, cx); })))
-                        .child(Button::new("code-side-chat").ghost().with_size(Size::XSmall).label("选区旁聊")
-                            .on_click(cx.listener(|app, _, window, cx| app.open_code_side_chat(window, cx)))))
-                    .child(div().flex_1().min_h(px(0.))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|app, event: &MouseDownEvent, window, cx| {
-                            if event.click_count != 1 || event.modifiers.modified() {
-                                return;
-                            }
-                            let editor = app.code_editor.read(cx);
-                            let bounds = editor.input_bounds();
-                            let Some(gutter_width) = editor.text_origin_offset() else { return };
-                            if !bounds.contains(&event.position)
-                                || event.position.x >= bounds.left() + gutter_width
-                            {
-                                return;
-                            }
-                            let Some(line_height) = editor.line_height() else { return };
-                            let display_y = event.position.y - bounds.top() - editor.scroll_offset().y;
-                            let display_row = (display_y / line_height).floor() as usize;
-                            let map = editor.display_map();
-                            if display_row < map.display_row_count() {
-                                let row = map.display_row_to_buffer_line(display_row);
-                                if map.buffer_line_to_display_row(row) == display_row {
-                                    app.review_code_line(row, window, cx);
-                                }
-                            }
-                        }))
-                        .child(Editor::new(&app.code_editor).h(gpui::relative(1.0))));
+                    .child(Editor::new(&app.code_editor).h(gpui::relative(1.0)));
 
                 match doc_preview_kind(&cur_path) {
                     Some(pkind) if app.doc_view_mode != DocViewMode::Source => {
@@ -3043,46 +3008,6 @@ pub(crate) fn render_code_editor_workspace(
     }
 
     right.into_any_element()
-}
-
-impl ArbiterApp {
-    fn review_code_line(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(workspace_id), Some(path)) = (self.active_workspace_id, &self.current_file) else {
-            return;
-        };
-        let (repo, rel_path) = self.workspace_relative_path(path);
-        let text = self.code_editor.read(cx).value();
-        let Some(line) = text.split('\n').nth(row) else { return };
-        self.begin_inline_review(
-            crate::state::InlineReviewDraft {
-                id: uuid::Uuid::new_v4(),
-                workspace_id,
-                repo,
-                rel_path,
-                start_line: row + 1,
-                end_line: row + 1,
-                snippet: line.trim_end_matches('\r').to_owned(),
-                comment: String::new(),
-                created_at_unix: crate::state::orca_now(),
-                diff_origin: None,
-            },
-            "",
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_code_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.code_editor.read(cx);
-        let selected = editor.selected_text().to_string();
-        if selected.trim().is_empty() { return; }
-        let text = editor.value();
-        let selection = editor.selected_range();
-        let start = text[..selection.start].rmatch_indices('\n').nth(20).map_or(0, |(i, _)| i + 1);
-        let end = text[selection.end..].match_indices('\n').nth(20).map_or(text.len(), |(i, _)| selection.end + i);
-        let context = text[start..end].to_owned();
-        self.open_side_chat(self.active_side_chat_target(), selected, context, window, cx);
-    }
 }
 
 fn read_filtered_entries(dir: &Path) -> Vec<(bool, String, PathBuf)> {

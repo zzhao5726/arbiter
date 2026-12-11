@@ -72,31 +72,6 @@ pub struct ResumeSpec {
     pub new_session_id_args: Vec<String>,
 }
 
-/// 旁聊（Side Chat）单帧直写提交模式（design §4.2.3）
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SideChatSubmitMode {
-    /// 仅走独立旁聊抽屉（fail-closed 默认：未通过单帧提交白名单绝不直写 PTY）
-    #[default]
-    DrawerOnly,
-    /// 单帧 Bracketed Paste + `\r` 直写主会话（须版本达标且具备专属确认特征）
-    SingleFrameBracketedCr,
-}
-
-/// 13 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案单条记录
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SideChatProfile {
-    /// 原生旁聊命令（13 款均为 `/btw`）
-    pub side_chat_command: &'static str,
-    /// 实测达标最低 CLI 版本（尚未核验为 None）
-    pub side_chat_min_version: Option<&'static str>,
-    pub side_chat_submit_mode: SideChatSubmitMode,
-    /// 专属 `/btw` 消费确认匹配特征（为空时禁止单帧直写）
-    pub side_chat_confirm_patterns: &'static [&'static str],
-    /// 无效指令/报错否定特征（命中即视为投递失败）
-    pub side_chat_error_patterns: &'static [&'static str],
-}
-
 /// 单 Provider 模型列表来源优先级策略
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -243,21 +218,6 @@ pub struct CliProvider {
     pub model_source_mode: ModelSourceMode,
     #[serde(default, deserialize_with = "deserialize_provider_models")]
     pub models: Vec<ProviderModelEntry>,
-    /// 原生旁聊命令（如 `/btw`）；`Some("")` 表示用户显式关闭，运行期强制独立抽屉
-    #[serde(default)]
-    pub side_chat_command: Option<String>,
-    /// 单帧直写达标最低 CLI 版本（如 `2.1.72`）
-    #[serde(default)]
-    pub side_chat_min_version: Option<String>,
-    /// 单帧直写提交模式（默认 `DrawerOnly` fail-closed）
-    #[serde(default)]
-    pub side_chat_submit_mode: SideChatSubmitMode,
-    /// 专属 `/btw` 消费确认匹配特征（为空时禁止单帧直写）
-    #[serde(default)]
-    pub side_chat_confirm_patterns: Vec<String>,
-    /// 无效指令/报错否定特征（如 "Unknown command"）
-    #[serde(default)]
-    pub side_chat_error_patterns: Vec<String>,
 }
 
 /// 判断指定 Provider 是否支持原生 Stop Hook 权威忙闲通知
@@ -284,7 +244,6 @@ fn default_true() -> bool {
 /// 工作区上下文与固定提示词配置（用于自动注入名称与模板变量渲染）
 #[derive(Debug, Clone, Default)]
 pub struct WorkspacePromptContext {
-    pub workspace_id: Option<String>,
     pub project_name: String,
     pub workspace_name: String,
     pub is_virtual: bool,
@@ -306,57 +265,12 @@ pub struct WorkspacePromptContext {
 /// 终端启动拼装产物
 #[derive(Debug, Clone)]
 pub struct LaunchCommand {
-    pub terminal_instance_id: Option<uuid::Uuid>,
     pub bin: String,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub approval_patterns: Vec<String>,
     pub use_first_message_hint: bool,
     pub first_message_prompt: Option<String>,
-    pub library_session_context: String,
-}
-
-/// 按真实项目归属编译只供当前 Provider 读取的规则和记忆。
-pub fn build_library_session_context(provider_id: &str, workspace: &WorkspacePromptContext) -> String {
-    use arbiter_library::assets::LibraryAssets;
-    use arbiter_library::memory::{DEFAULT_DIGEST_BUDGET, MemoryAudience, MemoryStore, project_key};
-    use arbiter_library::{LibraryLayout, PathCtx};
-
-    let root = Path::new(&workspace.root_dir);
-    if provider_id == "shell" || !root.is_absolute() || !root.is_dir() {
-        return String::new();
-    }
-    let layout = LibraryLayout::discover();
-    if !layout.root().is_dir() {
-        return String::new();
-    }
-    let key = match project_key(root) {
-        Ok(key) => key,
-        Err(error) => {
-            eprintln!("[arbiter-plugin] 解析资源库项目根失败: {error:#}");
-            return String::new();
-        }
-    };
-    let mut sections = Vec::new();
-    match LibraryAssets::new(layout.clone()).session_rules(&PathCtx::new(root), Some(&key), provider_id) {
-        Ok(rules) if !rules.is_empty() => sections.push(format!("[Arbiter 会话规则]\n{rules}")),
-        Ok(_) => (),
-        Err(error) => eprintln!("[arbiter-plugin] 加载会话规则失败: {error:#}"),
-    }
-    let audience = MemoryAudience { project_key: Some(&key), agent_id: Some(provider_id) };
-    let memory = MemoryStore::new(layout);
-    match memory.session_context_enabled(audience.project_key, audience.agent_id) {
-        Ok(true) => match memory.compile_memory_digest(audience, DEFAULT_DIGEST_BUDGET) {
-            Ok(memory) if !memory.digest.is_empty() => {
-                sections.push(format!("[Arbiter 记忆]\n{}", memory.digest));
-            }
-            Ok(_) => (),
-            Err(error) => eprintln!("[arbiter-plugin] 编译记忆摘要失败: {error:#}"),
-        },
-        Ok(false) => (),
-        Err(error) => eprintln!("[arbiter-plugin] 读取会话记忆设置失败: {error:#}"),
-    }
-    sections.join("\n\n")
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,58 +279,6 @@ struct PreLaunchOutput {
     env: HashMap<String, String>,
     #[serde(default)]
     args: Vec<String>,
-}
-
-/// 13 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案表（design §4.2.3）
-///
-/// 仅 `claude` 基线（`>= 2.1.72`）已实测达标，直接启用 `SingleFrameBracketedCr`
-/// 与专属确认/报错特征；其余 12 款随任务 `3.5` 在 Wave 1 逐款核验后写入版本门限
-/// 与专属特征并达标启用，核验前一律保守 `DrawerOnly`（fail-closed 零写入兜底），严禁盲开。
-pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatProfile> {
-    static PROFILES: OnceLock<HashMap<&'static str, SideChatProfile>> = OnceLock::new();
-    PROFILES.get_or_init(|| {
-        // 未核验兜底档案：预置 `/btw` 命令，但保持 DrawerOnly 且确认/报错特征为空
-        let pending = SideChatProfile {
-            side_chat_command: "/btw",
-            side_chat_min_version: None,
-            side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
-            side_chat_confirm_patterns: &[],
-            side_chat_error_patterns: &[],
-        };
-        let mut profiles = HashMap::new();
-        // 基线已验证：claude >= 2.1.72 支持 `/btw` 浮层旁问，单帧直写达标启用
-        profiles.insert(
-            "claude",
-            SideChatProfile {
-                side_chat_command: "/btw",
-                side_chat_min_version: Some("2.1.72"),
-                side_chat_submit_mode: SideChatSubmitMode::SingleFrameBracketedCr,
-                // `/btw` 旁问浮层专属消费信号（任务 3.5 实测后可微调）
-                side_chat_confirm_patterns: &["Side question", "side question"],
-                // 旧版把 `/btw` 当未知 skill/命令拒绝，或按普通文本执行的报错
-                side_chat_error_patterns: &["no such skill", "unknown skill", "Unknown command"],
-            },
-        );
-        // 其余 12 款待任务 3.5 在 Wave 1 逐款核验（含 codex：0.114.0 上游无 `/btw`，
-        // `/btw` 别名于 2026-05-20 PR #23592 才合入，核验前严格保持 DrawerOnly）
-        for id in [
-            "agy",
-            "codex",
-            "opencode",
-            "cursor-agent",
-            "copilot",
-            "qwen",
-            "kimi",
-            "kiro",
-            "droid",
-            "grok",
-            "mimo",
-            "hermes",
-        ] {
-            profiles.insert(id, pending.clone());
-        }
-        profiles
-    })
 }
 
 /// 确保默认内置 CLI Provider TOML 已释放到 providers 目录，并加载所有 Provider
@@ -589,43 +451,6 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 provider.compact_cmd = def.compact_cmd.clone();
                 dirty = true;
             }
-        }
-        // 存量 TOML `side_chat_*` 缺键回填（design §4.2.3 四条加载优先级）：
-        // 1) 显式非空 `side_chat_command` 最高优先级生效（缺 submit_mode / 确认特征时
-        //    由 serde 默认兜底为 DrawerOnly + 空特征）；2) 显式 `""` 表示用户关闭，禁止回填覆写；
-        // 3) 任一 `side_chat_*` 键缺失的旧内置配置按 `builtin_side_chat_profiles` 回填并写回；
-        // 4) 自定义第三方 Provider 缺键保持 None + DrawerOnly 兜底独立抽屉。
-        let declared_side_chat = match toml::from_str::<toml::Value>(&raw) {
-            Ok(v) => v.as_table().is_some_and(|t| {
-                [
-                    "side_chat_command",
-                    "side_chat_min_version",
-                    "side_chat_submit_mode",
-                    "side_chat_confirm_patterns",
-                    "side_chat_error_patterns",
-                ]
-                .iter()
-                .any(|k| t.contains_key(*k))
-            }),
-            Err(_) => false,
-        };
-        if !declared_side_chat
-            && let Some(profile) = builtin_side_chat_profiles().get(provider.id.as_str())
-        {
-            provider.side_chat_command = Some(profile.side_chat_command.to_string());
-            provider.side_chat_min_version = profile.side_chat_min_version.map(str::to_string);
-            provider.side_chat_submit_mode = profile.side_chat_submit_mode;
-            provider.side_chat_confirm_patterns = profile
-                .side_chat_confirm_patterns
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            provider.side_chat_error_patterns = profile
-                .side_chat_error_patterns
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            dirty = true;
         }
         if dirty {
             let _ = save_provider_toml(providers_dir, &provider);
@@ -1318,10 +1143,6 @@ pub fn build_launch_command_with_model_and_effort(
         push_effort_args(&mut args, flag, effort);
     }
     let mut env = provider.env.clone();
-    env.insert("ARBITER_PROVIDER_ID".to_owned(), provider.id.clone());
-    if Path::new(&ws_ctx.root_dir).is_absolute() {
-        env.insert("ARBITER_PROJECT_ROOT".into(), ws_ctx.root_dir.clone());
-    }
 
     if !ws_ctx.project_name.is_empty() {
         env.insert(
@@ -1371,12 +1192,7 @@ pub fn build_launch_command_with_model_and_effort(
         }
     }
 
-    let mut collab_prompt = build_collab_prompt(agent_name, ws_ctx);
-    let library_session_context = build_library_session_context(&provider.id, ws_ctx);
-    if !library_session_context.is_empty() {
-        collab_prompt.push_str("\n\n");
-        collab_prompt.push_str(&library_session_context);
-    }
+    let collab_prompt = build_collab_prompt(agent_name, ws_ctx);
     let prompt_json = serde_json::to_string(&collab_prompt)?;
     let prompt_json_inner = &prompt_json[1..prompt_json.len().saturating_sub(1)];
 
@@ -1531,176 +1347,16 @@ pub fn build_launch_command_with_model_and_effort(
         args.extend(out.args);
     }
 
-    let terminal_instance_id = match configure_gateway_launch(
-        provider,
-        agent_name,
-        ws_ctx,
-        clean_sid.or(clean_new_sid),
-        clean_model,
-        &mut args,
-        &mut env,
-    ) {
-        Ok(instance_id) => instance_id,
-        Err(error) => {
-            eprintln!("arbiter: 会话网关暂不可用，使用原生直连：{error:#}");
-            None
-        }
-    };
-
     let use_first_message_hint = provider.id != "shell"
         && provider.prompt_injection.mode == PromptInjectionMode::FirstMessage;
     Ok(LaunchCommand {
-        terminal_instance_id,
         bin: provider.bin.clone(),
         args,
         env,
         approval_patterns: provider.approval_patterns.clone(),
         use_first_message_hint,
         first_message_prompt: use_first_message_hint.then_some(collab_prompt),
-        library_session_context,
     })
-}
-
-
-fn configure_gateway_launch(
-    provider: &CliProvider,
-    agent_name: &str,
-    workspace: &WorkspacePromptContext,
-    session_id: Option<&str>,
-    model_override: Option<&str>,
-    args: &mut Vec<String>,
-    env: &mut HashMap<String, String>,
-) -> Result<Option<uuid::Uuid>> {
-    use arbiter_gateway::{GatewayConfig, GatewayControl, Scope, TokenPrincipal};
-
-    if !matches!(provider.id.as_str(), "claude" | "codex" | "opencode") {
-        return Ok(None);
-    }
-    let Some(workspace_id) = workspace
-        .workspace_id
-        .as_deref()
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-    else {
-        return Ok(None);
-    };
-    let home = arbiter_workspace::arbiter_home();
-    let config = GatewayConfig::load(&home)?;
-    let explicit =
-        model_override.map(|model| model.strip_prefix("arbiter_gateway/").unwrap_or(model));
-    let enabled_nodes = || config.nodes.iter().filter(|node| node.enabled);
-    let model = if let Some(model) = explicit {
-        let available = enabled_nodes().any(|node| {
-            node.model == model
-                || config
-                    .groups
-                    .iter()
-                    .any(|group| group.id == model && group.nodes.contains(&node.id))
-        });
-        if !available {
-            return Ok(None);
-        }
-        model
-    } else if let Some(node) = enabled_nodes().find(|node| node.provider_id == provider.id) {
-        node.model.as_str()
-    } else {
-        return Ok(None);
-    };
-    let mut opencode = if provider.id == "opencode" {
-        let inline = env
-            .get("OPENCODE_CONFIG_CONTENT")
-            .map(|value| serde_json::from_str::<serde_json::Value>(value))
-            .transpose()?;
-        let value = inline.unwrap_or_else(|| serde_json::json!({}));
-        anyhow::ensure!(
-            value.is_object()
-                && value
-                    .get("provider")
-                    .is_none_or(serde_json::Value::is_object),
-            "OpenCode 内联配置必须为对象"
-        );
-        Some(value)
-    } else {
-        None
-    };
-    let gateway = GatewayControl::start_local(&home)?;
-    let project = arbiter_library::memory::project_key(Path::new(&workspace.root_dir)).ok();
-    let terminal_instance_id = uuid::Uuid::new_v4();
-    let launch_id = terminal_instance_id.to_string();
-    let identity = session_id.unwrap_or(&launch_id);
-    let token = gateway.scoped_token(TokenPrincipal {
-        principal_id: format!("pty-{workspace_id}/{}/{identity}", provider.id),
-        scopes: vec![Scope::ModelInvoke],
-        bound_agent: Some(agent_name.to_owned()),
-        bound_project: project,
-        workspace_id: Some(workspace_id.to_owned()),
-        terminal_instance_id: Some(terminal_instance_id),
-        allowed_mcp_servers: Vec::new(),
-        allow_memory_global_write: false,
-    })?;
-    let endpoint = format!("http://127.0.0.1:{}", gateway.metadata().port);
-    let mut selected_model = model.to_owned();
-    match provider.id.as_str() {
-        "claude" => {
-            env.insert("ANTHROPIC_BASE_URL".into(), endpoint);
-            env.insert(
-                "ANTHROPIC_AUTH_TOKEN".into(),
-                token.expose_secret().to_owned(),
-            );
-            env.insert("ANTHROPIC_API_KEY".into(), String::new());
-        }
-        "codex" => {
-            env.insert(
-                "ARBITER_GATEWAY_MODEL_TOKEN".into(),
-                token.expose_secret().to_owned(),
-            );
-            let settings = [
-                "-c".into(),
-                "model_provider=\"arbiter_gateway\"".into(),
-                "-c".into(),
-                format!("model_providers.arbiter_gateway.base_url=\"{endpoint}/v1\""),
-                "-c".into(),
-                "model_providers.arbiter_gateway.name=\"Arbiter Gateway\"".into(),
-                "-c".into(),
-                "model_providers.arbiter_gateway.env_key=\"ARBITER_GATEWAY_MODEL_TOKEN\"".into(),
-                "-c".into(),
-                "model_providers.arbiter_gateway.wire_api=\"responses\"".into(),
-            ];
-            // 模型提供器参数必须作为顶层选项，由恢复子命令继续处理随后参数。
-            args.splice(0..0, settings);
-        }
-        "opencode" => {
-            let inline = opencode.as_mut().expect("OpenCode inline configuration");
-            inline["provider"]["arbiter_gateway"] = serde_json::json!({
-                "name":"Arbiter Gateway",
-                "npm":"@ai-sdk/openai-compatible",
-                "options":{
-                    "baseURL":format!("{endpoint}/v1"),
-                    "apiKey":"{env:ARBITER_GATEWAY_MODEL_TOKEN}"
-                },
-                "models":{ (model): {"name":model} }
-            });
-            selected_model = format!("arbiter_gateway/{model}");
-            inline["model"] = serde_json::json!(selected_model);
-            env.insert(
-                "OPENCODE_CONFIG_CONTENT".into(),
-                serde_json::to_string(inline)?,
-            );
-            env.insert(
-                "ARBITER_GATEWAY_MODEL_TOKEN".into(),
-                token.expose_secret().to_owned(),
-            );
-        }
-        _ => unreachable!("validated gateway provider"),
-    }
-    if let Some(flag) = provider
-        .model_flag
-        .as_deref()
-        .or_else(|| default_model_flag_for_bin(&provider.bin))
-    {
-        *args = strip_model_args(args, flag);
-        args.splice(0..0, [flag.to_owned(), selected_model]);
-    }
-    Ok(Some(terminal_instance_id))
 }
 
 fn shell_quote_arg(s: &str) -> String {
@@ -2279,32 +1935,6 @@ uninstall_cmd = "npm uninstall -g @iflow-ai/iflow-cli"
 mode = "first_message"
 "#,
         ),
-        (
-            "mimo.toml",
-            r#"id = "mimo"
-name = "Xiaomi MiMo Code"
-bin = "mimo"
-description = "小米 MiMo 官方终端编码 Agent"
-install_cmd = "curl -fsSL https://mimo.xiaomi.com/install.sh | bash || npm install -g @xiaomi/mimo-code || brew install mimo"
-upgrade_cmd = "mimo update || npm install -g @xiaomi/mimo-code@latest || brew upgrade mimo"
-uninstall_cmd = "npm uninstall -g @xiaomi/mimo-code 2>/dev/null; brew uninstall mimo 2>/dev/null; rm -f \"$HOME/.local/bin/mimo\""
-model_flag = "--model"
-side_chat_command = "/btw"
-"#,
-        ),
-        (
-            "hermes.toml",
-            r#"id = "hermes"
-name = "Nous Hermes Agent"
-bin = "hermes"
-description = "Nous Research 开源终端编码 Agent"
-install_cmd = "curl -fsSL https://hermes.nousresearch.com/install.sh | bash || pipx install hermes-agent"
-upgrade_cmd = "hermes update || pipx upgrade hermes-agent"
-uninstall_cmd = "pipx uninstall hermes-agent 2>/dev/null; rm -f \"$HOME/.local/bin/hermes\""
-model_flag = "--model"
-side_chat_command = "/btw"
-"#,
-        ),
     ]
 }
 
@@ -2346,11 +1976,6 @@ pub fn builtin_shell_provider() -> CliProvider {
         models_probe: None,
         model_source_mode: ModelSourceMode::default(),
         models: Vec::new(),
-        side_chat_command: None,
-        side_chat_min_version: None,
-        side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
-        side_chat_confirm_patterns: Vec::new(),
-        side_chat_error_patterns: Vec::new(),
     }
 }
 
@@ -2382,8 +2007,6 @@ pub fn is_builtin_provider_id(id: &str) -> bool {
             | "codebuddy"
             | "qodercli"
             | "iflow"
-            | "mimo"
-            | "hermes"
     )
 }
 
@@ -2930,15 +2553,12 @@ pub fn probe_provider_version(provider: &CliProvider) -> Option<String> {
         provider.version_args.iter().map(String::as_str).collect()
     };
     let mut cmd = Command::new(&exe);
-    cmd.args(&args).stdin(Stdio::null());
+    cmd.args(&args);
     cmd.env("AGY_SHIM", "1");
     if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
         cmd.env("PATH", joined);
     }
     let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let first = stdout
@@ -3204,21 +2824,6 @@ fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
     let nums: Option<Vec<u64>> = clean.split('.').map(|s| s.parse::<u64>().ok()).collect();
     let v = nums?;
     (v.len() >= 2).then_some(v)
-}
-
-/// 单帧旁聊仅允许达到已核验最低版本的稳定版 CLI。
-pub fn meets_side_chat_version(current: Option<&str>, minimum: Option<&str>) -> bool {
-    let (Some(current), Some(minimum)) = (current, minimum) else { return false };
-    if has_prerelease_tag(current) || has_prerelease_tag(minimum) {
-        return false;
-    }
-    let (Some(mut current), Some(mut minimum)) = (parse_version_tuple(current), parse_version_tuple(minimum)) else {
-        return false;
-    };
-    let len = current.len().max(minimum.len());
-    current.resize(len, 0);
-    minimum.resize(len, 0);
-    current >= minimum
 }
 
 /// 严格判断远端最新版本是否高于本地当前版本（预发布版本不触发提示）
@@ -3549,11 +3154,6 @@ mod tests {
             models_probe: None,
             model_source_mode: ModelSourceMode::default(),
             models: Vec::new(),
-            side_chat_command: None,
-            side_chat_min_version: None,
-            side_chat_submit_mode: SideChatSubmitMode::DrawerOnly,
-            side_chat_confirm_patterns: Vec::new(),
-            side_chat_error_patterns: Vec::new(),
         }
     }
 

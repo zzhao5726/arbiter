@@ -725,23 +725,8 @@ fn handle_control_message(state: &Arc<HostState>, client: &Arc<ClientHandle>, ms
             env,
             cols,
             rows,
-            pixel_width,
-            pixel_height,
         } => {
-            handle_create_terminal(
-                state,
-                client,
-                req_id,
-                meta,
-                bin,
-                args,
-                cwd,
-                env,
-                cols,
-                rows,
-                pixel_width,
-                pixel_height,
-            );
+            handle_create_terminal(state, client, req_id, meta, bin, args, cwd, env, cols, rows);
         }
         ClientMessage::Attach {
             req_id,
@@ -769,8 +754,6 @@ fn handle_control_message(state: &Arc<HostState>, client: &Arc<ClientHandle>, ms
             terminal_id,
             cols,
             rows,
-            pixel_width,
-            pixel_height,
         } => {
             let (cols, rows) = clamp_pty_size(cols, rows);
             let slot_opt = state
@@ -789,8 +772,8 @@ fn handle_control_message(state: &Arc<HostState>, client: &Arc<ClientHandle>, ms
                     let _ = master.resize(PtySize {
                         rows,
                         cols,
-                        pixel_width,
-                        pixel_height,
+                        pixel_width: 0,
+                        pixel_height: 0,
                     });
                 }
             }
@@ -873,8 +856,6 @@ fn handle_create_terminal(
     env: HashMap<String, String>,
     cols: u16,
     rows: u16,
-    pixel_width: u16,
-    pixel_height: u16,
 ) {
     let terminal_id = if meta.terminal_id.is_nil() {
         let id = Uuid::new_v4();
@@ -897,8 +878,8 @@ fn handle_create_terminal(
     let pair = match pty_system.openpty(PtySize {
         rows,
         cols,
-        pixel_width,
-        pixel_height,
+        pixel_width: 0,
+        pixel_height: 0,
     }) {
         Ok(p) => p,
         Err(err) => {

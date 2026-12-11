@@ -776,19 +776,6 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], unix_mode_0600: bool) -> any
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        #[cfg(unix)]
-        {
-            if unix_mode_0600 {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            } else {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        #[cfg(not(unix))]
         fs::create_dir_all(parent)?;
     }
 
@@ -804,18 +791,6 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], unix_mode_0600: bool) -> any
     };
 
     let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut file = if unix_mode_0600 {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?
-        } else {
-            fs::File::create(&tmp)?
-        };
-        #[cfg(not(unix))]
         let mut file = fs::File::create(&tmp)?;
         file.write_all(data)?;
         file.flush()?;
@@ -826,6 +801,14 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], unix_mode_0600: bool) -> any
         return Err(err.into());
     }
 
+    #[cfg(unix)]
+    if unix_mode_0600 {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
     #[cfg(not(unix))]
     let _ = unix_mode_0600;
 

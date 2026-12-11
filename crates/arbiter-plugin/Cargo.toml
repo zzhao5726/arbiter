@@ -5,9 +5,6 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-arbiter-gateway.workspace = true
-uuid.workspace = true
-arbiter-library.workspace = true
 arbiter-workspace.workspace = true
 mlua.workspace = true
 serde.workspace = true
