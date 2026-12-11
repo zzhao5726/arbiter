@@ -10,8 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::state::{
-    ArbiterApp, GlobalCanvasView, LibraryTab, LspSettingsTab, RailSessionEntry, RenameTarget,
-    SettingsSection,
+    ArbiterApp, GlobalCanvasView, LibraryTab, LspSettingsTab, RailPinnedEntry, RailSessionEntry,
+    RenameTarget, SettingsSection,
 };
 use crate::ui_tokens;
 
@@ -214,17 +214,6 @@ pub fn render_workspace_rail(
                                     this.close_all_modals();
                                     this.new_ws_spec_hub_branch_preset = None;
                                     this.show_new_workspace = true;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("rail-collapse-sidebar")
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::PanelLeftClose)
-                                .tooltip("折叠侧边栏 (⌘\\)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_collapsed = true;
                                     cx.notify();
                                 })),
                         ),
@@ -633,13 +622,46 @@ pub fn render_workspace_rail(
         );
     }
 
-    rail = rail.child(tree).child(render_global_footer(app, cx));
+    rail = rail.child(tree).child(render_global_footer(app, false, cx));
 
     let _ = RootProject::find_repo;
     rail
 }
 
-fn render_global_footer(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> impl IntoElement {
+pub(crate) fn render_collapsed_workspace_rail(
+    app: &ArbiterApp,
+    cx: &mut Context<ArbiterApp>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    v_flex()
+        .w(px(42.))
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .bg(theme.sidebar)
+        .border_r_1()
+        .border_color(theme.border)
+        .pt_2()
+        .child(
+            Button::new("mini-rail-expand")
+                .ghost()
+                .with_size(Size::XSmall)
+                .icon(LucideIcon::PanelLeftOpen)
+                .tooltip("展开工作区侧边栏 (⌘\\)")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = false;
+                    cx.notify();
+                })),
+        )
+        .child(render_global_footer(app, true, cx))
+}
+
+fn render_global_footer(
+    app: &ArbiterApp,
+    collapsed: bool,
+    cx: &mut Context<ArbiterApp>,
+) -> impl IntoElement {
     let theme = cx.theme().clone();
     let (_, lsp_error) = app.lsp_header_badge_summary();
     let update = app.updater_installed_app.is_some()
@@ -652,77 +674,154 @@ fn render_global_footer(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> impl 
                     && app.updater_session_dismissed_tag.as_deref() != Some(rel.latest_tag.as_str())
             })
         });
-    let entries = [
-        (
-            "资源库",
-            LucideIcon::Library,
-            GlobalCanvasView::Library(LibraryTab::InstructionsAndRules),
-        ),
-        ("用量", LucideIcon::ChartColumn, GlobalCanvasView::Usage),
-        ("会话", LucideIcon::SquareTerminal, GlobalCanvasView::Sessions),
-        (
-            "设置",
-            LucideIcon::Settings,
-            GlobalCanvasView::Settings(SettingsSection::General),
-        ),
-    ];
-    v_flex()
+    let pins = &app.app_prefs.rail_pinned_entries;
+    let lsp_pinned = pins.contains(&RailPinnedEntry::Lsp);
+    let active_pin = match app.active_global_view {
+        Some(
+            GlobalCanvasView::Library(_) | GlobalCanvasView::Settings(SettingsSection::Library),
+        ) => Some(RailPinnedEntry::Library),
+        Some(GlobalCanvasView::Usage | GlobalCanvasView::Settings(SettingsSection::Usage)) => {
+            Some(RailPinnedEntry::Usage)
+        }
+        Some(
+            GlobalCanvasView::Sessions | GlobalCanvasView::Settings(SettingsSection::Sessions),
+        ) => Some(RailPinnedEntry::Sessions),
+        Some(GlobalCanvasView::Settings(SettingsSection::Agents)) => Some(RailPinnedEntry::Agents),
+        Some(GlobalCanvasView::Settings(SettingsSection::Lsp)) => Some(RailPinnedEntry::Lsp),
+        _ => None,
+    };
+    let active_pin = active_pin.filter(|pin| pins.contains(pin));
+    let settings_active = active_pin.is_none()
+        && matches!(app.active_global_view, Some(GlobalCanvasView::Settings(_)));
+    let footer = if collapsed { v_flex() } else { h_flex() };
+    footer
+        .w_full()
         .flex_shrink_0()
         .border_t_1()
         .border_color(theme.border)
-        .p_2()
-        .gap_0p5()
-        .children(entries.into_iter().enumerate().map(|(index, (label, icon, target))| {
-            let active = match (&app.active_global_view, &target) {
-                (Some(GlobalCanvasView::Settings(_)), GlobalCanvasView::Settings(_))
-                | (Some(GlobalCanvasView::Library(_)), GlobalCanvasView::Library(_)) => true,
-                (active, target) => active.as_ref() == Some(target),
-            };
-            h_flex()
-                .id(("rail-global-entry", index))
-                .w_full()
-                .px_2()
-                .h(px(25.))
-                .gap_2()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.accent))
-                .when(active, |el| el.bg(theme.accent))
-                .child(Icon::new(icon).size(px(13.)).text_color(theme.muted_foreground))
-                .child(div().flex_1().text_xs().child(label))
-                .when(index == 3 && lsp_error, |el| {
-                    el.child(
-                        h_flex()
-                            .id("rail-lsp-error-dot")
-                            .size(px(14.))
-                            .justify_center()
-                            .child(div().size(px(6.)).rounded_full().bg(ui_tokens::semantic_danger(&theme)))
-                            .tooltip(|window, cx| Tooltip::new("LSP 运行异常 · 点击管理").build(window, cx))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.lsp_settings_tab = LspSettingsTab::Diagnostics;
-                                this.open_settings_section(SettingsSection::Lsp, window, cx);
-                            })),
-                    )
-                })
-                .when(index == 3 && update, |el| {
-                    el.child(
-                        h_flex()
-                            .id("rail-app-update-dot")
-                            .size(px(14.))
-                            .justify_center()
-                            .child(div().size(px(6.)).rounded_full().bg(theme.primary))
-                            .tooltip(|window, cx| Tooltip::new("应用更新 · 点击查看").build(window, cx))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_settings_section(SettingsSection::AboutAndUpdates, window, cx);
-                            })),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_global_canvas(target.clone(), window, cx);
-                }))
-        }))
+        .p_1()
+        .gap_1()
+        .children(
+            std::iter::once(None)
+                .chain(pins.iter().copied().map(Some))
+                .map(|pin| {
+                    let (icon, target) = match pin {
+                        None => (
+                            LucideIcon::Settings,
+                            GlobalCanvasView::Settings(SettingsSection::General),
+                        ),
+                        Some(RailPinnedEntry::Library) => (
+                            LucideIcon::Library,
+                            GlobalCanvasView::Library(
+                                app.current_library_tab().unwrap_or(LibraryTab::Instructions),
+                            ),
+                        ),
+                        Some(RailPinnedEntry::Usage) => {
+                            (LucideIcon::ChartColumn, GlobalCanvasView::Usage)
+                        }
+                        Some(RailPinnedEntry::Agents) => (
+                            LucideIcon::Bot,
+                            GlobalCanvasView::Settings(SettingsSection::Agents),
+                        ),
+                        Some(RailPinnedEntry::Lsp) => (
+                            LucideIcon::Code,
+                            GlobalCanvasView::Settings(SettingsSection::Lsp),
+                        ),
+                        Some(RailPinnedEntry::Sessions) => {
+                            (LucideIcon::SquareTerminal, GlobalCanvasView::Sessions)
+                        }
+                    };
+                    let index = pin.map_or(0, |entry| entry as usize + 1);
+                    let active = pin.map_or(settings_active, |entry| active_pin == Some(entry));
+                    let label = pin.map_or("设置", RailPinnedEntry::label);
+                    h_flex()
+                        .id(("rail-global-entry", index))
+                        .relative()
+                        .h(px(30.))
+                        .min_w(px(0.))
+                        .when(collapsed, |el| el.w_full())
+                        .when(!collapsed, |el| el.flex_1())
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .hover(|el| el.bg(theme.accent))
+                        .when(active, |el| el.bg(theme.accent))
+                        .child(Icon::new(icon).size(px(16.)).text_color(if active {
+                            theme.accent_foreground
+                        } else {
+                            theme.muted_foreground
+                        }))
+                        .when(
+                            lsp_error
+                                && (pin == Some(RailPinnedEntry::Lsp)
+                                    || (pin.is_none() && !lsp_pinned)),
+                            |el| {
+                                el.child(
+                                    h_flex()
+                                        .id("rail-lsp-error-dot")
+                                        .absolute()
+                                        .bottom(px(1.))
+                                        .right(px(1.))
+                                        .size(px(11.))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(ui_tokens::semantic_danger(&theme)),
+                                        )
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("LSP 运行异常 · 点击管理")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.lsp_settings_tab = LspSettingsTab::Diagnostics;
+                                            this.open_settings_section(
+                                                SettingsSection::Lsp,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            },
+                        )
+                        .when(pin.is_none() && update, |el| {
+                            el.child(
+                                h_flex()
+                                    .id("rail-app-update-dot")
+                                    .absolute()
+                                    .top(px(1.))
+                                    .right(px(1.))
+                                    .size(px(11.))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(6.)).rounded_full().bg(theme.primary))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("应用更新 · 点击查看").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_settings_section(
+                                            SettingsSection::AboutAndUpdates,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let GlobalCanvasView::Settings(section) = target {
+                                this.open_settings_section(section, window, cx);
+                            } else {
+                                this.open_global_canvas(target.clone(), window, cx);
+                            }
+                        }))
+                }),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]

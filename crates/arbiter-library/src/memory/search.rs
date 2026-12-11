@@ -6,10 +6,7 @@ use std::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{
-    MemoryAudience, MemoryKind, MemoryRecord, MemoryScope, MemoryStore, ModelStatus, model_status,
-    vectors,
-};
+use super::{MemoryAudience, MemoryKind, MemoryRecord, MemoryScope, MemoryStore};
 
 #[derive(Clone, Debug)]
 pub struct MemorySearch {
@@ -36,7 +33,6 @@ impl Default for MemorySearch {
 #[serde(rename_all = "lowercase")]
 pub enum SearchMode {
     Bm25,
-    Hybrid,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,40 +88,57 @@ fn bm25(query: &[String], documents: &[MemoryRecord]) -> Vec<(usize, f64)> {
             .map(|(index, _)| (index, 0.0))
             .collect();
     }
-    let unique: BTreeSet<_> = query.iter().collect();
-    let mut document_frequency = BTreeMap::<String, usize>::new();
-    let mut length_sum = 0_usize;
+    const WEIGHTS: [f64; 3] = [3.0, 2.0, 1.0];
+    let unique: BTreeSet<_> = query.iter().map(String::as_str).collect();
+    let mut document_frequency = BTreeMap::new();
+    let mut length_sums = [0_usize; 3];
     let corpus: Vec<_> = documents
         .iter()
         .map(|record| {
-            let words = terms(&format!(
-                "{} {} {}",
-                record.metadata.title,
-                record.metadata.tags.join(" "),
-                record.content
-            ));
-            let length = words.len();
-            length_sum += length;
-            let mut frequencies = BTreeMap::new();
-            for term in words.into_iter().filter(|word| unique.contains(word)) {
-                *frequencies.entry(term).or_insert(0_usize) += 1;
+            let mut matched = BTreeSet::new();
+            let fields = [
+                terms(&record.metadata.title),
+                terms(&record.metadata.tags.join(" ")),
+                terms(&record.content),
+            ];
+            let mut index = 0;
+            let result = fields.map(|words| {
+                let length = words.len();
+                length_sums[index] += length;
+                index += 1;
+                let mut frequencies = BTreeMap::new();
+                for term in words {
+                    if let Some(&term) = unique.get(term.as_str()) {
+                        *frequencies.entry(term).or_insert(0_usize) += 1;
+                        matched.insert(term);
+                    }
+                }
+                (length, frequencies)
+            });
+            for term in matched {
+                *document_frequency.entry(term).or_insert(0_usize) += 1;
             }
-            for term in frequencies.keys() {
-                *document_frequency.entry(term.clone()).or_default() += 1;
-            }
-            (length, frequencies)
+            result
         })
         .collect();
-    let average = length_sum as f64 / documents.len().max(1) as f64;
+    let averages =
+        length_sums.map(|length| (length as f64 / documents.len().max(1) as f64).max(1.0));
     let mut matches = Vec::new();
-    for (index, (length, frequencies)) in corpus.into_iter().enumerate() {
-        let normalization = 1.2 * (0.25 + 0.75 * length as f64 / average.max(1.0));
+    for (index, fields) in corpus.into_iter().enumerate() {
+        let mut frequencies = BTreeMap::new();
+        for (field, (length, counts)) in fields.into_iter().enumerate() {
+            let normalization = 0.25 + 0.75 * length as f64 / averages[field];
+            for (term, count) in counts {
+                *frequencies.entry(term).or_insert(0.0) +=
+                    WEIGHTS[field] * count as f64 / normalization;
+            }
+        }
         let score: f64 = frequencies
             .into_iter()
             .map(|(term, count)| {
-                let df = document_frequency[&term] as f64;
+                let df = document_frequency[term] as f64;
                 let idf = (1.0 + (documents.len() as f64 - df + 0.5) / (df + 0.5)).ln();
-                idf * count as f64 * 2.2 / (count as f64 + normalization)
+                idf * count * 2.2 / (count + 1.2)
             })
             .sum();
         if score > 0.0 {
@@ -162,39 +175,7 @@ impl MemoryStore {
                 record.content.contains(literal) || record.metadata.title.contains(literal)
             });
         }
-        let (ranked, mode) = if literal.is_empty()
-            || documents.is_empty()
-            || model_status(&self.layout) != ModelStatus::Ready
-        {
-            (bm25(&terms, &documents), SearchMode::Bm25)
-        } else {
-            std::thread::scope(|scope| {
-                let semantic = scope.spawn(|| vectors::rank(&self.layout, literal, &documents));
-                let lexical = bm25(&terms, &documents);
-                if let Ok(Ok(semantic)) = semantic.join() {
-                    let mut scores = BTreeMap::<usize, f64>::new();
-                    for ranks in [
-                        lexical.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-                        semantic,
-                    ] {
-                        for (rank, index) in ranks.into_iter().enumerate() {
-                            *scores.entry(index).or_default() += 1.0 / (61 + rank) as f64;
-                        }
-                    }
-                    let mut fused: Vec<_> = scores.into_iter().collect();
-                    fused.sort_by(|left, right| {
-                        right
-                            .1
-                            .total_cmp(&left.1)
-                            .then_with(|| left.0.cmp(&right.0))
-                    });
-                    (fused, SearchMode::Hybrid)
-                } else {
-                    (lexical, SearchMode::Bm25)
-                }
-            })
-        };
-        let items = ranked
+        let items = bm25(&terms, &documents)
             .into_iter()
             .take(request.limit)
             .map(|(index, score)| {
@@ -221,6 +202,9 @@ impl MemoryStore {
                 }
             })
             .collect();
-        Ok(MemorySearchResult { items, mode })
+        Ok(MemorySearchResult {
+            items,
+            mode: SearchMode::Bm25,
+        })
     }
 }

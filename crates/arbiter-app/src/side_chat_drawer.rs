@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -283,11 +283,7 @@ fn query_model(
     nonce: &str,
 ) -> Result<String> {
     let home = arbiter_workspace::arbiter_home();
-    let mut client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::none());
-    let (url, model, key) = if let Some(control) = GatewayControl::attach(&home)? {
-        client = client.no_proxy();
+    let (client, url, model, key) = if let Some(control) = GatewayControl::attach(&home)? {
         let cfg = GatewayConfig::load(&home)?;
         let model = cfg
             .intent_routing
@@ -314,6 +310,7 @@ fn query_model(
         };
         let token = control.scoped_token(principal)?;
         (
+            GatewayControl::client()?,
             format!(
                 "http://127.0.0.1:{}/v1/chat/completions",
                 control.metadata().port
@@ -341,11 +338,21 @@ fn query_model(
                     .with_context(|| format!("未读取到环境变量 {}", endpoint.api_key_env))?,
             )
         };
-        (url, endpoint.model, key)
+        static CLIENT: OnceLock<Result<reqwest::blocking::Client, reqwest::Error>> =
+            OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .as_ref()
+            .context("初始化旁聊直连 HTTP 客户端")?;
+        (client, url, endpoint.model, key)
     };
     let mut request = client
-        .build()?
         .post(url)
+        .timeout(Duration::from_secs(90))
         .header("x-session-affinity", nonce)
         .json(&json!({"model": model, "messages": messages, "stream": false}));
     if let Some(key) = key {

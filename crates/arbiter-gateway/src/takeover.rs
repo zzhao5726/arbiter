@@ -99,7 +99,7 @@ impl Lease {
             gateway_process_start_time: gateway.process_start_time,
             gateway_instance_id: gateway.instance_id,
             gateway_port: gateway.port,
-            updated_at_unix: crate::response_state::now(),
+            updated_at_unix: crate::runtime::now(),
             entries,
             files,
         }

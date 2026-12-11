@@ -129,14 +129,15 @@ pub enum MainTab {
     Plugin(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LibraryTab {
-    InstructionsAndRules,
+    #[default]
+    Instructions,
     Skills,
     Mcp,
     Memories,
     Rtk,
+    ProvidersAndGateway,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,11 +154,48 @@ pub enum GlobalCanvasView {
 pub enum SettingsSection {
     General,
     Terminal,
+    Library,
+    Usage,
+    Sessions,
     Agents,
-    ProvidersAndGateway,
     Lsp,
     SyncAndBackup,
     AboutAndUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailPinnedEntry {
+    Library,
+    Usage,
+    Agents,
+    Lsp,
+    Sessions,
+}
+
+impl RailPinnedEntry {
+    pub const ALL: [Self; 5] = [
+        Self::Library,
+        Self::Usage,
+        Self::Agents,
+        Self::Lsp,
+        Self::Sessions,
+    ];
+    pub const LIMIT: usize = 4;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Library => "资源库",
+            Self::Usage => "用量",
+            Self::Agents => "Agent 配置",
+            Self::Lsp => "LSP 配置",
+            Self::Sessions => "会话管理",
+        }
+    }
+}
+
+pub(crate) fn default_rail_pinned_entries() -> Vec<RailPinnedEntry> {
+    RailPinnedEntry::ALL[..RailPinnedEntry::LIMIT].to_vec()
 }
 
 pub const RAIL_SESSIONS_DEFAULT_LIMIT: usize = 30;
@@ -1649,6 +1687,27 @@ pub struct AppPrefsConfig {
     pub notification_sound: bool,
     #[serde(default)]
     pub decision_queue_hotkey: String,
+    #[serde(
+        default = "default_rail_pinned_entries",
+        deserialize_with = "deserialize_rail_pins"
+    )]
+    pub rail_pinned_entries: Vec<RailPinnedEntry>,
+}
+
+fn deserialize_rail_pins<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RailPinnedEntry>, D::Error> {
+    let pins: Vec<RailPinnedEntry> = serde::Deserialize::deserialize(deserializer)?;
+    let mut result = Vec::new();
+    for pin in pins {
+        if !result.contains(&pin) {
+            result.push(pin);
+            if result.len() == RailPinnedEntry::LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(result)
 }
 
 impl Default for AppPrefsConfig {
@@ -1659,6 +1718,7 @@ impl Default for AppPrefsConfig {
             notification_popup: true,
             notification_sound: true,
             decision_queue_hotkey: String::new(),
+            rail_pinned_entries: default_rail_pinned_entries(),
         }
     }
 }
@@ -2372,6 +2432,7 @@ pub struct ArbiterApp {
     pub settings_edit: Option<crate::settings_view::SettingsEdit>,
     pub side_chat_endpoint: Result<crate::settings_view::SideChatEndpoint, String>,
     pub library_sync_summary: Result<crate::settings_view::LibrarySyncSummary, String>,
+    pub agent_gateway_bindings: String,
     pub sessions_center: crate::sessions_view::SessionsCenter,
     pub usage_center: crate::usage_view::UsageCenter,
     pub sidebar_collapsed: bool,
@@ -3850,6 +3911,7 @@ impl ArbiterApp {
             global_canvas_focus: cx.focus_handle(),
             side_chat_endpoint: Ok(Default::default()),
             library_sync_summary: Ok(Default::default()),
+            agent_gateway_bindings: String::new(),
             sessions_center: Default::default(),
             usage_center: Default::default(),
             app_prefs,
@@ -4327,7 +4389,6 @@ impl ArbiterApp {
         app.hub.set_terminal_shell_integration(app.terminal_prefs.shell_integration);
         app.hub.set_terminal_trigger_rules(&app.terminal_prefs.triggers);
         app.prepare_gateway(cx);
-        app.schedule_library_refresh(cx);
         app.load_sync_schedule();
         app.schedule_background_refresh(cx);
         app.schedule_auto_update_checker(cx);
@@ -4439,9 +4500,7 @@ impl ArbiterApp {
                             cx.notify();
                         }
                         app.process_pending_code_reviews(cx);
-                        app.refresh_gateway_inspector(cx);
                         app.refresh_orca(cx);
-                        app.refresh_supplemental_usage(cx);
                         app.poll_sync_schedule(cx);
                         if last_ws_id != app.active_workspace_id {
                             last_ws_id = app.active_workspace_id;
@@ -5575,7 +5634,7 @@ impl ArbiterApp {
     }
 
     pub fn active_ws_visible_terminal_names(&self, ws_id: WorkspaceId) -> Vec<String> {
-        if self.active_workspace_id != Some(ws_id) {
+        if self.active_workspace_id != Some(ws_id) || self.active_global_view.is_some() {
             return Vec::new();
         }
         let terms = self.hub.workspace_terminals(ws_id);
@@ -8588,6 +8647,7 @@ impl ArbiterApp {
             None,
         ) {
             Ok(term) => {
+                self.start_gateway_inspector(cx);
                 self.activate_workspace_terminal(ws_id, Some(term.agent_name.clone()));
                 if let Some(w) = window {
                     let fh = self.ensure_terminal_focus_handle(ws_id, &term.agent_name, cx);
@@ -10936,6 +10996,7 @@ impl ArbiterApp {
                 models: Vec::new(),
                 side_chat_command: None,
                 side_chat_min_version: None,
+                side_chat_max_version_exclusive: None,
                 side_chat_submit_mode: Default::default(),
                 side_chat_confirm_patterns: Vec::new(),
                 side_chat_error_patterns: Vec::new(),
@@ -13532,6 +13593,7 @@ impl ArbiterApp {
             36,
         ) {
             Ok(term) => {
+                self.start_gateway_inspector(cx);
                 if let Some(title) = initial_title.clone().filter(|t| !t.trim().is_empty()) {
                     term.set_session_title(Some(title));
                 }

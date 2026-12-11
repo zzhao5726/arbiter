@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::BufRead;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,7 +19,7 @@ const MAX_ROWS: usize = 160;
 #[derive(Default)]
 pub(crate) struct GatewayInspector {
     rows: VecDeque<RequestRow>,
-    receiver: Option<Receiver<InspectorEvent>>,
+    subscribed: bool,
     pub visible: bool,
     notified_cooldowns: BTreeMap<(String, String), Instant>,
 }
@@ -41,7 +40,7 @@ struct RequestRow {
 
 impl ArbiterApp {
     pub(crate) fn prepare_gateway(&mut self, cx: &mut Context<Self>) {
-        self.start_gateway_inspector();
+        self.start_gateway_inspector(cx);
         let home = arbiter_workspace::arbiter_home();
         cx.spawn(async move |app, cx| {
             let recovered = cx
@@ -62,7 +61,7 @@ impl ArbiterApp {
                 .await;
             let _ = app.update(cx, |app, cx| match recovered {
                 Ok((recovery, takeover)) => {
-                    app.gateway_settings.takeover = takeover;
+                    app.gateway_settings.set_takeover(takeover);
                     match recovery {
                         TakeoverRecovery::Unverified => {
                             let message = "网关守护进程无响应，外部接管已保留";
@@ -83,42 +82,70 @@ impl ArbiterApp {
         .detach();
     }
 
-    fn start_gateway_inspector(&mut self) {
-        if self.gateway_inspector.receiver.is_some() {
+    pub(crate) fn start_gateway_inspector(&mut self, cx: &mut Context<Self>) {
+        if self.gateway_inspector.subscribed {
             return;
         }
-        let (send, receive) = sync_channel(512);
+        let (send, receive) = async_channel::bounded(512);
         let home = arbiter_workspace::arbiter_home();
-        self.gateway_inspector.receiver = Some(receive);
+        self.gateway_inspector.subscribed = true;
         std::thread::spawn(move || {
-            loop {
-                if let Ok(Some(control)) = GatewayControl::attach(&home)
-                    && let Ok(stream) = control.inspector_stream()
-                {
-                    for line in stream.lines().map_while(std::result::Result::ok) {
-                        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                            continue;
-                        };
-                        if let Ok(event) = serde_json::from_str::<InspectorEvent>(data)
-                            && matches!(send.try_send(event), Err(TrySendError::Disconnected(_)))
-                        {
-                            return;
-                        }
-                    }
+            let Ok(Some(control)) = GatewayControl::attach(&home) else {
+                return;
+            };
+            let Ok(stream) = control.inspector_stream() else {
+                return;
+            };
+            for line in stream.lines().map_while(std::result::Result::ok) {
+                if send.is_closed() {
+                    return;
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if let Ok(event) = serde_json::from_str::<InspectorEvent>(data)
+                    && matches!(
+                        send.try_send(event),
+                        Err(async_channel::TrySendError::Closed(_))
+                    )
+                {
+                    return;
+                }
             }
         });
+        // 活跃网关通过 SSE 推送通知。未连接或连接关闭后不循环探活。
+        cx.spawn(async move |app, cx| {
+            while let Ok(first) = receive.recv().await {
+                let pending = std::iter::from_fn(|| receive.try_recv().ok()).take(511);
+                let events = std::iter::once(first).chain(pending).collect();
+                if app
+                    .update(cx, |app, cx| app.handle_gateway_events(events, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = app.update(cx, |app, cx| {
+                app.gateway_inspector.subscribed = false;
+                if app.gateway_inspector.visible
+                    || app.current_library_tab()
+                        == Some(crate::state::LibraryTab::ProvidersAndGateway)
+                {
+                    app.refresh_gateway_status(cx);
+                }
+                if app.gateway_inspector.visible {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn refresh_gateway_inspector(&mut self, cx: &mut Context<Self>) {
-        let Some(receiver) = self.gateway_inspector.receiver.as_ref() else {
-            return;
-        };
-        let events: Vec<_> = receiver.try_iter().take(512).collect();
-        if events.is_empty() {
-            return;
-        }
+    pub(crate) fn hide_gateway_inspector(&mut self) {
+        self.gateway_inspector.visible = false;
+    }
+
+    fn handle_gateway_events(&mut self, events: Vec<InspectorEvent>, cx: &mut Context<Self>) {
         for event in events {
             let mut notice = None;
             let rows = &mut self.gateway_inspector.rows;
@@ -417,13 +444,23 @@ pub(crate) fn render(app: &ArbiterApp, cx: &mut Context<ArbiterApp>) -> Option<A
                                 .justify_between()
                                 .items_center()
                                 .child(div().text_sm().child("实时路由透视器"))
+                                .children((!app.gateway_inspector.subscribed).then(|| {
+                                    Button::new("gateway-inspector-reconnect")
+                                        .ghost()
+                                        .with_size(Size::Small)
+                                        .label("重新连接")
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.start_gateway_inspector(cx);
+                                            cx.notify();
+                                        }))
+                                }))
                                 .child(
                                     Button::new("gateway-inspector-close")
                                         .ghost()
                                         .with_size(Size::Small)
                                         .label("关闭")
                                         .on_click(cx.listener(|app, _, _, cx| {
-                                            app.gateway_inspector.visible = false;
+                                            app.hide_gateway_inspector();
                                             cx.notify();
                                         })),
                                 ),

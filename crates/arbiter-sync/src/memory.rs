@@ -1,10 +1,10 @@
-//! 7.1 尚未接线时，按文档字段解释 Memory Markdown 与本地轻量删除索引。
+//! 解释 Memory Markdown 与本地轻量删除索引。
 
 use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
-use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -97,7 +97,7 @@ pub(crate) fn identity(key: &ItemKey) -> Result<Option<(Uuid, MemoryScope)>> {
 
 const INVALID: SyncError = SyncError::Invalid("Memory 路径或 frontmatter 字段无效");
 
-fn frontmatter(bytes: &[u8]) -> Result<(Yaml, &str)> {
+fn frontmatter(bytes: &[u8]) -> Result<(BTreeMap<String, Value>, &str)> {
     let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
     let (first, rest) = text.split_once('\n').ok_or(INVALID)?;
     if first.trim_end_matches('\r') != "---" {
@@ -106,11 +106,8 @@ fn frontmatter(bytes: &[u8]) -> Result<(Yaml, &str)> {
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if line.trim_end_matches(['\r', '\n']) == "---" {
-            let mut docs = YamlLoader::load_from_str(&rest[..offset]).map_err(|_| INVALID)?;
-            if docs.len() != 1 || docs[0].as_hash().is_none() {
-                return Err(INVALID);
-            }
-            return Ok((docs.remove(0), &rest[offset + line.len()..]));
+            let fields = serde_saphyr::from_str(&rest[..offset]).map_err(std::io::Error::other)?;
+            return Ok((fields, &rest[offset + line.len()..]));
         }
         offset += line.len();
     }
@@ -118,33 +115,32 @@ fn frontmatter(bytes: &[u8]) -> Result<(Yaml, &str)> {
 }
 
 pub(crate) fn parse(key: &ItemKey, bytes: &[u8]) -> Result<MemoryMeta> {
-    let (uuid, scope) = identity(key)?.ok_or(INVALID)?;
     let (fields, _) = frontmatter(bytes)?;
+    read_meta(key, &fields)
+}
+
+fn read_meta(key: &ItemKey, fields: &BTreeMap<String, Value>) -> Result<MemoryMeta> {
+    let (uuid, scope) = identity(key)?.ok_or(INVALID)?;
     let mut id_found = false;
     for field in ["uuid", "id"] {
-        if !fields[field].is_badvalue() {
+        if let Some(value) = fields.get(field) {
             id_found = true;
-            if fields[field].as_str().and_then(|v| Uuid::parse_str(v).ok()) != Some(uuid) {
+            if value.as_str().and_then(|v| Uuid::parse_str(v).ok()) != Some(uuid) {
                 return Err(INVALID);
             }
         }
     }
     if !id_found
-        || (!fields["scope"].is_badvalue() && fields["scope"].as_str() != Some(scope.as_str()))
+        || fields
+            .get("scope")
+            .is_some_and(|value| value.as_str() != Some(scope.as_str()))
     {
         return Err(INVALID);
     }
     let timestamp = |field: &str| -> Result<Option<u64>> {
-        let value = &fields[field];
-        if value.is_badvalue() || value.is_null() {
-            Ok(None)
-        } else {
-            Ok(Some(
-                value
-                    .as_i64()
-                    .and_then(|n| u64::try_from(n).ok())
-                    .ok_or(INVALID)?,
-            ))
+        match fields.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or(INVALID),
         }
     };
     let created_at = timestamp("created_at")?;
@@ -163,46 +159,39 @@ pub(crate) fn parse(key: &ItemKey, bytes: &[u8]) -> Result<MemoryMeta> {
     })
 }
 
+fn write_frontmatter(mut fields: BTreeMap<String, Value>, body: &str) -> Result<Vec<u8>> {
+    fields.values_mut().for_each(Value::sort_all_objects);
+    let mut output = String::from("---\n");
+    serde_saphyr::to_fmt_writer(&mut output, &fields).map_err(std::io::Error::other)?;
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str("---\n");
+    output.push_str(body);
+    Ok(output.into_bytes())
+}
+
 /// 明确恢复时的时间必须领先删除标记，避免另一端重新合并旧 Tombstone。
 pub(crate) fn restamp(key: &ItemKey, bytes: &[u8], updated_at: u64) -> Result<Zeroizing<Vec<u8>>> {
-    let (fields, body) = frontmatter(bytes)?;
-    let mut fields = fields.into_hash().ok_or(INVALID)?;
-    fields.insert(
-        Yaml::String("updated_at".into()),
-        Yaml::Integer(i64::try_from(updated_at).map_err(|_| INVALID)?),
-    );
-    fields.remove(&Yaml::String("deleted_at".into()));
-    let mut out = Zeroizing::new(String::new());
-    YamlEmitter::new(&mut *out)
-        .dump(&Yaml::Hash(fields))
-        .map_err(|_| INVALID)?;
-    out.push_str("\n---\n");
-    out.push_str(body);
-    prepare_payload(Path::new(key.as_str()), out.as_bytes())?;
-    Ok(Zeroizing::new(std::mem::take(&mut *out).into_bytes()))
+    let (mut fields, body) = frontmatter(bytes)?;
+    let current = read_meta(key, &fields)?;
+    if current.updated_at == updated_at && current.deleted_at.is_none() {
+        return Ok(Zeroizing::new(bytes.to_vec()));
+    }
+    fields.insert("updated_at".into(), Value::from(updated_at));
+    fields.remove("deleted_at");
+    let output = Zeroizing::new(write_frontmatter(fields, body)?);
+    prepare_payload(Path::new(key.as_str()), &output)?;
+    Ok(output)
 }
 
 pub(crate) fn soft_delete(key: &ItemKey, bytes: &[u8], marker: MemoryTombstone) -> Result<Vec<u8>> {
-    let current = parse(key, bytes)?;
+    let (mut fields, body) = frontmatter(bytes)?;
+    let current = read_meta(key, &fields)?;
     if current.deleted_at == Some(marker.deleted_at) && current.updated_at == marker.updated_at {
         return Ok(bytes.to_vec());
     }
-    let (fields, body) = frontmatter(bytes)?;
-    let mut fields = fields.into_hash().ok_or(INVALID)?;
-    for (key, value) in [
-        ("updated_at", marker.updated_at),
-        ("deleted_at", marker.deleted_at),
-    ] {
-        fields.insert(
-            Yaml::String(key.into()),
-            Yaml::Integer(i64::try_from(value).map_err(|_| INVALID)?),
-        );
-    }
-    let mut output = String::new();
-    YamlEmitter::new(&mut output)
-        .dump(&Yaml::Hash(fields))
-        .map_err(|_| INVALID)?;
-    output.push_str("\n---\n");
-    output.push_str(body);
-    Ok(output.into_bytes())
+    fields.insert("updated_at".into(), Value::from(marker.updated_at));
+    fields.insert("deleted_at".into(), Value::from(marker.deleted_at));
+    write_frontmatter(fields, body)
 }

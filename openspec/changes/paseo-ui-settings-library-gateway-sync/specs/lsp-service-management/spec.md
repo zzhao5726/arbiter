@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: 独立 LSP 语言服务管理中心与 Agent 管理完全解耦
-系统 MUST 将「LSP 语言服务」收口至主画布统一「设置中心」并与「Agent 与协同」解耦（移除顶栏常驻 **LSP** 按钮，改由侧栏设置角标、菜单栏与代码视图徽章直达）。后台按 `LspTaskKey`（`Lang`/`JavaJdk21`）分桶并行及独立 `lsp_env_probing`，写回前重读配置增量合并；`execute_lsp_plan_task(Java)` 落盘前复核 `!is_lsp_task_busy(JavaJdk21)` 且 `selected_java_home` 不存在才清空；`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`；`select_*_override` 按键守卫并以 `java_lsp_check_seq` 代际刷新。
+系统 MUST 将「LSP 语言服务」收口至主画布统一「设置中心」并与「Agent 与协同」解耦（移除顶栏常驻 **LSP** 按钮与折叠态孤立齿轮，改由设置中心左导航、侧栏 1+4 底部图标栏 / `42px` Mini Rail、菜单栏「LSP 语言服务管理...」与代码视图徽章直达；当 `LSP` 未固定于侧栏底栏时，LSP Error 红点 MUST 自动回退挂至最左固定「设置」图标）。后台按 `LspTaskKey`（`Lang`/`JavaJdk21`）分桶并行及独立 `lsp_env_probing`，写回前重读配置增量合并；`execute_lsp_plan_task(Java)` 落盘前复核 `!is_lsp_task_busy(JavaJdk21)` 且 `selected_java_home` 不存在才清空；`install_jdk21` 不写脏 `lsp_version_status.json` 且校验 `started_java_epoch`；`select_*_override` 按键守卫并以 `java_lsp_check_seq` 代际刷新。
 
 #### Scenario: 顶部标题栏独立 LSP 入口状态指示与弹窗互斥
-- **WHEN** 工作区存在活跃或 `Error` 状态的 LSP 实例，用户打开主画布「设置中心」或查看顶栏/侧栏状态
-- **THEN** 顶栏不再展示常驻独立 **LSP** 按钮，LSP 异常状态通过侧栏底部「设置」入口告警角标及代码视图工具栏 LSP 徽章呈现，「LSP 语言服务」面板与「Agent 与协同」面板相互隔离不混杂渲染
+- **WHEN** 工作区存在活跃或 `Error` 状态的 LSP 实例，用户在侧栏固定 `LSP` 及取消固定 `LSP` 两种状态下查看顶栏、侧栏底栏 / Mini Rail 与设置中心
+- **THEN** 顶栏无常驻独立 **LSP** 按钮与孤立齿轮；`LSP` 固定时红点呈现在 `LSP` 快捷图标，取消固定时红点自动回退挂至固定「设置」图标，代码视图工具栏 LSP 徽章仍正常呈现，「LSP 语言服务」面板与「Agent 与协同」面板相互隔离不混杂渲染
 
 #### Scenario: 应用菜单栏与代码视图工具栏直达独立管理中心
 - **WHEN** 用户在应用菜单点击「LSP 语言服务管理...」或在代码视图工具栏 LSP 状态徽章下拉菜单点击「多语言 LSP 设置」

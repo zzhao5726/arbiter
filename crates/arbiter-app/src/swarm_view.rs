@@ -58,21 +58,24 @@ pub fn render_swarm_view(
     app: &mut ArbiterApp,
     window: &mut Window,
     cx: &mut Context<ArbiterApp>,
-) -> impl IntoElement {
+) -> (AnyElement, Vec<Arc<ManagedTerminal>>) {
     let theme = cx.theme().clone();
     let Some(ws_id) = app.active_workspace_id else {
-        return v_flex()
-            .flex_1()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("请先在左侧选择或新建一个工作区"),
-            )
-            .into_any_element();
+        return (
+            v_flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("请先在左侧选择或新建一个工作区"),
+                )
+                .into_any_element(),
+            Vec::new(),
+        );
     };
 
     let terminals = app.hub.workspace_terminals(ws_id);
@@ -1043,7 +1046,7 @@ pub fn render_swarm_view(
 
     root = root.child(div().flex_1().overflow_hidden().child(grid));
 
-    root.into_any_element()
+    (root.into_any_element(), visible_terms)
 }
 
 fn render_terminal_pane(
@@ -1242,7 +1245,7 @@ fn render_terminal_pane(
     )
 }
 
-fn select_visible_terminals(
+pub(crate) fn select_visible_terminals(
     all: &[Arc<ManagedTerminal>],
     active: Option<&str>,
     layout: TerminalLayout,

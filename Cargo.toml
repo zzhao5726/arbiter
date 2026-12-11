@@ -27,7 +27,7 @@ arbiter-plugin = { path = "crates/arbiter-plugin" }
 arbiter-swarm = { path = "crates/arbiter-swarm" }
 arbiter-pty-host = { path = "crates/arbiter-pty-host" }
 arbiter-library = { path = "crates/arbiter-library" }
-arbiter-gateway = { path = "crates/arbiter-gateway" }
+arbiter-gateway = { path = "crates/arbiter-gateway", default-features = false }
 arbiter-sync = { path = "crates/arbiter-sync" }
 
 gpui-kit = { version = "0.11.0", features = [

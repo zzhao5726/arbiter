@@ -233,6 +233,7 @@ pub struct DistillConfig {
     pub model: String,
     pub daily_tokens: usize,
     pub daily_runs: usize,
+    pub interval_minutes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +260,8 @@ pub struct DistillRequest<'a> {
     pub agent_id: Option<&'a str>,
     /// 模型调用方须执行请求预算上限，包括调用输入以及生成 Token。
     pub max_tokens: usize,
+    /// 模型调用方提供的最低预算，低于该值时不登记本次蒸馏。
+    pub min_tokens: usize,
 }
 
 pub struct DistillResult {
@@ -275,6 +278,15 @@ struct Queue {
     runs: usize,
     sessions: BTreeSet<String>,
     candidates: BTreeMap<Uuid, DistillCandidate>,
+    last_started: u64,
+    last_run: Option<DistillRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistillRun {
+    pub at_unix: u64,
+    pub candidates: usize,
+    pub error: Option<String>,
 }
 
 pub struct DistillStore {
@@ -320,26 +332,66 @@ impl DistillStore {
             .collect())
     }
 
+    pub fn last_run(&self) -> io::Result<Option<DistillRun>> {
+        Ok(read_json::<Queue>(&self.path())?.last_run)
+    }
+
     /// 仅对调用方提供的已结束会话运行。模型调用在锁外进行，先预留预算再交给后台执行器。
     pub fn distill(
         &self,
+        request: DistillRequest<'_>,
+        infer: impl FnOnce(&str, &DistillRequest<'_>) -> io::Result<DistillResult>,
+    ) -> io::Result<Vec<Uuid>> {
+        self.run(request, false, infer)
+    }
+
+    pub fn run_now(
+        &self,
+        request: DistillRequest<'_>,
+        infer: impl FnOnce(&str, &DistillRequest<'_>) -> io::Result<DistillResult>,
+    ) -> io::Result<Vec<Uuid>> {
+        self.run(request, true, infer)
+    }
+
+    fn run(
+        &self,
         mut request: DistillRequest<'_>,
+        manual: bool,
         infer: impl FnOnce(&str, &DistillRequest<'_>) -> io::Result<DistillResult>,
     ) -> io::Result<Vec<Uuid>> {
         if request.source_session_id.trim().is_empty()
             || request.summary.trim().is_empty()
             || request.max_tokens == 0
+            || request.min_tokens == 0
         {
             return Err(document::invalid(
                 "Distill requires a completed session, summary, and nonzero budget",
             ));
         }
         let path = self.path();
-        let day = unix_now() / DAY_SECONDS;
+        let started = unix_now();
+        let day = started / DAY_SECONDS;
+        let summary_hash = crate::sha256_hex(request.summary.as_bytes());
+        let run_key = format!("{}/{summary_hash}", request.source_session_id);
         let model = {
             let _lock = self.memory.lock()?;
             let mut queue: Queue = read_json(&path)?;
-            if !queue.config.enabled || queue.sessions.contains(request.source_session_id) {
+            if queue.sessions.contains(&run_key) {
+                return Ok(Vec::new());
+            }
+            if manual {
+                if queue.config.model.trim().is_empty()
+                    || queue.config.daily_tokens == 0
+                    || queue.config.daily_runs == 0
+                {
+                    return Err(document::invalid(
+                        "Distill requires a model and nonzero daily budgets",
+                    ));
+                }
+            } else if !queue.config.enabled
+                || started.saturating_sub(queue.last_started)
+                    < queue.config.interval_minutes.saturating_mul(60)
+            {
                 return Ok(Vec::new());
             }
             if day != queue.day {
@@ -350,12 +402,25 @@ impl DistillStore {
             request.max_tokens = request
                 .max_tokens
                 .min(queue.config.daily_tokens.saturating_sub(queue.tokens));
-            if queue.runs >= queue.config.daily_runs || request.max_tokens == 0 {
+            if queue.runs >= queue.config.daily_runs {
                 return Ok(Vec::new());
             }
+            if request.max_tokens < request.min_tokens {
+                if manual {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "蒸馏至少需要 {} Token，当前剩余预算为 {} Token",
+                            request.min_tokens, request.max_tokens
+                        ),
+                    ));
+                }
+                return Ok(Vec::new());
+            }
+            queue.last_started = started;
             queue.runs += 1;
             queue.tokens += request.max_tokens;
-            queue.sessions.insert(request.source_session_id.to_owned());
+            queue.sessions.insert(run_key.clone());
             write_json(&path, &queue)?;
             queue.config.model
         };
@@ -389,8 +454,19 @@ impl DistillStore {
         });
         let _lock = self.memory.lock()?;
         let mut queue: Queue = read_json(&path)?;
+        if queue
+            .last_run
+            .as_ref()
+            .is_none_or(|run| run.at_unix <= started)
+        {
+            queue.last_run = Some(DistillRun {
+                at_unix: started,
+                candidates: result.as_ref().ok().map_or(0, |run| run.candidates.len()),
+                error: result.as_ref().err().map(ToString::to_string),
+            });
+        }
         match result {
-            Ok(result) if queue.config.enabled => {
+            Ok(result) if manual || queue.config.enabled => {
                 if queue.day == day {
                     queue.tokens -= request.max_tokens - result.total_tokens;
                 }
@@ -412,7 +488,7 @@ impl DistillStore {
                 Ok(ids)
             }
             result => {
-                queue.sessions.remove(request.source_session_id);
+                queue.sessions.remove(&run_key);
                 write_json(&path, &queue)?;
                 result.map(|_| Vec::new())
             }
@@ -431,6 +507,35 @@ impl DistillStore {
         self.review(id, DistillStatus::Undone)
     }
 
+    pub fn undo_source(
+        &self,
+        source: &str,
+        audience: super::MemoryAudience<'_>,
+    ) -> io::Result<usize> {
+        let _lock = self.memory.lock()?;
+        let path = self.path();
+        let mut queue: Queue = read_json(&path)?;
+        let mut undone = 0;
+        for candidate in queue.candidates.values_mut().filter(|candidate| {
+            (candidate.source_session_id == source
+                || candidate
+                    .source_session_id
+                    .strip_prefix(source)
+                    .is_some_and(|suffix| {
+                        suffix.strip_prefix('/').is_some_and(|hash| {
+                            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    }))
+                && candidate.status == DistillStatus::Accepted
+                && audience.allows(&candidate.memory.owner)
+        }) {
+            self.review_candidate(candidate, DistillStatus::Undone)?;
+            undone += 1;
+        }
+        write_json(&path, &queue)?;
+        Ok(undone)
+    }
+
     fn review(&self, id: Uuid, status: DistillStatus) -> io::Result<()> {
         let _lock = self.memory.lock()?;
         let path = self.path();
@@ -438,6 +543,16 @@ impl DistillStore {
         let candidate = queue.candidates.get_mut(&id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Distill candidate not found")
         })?;
+        self.review_candidate(candidate, status)?;
+        write_json(&path, &queue)
+    }
+
+    fn review_candidate(
+        &self,
+        candidate: &mut DistillCandidate,
+        status: DistillStatus,
+    ) -> io::Result<()> {
+        let id = candidate.id;
         if candidate.status == status {
             return Ok(());
         }
@@ -487,7 +602,7 @@ impl DistillStore {
             _ => return Err(document::invalid("invalid Distill review state")),
         }
         candidate.status = status;
-        write_json(&path, &queue)
+        Ok(())
     }
 }
 

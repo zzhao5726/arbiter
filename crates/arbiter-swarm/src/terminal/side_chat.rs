@@ -57,6 +57,7 @@ impl Receipt {
         }
         self.output_parser
             .advance(&mut Visible(&mut self.pending_text), bytes);
+        // 本轮 PTY 输出的报错即时锁存，同一前缀也可能对应不同的错误。
         if let Some(error) = self
             .error_patterns
             .iter()
@@ -85,25 +86,38 @@ impl Receipt {
             return;
         }
         let screen = active_screen_text(term);
-        let error = self
-            .error_patterns
-            .iter()
-            .flat_map(|p| p.find_iter(&screen))
-            .find(|m| !self.baseline.contains(m.as_str()))
-            .map(|error| error.as_str().to_owned());
-        if let Some(error) = error {
-            self.fail(error);
+        if let Some(error) = new_screen_match(&self.error_patterns, &self.baseline, &screen, None) {
+            self.fail(error.to_owned());
         } else if !self.confirmed {
-            self.confirmed = self
-                .confirm_patterns
-                .iter()
-                .flat_map(|p| p.find_iter(&screen))
-                .any(|m| {
-                    let signal = m.as_str();
-                    !self.baseline.contains(signal) && !self.submitted.contains(signal)
-                });
+            self.confirmed = new_screen_match(
+                &self.confirm_patterns,
+                &self.baseline,
+                &screen,
+                Some(&self.submitted),
+            )
+            .is_some();
         }
     }
+}
+
+fn new_screen_match<'a>(
+    patterns: &[Regex],
+    baseline: &str,
+    screen: &'a str,
+    submitted: Option<&str>,
+) -> Option<&'a str> {
+    // 按稳定特征的出现次数抵扣原屏。旧面板刷新计时不会多出一个回执，
+    // 同一标题真正新增一条则可以确认。
+    let is_signal =
+        |found: &regex::Match<'_>| !submitted.is_some_and(|text| text.contains(found.as_str()));
+    patterns.iter().find_map(|pattern| {
+        let old_count = pattern.find_iter(baseline).filter(is_signal).count();
+        pattern
+            .find_iter(screen)
+            .filter(is_signal)
+            .nth(old_count)
+            .map(|found| found.as_str())
+    })
 }
 
 impl ManagedTerminal {
@@ -128,8 +142,9 @@ impl ManagedTerminal {
         if !meets_side_chat_version(
             self.cli_version_at_spawn(),
             provider.side_chat_min_version.as_deref(),
+            provider.side_chat_max_version_exclusive.as_deref(),
         ) {
-            return DrawerOnly("CLI 版本未知、未验证或低于旁聊最低版本".into());
+            return DrawerOnly("CLI 版本未知或超出旁聊已核验范围".into());
         }
         let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
             patterns

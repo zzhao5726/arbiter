@@ -38,3 +38,10 @@
 #### Scenario: 探活超时保留接管并恢复复用、确认失效自愈与跨风味互斥
 - **WHEN** Standard 开启外接管并保活/常驻退出后重启：① 首轮 `/_arbiter/health` 500ms 超时（PID/启动时间/实例记录一致）随后恢复同一网关响应；② 另测 Test 并发接管、Step 1→2 中断（`Applying`）、强杀网关（`GatewayConfirmedDead`）、手改 F2 与无忙碌默认退出
 - **THEN** 首轮超时严禁回滚 F1/F2 或删 `Active` 租约，退避重探恢复后直接 Attach 复用同一实例；Test 被拒绝；`Applying` 与 `GatewayConfirmedDead` 三态精确还原并保留用户他键手改；默认退出还原停机且凭据即 `0o600`
+
+### Requirement: 本地网关单二进制承载、轻量控制客户端与空转治理
+按 B1 包体积与内存瘦身架构，网关完整服务端编译模块与服务端独占可选依赖/特性（HTTP/SSE 代理、MCP Router、MCP 连接探测、`server` feature、`hyper/server`、`mlua/async`、`reqwest/stream` 等）MUST 收敛于可选 feature `server` 且仅由 `arbiter-ctl` 静态链接运行；`arbiter` 主 GUI 进程与 `arbiter-plugin` MUST 仅以 `default-features = false` 依赖轻量控制客户端并复用工作区统一的 `reqwest` blocking 单例客户端、禁用每次探活重复全量新建 `sysinfo::System`，并在网关未运行或未打开「资源库 → 供应商与网关」/ Live Inspector 时停止 2 秒后台轮询。
+
+#### Scenario: 单二进制链接拆分与空闲无 2 秒轮询空转
+- **WHEN** 使用 `cargo tree -p arbiter-app -e features`、`cargo tree -p arbiter-ctl -e features` 与 `cargo tree -p arbiter-library` 检查工作区依赖树，并使应用处于未启动网关且未打开供应商与网关/透视器页签状态待机
+- **THEN** `arbiter-app` 依赖树不含 `arbiter-gateway feature "server"`、`hyper feature "server"`、`mlua feature "async"`、`tract-onnx`、`tokenizers` 与 `yaml-rust2`，`arbiter-library` 彻底不含 `reqwest`，仅 `arbiter-ctl` 启用 `arbiter-gateway feature "server"`；所有控制面 HTTP 调用复用全局单例客户端且无高频 `sysinfo::System::new()` 与 2 秒轮询空转

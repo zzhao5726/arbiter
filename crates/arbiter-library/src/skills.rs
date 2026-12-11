@@ -10,7 +10,7 @@ const MAX_FILES: usize = 512;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const SKILL: &str = "SKILL.md";
 
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.starts_with('-') && !name.ends_with('-') && !name.contains("--")
         && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         && !matches!(name, "con" | "prn" | "aux" | "nul" | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9" | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9")
@@ -31,6 +31,10 @@ pub struct SkillPackage {
 impl SkillPackage {
     pub fn markdown(&self) -> &str {
         std::str::from_utf8(&self.files[SKILL]).expect("validated skill markdown")
+    }
+
+    pub fn fields(&self) -> io::Result<(serde_json::Map<String, serde_json::Value>, &str)> {
+        document::decode(self.markdown())
     }
 
     fn validate(&self) -> io::Result<String> {
@@ -113,6 +117,33 @@ impl SkillStore {
         package.files.insert(SKILL.to_owned(), markdown.as_bytes().to_vec());
         if package.validate()? != name { return Err(document::invalid("editing cannot change a skill's name")); }
         arbiter_workspace::atomic_write_bytes(&self.path(name)?.join(SKILL), markdown.as_bytes(), true).map_err(io::Error::other)
+    }
+
+    pub fn save_fields(
+        &self,
+        existing: Option<&str>,
+        name: &str,
+        description: &str,
+        trigger: &str,
+        body: &str,
+    ) -> io::Result<()> {
+        let mut metadata = match existing {
+            Some(name) => self.get(name)?.fields()?.0,
+            None => serde_json::Map::new(),
+        };
+        metadata.insert("name".to_owned(), name.into());
+        metadata.insert("description".to_owned(), description.into());
+        if trigger.trim().is_empty() {
+            metadata.remove("trigger");
+        } else {
+            metadata.insert("trigger".to_owned(), trigger.into());
+        }
+        let yaml = serde_saphyr::to_string(&metadata).map_err(io::Error::other)?;
+        let markdown = format!("---\n{}\n---\n{body}", yaml.trim_end_matches('\n'));
+        match existing {
+            Some(name) => self.edit(name, &markdown),
+            None => self.create(&markdown).map(|_| ()),
+        }
     }
 
     pub fn remove(&self, name: &str) -> io::Result<()> {

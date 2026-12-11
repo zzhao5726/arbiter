@@ -56,15 +56,17 @@ use crate::plugin_view::render_plugin_panel_view;
 use crate::self_check::run_self_check;
 use crate::state::{
     ArbiterApp, BoardSubView, CodeSubMode, GlobalSearchTab, GlobalCanvasView, MainTab, SettingsSection,
+    TerminalLayout,
 };
-use crate::swarm_view::render_swarm_view;
-use crate::workspace_rail::render_workspace_rail;
+use crate::swarm_view::{render_swarm_view, select_visible_terminals};
+use crate::workspace_rail::{render_collapsed_workspace_rail, render_workspace_rail};
 
 actions!(
     arbiter_menu,
     [
         AboutArbiter,
         CheckForUpdates,
+        OpenGeneralSettings,
         OpenCliSettings,
         OpenLspSettings,
         OpenUsageModal,
@@ -220,46 +222,24 @@ impl Render for ArbiterApp {
                             .overflow_hidden()
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        Button::new("header-toggle-sidebar")
-                                            .ghost()
-                                            .with_size(Size::XSmall)
-                                            .icon(if self.sidebar_collapsed {
-                                                LucideIcon::PanelLeftOpen
-                                            } else {
-                                                LucideIcon::PanelLeftClose
-                                            })
-                                            .tooltip(if self.sidebar_collapsed {
-                                                "展开工作区侧边栏 (⌘\\)"
-                                            } else {
-                                                "折叠工作区侧边栏 (⌘\\)"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.sidebar_collapsed = !this.sidebar_collapsed;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when(self.sidebar_collapsed, |el| {
+                            .when(!self.sidebar_collapsed, |el| {
                                 el.child(
-                                    Button::new("header-open-settings")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::Settings)
-                                        .tooltip("设置")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_settings_section(
-                                                SettingsSection::General,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                    div()
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            Button::new("header-toggle-sidebar")
+                                                .ghost()
+                                                .with_size(Size::XSmall)
+                                                .icon(LucideIcon::PanelLeftClose)
+                                                .tooltip("折叠工作区侧边栏 (⌘\\)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sidebar_collapsed = true;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
                             })
                             .child(
@@ -539,26 +519,47 @@ impl Render for ArbiterApp {
                     }),
             );
 
-        // 主体工作区域：左侧 Rail + 右侧内容（折叠侧边栏时跳过全量 Rail 构建）
+        // 折叠时只构建图标栏。
         let rail = if self.sidebar_collapsed {
-            div().into_any_element()
+            render_collapsed_workspace_rail(self, cx).into_any_element()
         } else {
             render_workspace_rail(self, window, cx).into_any_element()
         };
-        let main_pane: AnyElement = if let Some(view) = self.active_global_view.clone() {
-            settings_view::render_global_canvas(self, view, window, cx)
+        let (main_pane, visible_terminals) = if let Some(view) = self.active_global_view.clone() {
+            (settings_view::render_global_canvas(self, view, window, cx), Vec::new())
         } else {
             match self.active_tab.clone() {
-                MainTab::Swarm => render_swarm_view(self, window, cx).into_any_element(),
-                MainTab::Board => render_board_view(self, window, cx).into_any_element(),
+                MainTab::Swarm => render_swarm_view(self, window, cx),
+                MainTab::Board => (render_board_view(self, window, cx).into_any_element(), Vec::new()),
                 MainTab::Code | MainTab::Diff => {
-                    render_code_view(self, window, cx).into_any_element()
+                    let pane = render_code_view(self, window, cx).into_any_element();
+                    let visible = if let Some(ws_id) = self.active_workspace_id
+                        && self.code_terminal_open
+                    {
+                        select_visible_terminals(
+                            &self.hub.workspace_terminals(ws_id),
+                            self.active_terminal.as_deref(),
+                            TerminalLayout::Single,
+                            None,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    (pane, visible)
                 }
-                MainTab::Plugin(panel_id) => {
-                    render_plugin_panel_view(self, &panel_id, window, cx).into_any_element()
-                }
+                MainTab::Plugin(panel_id) => (
+                    render_plugin_panel_view(self, &panel_id, window, cx).into_any_element(),
+                    Vec::new(),
+                ),
             }
         };
+        for ((ws_id, name), view) in &self.terminal_views {
+            let visible = Some(*ws_id) == self.active_workspace_id
+                && visible_terminals.iter().any(|term| term.agent_name == *name);
+            if !visible && view.read(cx).has_cached_lines() {
+                view.update(cx, |terminal, _| terminal.clear_line_cache());
+            }
+        }
 
         let mut shell = v_flex()
             .track_focus(&self.global_canvas_focus)
@@ -1084,7 +1085,7 @@ impl Render for ArbiterApp {
                     } else if this.side_chat.visible {
                         this.side_chat.visible = false;
                     } else if this.gateway_inspector.visible {
-                        this.gateway_inspector.visible = false;
+                        this.hide_gateway_inspector();
                     } else if this.breadcrumbs.open_dropdown_idx.is_some() {
                         this.close_breadcrumb_dropdown(cx);
                     } else if workspace_canvas && this.close_active_ws_terminal_context_menu(cx) {
@@ -1167,7 +1168,21 @@ impl Render for ArbiterApp {
             .child(header);
 
         shell = if self.sidebar_collapsed {
-            shell.child(div().flex_1().size_full().overflow_hidden().child(main_pane))
+            shell.child(
+                h_flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(rail)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(main_pane),
+                    ),
+            )
         } else {
             shell.child(
                 div().flex_1().overflow_hidden().child(
@@ -2094,6 +2109,12 @@ fn main() {
                         }
                     })
                     .detach();
+                    cx.observe_window_activation(window, |app, window, cx| {
+                        if window.is_window_active() {
+                            app.refresh_library_if_visible(cx);
+                        }
+                    })
+                    .detach();
                     app
                 });
                 let app_for_close = app.clone();
@@ -2277,7 +2298,7 @@ fn install_arbiter_modern_theme(cx: &mut App) {
 fn bind_app_shortcuts(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
-        KeyBinding::new("cmd-,", OpenCliSettings, None),
+        KeyBinding::new("cmd-,", OpenGeneralSettings, None),
         KeyBinding::new("cmd-s", SaveActiveFile, None),
         KeyBinding::new("alt-cmd-s", SaveAllFiles, None),
         KeyBinding::new("cmd-p", GlobalSearch, None),
@@ -2291,7 +2312,7 @@ fn bind_app_shortcuts(cx: &mut App) {
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("ctrl-,", OpenCliSettings, None),
+        KeyBinding::new("ctrl-,", OpenGeneralSettings, None),
         KeyBinding::new("ctrl-s", SaveActiveFile, None),
         KeyBinding::new("ctrl-alt-s", SaveAllFiles, None),
         KeyBinding::new("ctrl-shift-p", GlobalSearch, None),
@@ -2310,7 +2331,8 @@ fn build_app_menus() -> Vec<Menu> {
         MenuItem::action(format!("关于 {app_name}"), AboutArbiter),
         MenuItem::action("检查更新...", CheckForUpdates),
         MenuItem::separator(),
-        MenuItem::action("CLI 设置...", OpenCliSettings),
+        MenuItem::action("设置...", OpenGeneralSettings),
+        MenuItem::action("CLI / Agent 设置...", OpenCliSettings),
         MenuItem::action("LSP 语言服务管理...", OpenLspSettings),
         MenuItem::action("会话管理...", OpenSessionsModal),
     ];
@@ -2409,6 +2431,16 @@ fn register_app_menu_handlers(
     }
     {
         let a = app.clone();
+        cx.on_action(move |_: &OpenGeneralSettings, cx| {
+            let _ = window_handle.update(cx, |_, window, cx| {
+                a.update(cx, |state, cx| {
+                    state.open_settings_section(SettingsSection::General, window, cx);
+                });
+            });
+        });
+    }
+    {
+        let a = app.clone();
         let wh = window_handle;
         cx.on_action(move |_: &OpenCliSettings, cx| {
             let _ = wh.update(cx, |_, window, cx| {
@@ -2442,7 +2474,9 @@ fn register_app_menu_handlers(
         let wh = window_handle;
         cx.on_action(move |_: &OpenSessionsModal, cx| {
             let _ = wh.update(cx, |_, window, cx| {
-                a.update(cx, |state, cx| state.open_global_canvas(GlobalCanvasView::Sessions, window, cx));
+                a.update(cx, |state, cx| {
+                    state.open_settings_section(SettingsSection::Sessions, window, cx)
+                });
             });
         });
     }

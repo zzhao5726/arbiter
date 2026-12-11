@@ -1,7 +1,6 @@
-use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderValue};
@@ -9,11 +8,11 @@ use hyper::{Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::{OAuthAdapter, OAuthError, Protocol, TokenPrincipal};
+use crate::config::{valid_key, validate_target};
+use crate::{OAuthAdapter, OAuthError, Protocol, TokenPricing, TokenPrincipal};
 
 #[derive(Clone)]
 pub enum UpstreamAuth {
@@ -42,28 +41,6 @@ pub struct UpstreamNode {
     pub auth: UpstreamAuth,
     pub can_resume_responses: bool,
     pub pricing: Option<TokenPricing>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenPricing {
-    pub input_per_million_usd: f64,
-    pub cached_per_million_usd: f64,
-    pub cache_write_per_million_usd: f64,
-    pub output_per_million_usd: f64,
-}
-
-impl TokenPricing {
-    pub(crate) fn is_valid(&self) -> bool {
-        [
-            self.input_per_million_usd,
-            self.cached_per_million_usd,
-            self.cache_write_per_million_usd,
-            self.output_per_million_usd,
-        ]
-        .into_iter()
-        .all(|value| value.is_finite() && value >= 0.0)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,51 +167,6 @@ pub(crate) fn client() -> Result<ClientType> {
         .pool_timer(TokioTimer::new())
         .retry_canceled_requests(false)
         .build(https))
-}
-
-pub(crate) fn is_loopback(url: &Url) -> bool {
-    url.host_str().is_some_and(|h| {
-        h.eq_ignore_ascii_case("localhost")
-            || h.trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
-}
-
-pub(crate) fn validate_target(url: &Url, protocol: Protocol, model: &str) -> Result<()> {
-    ensure!(
-        url.has_host()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "invalid configured upstream API root"
-    );
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)),
-        "upstream must use HTTPS or loopback HTTP"
-    );
-    if protocol == Protocol::Gemini {
-        let model = model.strip_prefix("models/").unwrap_or(model);
-        ensure!(
-            valid_model_segment(model),
-            "invalid configured Gemini model"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn valid_model_segment(model: &str) -> bool {
-    !model.is_empty()
-        && model != "."
-        && model != ".."
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn valid_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 8192 && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub(crate) async fn access_token(auth: &UpstreamAuth) -> Result<Option<String>, AttemptOutcome> {

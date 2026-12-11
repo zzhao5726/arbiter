@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "server")]
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use arbiter_workspace::atomic_write_bytes;
@@ -11,7 +13,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::fs::{check_dir, ensure_dir, is_not_found, open_private, read_private};
+#[cfg(feature = "server")]
+use crate::fs::ensure_dir;
+use crate::fs::{check_dir, is_not_found, open_private, read_private};
 
 const TOKEN_BYTES: usize = 32;
 const ENCODED_TOKEN_LEN: usize = 43;
@@ -42,6 +46,7 @@ pub struct TokenPrincipal {
     pub allow_memory_global_write: bool,
 }
 
+#[cfg(feature = "server")]
 impl TokenPrincipal {
     pub(crate) fn terminal_session_id(&self) -> Option<&str> {
         let workspace = self.workspace_id.as_deref()?;
@@ -172,6 +177,7 @@ fn save_scoped_cache(dir: &Path, cache: &HashMap<String, String>) -> Result<()> 
     atomic_write_bytes(&dir.join("scoped-keys.json"), &bytes, true)
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn initialize(home: &Path) -> Result<(PathBuf, TokenIndex)> {
     let dir = home.join("gateway");
     ensure_dir(&dir, true)?;
@@ -216,6 +222,7 @@ pub(crate) fn initialize(home: &Path) -> Result<(PathBuf, TokenIndex)> {
     Ok((dir, index))
 }
 
+#[cfg(feature = "server")]
 pub(crate) fn reload(dir: &Path, running_admin_digest: &str) -> Result<TokenIndex> {
     check_dir(dir, true)?;
     let _lock = credentials_lock(dir)?;

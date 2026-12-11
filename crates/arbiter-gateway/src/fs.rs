@@ -1,4 +1,4 @@
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -6,12 +6,13 @@ use anyhow::{Context, Result, bail, ensure};
 
 /// `arbiter_home` 是本机宿主选定的目录。网关自己的子目录不得是符号链接。
 /// 兼容已由 PTY 等组件创建的 run 目录，但不接受其他用户可写的目录。
+#[cfg(feature = "server")]
 pub(crate) fn ensure_dir(path: &Path, private: bool) -> Result<()> {
     if let Err(err) = check_dir(path, private) {
         if !is_not_found(&err) {
             return Err(err);
         }
-        let mut builder = DirBuilder::new();
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

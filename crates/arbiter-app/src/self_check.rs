@@ -666,13 +666,19 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
         ..Default::default()
     };
     let tmp_session_dir = home.join("self-check-session-configs");
+    let worktree_extra_dirs = [project.root_path.clone()];
     let mut agy_prompt_file = None;
     for p in plugin_host.providers() {
         let new_sid = (p.id != "shell" && p.has_new_session_id_args()).then_some("self-check-new-sid");
+        let extra_dirs: &[PathBuf] = if p.id == "grok" {
+            &worktree_extra_dirs
+        } else {
+            &[]
+        };
         let launch = build_launch_command(
             &p,
             "self-check-agent",
-            &[],
+            extra_dirs,
             &tmp_session_dir,
             false,
             None,
@@ -691,6 +697,9 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
             anyhow::bail!("claude 启动命令缺少 --session-id 注入: {:?}", launch.args);
         }
         if p.id == "grok" {
+            if launch.args.iter().any(|arg| arg == "--add-dir") {
+                anyhow::bail!("grok Worktree 启动参数仍包含 --add-dir: {:?}", launch.args);
+            }
             if !launch.args.iter().any(|a| a == "--rules") {
                 anyhow::bail!("grok 启动命令缺少 --rules 系统提示注入: {:?}", launch.args);
             }

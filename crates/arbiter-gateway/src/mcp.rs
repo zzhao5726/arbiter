@@ -1,16 +1,17 @@
 mod transport;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arbiter_library::{
     LibraryLayout,
-    mcp::{McpServer, McpStore},
+    mcp::{McpDiscoveredTool, McpProbeResult, McpServer, McpStore},
 };
 use futures_util::stream;
 use http_body_util::{BodyExt, Limited};
@@ -24,13 +25,60 @@ use crate::auth::{self, TokenIndex};
 use crate::memory::{call_memory_tool, memory_tools};
 use crate::server::{bearer, json_response};
 use crate::{GatewayBody, Scope, SseEvent, TokenPrincipal, sse_response};
-use transport::Session;
+use transport::{STDIO_GRACE, Session};
 
 const MAX_BODY: usize = 1024 * 1024;
 const PUBLIC_AGENT: &str = "public-sandbox";
 const PROTOCOL: &str = "2025-03-26";
 const CODE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CODE_CALLS: usize = 16;
+
+/// 临时连接用户选定的 MCP 服务并读取工具目录，不安装配置或调用工具。
+pub async fn probe_mcp_server(
+    server: &McpServer,
+    cancelled: impl Future<Output = ()>,
+) -> Result<McpProbeResult> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut cancelled = std::pin::pin!(cancelled);
+    let mut session = Session::connect_until(server, mcp_client()?, cancelled.as_mut()).await?;
+    let protocol_version = session.protocol_version().to_owned();
+    let result = tokio::select! {
+        biased;
+        _ = cancelled.as_mut() => Err(anyhow::anyhow!("MCP 探测已取消")),
+        result = tokio::time::timeout_at(deadline - STDIO_GRACE, session.list_tools()) => {
+            result.context("MCP 探测超过 15 秒总时限").and_then(|result| result)
+        }
+    };
+    let closed = session.close().await;
+    let tools = match result {
+        Ok(tools) => {
+            closed?;
+            tools
+        }
+        Err(error) => {
+            closed.with_context(|| format!("{error:#}"))?;
+            return Err(error);
+        }
+    };
+    let tools = tools
+        .into_iter()
+        .map(serde_json::from_value::<McpDiscoveredTool>)
+        .collect::<serde_json::Result<_>>()
+        .context("下游 MCP 返回无效的工具信息")?;
+    Ok(McpProbeResult {
+        ok: true,
+        protocol_version: Some(protocol_version),
+        tools,
+        error: None,
+    })
+}
+
+fn mcp_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .build()?)
+}
 
 #[derive(Clone)]
 pub(crate) struct McpService {
@@ -41,13 +89,9 @@ pub(crate) struct McpService {
 
 impl McpService {
     pub fn new(home: PathBuf) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .build()?;
         Ok(Self {
             home,
-            client,
+            client: mcp_client()?,
             pool: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -209,10 +253,7 @@ impl McpService {
                         let Some(name) = tool["name"].as_str() else {
                             continue;
                         };
-                        if server.always_load
-                            || server.always_load_tools.contains(name)
-                            || tool["_meta"]["alwaysLoad"] == true
-                        {
+                        if server.always_load || server.always_load_tools.contains(name) {
                             let Some(qualified) = qualified_name(&server.id, name) else {
                                 continue;
                             };
@@ -360,11 +401,15 @@ impl McpService {
                     .map_err(|_| RpcError::unavailable("下游 MCP 服务无法连接"))?,
             );
         }
-        let result = slot
-            .as_mut()
-            .expect("session initialized")
-            .request(method, params)
-            .await;
+        let session = slot.as_mut().expect("session initialized");
+        let result = if method == "tools/list" {
+            session
+                .list_tools()
+                .await
+                .map(|tools| json!({"tools": tools}))
+        } else {
+            session.request(method, params).await
+        };
         if result.is_err() {
             // 无法确认已发送的下游调用时关闭连接，由后续独立请求重连，不重发。
             *slot = None;
