@@ -25,7 +25,7 @@ pub use flow::{
 };
 pub use hub::{
     BusyTerminalSummary, PendingCodeReviewRequest, PendingMessage, PersistedWorkspaceInbox,
-    RepoTopologyEvent, SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState,
+    RepoTopologyEvent, ReviewCommitOutcome, SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState,
     WorkspaceSessionRecord,
 };
 pub use ipc_server::{

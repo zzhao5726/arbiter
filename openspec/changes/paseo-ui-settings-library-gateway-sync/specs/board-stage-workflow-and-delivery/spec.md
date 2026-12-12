@@ -50,6 +50,21 @@
 - **WHEN** 用户发起提案影响探索并等待摘要就绪后依次执行：点击状态条 `×` 关闭、重启 Arbiter 后打开「发起变更 / 拍板更新」弹窗，最后分别测试点击「放弃本轮探索」与完成提案 `proposal.md` 更新
 - **THEN** 探索就绪条仅显示 `探索结论已就绪 · @agent` 并仅支持点击聚焦终端与 `×`；点 `×` 仅隐藏状态条不销毁 `pending_amend_explore`，重启后顶栏主 CTA 仍为 `拍板更新`；弹窗自动定位「修订需求」（`拍板更新`）并预选原在线会话、摘要与关联 BUG；点「放弃本轮探索」或完成提案更新后上下文彻底清零并恢复 `发起变更`
 
+### Requirement: 外部独立代码审查默认开启、取消编码内自审与终端令牌鉴权防自审
+工作区 `external_code_review` MUST 默认开启（保留存量 `false` 并提供单横幅互斥开启入口，移除「内部自审」文案）；无论开关如何，编码提示词 MUST 取消自审并统一校验后 `spec submit`；后端 MUST 以终端专属鉴权令牌结合 `ApprovalCaller` 硬拦截作者自审及任一开关态下的 IPC 人类保留名；提前手改 `[x]` 与正常 `spec submit` MUST 共享 `Idle/Queued/InFlight/Delivered/Failed` 状态机与 `dispatch_id` 幂等防重投。
+
+#### Scenario: 外部审查默认开启、存量显式关闭保留与开发页一键开启提示
+- **WHEN** 分别新建缺省 `external_code_review` 的工作区、加载持久化 `"external_code_review": false` 的存量工作区进入「开发」Tab，并点击提示条「一键开启」
+- **THEN** 新工作区默认开启外部独立代码审查；存量显式关闭工作区保留关闭状态不静默覆写，开发页无「内部自审」文案且在无更高优横幅占槽时显示关闭提示条；点击「一键开启」即时启用外部审查
+
+#### Scenario: 彻底取消编码会话内自审与基于终端哈希注册表的跨重启鉴权硬拦截
+- **WHEN** 分别在外部审查开启与显式关闭状态下派发编码任务，以及由实现者本人、伪造 `ARBITER_AGENT=user|human` 的 IPC 终端（无论开关开/关）、伪造 `ARBITER_AGENT=<reviewer>` 的开发终端、升级前无令牌存量托管审查终端、桌面重启重连 (`attach_hosted`) 后的既持令牌独立审查终端，或看板用户点击「审查通过」(`DesktopHuman`) 发起审批；并检查 `ListTerminals`/`HostTerminalMeta` 与 `ipc-active.json`
+- **THEN** 双态编码提示词均零自审要求；`ListTerminals` 与 `ipc-active.json` 不含任何审批凭据（仅 `0o600` `terminal-caller-tokens.json` 存单向哈希）；重启重连后的原托管审查终端凭原 `ARBITER_TERMINAL_TOKEN` 正常通过审批，`DesktopHuman` 正常放行；`IpcTerminal` 一律拒绝人类保留名与伪造终端名，无令牌旧终端 IPC 审批 Fail-Closed 拒绝且自动补派跳过旧终端并转交/拉起带令牌新审查终端
+
+#### Scenario: 提前手改 [x] 回退与正常 spec submit 共享持久化五态状态机与两阶段双写恢复闭环
+- **WHEN** 开启外部代码审查时先由手改 `[x]` 触发回退，分别模拟：① 意图落盘与 `inboxes.json` 写盘失败；② `inboxes.json` 已存（含 `pending_overlay_commit = true`）而 `Delivered` 未存即重启且调度器先于对账触发；③ Phase 2 已写 `Delivered(old_did)`、Phase 3 未解锁且原审查终端失活时孤儿改派写 `Queued(new_did)` 失败或两写之间退出；④ `DeferredCommitRetry` 后先经历普通 `save_inboxes_disk_locked` 与首次常驻对账失败，再仅恢复磁盘可写而不重启、不手工调用对账
+- **THEN** 意图与 `inboxes.json` 写失败均安全回滚；冷启动调度跳过 `pending_overlay_commit = true` 包至 `recover_pending_code_reviews` 落盘 `Delivered` 后单次放行；孤儿改派先确认 `write_overlay_disk(Queued, new_did)` 成功才删 `old_did`（失败或中断不丢包，恢复后清理过时包按 `new_did` 单次续派）；常驻 `state.rs:4539` → `process_pending_code_reviews` 入口前置调用 `reconcile_pending_review_commits()`，首次失败保留 `needs_review_commit_reconcile = true` 且普通保存不抹包，恢复可写后自动重试原 `did` 落盘 `Delivered` 并自动放行单次投递
+
 ## MODIFIED Requirements
 
 ### Requirement: 需求页顶栏主按钮按子页动态切换与单入口去重
@@ -113,7 +128,7 @@ AI 终端在线空闲触发的 `stop_hook_hint` 提示条 MUST 展示 `@<agent> 
 - **THEN** 右侧原地详情完整渲染 `summary`、`reporter`、`at` 及校验报告，且仅渲染与左侧当前选中文档类型匹配的单一主校验/挑刺动作；仅方案递增 `design_revision` 时原挑刺结论自动失效并显示「已过期 · 需重审」
 
 ### Requirement: 方案页与需求页单横幅互斥及增量同步防并发重派
-需求页、方案页与开发页顶部 MUST 最多同时显示 1 条横幅：移除「需求 → 提案」基于本地基线的黄色漂移横幅（改为在「变更记录」二级子 Tab 显示圆点提示且详情版本/基线可点击跳转），仅当 Git 协同模式存在真实可拉取远端新提交（`can_safe_pull` / `has_remote_update`）时保留外部更新横幅；移除「方案」页与顶栏「增量同步」重复的 `design-proposal-drift-banner` 黄色横幅改以副栏轻量状态展示；「开发」页存在活跃派发横幅（`dispatch_bar_el`）时 MUST 互斥隐藏 `tasks-design-revision-banner`（「方案已修订 · 待核对任务」）；「增量同步」（`incremental_recompute`）MUST 纳入方案生成运行态并在运行期间禁用方案页顶栏主按钮防止并发重派。
+需求页、方案页与开发页顶部 MUST 最多同时显示 1 条横幅：移除「需求 → 提案」基于本地基线的黄色漂移横幅（改为在「变更记录」二级子 Tab 显示圆点提示且详情版本/基线可点击跳转），仅当 Git 协同模式存在真实可拉取远端新提交时保留外部更新横幅；移除「方案」页重复的 `design-proposal-drift-banner`；「开发」页严格按 `dispatch_bar_el > drift_banner_el > 外部审查关闭提示横幅` 单槽互斥；「增量同步」纳入运行态防并发重派。
 
 #### Scenario: 存在活跃派发横幅时隐藏漂移横幅并禁用并发重派主按钮
 - **WHEN** 方案页处于 `incremental_recompute` / `plan_bundle` / `critic` 等活跃派发态，或需求页处于活跃派发态，同时存在未同步漂移

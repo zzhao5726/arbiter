@@ -225,6 +225,9 @@ pub struct HostTerminalMeta {
     pub created_at_unix: u64,
     #[serde(default)]
     pub spawned_unix: u64,
+    /// 首次就绪三态：`None` 为旧版宿主记录，`Some(false)` 仍在首次启动阶段，`Some(true)` 已完成首次就绪
+    #[serde(default)]
+    pub initial_ready_confirmed: Option<bool>,
 }
 
 /// Host 枚举返回的托管终端状态信息

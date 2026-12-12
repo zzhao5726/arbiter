@@ -402,29 +402,21 @@ fn normalize_osc_title(raw: &str) -> Option<String> {
             | "agy"
             | "claude"
             | "codex"
-            | "gemini"
             | "opencode"
             | "cursor-agent"
             | "agent"
             | "grok"
-            | "goose"
-            | "aider"
             | "copilot"
             | "qwen"
             | "kimi"
-            | "kiro"
-            | "kiro-cli"
-            | "crush"
-            | "droid"
-            | "amp"
             | "cline"
-            | "auggie"
-            | "vibe"
-            | "openhands"
             | "pi"
             | "codebuddy"
+            | "hermes"
+            | "hermes-agent"
+            | "mimo"
+            | "mimo-code"
             | "qodercli"
-            | "iflow"
             | "node"
             | "antigravity"
             | "antigravity cli"
@@ -477,9 +469,42 @@ struct TermState {
     revalidate_amend_explore: bool,
     ctrl_c_interrupt_at: Option<Instant>,
     stop_idle_at: Option<Instant>,
+    // 非 shell 终端首次就绪前统一拦截所有投递；仅就绪路径/真实 Turn 清零。
+    awaiting_initial_ready: bool,
+    // 最近一次 Idle 为静音就绪（非 Turn 结束），供通知抑制。
+    last_idle_silent: bool,
+    // SessionStart Hook 上报时刻，经短防抖后静音结算。
+    session_ready_at: Option<Instant>,
+    idle_prompt_stable_since: Option<Instant>,
+    // 无 Stop-Hook CLI 经静默结算进入 Idle 时的屏幕快照与时刻，供抗抖动守卫使用。
+    idle_screen: Option<Vec<String>>,
+    idle_since: Option<Instant>,
 }
 
 impl TermState {
+    /// Idle 抗抖动守卫：屏蔽提示符区（最后 4 个非空行）内的状态栏/占位符局部重绘；
+    /// 上方任何行变化或提示符消失都视为真实新活动（纯 ANSI 已由 `has_visible_text_change` 过滤）。
+    fn idle_output_is_noise(&mut self) -> bool {
+        let Some(base) = self.idle_screen.as_ref() else {
+            return false;
+        };
+        let lines = screen_lines(&self.term);
+        let floor = base
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| !line.is_empty())
+            .nth(3)
+            .map_or(base.len(), |(row, _)| row); // 非空行不足 4 时整屏严格比较
+        let noise = lines.len() == base.len()
+            && lines[..floor] == base[..floor]
+            && has_idle_input_prompt(self);
+        if noise {
+            self.idle_screen = Some(lines);
+        }
+        noise
+    }
+
     fn record_pty_input(&mut self) {
         self.pty_input_revision = self.pty_input_revision.wrapping_add(1);
         self.pty_io_revision = self.pty_io_revision.wrapping_add(1);
@@ -1349,9 +1374,14 @@ fn process_live_pty_batch(
             guard.state = AgentState::WaitingApproval;
         } else if !guard.has_stop_hook
             && guard.state != AgentState::WaitingApproval
+            // 冷启动首波输出不抢转 Busy，等正向就绪门控
+            && (guard.state != AgentState::Starting || !guard.awaiting_initial_ready)
             && output.visible
+            && !(guard.state == AgentState::Idle && guard.idle_output_is_noise())
         {
             guard.state = AgentState::Busy;
+            guard.idle_screen = None;
+            guard.idle_since = None;
         }
     }
     let changed = output.changed || state_changed || was_synchronized != guard.synchronized_output;
@@ -1520,6 +1550,7 @@ pub struct HostedAttachConfig {
     pub client: Arc<PtyHostClient>,
     pub fallback_cwd: PathBuf,
     pub approval_patterns: Vec<String>,
+    pub ready_patterns: Vec<String>,
     pub has_stop_hook: bool,
     pub revalidate_amend_explore: bool,
     pub scrollback_lines: usize,
@@ -1546,6 +1577,7 @@ pub struct TerminalSpawnConfig {
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub approval_patterns: Vec<String>,
+    pub ready_patterns: Vec<String>,
     pub shell_integration: bool,
     pub palette: Option<TerminalPalette>,
     pub use_first_message_hint: bool,
@@ -1646,6 +1678,12 @@ fn build_term_runtime(
         revalidate_amend_explore: false,
         ctrl_c_interrupt_at: None,
         stop_idle_at: None,
+        awaiting_initial_ready: false,
+        last_idle_silent: false,
+        session_ready_at: None,
+        idle_prompt_stable_since: None,
+        idle_screen: None,
+        idle_since: None,
     }));
     TermRuntimeInit {
         title_state,
@@ -1686,6 +1724,8 @@ pub struct ManagedTerminal {
     cached_snapshot: Mutex<Option<Arc<TerminalSnapshot>>>,
     alive: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
+    /// 本终端私密令牌的 SHA-256 哈希（仅内存，不进入 `HostTerminalMeta`）
+    caller_token_hash: Mutex<Option<String>>,
     selected: AtomicBool,
     revision: Arc<AtomicU64>,
 }
@@ -1759,7 +1799,9 @@ impl ManagedTerminal {
         let spawned_unix = unix_now_secs();
 
         if let Ok(mut state) = rt.state.lock() {
-            state.triggers = TriggerEngine::new(&cfg.approval_patterns, &[]);
+            state.triggers =
+                TriggerEngine::new(&cfg.approval_patterns, &[]).with_ready(&cfg.ready_patterns);
+            state.awaiting_initial_ready = cfg.provider_id != "shell";
         }
 
         spawn_pty_output_loop(
@@ -1813,6 +1855,7 @@ impl ManagedTerminal {
             alive,
             detached,
             selected: AtomicBool::new(false),
+            caller_token_hash: Mutex::new(None),
             revision: rt.revision,
         }))
     }
@@ -1871,6 +1914,7 @@ impl ManagedTerminal {
             approval_patterns: cfg.approval_patterns.clone(),
             created_at_unix: initial_created_at,
             spawned_unix: now_unix,
+            initial_ready_confirmed: Some(cfg.provider_id == "shell"),
         };
 
         let handle = client.create_terminal_with_pixels(
@@ -1925,7 +1969,9 @@ impl ManagedTerminal {
         let _writeback_thread =
             spawn_pty_writeback_thread(terminal_writer.clone(), rt.pty_write_rx);
         if let Ok(mut state) = rt.state.lock() {
-            state.triggers = TriggerEngine::new(&cfg.approval_patterns, &[]);
+            state.triggers =
+                TriggerEngine::new(&cfg.approval_patterns, &[]).with_ready(&cfg.ready_patterns);
+            state.awaiting_initial_ready = cfg.provider_id != "shell";
         }
 
         let exit_code = Arc::new(Mutex::new(None));
@@ -1972,6 +2018,7 @@ impl ManagedTerminal {
             alive,
             detached,
             selected: AtomicBool::new(false),
+            caller_token_hash: Mutex::new(None),
             revision: rt.revision,
         }))
     }
@@ -2086,17 +2133,37 @@ impl ManagedTerminal {
                 .checked_sub(Duration::from_millis(last_output_age_ms))
                 .unwrap_or(now);
             if let Ok(mut guard) = rt.state.lock() {
-                guard.triggers = TriggerEngine::new(&effective_approval_patterns, &[]);
+                guard.triggers = TriggerEngine::new(&effective_approval_patterns, &[])
+                    .with_ready(&cfg.ready_patterns);
                 guard.last_output_at = restored_last_output_at;
                 guard.revalidate_amend_explore = effective_alive && cfg.revalidate_amend_explore;
                 let lines = screen_lines(&guard.term);
+                guard.last_idle_silent = false;
+                let approval = effective_alive && guard.triggers.approval_matches(&lines, &[]);
+                let is_shell = meta.provider_id == "shell";
+                // 三态恢复：进程存活或静默 3.5s 都不等于首次就绪，None 仅凭重放的正向屏显/模式证据放行。
+                // 预分配 session_id 与 resume 预置的 first_message_sent 都不是就绪证据。
+                guard.awaiting_initial_ready = effective_alive
+                    && !is_shell
+                    && match meta.initial_ready_confirmed {
+                        Some(confirmed) => !confirmed,
+                        None => {
+                            approval
+                                || !(guard.term.mode().contains(TermMode::BRACKETED_PASTE)
+                                    || (last_output_age_ms >= 3500
+                                        && guard.triggers.tail_has_ready(&lines))
+                                    || has_idle_input_prompt(&guard))
+                        }
+                    };
                 guard.state = if !effective_alive {
                     AgentState::Exited
-                } else if guard.triggers.approval_matches(&lines, &[]) {
+                } else if approval {
                     AgentState::WaitingApproval
-                } else if meta.provider_id == "shell" {
+                } else if is_shell {
                     // shell 初始保持 Busy，由后台巡检线程按子进程树精确结算 Idle
                     AgentState::Busy
+                } else if guard.awaiting_initial_ready {
+                    AgentState::Starting
                 } else if guard.revalidate_amend_explore || last_output_age_ms < 3500 {
                     AgentState::Busy
                 } else {
@@ -2153,7 +2220,8 @@ impl ManagedTerminal {
             meta.created_at_unix
         };
 
-        Ok(Arc::new(Self {
+        let legacy_meta = meta.initial_ready_confirmed.is_none();
+        let term = Arc::new(Self {
             workspace_id: Mutex::new(meta.workspace_id),
             terminal_instance_id: host_terminal_id,
             agent_name: meta.agent_name,
@@ -2188,8 +2256,14 @@ impl ManagedTerminal {
             alive,
             detached,
             selected: AtomicBool::new(false),
+            caller_token_hash: Mutex::new(None),
             revision: rt.revision,
-        }))
+        });
+        // 旧记录凭正向证据判定已就绪后回写 Some(true)，下次挂接不再重新推断。
+        if legacy_meta && effective_alive && !term.is_awaiting_initial_ready() {
+            term.sync_host_meta();
+        }
+        Ok(term)
     }
 
     pub fn workspace_id(&self) -> Uuid {
@@ -2232,6 +2306,21 @@ impl ManagedTerminal {
             } => Some(*host_terminal_id),
             TerminalBackend::Local { .. } => None,
         }
+    }
+
+    pub fn set_caller_token_hash(&self, hash: Option<String>) {
+        if let Ok(mut g) = self.caller_token_hash.lock() {
+            *g = hash;
+        }
+    }
+
+    pub fn caller_token_hash(&self) -> Option<String> {
+        self.caller_token_hash.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 升级前拉起的存量终端没有令牌，审批与审查投递都必须 Fail-Closed
+    pub fn has_caller_token(&self) -> bool {
+        self.caller_token_hash().is_some()
     }
 
     pub fn is_hosted(&self) -> bool {
@@ -2300,6 +2389,7 @@ impl ManagedTerminal {
             approval_patterns: self.approval_patterns.clone(),
             created_at_unix: self.created_at_unix,
             spawned_unix: self.spawned_unix,
+            initial_ready_confirmed: Some(!self.is_awaiting_initial_ready()),
         })
     }
 
@@ -2522,7 +2612,59 @@ impl ManagedTerminal {
             .unwrap_or(AgentState::Exited)
     }
 
+    pub fn is_awaiting_initial_ready(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.awaiting_initial_ready)
+            .unwrap_or(false)
+    }
+
+    pub fn is_last_idle_silent(&self) -> bool {
+        self.state.lock().map(|g| g.last_idle_silent).unwrap_or(false)
+    }
+
+    /// SessionStart 静音就绪：只记时刻，由 `try_settle_idle` 路径 A 经防抖和弹窗检查后结算，不置 `stop_idle_at`。
+    pub fn mark_session_start_ready(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.session_ready_at = Some(Instant::now());
+        }
+    }
+
+    /// 原子应用 Stop Hook 的 Idle：尾屏 20 行仍有审批/未信任弹窗则拒绝并返回 false，否则转 Idle 并清首次就绪标记。
+    pub fn apply_stop_idle_hook(&self) -> bool {
+        let (applied, cleared_ready) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return false;
+            };
+            let lines = screen_lines(&guard.term);
+            if guard.triggers.tail_has_approval(&lines) {
+                if guard.state != AgentState::Exited {
+                    guard.state = AgentState::WaitingApproval;
+                }
+                (false, false)
+            } else {
+                let cleared_ready = guard.awaiting_initial_ready;
+                guard.state = AgentState::Idle;
+                guard.awaiting_initial_ready = false;
+                guard.last_idle_silent = false;
+                guard.session_ready_at = None;
+                guard.idle_prompt_stable_since = None;
+                guard.ctrl_c_interrupt_at = None;
+                guard.revalidate_amend_explore = false;
+                guard.last_output_at = Instant::now();
+                guard.stop_idle_at = Some(Instant::now());
+                (true, cleared_ready)
+            }
+        };
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        if cleared_ready {
+            self.sync_host_meta();
+        }
+        applied
+    }
+
     pub fn set_explicit_state(&self, new_state: AgentState) {
+        let mut cleared_ready = false;
         if let Ok(mut guard) = self.state.lock() {
             if guard.state == AgentState::WaitingApproval && new_state != AgentState::WaitingApproval {
                 let lines = screen_lines(&guard.term);
@@ -2530,11 +2672,18 @@ impl ManagedTerminal {
                 guard.rewritten_screen_rows.fill(false);
             }
             guard.state = new_state;
+            guard.idle_screen = None;
+            guard.idle_since = None;
             match new_state {
                 AgentState::Busy => {
                     guard.last_output_at = Instant::now();
                     guard.ctrl_c_interrupt_at = None;
                     guard.stop_idle_at = None;
+                    // PreToolUse/PostToolUse 等真实 Turn 信号才算首次就绪完成
+                    cleared_ready = guard.awaiting_initial_ready;
+                    guard.awaiting_initial_ready = false;
+                    guard.last_idle_silent = false;
+                    guard.idle_prompt_stable_since = None;
                 }
                 AgentState::Idle => {
                     guard.revalidate_amend_explore = false;
@@ -2545,6 +2694,9 @@ impl ManagedTerminal {
             }
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
+        if cleared_ready {
+            self.sync_host_meta();
+        }
     }
 
     /// 泛化非 `NotifyState` IPC 活跃保活：Stop-Hook 终端仅在已为 `Busy` 时刷新时间戳，无 Hook 非 `shell` 终端保活并在 `Idle` 时切回 `Busy`
@@ -2562,9 +2714,17 @@ impl ManagedTerminal {
                     guard.last_output_at = Instant::now();
                 }
             } else {
+                // 结算 Idle 后 3s 内的尾随协同命令不得把刚结束的 Turn 拉回 Busy。
+                if guard.state == AgentState::Idle
+                    && guard.idle_since.is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+                {
+                    return;
+                }
                 guard.last_output_at = Instant::now();
                 if guard.state == AgentState::Idle {
                     guard.state = AgentState::Busy;
+                    guard.idle_screen = None;
+                    guard.idle_since = None;
                     guard.ctrl_c_interrupt_at = None;
                     guard.stop_idle_at = None;
                     state_changed = true;
@@ -2660,13 +2820,39 @@ impl ManagedTerminal {
             return false;
         };
         if !matches!(guard.state, AgentState::Busy | AgentState::Starting) {
+            guard.idle_prompt_stable_since = None;
             if guard.state == AgentState::Idle {
                 guard.revalidate_amend_explore = false;
             }
             return false;
         }
         let elapsed = guard.last_output_at.elapsed();
-        let settled = if guard.revalidate_amend_explore {
+        let awaiting = guard.awaiting_initial_ready;
+        let approval_visible = self.provider_id != "shell" && {
+            let lines = screen_lines(&guard.term);
+            guard.triggers.tail_has_approval(&lines)
+        };
+        // 稳定计时忽略欢迎页扫光等动画：只看提示符是否持续在场
+        if !approval_visible && has_idle_input_prompt(&guard) {
+            guard.idle_prompt_stable_since.get_or_insert_with(Instant::now);
+        } else {
+            guard.idle_prompt_stable_since = None;
+        }
+        let stable = guard.idle_prompt_stable_since.map_or(Duration::ZERO, |at| at.elapsed());
+        let no_typing = guard
+            .last_unsubmitted_keystroke_at
+            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(10));
+        // 路径 A：显式 SessionStart 短防抖后静音结算，不依赖提示符与键入冷却
+        let path_a = self.provider_id != "shell"
+            && !approval_visible
+            && (guard.state == AgentState::Starting
+                || (guard.state == AgentState::Busy && awaiting))
+            && guard
+                .session_ready_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(400));
+        let settled = if path_a {
+            true
+        } else if guard.revalidate_amend_explore && !awaiting {
             // 重挂后必须确认没有工具子进程；无 Hook 的 CLI 可沿用 15 秒静默结算。
             let known_process = self.child_pid.is_some_and(|pid| {
                 sys.is_some_and(|sys| sys.process(Pid::from_u32(pid)).is_some())
@@ -2679,38 +2865,62 @@ impl ManagedTerminal {
                         && has_idle_input_prompt(&guard)))
         } else if self.provider_id == "shell" {
             no_children && elapsed >= Duration::from_millis(silence_ms)
-        } else if guard.has_stop_hook {
+        } else if guard.state == AgentState::Starting {
+            // 路径 B：仅正向证据才放行（取消无证据 3.5s 纯静默），慢启动维持 Starting
+            !approval_visible
+                && ((guard.term.mode().contains(TermMode::BRACKETED_PASTE)
+                    && elapsed >= Duration::from_millis(1200))
+                    || (elapsed >= Duration::from_millis(3500)
+                        && guard.triggers.tail_has_ready(&screen_lines(&guard.term)))
+                    || stable >= Duration::from_millis(1500))
+        } else if guard.state == AgentState::Busy && (guard.has_stop_hook || awaiting) {
+            // 确认信任后无 Hook 的 Busy 在首次就绪前也走此提示符兜底
+            !approval_visible
+                && no_typing
+                && stable > Duration::ZERO
+                && (guard.ctrl_c_interrupt_at.is_some_and(|ts| {
+                    ts.elapsed() >= Duration::from_secs(3) && elapsed >= Duration::from_secs(3)
+                }) || elapsed >= Duration::from_secs(5)
+                    || stable >= Duration::from_secs(5))
+        } else {
             match guard.state {
-                AgentState::Starting => elapsed >= Duration::from_millis(3500),
+                AgentState::Starting => false,
                 AgentState::Busy => {
-                    (guard.ctrl_c_interrupt_at.is_some_and(|ts| {
-                        ts.elapsed() >= Duration::from_secs(3) && elapsed >= Duration::from_secs(3)
-                    }) || elapsed >= Duration::from_secs(5))
+                    // 底部输入提示符可见且无工具子进程时 ~3s 结算；无明确提示符仍保留 15s/30s 静默兜底。
+                    (no_children
+                        && elapsed >= Duration::from_secs(3)
+                        && !guard.synchronized_output
                         && guard.last_unsubmitted_keystroke_at.is_none_or(|ts| {
                             ts.elapsed() >= Duration::from_secs(10)
                         })
-                        && has_idle_input_prompt(&guard)
-                }
-                _ => false,
-            }
-        } else {
-            match guard.state {
-                AgentState::Starting => {
-                    (no_children && elapsed >= Duration::from_millis(silence_ms))
-                        || elapsed >= Duration::from_millis(3500)
-                }
-                AgentState::Busy => {
-                    (no_children && elapsed >= Duration::from_secs(15))
+                        && has_idle_input_prompt(&guard))
+                        || (no_children && elapsed >= Duration::from_secs(15))
                         || elapsed >= Duration::from_secs(30)
                 }
                 _ => false,
             }
         };
         if settled {
+            // 首次就绪结算为静音 ColdStartReady，其余为 TurnIdle
+            let cold_start = awaiting;
             guard.state = AgentState::Idle;
             guard.revalidate_amend_explore = false;
             guard.ctrl_c_interrupt_at = None;
+            guard.awaiting_initial_ready = false;
+            guard.last_idle_silent = cold_start;
+            guard.session_ready_at = None;
+            guard.stop_idle_at = None;
+            if !guard.has_stop_hook && self.provider_id != "shell" && has_idle_input_prompt(&guard) {
+                let lines = screen_lines(&guard.term);
+                guard.triggers.snapshot_current_approval_baseline(&lines);
+                guard.idle_screen = Some(lines);
+                guard.idle_since = Some(Instant::now());
+            }
+            drop(guard);
             self.revision.fetch_add(1, Ordering::Relaxed);
+            if cold_start {
+                self.sync_host_meta();
+            }
             return true;
         }
         false
@@ -2743,6 +2953,7 @@ impl ManagedTerminal {
         is_submit: bool,
         scroll: bool,
     ) -> Result<bool> {
+        let mut cleared_ready = false;
         if let Ok(mut guard) = self.state.lock() {
             if scroll {
                 guard.term.scroll_display(Scroll::Bottom);
@@ -2775,20 +2986,43 @@ impl ManagedTerminal {
                 guard.record_pty_input();
             }
             if is_submit || approval_answer.is_some() {
+                // 提交后任何可见输出都是新 Turn，不再按 Idle 快照屏蔽。
+                guard.idle_screen = None;
                 guard.last_unsubmitted_keystroke_at = None;
                 guard.waiting_user_cooldown = false;
                 if guard.state == AgentState::WaitingApproval {
                     let lines = screen_lines(&guard.term);
                     guard.triggers.approval_matches(&lines, &[]);
                     guard.rewritten_screen_rows.fill(false);
-                    guard.state = if approval_answer == Some(b'\x1b') {
+                    let esc = approval_answer == Some(b'\x1b');
+                    guard.state = if esc && guard.awaiting_initial_ready {
+                        // 冷启动 Esc 不得直转 Idle，回退 Starting 等正向就绪证据
+                        guard.session_ready_at = None;
+                        guard.idle_prompt_stable_since = None;
+                        AgentState::Starting
+                    } else if esc {
                         AgentState::Idle
                     } else {
+                        // 确认信任不是真实 Turn，保留 awaiting_initial_ready
                         AgentState::Busy
                     };
                     guard.last_output_at = Instant::now();
                     guard.ctrl_c_interrupt_at = None;
-                    guard.stop_idle_at = (approval_answer == Some(b'\x1b')).then(Instant::now);
+                    guard.stop_idle_at = (esc && !guard.awaiting_initial_ready).then(Instant::now);
+                    if guard.state == AgentState::Idle
+                        && !guard.has_stop_hook
+                        && self.provider_id != "shell"
+                        && has_idle_input_prompt(&guard)
+                    {
+                        let lines = screen_lines(&guard.term);
+                        guard.triggers.snapshot_current_approval_baseline(&lines);
+                        guard.idle_screen = Some(lines);
+                        guard.idle_since = Some(Instant::now());
+                    }
+                } else if is_submit && guard.awaiting_initial_ready && self.provider_id != "shell" {
+                    guard.awaiting_initial_ready = false;
+                    guard.last_idle_silent = false;
+                    cleared_ready = true;
                 }
             } else if !bytes.is_empty() {
                 guard.last_unsubmitted_keystroke_at = Some(Instant::now());
@@ -2797,6 +3031,9 @@ impl ManagedTerminal {
             self.writer.write_bytes(bytes)?;
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
+        if cleared_ready {
+            self.sync_host_meta();
+        }
         Ok(is_submit)
     }
 
@@ -3003,9 +3240,12 @@ impl ManagedTerminal {
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(10)))
                 || guard.stop_idle_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
                 || (previous_state == AgentState::Starting && self.provider_id != "shell")
+                // 首次就绪前无论 idle_only 都拦截（含人工强投递）
+                || (guard.awaiting_initial_ready && self.provider_id != "shell")
             {
                 return Ok(InboxWriteStatus::Deferred);
             }
+            guard.last_idle_silent = false;
             let first_message = self.use_first_message_hint && !guard.first_message_sent;
             if first_message {
                 let hint = self
@@ -4251,10 +4491,32 @@ fn approval_key(bytes: &[u8]) -> Option<u8> {
     matches!(key, b'1' | b'2' | b'3' | b'y' | b'n' | b'a' | b'\x1b').then_some(key)
 }
 
+/// 按真实网格列定位输入提示符（跳过输入框边框），宽字符不会让列号与字节偏移错位。
+fn prompt_col(term: &Term<impl EventListener>, row: usize) -> Option<usize> {
+    let grid = term.grid();
+    let cells = &grid[Line(row as i32)];
+    let col = (0..grid.columns()).find(|&col| {
+        let ch = cells[Column(col)].c;
+        !ch.is_whitespace() && !matches!(ch, '│' | '┃' | '║')
+    })?;
+    // 前导图标（如 `⚕️ ❯`）：仅跳过非 ASCII 的图标字符与空白，避免把普通文本里的 `>` 误判为提示符。
+    let col = (col..grid.columns()).find(|&col| {
+        let ch = cells[Column(col)].c;
+        !ch.is_whitespace() && (ch.is_ascii() || matches!(ch, '❯' | '›' | '»' | '➜'))
+    })?;
+    let next_blank = col + 1 >= grid.columns() || cells[Column(col + 1)].c.is_whitespace();
+    (matches!(cells[Column(col)].c, '❯' | '›' | '>' | '»' | '➜') && next_blank).then_some(col)
+}
+
 fn has_idle_input_prompt(state: &TermState) -> bool {
+    // OSC 9;4 进度超过 6s 未刷新视为过期，避免被杀的进度条锁死结算。
     if state.osc.progress.is_some_and(|progress| {
-        progress.state == ProgressState::Indeterminate
-            || (progress.state == ProgressState::Normal && progress.percent < 100)
+        (progress.state == ProgressState::Indeterminate
+            || (progress.state == ProgressState::Normal && progress.percent < 100))
+            && state
+                .osc
+                .progress_updated_at
+                .is_none_or(|at| at.elapsed() < Duration::from_secs(6))
     }) {
         return false;
     }
@@ -4267,15 +4529,8 @@ fn has_idle_input_prompt(state: &TermState) -> bool {
         mark.kind == PromptMarkKind::PromptStart && mark.abs_line == abs_line
     });
     let lines = screen_lines(&state.term);
-    let prompt_at_cursor = lines.get(cursor_row).is_some_and(|line| {
-        let text = line.trim_start();
-        text.starts_with(['❯', '›', '>', '»', '➜'])
-            && text
-                .chars()
-                .nth(1)
-                .is_none_or(char::is_whitespace)
-            && cursor.column.0 <= line.len() - text.len() + 2
-    });
+    let prompt_at_cursor =
+        prompt_col(&state.term, cursor_row).is_some_and(|col| cursor.column.0 <= col + 2);
     (marked_prompt || prompt_at_cursor)
         && !lines
             .iter()
@@ -4284,15 +4539,22 @@ fn has_idle_input_prompt(state: &TermState) -> bool {
             .take(20)
             .any(|line| {
                 let text = line.trim_start().to_ascii_lowercase();
-                text.contains("esc to interrupt")
-                    || text.contains("esc to cancel")
-                    || text.contains("ctrl+c to interrupt")
+                [
+                    "esc to interrupt",
+                    "esc to cancel",
+                    "esc to stop",
+                    "ctrl+c to interrupt",
+                    "ctrl+c to stop",
+                    "ctrl+c to cancel",
+                    "press esc to",
+                    "working (",
+                    "thinking...",
+                    "thinking…",
+                ]
+                .iter()
+                .any(|signal| text.contains(signal))
                     || text.starts_with(|ch: char| ('\u{2801}'..='\u{28ff}').contains(&ch))
             })
-}
-
-fn has_visible_text_change(chunk: &[u8]) -> bool {
-    chunk.iter().any(|&b| b >= 0x20 && b != 0x7f)
 }
 
 fn is_dim_named_color(color: Color) -> bool {
@@ -5037,6 +5299,12 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
             revalidate_amend_explore: false,
             ctrl_c_interrupt_at: None,
             stop_idle_at: None,
+            awaiting_initial_ready: false,
+            last_idle_silent: false,
+            session_ready_at: None,
+            idle_prompt_stable_since: None,
+            idle_screen: None,
+            idle_since: None,
         }
     }
 
@@ -5515,6 +5783,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_m
                 cwd: std::env::temp_dir(),
                 env: HashMap::new(),
                 approval_patterns: Vec::new(),
+                ready_patterns: Vec::new(),
                 shell_integration: false,
                 palette: None,
                 use_first_message_hint: false,

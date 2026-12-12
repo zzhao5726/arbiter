@@ -5,14 +5,14 @@
 ## ADDED Requirements
 
 ### Requirement: 统一资源库外科同步引擎、本机扫描导入与按需刷新机制
-资源库同步 MUST 忽略 Arbiter 内 `provider.enabled` 开关，探测宿主机已安装外部 CLI 与条件回退路径计算 `effective_readers(P)`（含 `opencode` 读 `AGENTS.md` 及无 `AGENTS.md` 时回退读 `CLAUDE.md`）：仅真独享路径或 `effective_readers(P) ⊆ targets(R)` 才写入 `P`，不满足时 MUST 从 `P` 撤出改走独享或按 `agent_id` 会话隔离；写盘经 `toml_edit`/JSONC CST/缩进 YAML 保留原字节并支持备份、幂等与冲突三选一，保存/同步后逐 Agent 展示真实落盘路径与状态。系统 MUST 支持一键扫描导入本机已有 Agent 配置（`~/.claude/`、`~/.codex/`、`~/.gemini/`、`~/.grok/`、`~/.config/opencode/` 的指令、Skills、MCP），并 MUST 取消未打开资源库时的后台 10 秒全盘定时扫描改为按需刷新。
+资源库同步 MUST 忽略 Arbiter 内 `provider.enabled` 开关，探测宿主机已安装外部 CLI 与条件回退路径计算 `effective_readers(P)`（含 `opencode` 读 `AGENTS.md` 及无 `AGENTS.md` 时回退读 `CLAUDE.md`）：仅真独享路径或 `effective_readers(P) ⊆ targets(R)` 才写入 `P`，不满足时 MUST 从 `P` 撤出改走独享或按 `agent_id` 会话隔离；写盘经 `toml_edit`/JSONC CST/缩进 YAML 保留原字节并支持备份、幂等与冲突三选一，保存/同步后逐 Agent 展示真实落盘路径与状态。系统 MUST 支持一键扫描导入本机已有 Agent 配置（`~/.claude/`、`~/.codex/`、`~/.gemini/config/`、`~/.grok/`、`~/.config/opencode/`、`~/.hermes/` 的指令、Skills、MCP，移除已退役 `gemini` 目录），并 MUST 取消未打开资源库时的后台 10 秒全盘定时扫描改为按需刷新。
 
 #### Scenario: 忽略 enabled、本机配置扫描导入、取消 10s 空转与原字节保真
 - **WHEN** 本机装有多个已配置外部 Agent 目录，用户在未打开资源库时观察后台任务，随后打开资源库执行「扫描本机配置」预览导入并在勾选冲突项与条件回退路径下同步
 - **THEN** 未打开资源库时 0 次 10s 全盘定时扫描；扫描导入可精准识别并预览现有指令/Skills/MCP；同步严格遵守条件回退全覆盖拦截、撤销重判与非受管注释原字节 100% 不变
 
 ### Requirement: 仅保留指令（去规则）、Master-Detail 表单与 Skills 目录管理
-资源库第 1 页签 MUST 仅保留「指令（Instructions）」并暂时移除界面与同步中的「规则（Rules）」概念（磁盘既有 `library/rules/*.md` 与 CLI 兼容保持非破坏性留存）；指令页 MUST 采用 Master-Detail 左右分栏提供全结构化表单、可视化 9 Agent 多选芯片、`cx.prompt_for_paths` 导入及消除裸 JSON/复合输入框；Skills 页 MUST 提供卡片网格与结构化 Frontmatter 表单及本机扫描/目录选择器/Git/`skills.sh` 导入与撤销。
+资源库第 1 页签 MUST 仅保留「指令（Instructions）」并暂时移除界面与同步中的「规则（Rules）」概念（磁盘既有 `library/rules/*.md` 与 CLI 兼容保持非破坏性留存）；指令页 MUST 采用 Master-Detail 左右分栏提供全结构化表单、可视化受管内置 Agent 多选芯片、`cx.prompt_for_paths` 导入及消除裸 JSON/复合输入框；Skills 页 MUST 提供卡片网格与结构化 Frontmatter 表单及本机扫描/目录选择器/Git/`skills.sh` 导入与撤销。
 
 #### Scenario: 指令 Master-Detail 表单编辑投放与 Skill 导入撤销
 - **WHEN** 用户在「指令」页签使用文件选择器导入或新建指令并勾选目标 Agent 芯片保存同步（界面无「规则」按钮与表单），随后在「Skills」导入本地/Git Skill 并执行撤销
@@ -46,9 +46,9 @@ MCP 页签 MUST 支持清晰分段切换「直写各 Agent 配置」与「MCP Ro
 - **WHEN** 本机已安装 `rtk`，用户在资源库开启 `claude` RTK Hook、查看 RTK 4 张 KPI 卡片并切至第 6 页签「供应商与网关」使用预设模板与可视化路由组保存接管配置
 - **THEN** RTK 清晰展示结构化 KPI 卡片与对比条；第 6 页签无裸 JSON 主编辑器即可完成模板、路由策略与接管开关配置；`arbiter-ctl library rtk gain` 与 `status` 返回正确 JSON 统计与追踪状态
 
-### Requirement: 登录 Shell 统一本机已安装 Agent 探测、去共享目录误判与 Antigravity CLI 路径校正
-资源库「仅已安装」检测（`arbiter-library/src/scope.rs`、`library_view.rs`）MUST 与「设置 → Agent 与协同」共用基于完整登录 Shell `PATH` 的可执行探测机制（消除桌面 GUI 精简 `PATH` 盲区）；由于 `~/.gemini/` 为共享父目录，系统 MUST 禁止仅凭 `~/.gemini/` 存在就将 `Gemini` 判为已安装（必须命中 `gemini` 可执行二进制）；`Antigravity (agy)` 探测 MUST 覆盖 `agy` 可执行二进制与 `~/.gemini/antigravity-cli/`、`~/.gemini/config/`、`~/.gemini/antigravity/` 目录，并将 `arbiter-library/src/agents.rs` 中 Antigravity CLI 的指令、Skills 与 MCP 目标路径校正为 `~/.gemini/config/`（按共存情况兼容 IDE 目录 `~/.gemini/antigravity/`），同时将 `~/.gemini/config/` 纳入 `scan_local_agent_configs()` 扫描目录范围。
+### Requirement: 登录 Shell 统一本机已安装 Agent 探测、退役 gemini 移除与 Antigravity / Hermes 路径校正
+资源库「仅已安装」检测（`arbiter-library/src/scope.rs`、`library_view.rs`）MUST 与「设置 → Agent 与协同」共用基于完整登录 Shell `PATH` 的可执行探测机制（消除桌面 GUI 精简 `PATH` 盲区）；资源库受管档案与探测清单 MUST 彻底移除已退役的 `gemini` CLI，同时由 `agents.rs` 唯一目录解析器按 `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes`（回退 `<home>\AppData\Local\hermes`）> Unix `~/.hermes` 统一解析 `hermes` 主目录并接入探测（`scope.rs`）、写入与读取域（`agents.rs`/`mcp.rs`）及本机扫描（`mcp/local_scan.rs`）；`scan_local_agent_configs()` MUST 基于 `serde-saphyr` 支持解析 `hermes` 默认 `config.yaml` 中的 `mcp_servers`（及 `mcp.json`）并纳入扫描导入，形成扫描导入与写入同步闭环；`Antigravity (agy)` 探测 MUST 覆盖 `agy` 可执行二进制与 `~/.gemini/antigravity-cli/`、`~/.gemini/config/`、`~/.gemini/antigravity/` 目录，并将 `arbiter-library/src/agents.rs` 中 Antigravity CLI 的指令、Skills 与 MCP 目标路径校正为 `~/.gemini/config/`（按共存情况兼容 IDE 目录 `~/.gemini/antigravity/`），同时将 `~/.gemini/config/` 与统一解析的 `hermes` 主目录纳入 `scan_local_agent_configs()` 扫描目录范围。
 
-#### Scenario: 统一登录 Shell 探测、Gemini 不因 ~/.gemini 误判与 Antigravity CLI 真实路径写入及扫描
-- **WHEN** 本机安装了 Antigravity CLI（存在 `~/.gemini/config/` 与 `~/.gemini/antigravity-cli/`）但未安装 `gemini` CLI，且某 Agent 可执行文件仅存在于登录 Shell `PATH`（非桌面 GUI 默认 `PATH`）时，用户在资源库筛选「仅已安装」、扫描本机配置并向 `agy` 同步指令/Skills/MCP
-- **THEN** `Gemini` 不被误判为已安装；通过登录 Shell `PATH` 装在非系统默认目录的 Agent 与 `agy` 均被正确纳入「仅已安装」列表；`scan_local_agent_configs()` 成功发现 `~/.gemini/config/` 下资产；向 `agy` 同步精准落盘至真实 Antigravity CLI 路径 `~/.gemini/config/`（IDE 目录共存时保持兼容）
+#### Scenario: 统一登录 Shell 探测、无退役 Gemini 与 Antigravity / Hermes 真实路径写入及扫描
+- **WHEN** 本机安装了 Antigravity CLI（存在 `~/.gemini/config/` 与 `~/.gemini/antigravity-cli/`）、`opencode` 与 `hermes`（分别处于 Windows 默认 `%LOCALAPPDATA%\hermes`、Unix 默认 `~/.hermes` 与自定义 `HERMES_HOME`，且默认 `config.yaml` 中配置了 `mcp_servers`），且某 Agent 可执行文件仅存在于登录 Shell `PATH` 时，用户在资源库筛选「仅已安装」、扫描本机配置并导入 `config.yaml` MCP 后，向 `agy` 与 `hermes` 同步指令/Skills/MCP
+- **THEN** 资源库清单不含已退役 `Gemini`；登录 Shell `PATH` 内 Agent 与 `agy`/`opencode`/`hermes` 均准确命中「仅已安装」；`scan_local_agent_configs()` 成功发现 `~/.gemini/config/` 及 `hermes` 默认或自定义主目录下的指令、Skills 与 `config.yaml` `mcp_servers`；导入后同步精准落盘至 `~/.gemini/config/`（IDE 目录共存时保持兼容）与对应 `hermes` 主目录（含 `AGENTS.md`/`skills`/`config.yaml` 或 `mcp.json`），往返一致无错位

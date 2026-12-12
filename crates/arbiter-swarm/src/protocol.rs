@@ -191,6 +191,9 @@ pub struct IpcRequestEnvelope {
     pub from_agent: String,
     #[serde(default)]
     pub auth_token: String,
+    /// 终端私密令牌明文（`ARBITER_TERMINAL_TOKEN`），仅用于审批身份校验，不落盘、不对外展示
+    #[serde(default)]
+    pub caller_token: String,
     pub request: IpcRequest,
 }
 
@@ -226,6 +229,9 @@ pub enum IpcRequest {
     },
     NotifyState {
         state: AgentState,
+        /// SessionStart 静音就绪：仅 `Idle` 时有效，不触发完成通知；旧客户端缺省为 false
+        #[serde(default)]
+        silent: bool,
     },
     RepoList,
     RepoAdd {

@@ -1794,12 +1794,18 @@ impl gpui_kit::AssetSource for ArbiterAssets {
                 "brands/agy.svg",
                 "brands/claude.svg",
                 "brands/openai.svg",
-                "brands/gemini.svg",
                 "brands/cursor.svg",
                 "brands/grok.svg",
                 "brands/copilot.svg",
                 "brands/qwen.svg",
                 "brands/kimi.svg",
+                "brands/opencode.svg",
+                "brands/cline.svg",
+                "brands/codebuddy.svg",
+                "brands/pi.svg",
+                "brands/qodercli.svg",
+                "brands/mimo.svg",
+                "brands/hermes.svg",
             ] {
                 if p.starts_with(path) {
                     items.push(SharedString::from(p));

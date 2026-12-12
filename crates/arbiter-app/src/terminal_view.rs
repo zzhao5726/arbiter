@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arbiter_swarm::terminal::{
     CopyLineJoinMode, MouseTrackingMode, ProgressState, PromptMarkKind, TerminalRow,
@@ -15,7 +14,7 @@ use arbiter_swarm::{
     ManagedTerminal, SwarmHub, TerminalCursorShape, TerminalSearchMatch, TerminalSearchOptions,
     TerminalSnapshot,
 };
-use arbiter_workspace::{WorkspaceId, arbiter_home};
+use arbiter_workspace::WorkspaceId;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1072,51 +1071,63 @@ impl TerminalView {
     }
 
     fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
+        let item = cx.read_from_clipboard();
 
         let mut ext_paths: Vec<PathBuf> = Vec::new();
         let mut text_buf = String::new();
-        let mut first_image: Option<&Image> = None;
+        let mut has_image = false;
 
-        for entry in &item.entries {
+        for entry in item.iter().flat_map(|item| &item.entries) {
             match entry {
                 ClipboardEntry::ExternalPaths(paths) => {
-                    for p in paths.paths() {
-                        if !p.as_os_str().is_empty() {
-                            ext_paths.push(p.clone());
-                        }
-                    }
+                    ext_paths.extend(paths.paths().iter().filter(|p| !p.as_os_str().is_empty()).cloned());
                 }
-                ClipboardEntry::String(s) => {
-                    text_buf.push_str(&s.text);
-                }
-                ClipboardEntry::Image(img) if first_image.is_none() && !img.bytes.is_empty() => {
-                    first_image = Some(img);
-                }
-                _ => {}
+                ClipboardEntry::String(s) => text_buf.push_str(&s.text),
+                ClipboardEntry::Image(img) => has_image |= !img.bytes.is_empty(),
             }
         }
 
-        let payload = if !ext_paths.is_empty() {
-            format_paths_for_terminal(&ext_paths)
-        } else if !text_buf.is_empty() {
-            text_buf
-        } else if let Some(img) = first_image {
-            let Some(saved) = save_clipboard_image_to_disk(img) else {
-                return;
-            };
-            format_paths_for_terminal(&[saved])
-        } else {
+        // Finder 仅复制图片文件时，部分 Agent 需要原生图片粘贴信号而非路径文本
+        if text_buf.is_empty()
+            && !ext_paths.is_empty()
+            && matches!(self.term.provider_id.as_str(), "hermes" | "kimi" | "grok" | "agy")
+            && ext_paths.iter().all(|p| is_image_file(p))
+        {
+            self.send_native_image_paste(cx);
             return;
-        };
-
-        if payload.is_empty() {
+        }
+        if !ext_paths.is_empty() {
+            self.paste_terminal_text(format_paths_for_terminal(&ext_paths), window, cx);
+            return;
+        }
+        if !text_buf.is_empty() {
+            self.paste_terminal_text(text_buf, window, cx);
             return;
         }
 
-        self.paste_terminal_text(payload, window, cx);
+        // 文本/路径为空：统一以系统原生剪贴板探测为准，真实空剪贴板一律 0 字节
+        if !has_image && !system_clipboard_has_image() {
+            return;
+        }
+        let bracketed = self.term.is_bracketed_paste_enabled();
+        match self.term.provider_id.as_str() {
+            // Bash Readline 下 0x16 会触发 quoted-insert，因此关闭 ?2004h 时严禁发送任何字节
+            "shell" => {
+                if bracketed {
+                    self.write_terminal_bytes(b"[200~[201~", false, false, cx);
+                }
+            }
+            "hermes" | "opencode" | "qwen" if bracketed => {
+                self.write_terminal_bytes(b"[200~[201~", false, false, cx);
+            }
+            _ => self.send_native_image_paste(cx),
+        }
+    }
+
+    /// 系统原生图片粘贴热键：Windows 为 Alt+V，其余平台为 Ctrl+V
+    fn send_native_image_paste(&mut self, cx: &mut Context<Self>) {
+        let key: &[u8] = if cfg!(target_os = "windows") { b"\x1bv" } else { b"\x16" };
+        self.write_terminal_bytes(key, false, false, cx);
     }
 
     fn paste_terminal_text(
@@ -1414,7 +1425,7 @@ impl TerminalView {
             return;
         }
 
-        // 粘贴：Cmd+V / Ctrl+Shift+V / Shift+Insert（支持纯文本、Finder/资源管理器文件及剪贴板截图）
+        // 粘贴：Cmd+V / Ctrl+Shift+V / Shift+Insert（文本、Finder/资源管理器文件及按 Agent 分流的原生图片粘贴）
         let is_paste = (ks.modifiers.platform && ks.key.eq_ignore_ascii_case("v"))
             || (ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("v"))
             || (ks.modifiers.shift
@@ -1611,6 +1622,19 @@ impl TerminalView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        // hermes 在 Kitty 协议下也需原始 0x16 才能触发其剪贴板读图，不能编码为 CSI u
+        if self.term.provider_id == "hermes"
+            && ks.modifiers.control
+            && !ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key.eq_ignore_ascii_case("v")
+        {
+            self.write_terminal_bytes(b"\x16", false, true, cx);
+            cx.stop_propagation();
+            return;
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -4685,68 +4709,27 @@ fn format_paths_for_terminal(paths: &[PathBuf]) -> String {
     }
 }
 
-pub(crate) fn save_clipboard_image_to_disk(img: &Image) -> Option<PathBuf> {
-    let dir = arbiter_home().join("clipboard");
-    fs::create_dir_all(&dir).ok()?;
-    cleanup_old_clipboard_files(&dir);
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let raw_path = dir.join(format!(
-        "paste-{ts}-{:08x}.{}",
-        img.id as u32,
-        img.format.extension()
-    ));
-    fs::write(&raw_path, &img.bytes).ok()?;
-
-    if cfg!(target_os = "macos")
-        && matches!(
-            img.format,
-            ImageFormat::Tiff | ImageFormat::Bmp | ImageFormat::Ico | ImageFormat::Pnm
+fn is_image_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "ico"
         )
-    {
-        let png_path = dir.join(format!("paste-{ts}-{:08x}.png", img.id as u32));
-        if let Ok(out) = Command::new("/usr/bin/sips")
-            .args(["-s", "format", "png"])
-            .arg(&raw_path)
-            .arg("--out")
-            .arg(&png_path)
-            .output()
-            && out.status.success()
-            && png_path.is_file()
-        {
-            let _ = fs::remove_file(&raw_path);
-            return Some(png_path);
-        }
-    }
-
-    Some(raw_path)
+    })
 }
 
-fn cleanup_old_clipboard_files(dir: &Path) {
-    let max_age = Duration::from_secs(7 * 86_400);
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("paste-") {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-            && let Ok(age) = now.duration_since(modified)
-            && age > max_age
-        {
-            let _ = fs::remove_file(p);
-        }
+/// 探测系统原生剪贴板是否含位图（gpui 对部分格式读取为空时兜底）
+fn system_clipboard_has_image() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
     }
+    Command::new("/usr/bin/osascript")
+        .args(["-e", "clipboard info"])
+        .output()
+        .is_ok_and(|out| {
+            let info = String::from_utf8_lossy(&out.stdout);
+            ["PNGf", "TIFF", "JPEG", "GIF", "8BPS"].iter().any(|t| info.contains(t))
+        })
 }
 
 #[cfg(test)]

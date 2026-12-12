@@ -307,11 +307,10 @@ impl LibraryData {
     }
 }
 
-const AGENTS: [(&str, &str); 9] = [
+const AGENTS: [(&str, &str); 8] = [
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("agy", "Antigravity"),
-    ("gemini", "Gemini"),
     ("cursor-agent", "Cursor"),
     ("opencode", "OpenCode"),
     ("mimo", "MiMo"),

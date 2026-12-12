@@ -13,7 +13,7 @@ use crate::{
 };
 
 const PREFIX: &str = "library-rtk/";
-pub const HOOK_AGENTS: &[&str] = &["claude", "agy", "codex", "gemini"];
+pub const HOOK_AGENTS: &[&str] = &["claude", "agy", "codex"];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RtkStatus {
@@ -223,7 +223,6 @@ impl RtkStore {
             }
             let (event, matcher) = match agent {
                 "claude" | "codex" => ("PreToolUse", "Bash"),
-                "gemini" => ("BeforeTool", "run_shell_command"),
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,

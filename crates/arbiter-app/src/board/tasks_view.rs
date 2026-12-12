@@ -1047,7 +1047,7 @@ fn render_task_detail_attrs(
                         cur_rev
                             .as_deref()
                             .map(|r| format!("审查 @{r}"))
-                            .unwrap_or_else(|| "内部自审".to_string()),
+                            .unwrap_or_else(|| "待人工审查 / 手动派发".to_string()),
                     ),
             )
     };
@@ -1926,6 +1926,25 @@ pub(crate) fn render_tasks_view(
     } else {
         None
     };
+    // 单槽互斥优先级：dispatch_bar_el > drift_banner_el > external_review_off_banner_el
+    let external_review_off_banner_el = if dispatch_bar_el.is_none()
+        && drift_banner_el.is_none()
+        && !external_code_review
+        && !tasks.is_empty()
+    {
+        Some(subbar::render_drift_banner(
+            "tasks-external-review-off-banner",
+            &tokens.warning,
+            "外部代码审查已关闭 · 任务提交后待人工审查 / 手动派发",
+            "一键开启",
+            |this, _, cx| {
+                this.toggle_external_code_review(cx);
+            },
+            cx,
+        ))
+    } else {
+        None
+    };
 
     let filtered: Vec<&FlowTask> = tasks
         .iter()
@@ -2001,6 +2020,7 @@ pub(crate) fn render_tasks_view(
         .overflow_hidden()
         .child(subbar_el)
         .when_some(drift_banner_el, |el, banner| el.child(banner))
+        .when_some(external_review_off_banner_el, |el, banner| el.child(banner))
         .when_some(dispatch_bar_el, |el, bar| el.child(bar))
         .child(dual_pane)
         .into_any_element()

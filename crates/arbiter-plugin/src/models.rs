@@ -245,10 +245,9 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
                     };
                     probe_claude_models(&exe, provider, extra)
                 }
-                "agy" | "cursor-agent" | "cursor" | "grok" | "opencode" | "aider" => {
+                "agy" | "cursor-agent" | "cursor" | "grok" | "opencode" => {
                     let default_args: Vec<String> = match kind {
                         "cursor-agent" | "cursor" => vec!["--list-models".to_string()],
-                        "aider" => vec!["--list-models".to_string(), String::new()],
                         _ => vec!["models".to_string()],
                     };
                     let (exe, args) = if let Some(cmd) = custom_cmd {
@@ -267,7 +266,6 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
                         "cursor-agent" | "cursor" => parse_cursor_models_output(&out),
                         "grok" => parse_grok_models_output(&out),
                         "opencode" => parse_opencode_models_output(&out),
-                        "aider" => parse_aider_models_output(&out),
                         _ => Vec::new(),
                     })
                 }
@@ -308,7 +306,7 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
 
     let stem = bin_stem(&provider.bin);
     let effective_kind = match provider.id.as_str() {
-        "codex" | "claude" | "agy" | "cursor-agent" | "grok" | "opencode" | "aider" => {
+        "codex" | "claude" | "agy" | "cursor-agent" | "grok" | "opencode" => {
             provider.id.as_str()
         }
         _ => match stem.as_str() {
@@ -318,7 +316,6 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
             "cursor-agent" | "agent" => "cursor-agent",
             "grok" => "grok",
             "opencode" => "opencode",
-            "aider" => "aider",
             _ => return None,
         },
     };
@@ -353,12 +350,6 @@ fn run_live_model_probe(provider: &CliProvider) -> Option<Result<Vec<DiscoveredM
                 cmd.arg("models");
                 let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
                 Ok(parse_opencode_models_output(&out))
-            }
-            "aider" => {
-                let mut cmd = build_probe_command(&exe, provider, false);
-                cmd.args(["--list-models", ""]);
-                let out = run_oneshot_stdout(&mut cmd, PROBE_TIMEOUT)?;
-                Ok(parse_aider_models_output(&out))
             }
             _ => bail!("Provider {} 未配置模型探测命令", provider.id),
         }
@@ -949,32 +940,6 @@ fn parse_opencode_models_output(raw: &str) -> Vec<DiscoveredModel> {
         let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
         if !id.is_empty() && (id.contains('/') || rest.is_none() || seg.contains("  ")) {
             push_unique_model(&mut out, &mut seen, id, rest, None);
-        }
-    }
-    out
-}
-
-fn parse_aider_models_output(raw: &str) -> Vec<DiscoveredModel> {
-    let clean = strip_ansi_and_zw(raw);
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for line in clean.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.ends_with(':')
-            || trimmed.starts_with("Models which match")
-            || trimmed.starts_with("---")
-        {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            let item = rest.trim();
-            let mut parts = item.splitn(2, char::is_whitespace);
-            let id = parts.next().unwrap_or("").trim();
-            let desc = parts.next().map(str::trim).filter(|s| !s.is_empty());
-            push_unique_model(&mut out, &mut seen, id, None, desc);
-        } else if !trimmed.contains(char::is_whitespace) {
-            push_unique_model(&mut out, &mut seen, trimmed, None, None);
         }
     }
     out

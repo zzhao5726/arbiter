@@ -81,7 +81,10 @@ fn run() -> Result<()> {
                 .context("缺少状态参数: idle | busy | waiting-approval")?;
             let state = AgentState::from_str_lossy(state_raw)
                 .with_context(|| format!("未知状态: {state_raw}"))?;
-            IpcRequest::NotifyState { state }
+            IpcRequest::NotifyState {
+                state,
+                silent: false,
+            }
         }
         "repo" => parse_repo(&args[1..])?,
         other => bail!("未知子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
@@ -100,6 +103,7 @@ fn run() -> Result<()> {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            caller_token: std::env::var("ARBITER_TERMINAL_TOKEN").unwrap_or_default(),
             request: request.clone(),
         },
         Duration::from_secs(5),
@@ -1240,22 +1244,27 @@ fn run_hook(kind: &str) {
             }
         }
         "agy-pre-invocation" | "cursor-before-submit" | "pre-invocation" | "busy" => {
-            send_hook_state(&ws_id, AgentState::Busy);
+            send_hook_state(&ws_id, AgentState::Busy, false);
             println!("{{}}");
         }
         "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" | "idle" => {
-            send_hook_state(&ws_id, AgentState::Idle);
+            send_hook_state(&ws_id, AgentState::Idle, false);
+            println!("{{}}");
+        }
+        // Claude SessionStart 静音就绪：不得触发「任务完成」通知
+        "ready" | "session-start" | "claude-session-start" => {
+            send_hook_state(&ws_id, AgentState::Idle, true);
             println!("{{}}");
         }
         "agy-notification" | "notification" => {
-            send_hook_state(&ws_id, AgentState::WaitingApproval);
+            send_hook_state(&ws_id, AgentState::WaitingApproval, false);
             println!("{{}}");
         }
         _ => println!("{{}}"),
     }
 }
 
-fn send_hook_state(ws_id_raw: &str, state: AgentState) {
+fn send_hook_state(ws_id_raw: &str, state: AgentState, silent: bool) {
     let Ok(workspace_id) = Uuid::parse_str(ws_id_raw.trim()) else {
         return;
     };
@@ -1277,7 +1286,8 @@ fn send_hook_state(ws_id_raw: &str, state: AgentState) {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
-            request: IpcRequest::NotifyState { state },
+            caller_token: std::env::var("ARBITER_TERMINAL_TOKEN").unwrap_or_default(),
+            request: IpcRequest::NotifyState { state, silent },
         },
         Duration::from_secs(3),
     );

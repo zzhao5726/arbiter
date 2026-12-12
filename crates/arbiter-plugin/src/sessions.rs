@@ -252,12 +252,6 @@ fn discover_sessions(
         mounted_repos,
         root_dir,
     ));
-    out.extend(scan_gemini_sessions(
-        &home,
-        workspace_cwd,
-        mounted_repos,
-        root_dir,
-    ));
     out.extend(scan_opencode_sessions(
         &home,
         workspace_cwd,
@@ -327,11 +321,6 @@ pub fn detect_live_process_session(
             let title = query_cursor_title(&home, &sid);
             Some((sid, title))
         }
-        "gemini" => {
-            let sid = detect_gemini_session(&home, term_cwd, spawned_unix, exclude_ids)?;
-            let title = query_gemini_title(&home, &sid);
-            Some((sid, title))
-        }
         "opencode" => {
             let sid = detect_opencode_session(&home, term_cwd, spawned_unix, exclude_ids)?;
             let title = query_opencode_title(&home, &sid);
@@ -358,7 +347,6 @@ pub fn query_session_title(
         "codex" => query_codex_title(&home, sid),
         "grok" => query_grok_title(&home, sid),
         "cursor-agent" => query_cursor_title(&home, sid),
-        "gemini" => query_gemini_title(&home, sid),
         "opencode" => query_opencode_title(&home, sid),
         _ => None,
     }
@@ -429,7 +417,7 @@ pub fn supports_native_session_rename(provider_id: &str) -> bool {
 }
 
 pub fn supports_native_session_delete(provider_id: &str) -> bool {
-    matches!(provider_id, "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "gemini" | "opencode")
+    matches!(provider_id, "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "opencode")
 }
 
 pub fn is_safe_native_session_id(sid: &str) -> bool {
@@ -517,7 +505,6 @@ pub fn native_session_exists(provider_id: &str, session_id: &str) -> bool {
         }
         "grok" => find_grok_session_dir(&home, sid).is_some(),
         "cursor-agent" => find_cursor_session_dir(&home, sid).is_some(),
-        "gemini" => find_gemini_session_file(&home, sid).is_some(),
         "opencode" => opencode_session_exists(&home, sid),
         _ => true,
     }
@@ -695,17 +682,6 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
                 return Ok(true);
             }
             bail!("未找到对应 Cursor Agent 会话目录");
-        }
-        "gemini" => {
-            let Some(home) = user_home_dir() else {
-                bail!("无法定位用户主目录");
-            };
-            if let Some(file) = find_gemini_session_file(&home, sid) {
-                verify_session_storage_path(&file, &home.join(".gemini/tmp"))?;
-                fs::remove_file(file)?;
-                return Ok(true);
-            }
-            bail!("未找到对应 Gemini CLI 会话文件");
         }
         "opencode" => {
             let Some(home) = user_home_dir() else {
@@ -2330,171 +2306,6 @@ fn detect_cursor_session(
 fn query_cursor_title(home: &Path, sid: &str) -> Option<String> {
     let dir = find_cursor_session_dir(home, sid)?;
     read_cursor_chat_meta(&dir, sid).map(|(t, _, _, _)| t)
-}
-
-fn read_gemini_session_meta(
-    path: &Path,
-    proj_cwd: Option<PathBuf>,
-) -> Option<(String, String, Option<PathBuf>, u64)> {
-    let raw = fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    let stem = path.file_stem()?.to_str()?;
-    let sid = val
-        .get("sessionId")
-        .or_else(|| val.get("session_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(stem)
-        .to_string();
-    let title = val
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(clean_title_line)
-        .or_else(|| {
-            val.get("messages").and_then(|v| v.as_array()).and_then(|arr| {
-                arr.iter().find_map(|msg| {
-                    if msg.get("type").and_then(|v| v.as_str()) == Some("user") {
-                        msg.get("content").and_then(extract_message_text)
-                    } else {
-                        None
-                    }
-                })
-            })
-        })
-        .unwrap_or_else(|| short_id_fallback("gemini", &sid));
-    let mut ts = json_ts_secs(
-        val.get("lastUpdated")
-            .or_else(|| val.get("last_updated"))
-            .or_else(|| val.get("startTime")),
-    );
-    if ts == 0 {
-        ts = file_mtime_secs(path);
-    }
-    Some((sid, title, proj_cwd, ts))
-}
-
-pub(crate) fn read_gemini_proj_cwd(proj_dir: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(proj_dir.join(".project_root")).ok()?;
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-}
-
-fn find_gemini_session_file(home: &Path, sid: &str) -> Option<PathBuf> {
-    let tmp_root = home.join(".gemini").join("tmp");
-    for proj in fs::read_dir(&tmp_root).ok()?.flatten() {
-        let chats_dir = proj.path().join("chats");
-        if !chats_dir.is_dir() {
-            continue;
-        }
-        let Ok(files) = fs::read_dir(&chats_dir) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let fp = f.path();
-            if fp.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some((parsed_sid, _, _, _)) = read_gemini_session_meta(&fp, None)
-                && parsed_sid == sid
-            {
-                return Some(fp);
-            }
-        }
-    }
-    None
-}
-
-fn scan_gemini_sessions(
-    home: &Path,
-    workspace_cwd: &Path,
-    mounted_repos: &[PathBuf],
-    root_dir: &Path,
-) -> Vec<NativeCliSession> {
-    let mut out = Vec::new();
-    let Ok(projects) = fs::read_dir(home.join(".gemini").join("tmp")) else {
-        return out;
-    };
-    for proj in projects.flatten() {
-        let pp = proj.path();
-        if !pp.is_dir() {
-            continue;
-        }
-        let proj_cwd = read_gemini_proj_cwd(&pp);
-        let chats_dir = pp.join("chats");
-        let Ok(files) = fs::read_dir(&chats_dir) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let fp = f.path();
-            if fp.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some((sid, title, cwd, sort_ts)) =
-                read_gemini_session_meta(&fp, proj_cwd.clone())
-            {
-                out.push(build_scanned_session(
-                    "gemini",
-                    "Gemini CLI",
-                    sid,
-                    title,
-                    cwd,
-                    sort_ts,
-                    workspace_cwd,
-                    mounted_repos,
-                    root_dir,
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn detect_gemini_session(
-    home: &Path,
-    term_cwd: &Path,
-    spawned_unix: u64,
-    exclude_ids: &HashSet<String>,
-) -> Option<String> {
-    let term_clean = normalize_clean_path(term_cwd);
-    let min_ts = spawned_unix.saturating_sub(5);
-    let mut best: Option<(u64, String)> = None;
-    for proj in fs::read_dir(home.join(".gemini").join("tmp")).ok()?.flatten() {
-        let pp = proj.path();
-        if !pp.is_dir() {
-            continue;
-        }
-        let Some(proj_cwd) = read_gemini_proj_cwd(&pp) else {
-            continue;
-        };
-        if normalize_clean_path(&proj_cwd) != term_clean {
-            continue;
-        }
-        let Ok(files) = fs::read_dir(pp.join("chats")) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let fp = f.path();
-            if fp.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some((sid, _, _, ts)) = read_gemini_session_meta(&fp, Some(proj_cwd.clone()))
-                && !exclude_ids.contains(&sid)
-                && ts >= min_ts
-                && best.as_ref().is_none_or(|(b_ts, _)| ts > *b_ts)
-            {
-                best = Some((ts, sid));
-            }
-        }
-    }
-    best.map(|(_, sid)| sid)
-}
-
-fn query_gemini_title(home: &Path, sid: &str) -> Option<String> {
-    let file = find_gemini_session_file(home, sid)?;
-    read_gemini_session_meta(&file, None).map(|(_, t, _, _)| t)
 }
 
 pub(crate) fn opencode_db_path(home: &Path) -> PathBuf {

@@ -81,10 +81,10 @@ pub enum SideChatSubmitMode {
     SingleFrameBracketedCr,
 }
 
-/// 13 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案单条记录
+/// 11 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案单条记录
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideChatProfile {
-    /// 原生旁聊命令（13 款均为 `/btw`）
+    /// 原生旁聊命令（11 款均为 `/btw`）
     pub side_chat_command: &'static str,
     /// 实测达标最低 CLI 版本（尚未核验为 None）
     pub side_chat_min_version: Option<&'static str>,
@@ -114,6 +114,9 @@ pub struct CliProvider {
     pub version_args: Vec<String>,
     #[serde(default)]
     pub install_cmd: Option<String>,
+    /// Windows 专属安装命令；`Some("")` 表示用户显式清空，由 `resolve_effective_install_cmd` 统一解析。
+    #[serde(default)]
+    pub install_cmd_win: Option<String>,
     #[serde(default)]
     pub upgrade_cmd: Option<String>,
     #[serde(default)]
@@ -132,6 +135,9 @@ pub struct CliProvider {
     pub resume: Option<ResumeSpec>,
     #[serde(default)]
     pub approval_patterns: Vec<String>,
+    /// 冷启动就绪屏显特征（尾屏命中且静默 >= 3.5s 视为已就绪）；旧配置缺省为空。
+    #[serde(default)]
+    pub ready_patterns: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_approve: bool,
     #[serde(default)]
@@ -216,6 +222,7 @@ pub struct LaunchCommand {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub approval_patterns: Vec<String>,
+    pub ready_patterns: Vec<String>,
     pub use_first_message_hint: bool,
     pub first_message_prompt: Option<String>,
     pub library_session_context: String,
@@ -272,7 +279,7 @@ struct PreLaunchOutput {
     args: Vec<String>,
 }
 
-/// 13 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案表（design §4.2.3）
+/// 11 款承诺原生 `/btw` 内置 Agent 的旁聊能力档案表（design §4.2.3）
 ///
 /// 仅实测达标的 Provider 填写版本门限与专属回执规则并启用单帧提交。
 /// 其余 Provider 保持 `DrawerOnly`，按任务 `3.5` 记录核验结果。
@@ -361,16 +368,7 @@ pub fn builtin_side_chat_profiles() -> &'static HashMap<&'static str, SideChatPr
         // test-plan.md 的 PTY 记录中，agy 的回执超时，Cursor 仅有回显。
         // Codex 新会话拒绝 /btw 并留下问题文本，当前 Idle 门禁无法区分该状态。
         // 其余档案须待实测专属消费回执后才可启用单帧提交。
-        for id in [
-            "agy",
-            "codex",
-            "opencode",
-            "cursor-agent",
-            "copilot",
-            "kiro",
-            "droid",
-            "mimo",
-        ] {
+        for id in ["agy", "codex", "opencode", "cursor-agent", "copilot", "mimo"] {
             profiles.insert(id, pending.clone());
         }
         profiles
@@ -407,14 +405,24 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             .with_context(|| format!("读取 Provider 文件失败: {}", path.display()))?;
         let table: toml::Table = toml::from_str(&raw)
             .with_context(|| format!("解析 Provider TOML 失败: {}", path.display()))?;
+        if let Some(id) = table.get("id").and_then(|v| v.as_str())
+            && path.file_stem().and_then(|s| s.to_str()) == Some(id)
+            && retired_builtin_default_tables(id).contains(&table)
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("清理退役内置 Provider 失败: {}", path.display()))?;
+            continue;
+        }
         let mut provider: CliProvider = table.clone().try_into()
             .with_context(|| format!("解析 Provider TOML 失败: {}", path.display()))?;
+        let plain_file = is_plain_provider_table(&raw, &table, &provider);
         if provider.id == "shell" && path.file_name().and_then(|s| s.to_str()) == Some("shell.toml")
         {
             let _ = fs::remove_file(&path);
             continue;
         }
-        let mut dirty = false;
+        let mut patches = MandatoryProviderPatches::default();
+        let mut soft_dirty = false;
         if provider.id == "agy"
             && provider
                 .session_config
@@ -430,57 +438,55 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                     ..Default::default()
                 };
             }
-            dirty = true;
+            patches.clear_agy_legacy_hooks = Some(provider.prompt_injection.clone());
         }
         if provider.id == "shell"
             && (provider.name.contains("通用兜底") || provider.name.contains("原生交互式"))
         {
             provider.name = "终端 Shell".to_string();
-            dirty = true;
+            soft_dirty = true;
         }
         if provider.id == "codex"
             && let Some(res) = provider.resume.as_mut()
             && res.resume_id_args.is_empty()
         {
             res.resume_id_args = vec!["resume".to_string(), "{{session_id}}".to_string()];
-            dirty = true;
+            patches.resume_id_args = Some(res.resume_id_args.clone());
         }
         if provider.id == "grok"
             && provider.prompt_injection.flag.as_deref() == Some("--append-system-prompt")
         {
             provider.prompt_injection.flag = Some("--rules".to_string());
-            dirty = true;
+            patches.prompt_injection_flag = provider.prompt_injection.flag.clone();
         }
         if provider.id == "grok" && provider.extra_dir_args == ["--add-dir", "{{dir}}"] {
             // Grok ACP 的 session/new 拒绝 --add-dir 转换出的 additionalDirectories。
             provider.extra_dir_args.clear();
-            dirty = true;
+            patches.clear_extra_dir_args = true;
         }
         if provider.id == "opencode"
             && let Some(res) = provider.resume.as_mut()
             && res.resume_id_args.is_empty()
         {
             res.resume_id_args = vec!["-s".to_string(), "{{session_id}}".to_string()];
-            dirty = true;
+            patches.resume_id_args = Some(res.resume_id_args.clone());
         }
         if let Some(def) = builtin_defaults.get(&provider.id) {
             if provider.description.trim().is_empty() && !def.description.is_empty() {
                 provider.description = def.description.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.install_cmd.is_none() && def.install_cmd.is_some() {
                 provider.install_cmd = def.install_cmd.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.upgrade_cmd.is_none() && def.upgrade_cmd.is_some() {
                 provider.upgrade_cmd = def.upgrade_cmd.clone();
-                dirty = true;
+                soft_dirty = true;
             } else {
                 let legacy_upgrade = match provider.id.as_str() {
                     "codex" => Some("brew upgrade --cask codex"),
-                    "gemini" => Some("brew upgrade gemini-cli"),
                     "qwen" => Some("brew upgrade qwen-code"),
-                    "crush" => Some("brew upgrade charmbracelet/tap/crush"),
                     _ => None,
                 };
                 if let Some(old) = legacy_upgrade
@@ -488,63 +494,99 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                     && def.upgrade_cmd.is_some()
                 {
                     provider.upgrade_cmd = def.upgrade_cmd.clone();
-                    dirty = true;
+                    soft_dirty = true;
                 }
             }
             if provider.uninstall_cmd.is_none() && def.uninstall_cmd.is_some() {
                 provider.uninstall_cmd = def.uninstall_cmd.clone();
-                dirty = true;
+                soft_dirty = true;
+            }
+            // 仅 install_cmd_win 缺键且 install_cmd 为缺键/内置默认时回填；已自定义 install_cmd 严禁回填。仅内存生效，避免有损写盘。
+            let stock_install = !table.contains_key("install_cmd")
+                || provider.install_cmd == def.install_cmd
+                || provider
+                    .install_cmd
+                    .as_deref()
+                    .is_some_and(|c| is_legacy_builtin_cmd(&provider.id, c));
+            if !table.contains_key("install_cmd_win") && stock_install {
+                provider.install_cmd_win = def.install_cmd_win.clone();
+            }
+            // 旧默认装卸模板静默迁移：仅命中旧内置默认值时覆盖；含注释/未知键时仅内存生效。
+            for (cur, new) in [
+                (&mut provider.install_cmd, &def.install_cmd),
+                (&mut provider.upgrade_cmd, &def.upgrade_cmd),
+                (&mut provider.uninstall_cmd, &def.uninstall_cmd),
+            ] {
+                if cur.as_deref().is_some_and(|c| is_legacy_builtin_cmd(&def.id, c)) {
+                    cur.clone_from(new);
+                    soft_dirty |= plain_file;
+                }
             }
             if provider.homepage.is_none() && def.homepage.is_some() {
                 provider.homepage = def.homepage.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.resume.is_none() && def.resume.is_some() {
                 provider.resume = def.resume.clone();
-                dirty = true;
+                soft_dirty = true;
             } else if let (Some(res), Some(def_res)) = (provider.resume.as_mut(), def.resume.as_ref())
                 && res.new_session_id_args.is_empty()
                 && !def_res.new_session_id_args.is_empty()
             {
                 res.new_session_id_args = def_res.new_session_id_args.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.approval_patterns.is_empty() && !def.approval_patterns.is_empty() {
                 provider.approval_patterns = def.approval_patterns.clone();
-                dirty = true;
+                soft_dirty = true;
             }
+            if provider.id == "claude" {
+                // 增量并入首启信任弹窗识别，保留用户自定义 pattern。
+                for pattern in &def.approval_patterns {
+                    if !provider.approval_patterns.contains(pattern) {
+                        provider.approval_patterns.push(pattern.clone());
+                        soft_dirty = true;
+                    }
+                }
+            }
+            // codex 缺键仅内存取值且不置脏：旧有效权限为 workspace-write，禁止静默提权到默认 danger-full-access。
+            let is_codex = provider.id == "codex";
             if !table.contains_key("auto_approve") {
                 provider.auto_approve = def.auto_approve;
-                dirty = true;
+                soft_dirty |= !is_codex;
             }
             if !table.contains_key("auto_approve_args") {
-                provider.auto_approve_args = def.auto_approve_args.clone();
-                dirty = true;
+                provider.auto_approve_args = if is_codex {
+                    CODEX_LEGACY_AUTO_APPROVE_ARGS.iter().map(|s| s.to_string()).collect()
+                } else {
+                    def.auto_approve_args.clone()
+                };
+                soft_dirty |= !is_codex;
             }
             if provider.extra_dir_args.is_empty() && !def.extra_dir_args.is_empty() {
                 provider.extra_dir_args = def.extra_dir_args.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.prompt_injection.mode == PromptInjectionMode::FirstMessage
                 && def.prompt_injection.mode != PromptInjectionMode::FirstMessage
             {
                 provider.prompt_injection = def.prompt_injection.clone();
-                dirty = true;
+                soft_dirty = true;
             }
             if provider.session_config.is_none() && def.session_config.is_some() {
                 provider.session_config = def.session_config.clone();
-                dirty = true;
+                soft_dirty = true;
             }
-            if matches!(provider.id.as_str(), "claude" | "gemini")
+            if provider.id == "claude"
                 && let Some(sc) = provider.session_config.as_mut()
                 && let Some(builtin) = def.session_config.as_ref()
                 && migrate_builtin_session_hooks(&mut sc.template, &builtin.template)
             {
-                dirty = true;
+                patches.claude_session_hooks_template = Some(sc.template.clone());
             }
             if provider.model_flag.is_none() && def.model_flag.is_some() {
                 provider.model_flag = def.model_flag.clone();
-                dirty = true;
+                soft_dirty = true;
             }
         }
         let declared_side_chat = [
@@ -565,7 +607,7 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 let mut legacy = builtin.clone();
                 legacy.side_chat_command = Some("/btw".to_string());
                 toml::Table::try_from(legacy).is_ok_and(|mut baseline| {
-                    for key in ["auto_approve", "auto_approve_args"] {
+                    for key in ["auto_approve", "auto_approve_args", "approval_patterns"] {
                         if !table.contains_key(key) {
                             baseline.remove(key);
                         }
@@ -575,7 +617,7 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             });
         // 旧 Hermes 短模板只声明了命令，可能尚未经过完整序列化。
         let legacy_hermes_template = path.file_name().is_some_and(|name| name == "hermes.toml")
-            && raw.strip_suffix("side_chat_command = \"/btw\"\n") == Some(HERMES_PROVIDER_TOML);
+            && raw.strip_suffix("side_chat_command = \"/btw\"\n") == Some(LEGACY_HERMES_PROVIDER_TOML);
         if (!declared_side_chat || legacy_default_side_chat || legacy_hermes_template)
             && let Some(profile) = builtin_side_chat_profiles().get(provider.id.as_str())
         {
@@ -594,10 +636,29 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            dirty = true;
+            soft_dirty = true;
         }
-        if dirty {
-            let _ = save_provider_toml(providers_dir, &provider);
+        let has_comments_or_unknown_keys = raw.contains('#') || has_unknown_provider_keys(&table);
+        let codex_preserve_disk_bytes = provider.id == "codex"
+            && (!provider.auto_approve
+                || !table.contains_key("auto_approve")
+                || !table.contains_key("auto_approve_args")
+                || provider.auto_approve_args
+                    != builtin_defaults.get("codex").map_or(&[][..], |d| d.auto_approve_args.as_slice())
+                || has_comments_or_unknown_keys);
+        if !codex_preserve_disk_bytes {
+            if has_comments_or_unknown_keys {
+                // 含注释/未知键仅外科修补强制故障修复键，软性回填只在内存生效。
+                if patches.any() {
+                    let patched = patch_mandatory_provider_fields_toml(&raw, &patches)
+                        .and_then(|text| atomic_write_bytes(&path, text.as_bytes()));
+                    if let Err(error) = patched {
+                        eprintln!("[arbiter-plugin] 修补 Provider 配置失败 {}: {error:#}", path.display());
+                    }
+                }
+            } else if patches.any() || soft_dirty {
+                let _ = save_provider_toml(providers_dir, &provider);
+            }
         }
         providers.push(provider);
     }
@@ -610,14 +671,97 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
     Ok(providers)
 }
 
+/// 存量 `codex.toml` 缺 `auto_approve_args` 键时沿用的旧有效权限，仅内存生效。
+const CODEX_LEGACY_AUTO_APPROVE_ARGS: &[&str] = &["-a", "never", "-s", "workspace-write"];
+
+/// 强制故障兼容修复项：携带需要原地持久化的新值，供 `toml_edit` 外科修补使用。
+#[derive(Default)]
+struct MandatoryProviderPatches {
+    clear_extra_dir_args: bool,
+    prompt_injection_flag: Option<String>,
+    clear_agy_legacy_hooks: Option<PromptInjectionConfig>,
+    resume_id_args: Option<Vec<String>>,
+    claude_session_hooks_template: Option<String>,
+}
+
+impl MandatoryProviderPatches {
+    fn any(&self) -> bool {
+        self.clear_extra_dir_args
+            || self.prompt_injection_flag.is_some()
+            || self.clear_agy_legacy_hooks.is_some()
+            || self.resume_id_args.is_some()
+            || self.claude_session_hooks_template.is_some()
+    }
+}
+
+/// 顶层及嵌套子表键是否全部属于 `CliProvider` 已知 schema。
+fn has_unknown_provider_keys(table: &toml::Table) -> bool {
+    const TOP: &[&str] = &[
+        "id", "name", "bin", "enabled", "description", "default_args", "extra_dir_args",
+        "version_args", "install_cmd", "install_cmd_win", "upgrade_cmd", "uninstall_cmd", "homepage",
+        "env", "required_env", "prompt_injection", "session_config", "resume", "approval_patterns",
+        "ready_patterns", "auto_approve", "auto_approve_args", "pre_launch_cmd", "model_flag",
+        "models_cmd", "models_probe", "models", "side_chat_command", "side_chat_min_version",
+        "side_chat_max_version_exclusive", "side_chat_submit_mode", "side_chat_confirm_patterns",
+        "side_chat_error_patterns",
+    ];
+    const NESTED: &[(&str, &[&str])] = &[
+        ("prompt_injection", &["mode", "flag", "env_key", "value_template"]),
+        ("session_config", &["flag", "env_key", "format", "template"]),
+        ("resume", &["continue_args", "resume_id_args", "new_session_id_args"]),
+    ];
+    table.iter().any(|(key, value)| {
+        !TOP.contains(&key.as_str())
+            || NESTED.iter().any(|(name, known)| {
+                *name == key
+                    && value
+                        .as_table()
+                        .is_some_and(|sub| sub.keys().any(|k| !known.contains(&k.as_str())))
+            })
+    })
+}
+
+/// 基于 `toml_edit` 原地写入强制故障修复键，保留注释、未知键与其余原值。
+fn patch_mandatory_provider_fields_toml(raw: &str, patches: &MandatoryProviderPatches) -> Result<String> {
+    use toml_edit::{DocumentMut, Item, Value, value};
+    fn to_value(v: &impl Serialize) -> Result<Value> {
+        Ok(toml::Value::try_from(v)?.to_string().parse::<Value>()?)
+    }
+    let mut doc = raw.parse::<DocumentMut>().context("解析 Provider TOML 失败")?;
+    if patches.clear_extra_dir_args {
+        doc["extra_dir_args"] = value(toml_edit::Array::new());
+    }
+    if let Some(flag) = &patches.prompt_injection_flag {
+        doc["prompt_injection"]["flag"] = value(flag.as_str());
+    }
+    if let Some(injection) = &patches.clear_agy_legacy_hooks {
+        doc.remove("session_config");
+        doc["prompt_injection"] = Item::Value(to_value(injection)?);
+    }
+    if let Some(args) = &patches.resume_id_args {
+        doc["resume"]["resume_id_args"] = Item::Value(to_value(args)?);
+    }
+    if let Some(template) = &patches.claude_session_hooks_template {
+        doc["session_config"]["template"] = value(template.as_str());
+    }
+    Ok(doc.to_string())
+}
+
+/// 同目录临时文件加 rename，避免写盘中断留下半截配置。
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, bytes).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("替换 Provider 配置失败: {}", path.display()))
+}
+
 fn migrate_builtin_session_hooks(template: &mut String, builtin: &str) -> bool {
     const LEGACY_COMMANDS: &[&str] = &[
         "arbiter-ctl notify-state busy",
         "arbiter-ctl notify-state idle",
         "arbiter-ctl notify-state waiting-approval",
-        "arbiter-ctl hook gemini-session-start",
     ];
-    if !LEGACY_COMMANDS.iter().any(|command| template.contains(command)) {
+    let missing_ready = builtin.contains("hook ready") && !template.contains("hook ready");
+    if !missing_ready && !LEGACY_COMMANDS.iter().any(|command| template.contains(command)) {
         return false;
     }
     let Ok(mut root) = serde_json::from_str::<Value>(template) else {
@@ -671,17 +815,10 @@ fn provider_sort_rank(id: &str) -> usize {
         "agy",
         "claude",
         "codex",
-        "gemini",
         "opencode",
         "cursor-agent",
-        "goose",
-        "aider",
         "copilot",
-        "droid",
-        "amp",
-        "crush",
         "kimi",
-        "kiro",
         "qwen",
     ];
     if id == "shell" {
@@ -850,19 +987,9 @@ fn default_resume_for_bin(bin: &str) -> Option<ResumeSpec> {
             resume_id_args: vec!["-s".to_string(), "{{session_id}}".to_string()],
             new_session_id_args: Vec::new(),
         }),
-        "gemini" => Some(ResumeSpec {
-            continue_args: vec!["--resume".to_string(), "latest".to_string()],
-            resume_id_args: vec!["--resume".to_string(), "{{session_id}}".to_string()],
-            new_session_id_args: Vec::new(),
-        }),
         "cursor-agent" | "agent" => Some(ResumeSpec {
             continue_args: vec!["--continue".to_string()],
             resume_id_args: vec!["--resume".to_string(), "{{session_id}}".to_string()],
-            new_session_id_args: Vec::new(),
-        }),
-        "crush" => Some(ResumeSpec {
-            continue_args: vec!["-C".to_string()],
-            resume_id_args: vec!["-s".to_string(), "{{session_id}}".to_string()],
             new_session_id_args: Vec::new(),
         }),
         _ => None,
@@ -952,7 +1079,7 @@ pub fn default_model_flag_for_bin(bin: &str) -> Option<&'static str> {
         .and_then(|s| s.to_str())?
         .to_ascii_lowercase();
     match stem.as_str() {
-        "agy" | "claude" | "codex" | "cursor-agent" | "gemini" | "opencode" | "aider" | "grok" => {
+        "agy" | "claude" | "codex" | "cursor-agent" | "opencode" | "grok" => {
             Some("--model")
         }
         _ => None,
@@ -1001,7 +1128,6 @@ fn auto_approve_flag_key<'a>(provider_id: &str, arg: &'a str) -> &'a str {
         ("agy" | "claude" | "grok", "--permission-mode") => "--permission-mode",
         ("agy" | "claude", "--dangerously-skip-permissions") => "--permission-mode",
         ("grok", "--always-approve") => "--permission-mode",
-        ("gemini", "-y" | "--yolo" | "--approval-mode") => "--approval-mode",
         (_, "-m" | "--model") => "--model",
         _ => flag,
     }
@@ -1338,6 +1464,7 @@ pub fn build_launch_command_with_model(
         args,
         env,
         approval_patterns: provider.approval_patterns.clone(),
+        ready_patterns: provider.ready_patterns.clone(),
         use_first_message_hint,
         first_message_prompt: use_first_message_hint.then_some(collab_prompt),
         library_session_context,
@@ -1601,7 +1728,7 @@ fn run_pre_launch(cmd_str: &str) -> Result<PreLaunchOutput> {
     Ok(parsed)
 }
 
-const HERMES_PROVIDER_TOML: &str = r#"id = "hermes"
+const LEGACY_HERMES_PROVIDER_TOML: &str = r#"id = "hermes"
 name = "Nous Hermes Agent"
 bin = "hermes"
 description = "Nous Research 开源终端编码 Agent"
@@ -1611,99 +1738,10 @@ uninstall_cmd = "pipx uninstall hermes-agent 2>/dev/null; rm -f \"$HOME/.local/b
 model_flag = "--model"
 "#;
 
-fn builtin_provider_files() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            "agy.toml",
-            r#"id = "agy"
-name = "Antigravity CLI"
-bin = "agy"
-description = "Google DeepMind 终端编码 Agent"
-extra_dir_args = ["--add-dir", "{{dir}}"]
-install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravity.google/install.sh | bash)"
-upgrade_cmd = "agy update"
-uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
-model_flag = "--model"
-approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
-auto_approve = true
-auto_approve_args = ["--dangerously-skip-permissions"]
-
-[prompt_injection]
-mode = "agy_plugin"
-
-[resume]
-continue_args = ["-c"]
-resume_id_args = ["-r", "{{session_id}}"]
-"#,
-        ),
-        (
-            "claude.toml",
-            r#"id = "claude"
-name = "Claude Code"
-bin = "claude"
-description = "Anthropic 官方终端编码 Agent"
-extra_dir_args = ["--add-dir", "{{dir}}"]
-install_cmd = "curl -fsSL https://claude.ai/install.sh | bash"
-upgrade_cmd = "claude update"
-uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
-model_flag = "--model"
-approval_patterns = ["Allow .*\\?", "Yes, allow"]
-auto_approve = true
-auto_approve_args = ["--dangerously-skip-permissions"]
-
-[prompt_injection]
-mode = "args"
-flag = "--append-system-prompt"
-
-[resume]
-continue_args = ["-c"]
-resume_id_args = ["-r", "{{session_id}}"]
-new_session_id_args = ["--session-id", "{{session_id}}"]
-
-[session_config]
-flag = "--settings"
-format = "json"
-template = '''
-{
-  "hooks": {
-    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook idle"}]}],
-    "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook notification"}]}],
-    "PreToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
-    "PostToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}]
-  }
-}
-'''
-"#,
-        ),
-        (
-            "codex.toml",
-            r#"id = "codex"
-name = "OpenAI Codex CLI"
-bin = "codex"
-description = "OpenAI 轻量原生编码 Agent"
-extra_dir_args = ["--add-dir", "{{dir}}"]
-install_cmd = "brew install --cask codex"
-upgrade_cmd = "codex update"
-uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
-model_flag = "--model"
-approval_patterns = ["Approve\\?", "\\[y/N\\]"]
-auto_approve = true
-auto_approve_args = ["-a", "never", "-s", "workspace-write"]
-
-[prompt_injection]
-mode = "args"
-flag = "-c"
-value_template = "developer_instructions={{prompt_json}}"
-
-[resume]
-continue_args = ["resume", "--last"]
-resume_id_args = ["resume", "{{session_id}}"]
-"#,
-        ),
-        (
-            "gemini.toml",
-            r#"id = "gemini"
+/// 11 款退役内置 Agent 的历史默认 TOML 原文，仅用于精确匹配并静默清理旧默认文件。
+fn retired_builtin_toml(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "gemini" => r#"id = "gemini"
 name = "Gemini CLI"
 bin = "gemini"
 description = "Google 开源终端 AI Agent"
@@ -1758,6 +1796,304 @@ template = '''
 continue_args = ["--resume", "latest"]
 resume_id_args = ["--resume", "{{session_id}}"]
 "#,
+        "goose" => r#"id = "goose"
+name = "Block Goose"
+bin = "goose"
+description = "Block 开源可扩展工程 Agent"
+install_cmd = "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash"
+upgrade_cmd = "goose update"
+uninstall_cmd = "rm -f \"$HOME/.local/bin/goose\""
+
+[prompt_injection]
+mode = "env"
+env_key = "GOOSE_MOIM_MESSAGE_FILE"
+value_template = "{{prompt_file}}"
+"#,
+        "aider" => r#"id = "aider"
+name = "Aider"
+bin = "aider"
+description = "经典的 Git 结对编程终端 Agent"
+install_cmd = "curl -LsSf https://aider.chat/install.sh | sh"
+upgrade_cmd = "aider --upgrade"
+uninstall_cmd = "uv tool uninstall aider-chat 2>/dev/null || pipx uninstall aider-chat 2>/dev/null || rm -f \"$HOME/.local/bin/aider\""
+model_flag = "--model"
+
+[prompt_injection]
+mode = "args"
+flag = "--read"
+value_template = "{{prompt_file}}"
+"#,
+        "droid" => r#"id = "droid"
+name = "Factory Droid"
+bin = "droid"
+description = "Factory 自主软件工程终端 Agent"
+install_cmd = "curl -fsSL https://app.factory.ai/cli | sh"
+upgrade_cmd = "curl -fsSL https://app.factory.ai/cli | sh"
+uninstall_cmd = "rm -f \"$HOME/.local/bin/droid\""
+
+[prompt_injection]
+mode = "args"
+flag = "--append-system-prompt"
+"#,
+        "amp" => r#"id = "amp"
+name = "Sourcegraph Amp"
+bin = "amp"
+description = "Sourcegraph 深度代码理解与重构 Agent"
+install_cmd = "curl -fsSL https://ampcode.com/install.sh | bash"
+upgrade_cmd = "amp update"
+uninstall_cmd = "npm uninstall -g @sourcegraph/amp 2>/dev/null; rm -f \"$HOME/.amp/bin/amp\" \"$HOME/.local/bin/amp\""
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        "crush" => r#"id = "crush"
+name = "Charm Crush"
+bin = "crush"
+description = "Charm 出品的高颜值终端编码 Agent"
+install_cmd = "brew install charmbracelet/tap/crush"
+upgrade_cmd = "brew list charmbracelet/tap/crush >/dev/null 2>&1 && brew upgrade charmbracelet/tap/crush || npm install -g @charmland/crush@latest"
+uninstall_cmd = "brew uninstall charmbracelet/tap/crush 2>/dev/null || npm uninstall -g @charmland/crush"
+
+[prompt_injection]
+mode = "first_message"
+
+[resume]
+continue_args = ["-C"]
+resume_id_args = ["-s", "{{session_id}}"]
+"#,
+        "kiro" => r#"id = "kiro"
+name = "AWS Kiro CLI"
+bin = "kiro-cli"
+description = "AWS 规范驱动终端开发 Agent"
+install_cmd = "curl -fsSL https://cli.kiro.dev/install | bash"
+upgrade_cmd = "kiro-cli update"
+uninstall_cmd = "rm -f \"$HOME/.local/bin/kiro-cli\""
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        "auggie" => r#"id = "auggie"
+name = "Augment Code CLI"
+bin = "auggie"
+description = "Augment Code 深度代码库上下文索引终端 Agent"
+install_cmd = "npm install -g @augmentcode/auggie"
+upgrade_cmd = "npm install -g @augmentcode/auggie@latest"
+uninstall_cmd = "npm uninstall -g @augmentcode/auggie"
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        "vibe" => r#"id = "vibe"
+name = "Mistral Vibe CLI"
+bin = "vibe"
+description = "Mistral AI 官方开源终端编码 Agent"
+install_cmd = "curl -LsSf https://mistral.ai/vibe/install.sh | bash"
+upgrade_cmd = "uv tool upgrade mistral-vibe 2>/dev/null || curl -LsSf https://mistral.ai/vibe/install.sh | bash"
+uninstall_cmd = "uv tool uninstall mistral-vibe 2>/dev/null; rm -f \"$HOME/.local/bin/vibe\""
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        "openhands" => r#"id = "openhands"
+name = "OpenHands CLI"
+bin = "openhands"
+description = "OpenHands 开源自主软件工程终端 Agent"
+install_cmd = "uv tool install openhands || curl -fsSL https://install.openhands.dev/install.sh | sh"
+upgrade_cmd = "uv tool upgrade openhands 2>/dev/null || curl -fsSL https://install.openhands.dev/install.sh | sh"
+uninstall_cmd = "uv tool uninstall openhands 2>/dev/null; rm -f \"$HOME/.local/bin/openhands\""
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        "iflow" => r#"id = "iflow"
+name = "iFlow CLI"
+bin = "iflow"
+description = "心流开源终端 AI 编码助手"
+install_cmd = "npm install -g @iflow-ai/iflow-cli"
+upgrade_cmd = "npm install -g @iflow-ai/iflow-cli@latest"
+uninstall_cmd = "npm uninstall -g @iflow-ai/iflow-cli"
+
+[prompt_injection]
+mode = "first_message"
+"#,
+        _ => return None,
+    })
+}
+
+/// 退役内置 Agent 历史默认文档表集合：原始模板，以及旧版启动回填默认值后经 `save_provider_toml` 重序列化的形态。
+/// 任一表均不含 `install_cmd_win` 或未知键，调用方须对完整 `toml::Table` 递归等价匹配。
+pub fn retired_builtin_default_tables(id: &str) -> Vec<toml::Table> {
+    let Some(raw) = retired_builtin_toml(id) else {
+        return Vec::new();
+    };
+    let mut tables = vec![toml::from_str::<toml::Table>(raw).unwrap()];
+    let base: CliProvider = toml::from_str(raw).unwrap();
+    let mut rewritten = vec![base.clone()];
+    // 旧版迁移前的历史 upgrade_cmd
+    let legacy_upgrade = match id {
+        "gemini" => Some("brew upgrade gemini-cli"),
+        "crush" => Some("brew upgrade charmbracelet/tap/crush"),
+        _ => None,
+    };
+    if let Some(old) = legacy_upgrade {
+        let mut table = tables[0].clone();
+        table.insert("upgrade_cmd".into(), old.into());
+        tables.push(table);
+        rewritten.push(CliProvider { upgrade_cmd: Some(old.into()), ..base.clone() });
+    }
+    // kiro/droid 曾回填 `pending` 旁聊档案
+    if matches!(id, "kiro" | "droid") {
+        let with_side_chat = rewritten
+            .iter()
+            .map(|p| CliProvider { side_chat_command: Some("/btw".into()), ..p.clone() })
+            .collect::<Vec<_>>();
+        rewritten.extend(with_side_chat);
+    }
+    for provider in rewritten {
+        let table = toml::Table::try_from(&provider).unwrap();
+        // 更早版本尚无 ready_patterns 字段
+        let mut without_ready = table.clone();
+        without_ready.remove("ready_patterns");
+        tables.push(table);
+        tables.push(without_ready);
+    }
+    tables
+}
+
+/// 原始表无 `#` 注释且无未知键（含嵌套）时，迁移结果才允许写回磁盘。
+fn is_plain_provider_table(raw: &str, table: &toml::Table, provider: &CliProvider) -> bool {
+    fn subset(a: &toml::Table, b: &toml::Table) -> bool {
+        a.iter().all(|(key, value)| match (value, b.get(key)) {
+            (toml::Value::Table(a), Some(toml::Value::Table(b))) => subset(a, b),
+            (value, Some(other)) => value == other,
+            _ => false,
+        })
+    }
+    !raw.contains('#') && toml::Table::try_from(provider).is_ok_and(|full| subset(table, &full))
+}
+
+/// 已知旧内置默认装卸命令（仅用于识别未手工改动的旧默认，不含当前默认）。
+const LEGACY_BUILTIN_CMDS: &[(&str, &str)] = &[
+    ("hermes", "curl -fsSL https://hermes.nousresearch.com/install.sh | bash || pipx install hermes-agent"),
+    ("hermes", "hermes update || pipx upgrade hermes-agent"),
+    ("hermes", "pipx uninstall hermes-agent 2>/dev/null; rm -f \"$HOME/.local/bin/hermes\""),
+    ("mimo", "curl -fsSL https://mimo.xiaomi.com/install.sh | bash || npm install -g @xiaomi/mimo-code || brew install mimo"),
+    ("mimo", "mimo update || npm install -g @xiaomi/mimo-code@latest || brew upgrade mimo"),
+    ("mimo", "npm uninstall -g @xiaomi/mimo-code 2>/dev/null; brew uninstall mimo 2>/dev/null; rm -f \"$HOME/.local/bin/mimo\""),
+    ("kimi", "curl -LsSf https://code.kimi.com/install.sh | bash"),
+    ("kimi", "uv tool upgrade kimi-cli || (curl -LsSf https://code.kimi.com/install.sh | bash)"),
+    ("kimi", "uv tool uninstall kimi-cli 2>/dev/null || rm -f \"$HOME/.local/bin/kimi\""),
+    ("opencode", "npm uninstall -g opencode-ai 2>/dev/null; rm -f \"$HOME/.opencode/bin/opencode\" \"$HOME/.local/bin/opencode\""),
+];
+
+fn is_legacy_builtin_cmd(id: &str, cmd: &str) -> bool {
+    LEGACY_BUILTIN_CMDS.contains(&(id, cmd.trim()))
+}
+
+/// 解析实际生效的安装命令：后台安装、终端安装与按钮显隐均走此入口。
+pub fn resolve_effective_install_cmd(provider: &CliProvider) -> Option<String> {
+    if provider.id == "shell" {
+        return None;
+    }
+    // Windows：`Some("")` 显式清空返回 None；非空优先于 install_cmd；缺键回退 install_cmd。
+    let cmd = match provider.install_cmd_win.as_deref() {
+        Some(win) if cfg!(windows) => Some(win),
+        _ => provider.install_cmd.as_deref(),
+    };
+    cmd.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn builtin_provider_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "agy.toml",
+            r#"id = "agy"
+name = "Antigravity CLI"
+bin = "agy"
+description = "Google DeepMind 终端编码 Agent"
+extra_dir_args = ["--add-dir", "{{dir}}"]
+install_cmd = "brew install --cask antigravity || (curl -fsSL https://antigravity.google/install.sh | bash)"
+upgrade_cmd = "agy update"
+uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
+model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
+auto_approve = true
+auto_approve_args = ["--dangerously-skip-permissions"]
+
+[prompt_injection]
+mode = "agy_plugin"
+
+[resume]
+continue_args = ["-c"]
+resume_id_args = ["-r", "{{session_id}}"]
+"#,
+        ),
+        (
+            "claude.toml",
+            r#"id = "claude"
+name = "Claude Code"
+bin = "claude"
+description = "Anthropic 官方终端编码 Agent"
+extra_dir_args = ["--add-dir", "{{dir}}"]
+install_cmd = "curl -fsSL https://claude.ai/install.sh | bash"
+install_cmd_win = "irm https://claude.ai/install.ps1 | iex"
+upgrade_cmd = "claude update"
+uninstall_cmd = "npm uninstall -g @anthropic-ai/claude-code 2>/dev/null; rm -f \"$HOME/.local/bin/claude\""
+model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Yes, allow", "Quick safety check", "trust this folder"]
+auto_approve = true
+auto_approve_args = ["--dangerously-skip-permissions"]
+
+[prompt_injection]
+mode = "args"
+flag = "--append-system-prompt"
+
+[resume]
+continue_args = ["-c"]
+resume_id_args = ["-r", "{{session_id}}"]
+new_session_id_args = ["--session-id", "{{session_id}}"]
+
+[session_config]
+flag = "--settings"
+format = "json"
+template = '''
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook ready"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook idle"}]}],
+    "Notification": [{"matcher": "permission_prompt|elicitation_dialog", "hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook notification"}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "{{arbiter_ctl}} hook busy"}]}]
+  }
+}
+'''
+"#,
+        ),
+        (
+            "codex.toml",
+            r#"id = "codex"
+name = "OpenAI Codex CLI"
+bin = "codex"
+description = "OpenAI 轻量原生编码 Agent"
+extra_dir_args = ["--add-dir", "{{dir}}"]
+install_cmd = "brew install --cask codex"
+upgrade_cmd = "codex update"
+uninstall_cmd = "brew uninstall --cask codex 2>/dev/null || brew uninstall codex 2>/dev/null || npm uninstall -g @openai/codex"
+model_flag = "--model"
+approval_patterns = ["Approve\\?", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["-a", "never", "-s", "danger-full-access"]
+
+[prompt_injection]
+mode = "args"
+flag = "-c"
+value_template = "developer_instructions={{prompt_json}}"
+
+[resume]
+continue_args = ["resume", "--last"]
+resume_id_args = ["resume", "{{session_id}}"]
+"#,
         ),
         (
             "grok.toml",
@@ -1790,8 +2126,9 @@ name = "OpenCode"
 bin = "opencode"
 description = "开源多模型终端编码 Agent"
 install_cmd = "curl -fsSL https://opencode.ai/install | bash"
+install_cmd_win = "npm install -g opencode-ai"
 upgrade_cmd = "opencode upgrade"
-uninstall_cmd = "npm uninstall -g opencode-ai 2>/dev/null; rm -f \"$HOME/.opencode/bin/opencode\" \"$HOME/.local/bin/opencode\""
+uninstall_cmd = "opencode uninstall 2>/dev/null || npm uninstall -g opencode-ai 2>/dev/null; rm -f \"$HOME/.opencode/bin/opencode\" \"$HOME/.local/bin/opencode\""
 model_flag = "--model"
 approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
 auto_approve = true
@@ -1815,6 +2152,7 @@ bin = "cursor-agent"
 description = "Cursor 官方命令行编码 Agent"
 extra_dir_args = ["--add-dir", "{{dir}}"]
 install_cmd = "curl https://cursor.com/install -fsS | bash"
+install_cmd_win = "irm 'https://cursor.com/install?win32=true' | iex"
 upgrade_cmd = "cursor-agent update || (curl https://cursor.com/install -fsS | bash)"
 uninstall_cmd = "rm -f \"$HOME/.local/bin/cursor-agent\""
 model_flag = "--model"
@@ -1831,47 +2169,17 @@ resume_id_args = ["--resume", "{{session_id}}"]
 "#,
         ),
         (
-            "goose.toml",
-            r#"id = "goose"
-name = "Block Goose"
-bin = "goose"
-description = "Block 开源可扩展工程 Agent"
-install_cmd = "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash"
-upgrade_cmd = "goose update"
-uninstall_cmd = "rm -f \"$HOME/.local/bin/goose\""
-
-[prompt_injection]
-mode = "env"
-env_key = "GOOSE_MOIM_MESSAGE_FILE"
-value_template = "{{prompt_file}}"
-"#,
-        ),
-        (
-            "aider.toml",
-            r#"id = "aider"
-name = "Aider"
-bin = "aider"
-description = "经典的 Git 结对编程终端 Agent"
-install_cmd = "curl -LsSf https://aider.chat/install.sh | sh"
-upgrade_cmd = "aider --upgrade"
-uninstall_cmd = "uv tool uninstall aider-chat 2>/dev/null || pipx uninstall aider-chat 2>/dev/null || rm -f \"$HOME/.local/bin/aider\""
-model_flag = "--model"
-
-[prompt_injection]
-mode = "args"
-flag = "--read"
-value_template = "{{prompt_file}}"
-"#,
-        ),
-        (
             "copilot.toml",
             r#"id = "copilot"
 name = "GitHub Copilot CLI"
 bin = "copilot"
 description = "GitHub 官方终端智能编码助手"
 install_cmd = "curl -fsSL https://gh.io/copilot-install | bash"
+install_cmd_win = "npm install -g @github/copilot"
 upgrade_cmd = "copilot update || brew upgrade copilot-cli"
 uninstall_cmd = "brew uninstall copilot-cli 2>/dev/null || npm uninstall -g @github/copilot 2>/dev/null; rm -f \"$HOME/.local/bin/copilot\""
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "env"
@@ -1880,75 +2188,17 @@ value_template = "{{instructions_dir}}"
 "#,
         ),
         (
-            "droid.toml",
-            r#"id = "droid"
-name = "Factory Droid"
-bin = "droid"
-description = "Factory 自主软件工程终端 Agent"
-install_cmd = "curl -fsSL https://app.factory.ai/cli | sh"
-upgrade_cmd = "curl -fsSL https://app.factory.ai/cli | sh"
-uninstall_cmd = "rm -f \"$HOME/.local/bin/droid\""
-
-[prompt_injection]
-mode = "args"
-flag = "--append-system-prompt"
-"#,
-        ),
-        (
-            "amp.toml",
-            r#"id = "amp"
-name = "Sourcegraph Amp"
-bin = "amp"
-description = "Sourcegraph 深度代码理解与重构 Agent"
-install_cmd = "curl -fsSL https://ampcode.com/install.sh | bash"
-upgrade_cmd = "amp update"
-uninstall_cmd = "npm uninstall -g @sourcegraph/amp 2>/dev/null; rm -f \"$HOME/.amp/bin/amp\" \"$HOME/.local/bin/amp\""
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "crush.toml",
-            r#"id = "crush"
-name = "Charm Crush"
-bin = "crush"
-description = "Charm 出品的高颜值终端编码 Agent"
-install_cmd = "brew install charmbracelet/tap/crush"
-upgrade_cmd = "brew list charmbracelet/tap/crush >/dev/null 2>&1 && brew upgrade charmbracelet/tap/crush || npm install -g @charmland/crush@latest"
-uninstall_cmd = "brew uninstall charmbracelet/tap/crush 2>/dev/null || npm uninstall -g @charmland/crush"
-
-[prompt_injection]
-mode = "first_message"
-
-[resume]
-continue_args = ["-C"]
-resume_id_args = ["-s", "{{session_id}}"]
-"#,
-        ),
-        (
             "kimi.toml",
             r#"id = "kimi"
 name = "Kimi Code CLI"
 bin = "kimi"
 description = "Moonshot Kimi 终端编码助手"
-install_cmd = "curl -LsSf https://code.kimi.com/install.sh | bash"
-upgrade_cmd = "uv tool upgrade kimi-cli || (curl -LsSf https://code.kimi.com/install.sh | bash)"
-uninstall_cmd = "uv tool uninstall kimi-cli 2>/dev/null || rm -f \"$HOME/.local/bin/kimi\""
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "kiro.toml",
-            r#"id = "kiro"
-name = "AWS Kiro CLI"
-bin = "kiro-cli"
-description = "AWS 规范驱动终端开发 Agent"
-install_cmd = "curl -fsSL https://cli.kiro.dev/install | bash"
-upgrade_cmd = "kiro-cli update"
-uninstall_cmd = "rm -f \"$HOME/.local/bin/kiro-cli\""
+install_cmd = "curl -LsSf https://code.kimi.com/kimi-code/install.sh | bash"
+install_cmd_win = "irm https://code.kimi.com/kimi-code/install.ps1 | iex"
+upgrade_cmd = "npm install -g @moonshot-ai/kimi-code@latest || (curl -LsSf https://code.kimi.com/kimi-code/install.sh | bash)"
+uninstall_cmd = "npm uninstall -g @moonshot-ai/kimi-code 2>/dev/null; uv tool uninstall kimi-cli 2>/dev/null; rm -f \"$HOME/.local/bin/kimi\""
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "first_message"
@@ -1961,8 +2211,11 @@ name = "Qwen Code CLI"
 bin = "qwen"
 description = "通义千问开源终端编码 Agent"
 install_cmd = "brew install qwen-code"
+install_cmd_win = "npm install -g @qwen-code/qwen-code"
 upgrade_cmd = "brew list --formula qwen-code >/dev/null 2>&1 && brew upgrade qwen-code || npm install -g @qwen-code/qwen-code@latest"
 uninstall_cmd = "brew uninstall qwen-code 2>/dev/null || npm uninstall -g @qwen-code/qwen-code"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "args"
@@ -1978,48 +2231,8 @@ description = "Cline 官方开源自主编码终端 Agent"
 install_cmd = "npm install -g cline"
 upgrade_cmd = "npm install -g cline@latest"
 uninstall_cmd = "npm uninstall -g cline"
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "auggie.toml",
-            r#"id = "auggie"
-name = "Augment Code CLI"
-bin = "auggie"
-description = "Augment Code 深度代码库上下文索引终端 Agent"
-install_cmd = "npm install -g @augmentcode/auggie"
-upgrade_cmd = "npm install -g @augmentcode/auggie@latest"
-uninstall_cmd = "npm uninstall -g @augmentcode/auggie"
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "vibe.toml",
-            r#"id = "vibe"
-name = "Mistral Vibe CLI"
-bin = "vibe"
-description = "Mistral AI 官方开源终端编码 Agent"
-install_cmd = "curl -LsSf https://mistral.ai/vibe/install.sh | bash"
-upgrade_cmd = "uv tool upgrade mistral-vibe 2>/dev/null || curl -LsSf https://mistral.ai/vibe/install.sh | bash"
-uninstall_cmd = "uv tool uninstall mistral-vibe 2>/dev/null; rm -f \"$HOME/.local/bin/vibe\""
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "openhands.toml",
-            r#"id = "openhands"
-name = "OpenHands CLI"
-bin = "openhands"
-description = "OpenHands 开源自主软件工程终端 Agent"
-install_cmd = "uv tool install openhands || curl -fsSL https://install.openhands.dev/install.sh | sh"
-upgrade_cmd = "uv tool upgrade openhands 2>/dev/null || curl -fsSL https://install.openhands.dev/install.sh | sh"
-uninstall_cmd = "uv tool uninstall openhands 2>/dev/null; rm -f \"$HOME/.local/bin/openhands\""
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "first_message"
@@ -2034,6 +2247,8 @@ description = "极简可扩展开源终端编码 Agent"
 install_cmd = "npm install -g @earendil-works/pi-coding-agent"
 upgrade_cmd = "npm install -g @earendil-works/pi-coding-agent@latest"
 uninstall_cmd = "npm uninstall -g @earendil-works/pi-coding-agent"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "first_message"
@@ -2048,6 +2263,8 @@ description = "腾讯 CodeBuddy 官方终端编码 Agent"
 install_cmd = "npm install -g @tencent-ai/codebuddy-code"
 upgrade_cmd = "npm install -g @tencent-ai/codebuddy-code@latest"
 uninstall_cmd = "npm uninstall -g @tencent-ai/codebuddy-code"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "first_message"
@@ -2062,20 +2279,8 @@ description = "Qoder 官方 AI 终端编码 Agent"
 install_cmd = "npm install -g @qoder-ai/qodercli"
 upgrade_cmd = "npm install -g @qoder-ai/qodercli@latest"
 uninstall_cmd = "npm uninstall -g @qoder-ai/qodercli"
-
-[prompt_injection]
-mode = "first_message"
-"#,
-        ),
-        (
-            "iflow.toml",
-            r#"id = "iflow"
-name = "iFlow CLI"
-bin = "iflow"
-description = "心流开源终端 AI 编码助手"
-install_cmd = "npm install -g @iflow-ai/iflow-cli"
-upgrade_cmd = "npm install -g @iflow-ai/iflow-cli@latest"
-uninstall_cmd = "npm uninstall -g @iflow-ai/iflow-cli"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 
 [prompt_injection]
 mode = "first_message"
@@ -2087,14 +2292,32 @@ mode = "first_message"
 name = "Xiaomi MiMo Code"
 bin = "mimo"
 description = "小米 MiMo 官方终端编码 Agent"
-install_cmd = "curl -fsSL https://mimo.xiaomi.com/install.sh | bash || npm install -g @xiaomi/mimo-code || brew install mimo"
-upgrade_cmd = "mimo update || npm install -g @xiaomi/mimo-code@latest || brew upgrade mimo"
-uninstall_cmd = "npm uninstall -g @xiaomi/mimo-code 2>/dev/null; brew uninstall mimo 2>/dev/null; rm -f \"$HOME/.local/bin/mimo\""
+install_cmd = "curl -fsSL https://mimo.xiaomi.com/install | bash || npm install -g @mimo-ai/cli || brew install mimo-code"
+install_cmd_win = "irm https://mimo.xiaomi.com/install.ps1 | iex"
+upgrade_cmd = "mimo upgrade || npm install -g @mimo-ai/cli@latest || brew upgrade mimo-code"
+uninstall_cmd = "mimo uninstall --force"
 model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
 side_chat_command = "/btw"
 "#,
         ),
-        ("hermes.toml", HERMES_PROVIDER_TOML),
+        (
+            "hermes.toml",
+            r#"id = "hermes"
+name = "Nous Hermes Agent"
+bin = "hermes"
+description = "Nous Research 开源终端编码 Agent"
+install_cmd = "curl -fsSL https://hermesagent.com/install.sh | bash"
+install_cmd_win = "irm https://hermesagent.com/install.ps1 | iex"
+upgrade_cmd = "hermes update"
+uninstall_cmd = "hermes uninstall"
+model_flag = "--model"
+approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[y/N\\]"]
+auto_approve = true
+auto_approve_args = ["--yolo"]
+"#,
+        ),
     ]
 }
 
@@ -2119,6 +2342,7 @@ pub fn builtin_shell_provider() -> CliProvider {
         extra_dir_args: Vec::new(),
         version_args: Vec::new(),
         install_cmd: None,
+        install_cmd_win: None,
         upgrade_cmd: None,
         uninstall_cmd: None,
         homepage: None,
@@ -2128,6 +2352,7 @@ pub fn builtin_shell_provider() -> CliProvider {
         session_config: None,
         resume: None,
         approval_patterns: Vec::new(),
+        ready_patterns: Vec::new(),
         auto_approve: true,
         auto_approve_args: Vec::new(),
         pre_launch_cmd: None,
@@ -2151,27 +2376,16 @@ pub fn is_builtin_provider_id(id: &str) -> bool {
         "agy"
             | "claude"
             | "codex"
-            | "gemini"
             | "opencode"
             | "cursor-agent"
-            | "goose"
-            | "aider"
             | "copilot"
-            | "droid"
-            | "amp"
-            | "crush"
             | "kimi"
-            | "kiro"
             | "qwen"
             | "grok"
             | "cline"
-            | "auggie"
-            | "vibe"
-            | "openhands"
             | "pi"
             | "codebuddy"
             | "qodercli"
-            | "iflow"
             | "mimo"
             | "hermes"
     )
@@ -2297,10 +2511,8 @@ fn builtin_cask_name(id: &str) -> Option<&'static str> {
 fn builtin_brew_formula(id: &str) -> Option<&'static str> {
     match id {
         "codex" => Some("codex"),
-        "gemini" => Some("gemini-cli"),
         "qwen" => Some("qwen-code"),
         "copilot" => Some("copilot-cli"),
-        "crush" => Some("charmbracelet/tap/crush"),
         _ => None,
     }
 }
@@ -2309,19 +2521,16 @@ fn builtin_npm_package(id: &str) -> Option<&'static str> {
     match id {
         "codex" => Some("@openai/codex"),
         "claude" => Some("@anthropic-ai/claude-code"),
-        "gemini" => Some("@google/gemini-cli"),
         "qwen" => Some("@qwen-code/qwen-code"),
         "opencode" => Some("opencode-ai"),
         "copilot" => Some("@github/copilot"),
-        "amp" => Some("@sourcegraph/amp"),
-        "crush" => Some("@charmland/crush"),
+        "kimi" => Some("@moonshot-ai/kimi-code"),
+        "mimo" => Some("@mimo-ai/cli"),
         "grok" => Some("@xai-official/grok"),
         "cline" => Some("cline"),
-        "auggie" => Some("@augmentcode/auggie"),
         "pi" => Some("@earendil-works/pi-coding-agent"),
         "codebuddy" => Some("@tencent-ai/codebuddy-code"),
         "qodercli" => Some("@qoder-ai/qodercli"),
-        "iflow" => Some("@iflow-ai/iflow-cli"),
         _ => None,
     }
 }
@@ -2329,9 +2538,6 @@ fn builtin_npm_package(id: &str) -> Option<&'static str> {
 fn builtin_uv_package(id: &str) -> Option<&'static str> {
     match id {
         "kimi" => Some("kimi-cli"),
-        "aider" => Some("aider-chat"),
-        "vibe" => Some("mistral-vibe"),
-        "openhands" => Some("openhands"),
         _ => None,
     }
 }
@@ -2475,7 +2681,9 @@ pub fn resolve_effective_uninstall_cmd(provider: &CliProvider) -> Option<String>
             return Some(format!("uv tool uninstall {pkg}"));
         }
 
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        // hermes/mimo/opencode 自带自管理卸载子命令，不能被单文件 rm -f 覆盖。
+        if !matches!(provider.id.as_str(), "hermes" | "mimo" | "opencode")
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
             && bin_path.starts_with(&home)
         {
             let mut targets = vec![shell_quote_arg(&bin_path.to_string_lossy())];
@@ -2682,9 +2890,10 @@ fn fetch_remote_latest_version(provider_id: &str) -> Option<String> {
             }
             None
         }
-        "goose" => {
-            let val =
-                fetch_json_via_curl("https://api.github.com/repos/block/goose/releases/latest")?;
+        "hermes" => {
+            let val = fetch_json_via_curl(
+                "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest",
+            )?;
             let raw = val.get("tag_name").and_then(|v| v.as_str())?;
             (!has_prerelease_tag(raw))
                 .then(|| extract_clean_version(raw))
@@ -2892,6 +3101,7 @@ mod tests {
             extra_dir_args: Vec::new(),
             version_args: Vec::new(),
             install_cmd: None,
+            install_cmd_win: None,
             upgrade_cmd: None,
             uninstall_cmd: None,
             homepage: None,
@@ -2901,6 +3111,7 @@ mod tests {
             session_config: None,
             resume: None,
             approval_patterns: Vec::new(),
+            ready_patterns: Vec::new(),
             auto_approve: true,
             auto_approve_args: Vec::new(),
             pre_launch_cmd: None,
@@ -2933,15 +3144,13 @@ mod tests {
             "claude",
             "codex",
             "cursor-agent",
-            "gemini",
             "opencode",
-            "aider",
             "grok",
         ] {
             let p = parsed.get(id).expect("内置 provider 应存在");
             assert_eq!(p.model_flag.as_deref(), Some("--model"), "{id} 应声明 --model");
         }
-        assert_eq!(parsed["kiro"].model_flag, None);
+        assert_eq!(parsed["cline"].model_flag, None);
         assert_eq!(builtin_shell_provider().model_flag, None);
 
         assert_eq!(default_model_flag_for_bin("agy"), Some("--model"));
@@ -2954,9 +3163,7 @@ mod tests {
             Some("--model")
         );
         assert_eq!(default_model_flag_for_bin("cursor-agent"), Some("--model"));
-        assert_eq!(default_model_flag_for_bin("gemini"), Some("--model"));
         assert_eq!(default_model_flag_for_bin("opencode"), Some("--model"));
-        assert_eq!(default_model_flag_for_bin("aider"), Some("--model"));
         assert_eq!(default_model_flag_for_bin("grok"), Some("--model"));
         assert_eq!(default_model_flag_for_bin("custom-cli"), None);
         assert_eq!(default_model_flag_for_bin("/bin/zsh"), None);

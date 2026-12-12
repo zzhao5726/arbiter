@@ -136,7 +136,6 @@ impl HostInstalledOrDetectedReaders {
                     let id = spec.agent_id.as_str();
                     let detected = resolve_executable_in_paths(id, &search_paths).is_some()
                         || match id {
-                            "gemini" => false,
                             "agy" => [
                                 crate::agents::AGY_CLI_CONFIG,
                                 crate::agents::AGY_IDE_CONFIG,
@@ -149,8 +148,11 @@ impl HostInstalledOrDetectedReaders {
                                 || (id == "opencode"
                                     && xdg.as_ref().is_some_and(|path| path.join("opencode").is_dir()))
                                 || (id == "claude" && home.join(".claude.json").is_file())
-                                || crate::agents::config_dir(id)
-                                    .is_some_and(|dir| home.join(dir).is_dir()),
+                                || (id == "hermes"
+                                    && crate::agents::resolve_hermes_home_dir(home).is_dir())
+                                || (id != "hermes"
+                                    && crate::agents::config_dir(id)
+                                        .is_some_and(|dir| home.join(dir).is_dir())),
                         };
                     detected.then(|| (spec.agent_id.clone(), spec))
                 })

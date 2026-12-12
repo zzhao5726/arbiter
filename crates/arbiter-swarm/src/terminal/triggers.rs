@@ -51,6 +51,7 @@ enum Action {
 #[derive(Default)]
 pub(super) struct TriggerEngine {
     rules: Vec<(Regex, Action)>,
+    ready: Vec<Regex>,
     previous_approval: ApprovalObservation,
     active_notices: HashSet<(usize, String)>,
 }
@@ -116,6 +117,21 @@ impl TriggerEngine {
         }
     }
 
+    /// provider 的 `ready_patterns`：非法正则忽略，空集合永不命中。
+    pub(super) fn with_ready(mut self, ready_patterns: &[String]) -> Self {
+        self.ready = ready_patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
+        self
+    }
+
+    pub(super) fn tail_has_ready(&self, lines: &[String]) -> bool {
+        lines
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(20)
+            .any(|line| self.ready.iter().any(|regex| regex.is_match(line)))
+    }
+
     pub(super) fn has_notices(&self) -> bool {
         self.rules
             .iter()
@@ -128,10 +144,29 @@ impl TriggerEngine {
             .any(|(_, _, row)| rewritten.get(*row) == Some(&true))
     }
 
+    /// 进入 Idle 时把屏幕上既有的残留审批记为基线：仅它们不再触发，上方新出现或重绘的审批仍然是 fresh。
+    pub(super) fn snapshot_current_approval_baseline(&mut self, lines: &[String]) {
+        self.previous_approval = self.observe_approval(lines, &[]).1;
+    }
+
     pub(super) fn approval_matches(&mut self, lines: &[String], rewritten: &[bool]) -> bool {
         let (fresh, observed) = self.observe_approval(lines, rewritten);
         self.previous_approval = observed;
         fresh
+    }
+
+    /// 非消费式检查尾屏 20 行非空行是否仍有审批/未信任目录弹窗，不更新去重基线。
+    pub(super) fn tail_has_approval(&self, lines: &[String]) -> bool {
+        lines
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(20)
+            .any(|line| {
+                self.rules.iter().any(|(regex, action)| {
+                    matches!(action, Action::ApprovalDetect) && regex.is_match(line)
+                })
+            })
     }
 
     pub(super) fn approval_before_delivery(

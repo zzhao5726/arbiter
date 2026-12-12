@@ -67,7 +67,7 @@ use arbiter_plugin::{
     probe_and_check_cli_updates, probe_openspec_cli_status, probe_provider_version,
     probe_repo_commits_ahead_of_base, probe_spec_repo_remote_proposal, query_session_title,
     query_single_agent_native_quota, refresh_env_probe_disk, rename_native_session,
-    resolve_archive_target_base_branch, resolve_effective_uninstall_cmd,
+    resolve_archive_target_base_branch, resolve_effective_install_cmd, resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_executable_in_env, resolve_openspec_install_cmd,
     resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd, resolve_subrepo_change_dir,
     run_provider_shell_cmd_only, run_provider_shell_task, safe_ff_pull_spec_repo,
@@ -2604,6 +2604,8 @@ pub struct ArbiterApp {
     pub cli_req_env_input: Entity<InputState>,
     pub cli_env_pairs_input: Entity<InputState>,
     pub cli_install_cmd_input: Entity<InputState>,
+    /// 编辑弹窗打开时回填的安装命令，保存时仅在变化后写回当前平台字段。
+    pub cli_install_cmd_initial: String,
     pub cli_upgrade_cmd_input: Entity<InputState>,
     pub cli_uninstall_cmd_input: Entity<InputState>,
     pub cli_bin_pending: Option<String>,
@@ -3047,6 +3049,14 @@ impl ArbiterApp {
             .map(|p| (p.id, p.approval_patterns))
             .collect();
         hub.set_provider_approval_patterns(approval_patterns);
+        hub.set_provider_ready_patterns(
+            plugin_host
+                .providers()
+                .into_iter()
+                .filter(|p| !p.ready_patterns.is_empty())
+                .map(|p| (p.id, p.ready_patterns))
+                .collect(),
+        );
 
         match crate::self_check::sync_pty_host_binary(&home) {
             Ok(path) => hub.set_pty_host_binary(path),
@@ -3282,7 +3292,7 @@ impl ArbiterApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("启动参数（可选，空格分隔）"));
         let cli_auto_approve_args_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(r#"例如 ["-a", "never", "-s", "workspace-write"]"#)
+                .placeholder(r#"例如 ["-a", "never", "-s", "danger-full-access"]"#)
         });
         let cli_req_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("必需环境变量（可选，逗号分隔）"));
@@ -4054,6 +4064,7 @@ impl ArbiterApp {
             cli_req_env_input,
             cli_env_pairs_input,
             cli_install_cmd_input,
+            cli_install_cmd_initial: String::new(),
             cli_upgrade_cmd_input,
             cli_uninstall_cmd_input,
             cli_bin_pending: None,
@@ -10910,6 +10921,7 @@ impl ArbiterApp {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.cli_env_pairs_input
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.cli_install_cmd_initial.clear();
         self.cli_install_cmd_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.cli_upgrade_cmd_input
@@ -10941,7 +10953,8 @@ impl ArbiterApp {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let install_cmd = p.install_cmd.clone().unwrap_or_default();
+        let install_cmd = resolve_effective_install_cmd(p).unwrap_or_default();
+        self.cli_install_cmd_initial = install_cmd.clone();
         let upgrade_cmd = p.upgrade_cmd.clone().unwrap_or_default();
         let uninstall_cmd = p.uninstall_cmd.clone().unwrap_or_default();
         self.cli_id_input
@@ -11043,6 +11056,7 @@ impl ArbiterApp {
                 extra_dir_args: Vec::new(),
                 version_args: Vec::new(),
                 install_cmd: None,
+                install_cmd_win: None,
                 upgrade_cmd: None,
                 uninstall_cmd: None,
                 homepage: None,
@@ -11052,6 +11066,7 @@ impl ArbiterApp {
                 session_config: None,
                 resume: None,
                 approval_patterns: Vec::new(),
+                ready_patterns: Vec::new(),
                 auto_approve: true,
                 auto_approve_args: Vec::new(),
                 pre_launch_cmd: None,
@@ -11093,7 +11108,15 @@ impl ArbiterApp {
         provider.auto_approve_args = approval_args;
         provider.required_env = required_env;
         provider.env = env;
-        provider.install_cmd = (!install_cmd_raw.is_empty()).then_some(install_cmd_raw);
+        // 仅安装框相对初始值变化时写当前平台字段（清空写 Some("")），另一平台字段原样保留。
+        if install_cmd_raw != self.cli_install_cmd_initial {
+            let target = if cfg!(windows) {
+                &mut provider.install_cmd_win
+            } else {
+                &mut provider.install_cmd
+            };
+            *target = Some(install_cmd_raw);
+        }
         provider.upgrade_cmd = (!upgrade_cmd_raw.is_empty()).then_some(upgrade_cmd_raw);
         provider.uninstall_cmd = (!uninstall_cmd_raw.is_empty()).then_some(uninstall_cmd_raw);
 
@@ -11354,7 +11377,7 @@ impl ArbiterApp {
         let cmd_opt = if is_upgrade {
             resolve_effective_upgrade_cmd(&provider)
         } else {
-            provider.install_cmd.clone()
+            resolve_effective_install_cmd(&provider)
         };
         let Some(cmd_str) = cmd_opt.filter(|s| !s.trim().is_empty()) else {
             self.set_notice(
@@ -17320,6 +17343,7 @@ impl ArbiterApp {
 
     /// 跨工作区顺序消费待后台拉起/投递的代码审查请求（复用已有 `code_review:<skey>` 会话，失败写兜底）
     fn process_pending_code_reviews(&mut self, cx: &mut Context<Self>) {
+        self.hub.reconcile_pending_review_commits();
         let pending = self.hub.take_pending_code_reviews();
         if pending.is_empty() {
             return;
@@ -31766,6 +31790,7 @@ fn sync_bug_proposal_link_via_hub(
         workspace_id: ws_id,
         from_agent: "user".to_string(),
         auth_token: String::new(),
+        caller_token: String::new(),
         request: IpcRequest::SpecBugLinkProposal {
             id: bug_id,
             external_note: None,
@@ -32877,6 +32902,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
+            active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
         }
     }
 

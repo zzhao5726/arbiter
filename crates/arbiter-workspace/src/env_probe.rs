@@ -387,7 +387,8 @@ fn collect_extra_toolchain_dirs() -> Vec<PathBuf> {
                 ".local/bin",
                 ".grok/bin",
                 ".opencode/bin",
-                ".amp/bin",
+                ".mimocode/bin",
+                ".kimi-code/bin",
                 ".cargo/bin",
                 "bin",
             ] {
@@ -408,6 +409,21 @@ fn collect_extra_toolchain_dirs() -> Vec<PathBuf> {
             node_bins.sort();
             node_bins.reverse();
             dirs.extend(node_bins);
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (var, rel) in [
+            ("APPDATA", "npm"),
+            ("USERPROFILE", ".cargo\\bin"),
+            ("LOCALAPPDATA", "Microsoft\\WinGet\\Links"),
+        ] {
+            if let Some(base) = std::env::var_os(var) {
+                let p = PathBuf::from(base).join(rel);
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
         }
     }
     dirs

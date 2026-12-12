@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use arbiter_git::{MergeDirection, resolve_workspace_repo_targets};
 use arbiter_plugin::{
     AgentQuotaCard, UsageModalTab, UsageRange, detect_native_default_model, dir_has_openspec,
-    format_tokens_human, is_builtin_provider_id, resolve_effective_uninstall_cmd,
+    format_tokens_human, is_builtin_provider_id, resolve_effective_install_cmd,
+    resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
@@ -2118,13 +2119,10 @@ pub(crate) fn render_cli_settings_content(
         let pid_reupgrade = provider.id.clone();
         let pid_uninstall = provider.id.clone();
         let pname_term = provider.name.clone();
-        let install_cmd_term = provider.install_cmd.clone();
+        let install_cmd_term = resolve_effective_install_cmd(&provider);
         let effective_upgrade_cmd = resolve_effective_upgrade_cmd(&provider);
         let effective_uninstall_cmd = resolve_effective_uninstall_cmd(&provider);
-        let has_install = provider
-            .install_cmd
-            .as_ref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_install = install_cmd_term.is_some();
         let has_upgrade = effective_upgrade_cmd.is_some();
         let has_uninstall = effective_uninstall_cmd.is_some();
         let is_builtin = is_builtin_provider_id(&provider.id);
