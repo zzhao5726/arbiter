@@ -2819,7 +2819,7 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
     primary_repo: Option<&str>,
     change_id: Option<&str>,
     tasks: &[ParallelApplyTask],
-    has_external_reviewer: bool,
+    _has_external_reviewer: bool,
 ) -> Result<(PathBuf, String)> {
     fs::create_dir_all(prompt_dir)?;
     let change_dir = spec_root.join("openspec").join("changes").join(change);
@@ -2942,15 +2942,11 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
         }
     }
 
-    let (step1_clause, review_and_close_clause) = if has_external_reviewer {
+    // 开关双态统一：取消编码内自审，校验通过后一律 `spec submit`，由外部审查或人工派发接手
+    let (step1_clause, review_and_close_clause) = {
         (
             "1. **单任务完成由主 Agent 单点顺序提交审查（严禁预先手改 `[x]`）**：每个实现 Subagent 完成后执行必要的编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并向主 Agent 汇报；由**主 Agent 单点顺序执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"`** 推入 `Review` 态并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接修改同一个 `tasks.md`，也严禁开发侧预先手改 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**）；",
             "3. **机器校验先于语义审查（有外部 Reviewer 模式）**：所有实现完成后，必须先跑通各子仓编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试；机器校验未通过不得进入审查或提交）；单任务完成机器校验后，开发 Agent **仅执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"`** 进入 `Review` 交由外部 Reviewer 审批（**严禁预先手改 `tasks.md` 为 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**）；站内波次修复或被外部 Reviewer 退回/重开后，**严禁 Fixer 自证关闭**，必须重新跑通机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核后再重新提交外部审批；",
-        )
-    } else {
-        (
-            "1. **单任务完成即由主 Agent 单点顺序勾选**：每个实现 Subagent 完成后执行必要的编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并向主 Agent 汇报；由**主 Agent 单点顺序勾选**对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status` 实时刷新看板进度（**严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`**）；",
-            "3. **机器校验先于语义审查 + 独立只读 Reviewer 复核（无外部 Reviewer 模式）**：主 Agent 勾选 `- [x]` 后任务即落态 `Done`，**末尾不再调用 `arbiter-ctl spec submit`（避免打回 `Review`）也不调用 `arbiter-ctl spec approve`（避免 `AdvanceMode::Auto` 误发单任务派发）**；全部实现完成后，**必须先跑通各子仓编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试；机器校验未通过不得进入语义审查）**，对照 `test-plan.md` 核验验收/手工/接口自测场景后，再拉起独立只读 Reviewer Subagent（大需求可并发 2–3 个）基于最新磁盘源码全量复核（聚焦需求覆盖、编码规范、跨仓契约衔接及并发/SQL/缓存/异步/定时任务实际风险，只阻塞真实缺陷与漏实现）；发现真实缺陷时执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 退回待办并取消勾选，**严禁 Fixer 自证关闭**，修复后必须重跑机器校验并由独立只读 Reviewer Subagent 基于最新磁盘源码复核通过后再重勾 `- [x]`；",
         )
     };
 
@@ -2971,10 +2967,8 @@ pub fn prepare_openspec_parallel_apply_dispatch_ex(
     } else {
         "单仓多任务并发".to_string()
     };
-    let short_mode_hint = if has_external_reviewer {
+    let short_mode_hint = {
         "每个 Subagent 完成编译与静态校验汇报后（默认跳过测试），由主 Agent 单点顺序执行 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"` 进入 `Review` 交由外部 Reviewer 审批（**严禁预先手改 `[x]`，统一由 `arbiter-ctl spec approve` 勾选 `[x]`**，并严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 再并发派发；严格遵循机器校验先于语义审查、严禁 Fixer 自证关闭、修复上限 5 轮及同问题连续 2 次失败熔断交人。"
-    } else {
-        "每个 Subagent 完成编译与静态校验汇报后（默认跳过测试）由主 Agent 单点顺序勾选对应子仓 `tasks.md` 的 `- [x]` 并执行 `arbiter-ctl spec status`（严禁并发写同一个 `tasks.md`）；后续波次依赖解锁后先执行 `arbiter-ctl spec claim <task-key>` 推入 `Doing` 再并发派发；勾选 `- [x]` 后任务即落态 `Done`，不再调用 `arbiter-ctl spec submit` / `arbiter-ctl spec approve`；全部完成后先跑通编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）再拉起独立只读 Reviewer Subagent 基于最新源码复核，发现缺陷执行 `arbiter-ctl spec reopen <task-key> \"审查缺陷说明\"` 返工（严禁 Fixer 自证关闭，修复上限 5 轮，同问题连续 2 次失败立即熔断交人）。"
     };
     let short_msg = format!(
         "[OpenSpec 一键并行开发 · Change: {change} · {scope_desc}]\n\
@@ -8948,16 +8942,12 @@ mod tests {
         )
         .unwrap();
         let body_no_rev = fs::read_to_string(&p_no_rev).unwrap();
-        assert!(!body_no_rev.contains("延迟勾选"));
-        assert!(!body_no_rev.contains("先不逐条勾选"));
-        assert!(body_no_rev.contains("主 Agent 单点顺序勾选"));
-        assert!(body_no_rev.contains("严禁多个并发 Subagent 直接并发修改同一个 `tasks.md`"));
+        // 开关双态统一：不再有编码内自审提示词
+        assert!(!body_no_rev.contains("主 Agent 单点顺序勾选"));
+        assert!(!body_no_rev.contains("不再调用 `arbiter-ctl spec submit`"));
         assert!(body_no_rev.contains("arbiter-ctl spec claim <task-key>"));
-        assert!(body_no_rev.contains("不再调用 `arbiter-ctl spec submit`"));
-        assert!(body_no_rev.contains("arbiter-ctl spec approve"));
-        assert!(body_no_rev.contains("arbiter-ctl spec reopen <task-key>"));
-        assert!(msg_no_rev.contains("不再调用 `arbiter-ctl spec submit`"));
-        assert!(msg_no_rev.contains("arbiter-ctl spec claim <task-key>"));
+        assert!(body_no_rev.contains("arbiter-ctl spec submit <task-key>"));
+        assert!(msg_no_rev.contains("arbiter-ctl spec submit <task-key>"));
 
         // has_external_reviewer == true
         let (p_ext_rev, msg_ext_rev) = prepare_openspec_parallel_apply_dispatch_ex(

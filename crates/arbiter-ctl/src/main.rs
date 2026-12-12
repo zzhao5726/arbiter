@@ -81,7 +81,10 @@ fn run() -> Result<()> {
                 .context("缺少状态参数: idle | busy | waiting-approval")?;
             let state = AgentState::from_str_lossy(state_raw)
                 .with_context(|| format!("未知状态: {state_raw}"))?;
-            IpcRequest::NotifyState { state }
+            IpcRequest::NotifyState {
+                state,
+                silent: false,
+            }
         }
         "repo" => parse_repo(&args[1..])?,
         other => bail!("未知子命令: {other}（执行 arbiter-ctl --help 查看用法）"),
@@ -102,6 +105,7 @@ fn run() -> Result<()> {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            caller_token: std::env::var("ARBITER_TERMINAL_TOKEN").unwrap_or_default(),
             client_flavor: Some(client_flavor.clone()),
             request: request.clone(),
         },
@@ -313,6 +317,7 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
             let mut id_opt: Option<u32> = None;
             let mut status_opt: Option<String> = None;
             let mut note_parts: Vec<String> = Vec::new();
+            let mut review_dispatch_id: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -328,17 +333,22 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
                         }
                         i += 2;
                     }
-                    tok => {
-                        if id_opt.is_none()
-                            && let Ok(parsed) = tok.trim_start_matches('#').parse::<u32>()
-                        {
-                            id_opt = Some(parsed);
-                        } else if status_opt.is_none() {
-                            status_opt = Some(tok.to_string());
+                    _ => {
+                        if let Some(raw) = take_review_dispatch_id_flag(args, &mut i)? {
+                            review_dispatch_id = Some(raw);
                         } else {
-                            note_parts.push(tok.to_string());
+                            let tok = args[i].as_str();
+                            if id_opt.is_none()
+                                && let Ok(parsed) = tok.trim_start_matches('#').parse::<u32>()
+                            {
+                                id_opt = Some(parsed);
+                            } else if status_opt.is_none() {
+                                status_opt = Some(tok.to_string());
+                            } else {
+                                note_parts.push(tok.to_string());
+                            }
+                            i += 1;
                         }
-                        i += 1;
                     }
                 }
             }
@@ -357,7 +367,7 @@ fn parse_task(args: &[String]) -> Result<IpcRequest> {
                 id,
                 status,
                 note,
-                review_dispatch_id: None,
+                review_dispatch_id,
             })
         }
         other => bail!("未知 task 子命令: {other}"),
@@ -532,7 +542,7 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                 .filter(|s| !s.is_empty())
                 .context("用法: arbiter-ctl spec approve <task-key> [\"审查通过结论\"] [--review-dispatch-id <id>]")?;
             let mut note_parts = Vec::new();
-            let mut review_dispatch_id: Option<u64> = None;
+            let mut review_dispatch_id: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
                 if let Some(raw) = take_review_dispatch_id_flag(args, &mut i)? {
@@ -558,7 +568,7 @@ fn parse_spec(args: &[String]) -> Result<IpcRequest> {
                 .context("用法: arbiter-ctl spec reject <task-key> \"具体修改意见\" [--finding file:line:msg] [--review-dispatch-id <id>]")?;
             let mut note_parts = Vec::new();
             let mut findings = Vec::new();
-            let mut review_dispatch_id: Option<u64> = None;
+            let mut review_dispatch_id: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
                 if args[i] == "--finding" || args[i] == "-f" {
@@ -655,14 +665,14 @@ fn take_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<
 }
 
 /// 解析审查轮次令牌 `--review-dispatch-id <id>`（兼容别名 `--dispatch-id` 与 `--flag=value` 形式）
-fn take_review_dispatch_id_flag(args: &[String], i: &mut usize) -> Result<Option<u64>> {
+fn take_review_dispatch_id_flag(args: &[String], i: &mut usize) -> Result<Option<String>> {
     for flag in ["--review-dispatch-id", "--dispatch-id"] {
         if let Some(raw) = take_flag_value(args, i, flag)? {
-            return Ok(Some(
-                raw.trim()
-                    .parse::<u64>()
-                    .with_context(|| format!("{flag} 无效: {raw}"))?,
-            ));
+            let id = raw.trim().to_string();
+            if id.is_empty() {
+                bail!("{flag} 不能为空");
+            }
+            return Ok(Some(id));
         }
     }
     Ok(None)
@@ -1383,22 +1393,27 @@ fn run_hook(kind: &str) {
             }
         }
         "agy-pre-invocation" | "cursor-before-submit" | "pre-invocation" | "busy" => {
-            send_hook_state(&ws_id, AgentState::Busy);
+            send_hook_state(&ws_id, AgentState::Busy, false);
             println!("{{}}");
         }
         "agy-stop" | "cursor-stop" | "gemini-stop" | "stop" | "idle" => {
-            send_hook_state(&ws_id, AgentState::Idle);
+            send_hook_state(&ws_id, AgentState::Idle, false);
+            println!("{{}}");
+        }
+        // Claude SessionStart 静音就绪：不得触发「任务完成」通知
+        "ready" | "session-start" | "claude-session-start" => {
+            send_hook_state(&ws_id, AgentState::Idle, true);
             println!("{{}}");
         }
         "agy-notification" | "notification" => {
-            send_hook_state(&ws_id, AgentState::WaitingApproval);
+            send_hook_state(&ws_id, AgentState::WaitingApproval, false);
             println!("{{}}");
         }
         _ => println!("{{}}"),
     }
 }
 
-fn send_hook_state(ws_id_raw: &str, state: AgentState) {
+fn send_hook_state(ws_id_raw: &str, state: AgentState, silent: bool) {
     let Ok(workspace_id) = Uuid::parse_str(ws_id_raw.trim()) else {
         return;
     };
@@ -1420,11 +1435,12 @@ fn send_hook_state(ws_id_raw: &str, state: AgentState) {
             workspace_id,
             from_agent: from_agent.clone(),
             auth_token: token,
+            caller_token: std::env::var("ARBITER_TERMINAL_TOKEN").unwrap_or_default(),
             client_flavor: Some(
                 arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
                     .to_string(),
             ),
-            request: IpcRequest::NotifyState { state },
+            request: IpcRequest::NotifyState { state, silent },
         },
         Duration::from_secs(3),
     );

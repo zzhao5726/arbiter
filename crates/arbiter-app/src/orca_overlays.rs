@@ -76,6 +76,7 @@ struct TerminalObservation {
     state: AgentState,
     alive: bool,
     stop: bool,
+    silent_idle: bool,
     revision: u64,
 }
 
@@ -180,7 +181,12 @@ fn terminal_excerpt(term: &ManagedTerminal, fallback: &str) -> String {
                 || (!line.contains(char::is_whitespace)
                     && line.ends_with(['$', '#', '%'])
                     && (line.contains('@') || line.contains('/') || line.starts_with('~')));
-            (!separator && !prompt).then_some(text)
+            // 终端底部 TUI 快捷键提示行不是任务输出
+            let lower = line.to_lowercase();
+            let hint = ["ctrl+", "shift+tab", "? for help", "esc to ", "tab to "]
+                .iter()
+                .any(|noise| lower.contains(noise));
+            (!separator && !prompt && !hint).then_some(text)
         })
         .take(4)
         .collect();
@@ -298,6 +304,7 @@ impl ArbiterApp {
                     state: term.agent_state(),
                     alive: term.is_alive(),
                     stop: term.provider_id != "shell" && term.is_in_stop_idle_grace(),
+                    silent_idle: term.is_last_idle_silent(),
                     revision: term.revision(),
                 };
                 let old = prev.remove(&key).filter(|p| p.instance == curr.instance);
@@ -356,7 +363,9 @@ impl ArbiterApp {
                             terminal_instance: Some(curr.instance),
                         });
                     }
+                    // 冷启动/信任确认后的静音就绪不算任务完成
                     if curr.state == AgentState::Idle
+                        && !curr.silent_idle
                         && term.provider_id != "shell"
                         && old.is_some_and(|p| {
                             (curr.stop && !p.stop)
@@ -371,10 +380,16 @@ impl ArbiterApp {
                         } else {
                             "终端已恢复空闲"
                         };
+                        // 无 Stop Hook 精确摘要时不展示原始输出切片，统一为可读文案
+                        let body = if curr.stop {
+                            terminal_excerpt(&term, status)
+                        } else {
+                            "任务已处理完毕，终端已恢复空闲，可点击查看结果".into()
+                        };
                         notices.push(notification(
                             NotificationKind::AgentCompleted,
                             status.into(),
-                            terminal_excerpt(&term, status),
+                            body,
                             Some(workspace),
                             Some(&term),
                             NotificationSeverity::Info,
@@ -742,11 +757,32 @@ pub(crate) fn render_overlay(
                                 cx.notify();
                             }
                         }))
-                        .child(div().text_sm().child(format!(
-                            "{}{}",
-                            if n.read { "" } else { "● " },
-                            n.title
-                        )))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_start()
+                                .child(div().text_sm().child(format!(
+                                    "{}{}",
+                                    if n.read { "" } else { "● " },
+                                    n.title
+                                )))
+                                .child(
+                                    Button::new(SharedString::from(format!("orca-del-{id}")))
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .icon(LucideIcon::X)
+                                        .tooltip("删除")
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            // 阻止冒泡，避免触发卡片跳转终端；未读徽标由 render_header 实时重算
+                                            cx.stop_propagation();
+                                            app.orca.notifications.retain(|n| n.id != id);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
                         .child(div().text_xs().text_color(theme.muted_foreground).child(
                             if origin.is_empty() {
                                 format!("{elapsed} 秒前")
@@ -807,6 +843,18 @@ pub(crate) fn render_overlay(
                                 .child(
                                     h_flex()
                                         .gap_2()
+                                        .children((overlay == OrcaOverlay::Notifications
+                                            && !app.orca.notifications.is_empty())
+                                        .then(|| {
+                                            Button::new("orca-clear-all")
+                                                .ghost()
+                                                .with_size(Size::XSmall)
+                                                .label("清空")
+                                                .on_click(cx.listener(|app, _, _, cx| {
+                                                    app.orca.notifications.clear();
+                                                    cx.notify();
+                                                }))
+                                        }))
                                         .children((overlay == OrcaOverlay::Notifications).then(
                                             || {
                                                 Button::new("orca-read-all")

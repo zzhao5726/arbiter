@@ -21,6 +21,8 @@ const MAX_OSC_PAYLOAD: usize = 8192;
 pub(super) struct OscState {
     pub(super) dynamic_cwd: Option<PathBuf>,
     pub(super) progress: Option<TerminalProgress>,
+    // 进度条被强杀的 CLI 不会再发 OSC 9;4 清除，靠更新时间过期防止永久锁死 Idle 判定。
+    pub(super) progress_updated_at: Option<Instant>,
     pub(super) prompt_marks: VecDeque<PromptMark>,
     pending_kitty: Option<KittyNotice>,
 }
@@ -61,6 +63,7 @@ impl Action {
                     state: progress,
                     percent,
                 });
+                state.osc.progress_updated_at = Some(Instant::now());
             }
             Self::Mark(kind, exit_code) => {
                 if state.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -308,8 +311,45 @@ impl ansi::Timeout for ExternalSync {
     }
 }
 
+/// 跨分片持久的 ANSI 序列状态，纯控制序列（含被拆开的 CSI/OSC/DCS/ESC）不算可见输出。
+#[derive(Default, Clone, Copy)]
+enum AnsiState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// OSC/DCS/SOS/PM/APC 字符串体
+    Str,
+    StrEsc,
+}
+
+impl AnsiState {
+    fn has_visible_text(&mut self, chunk: &[u8]) -> bool {
+        let mut visible = false;
+        for &b in chunk {
+            *self = match (*self, b) {
+                (Self::Str | Self::StrEsc, 0x1b) => Self::StrEsc,
+                (Self::Ground | Self::Esc | Self::Csi, 0x1b) => Self::Esc,
+                (Self::Ground, 0x20..) if b != 0x7f => {
+                    visible = true;
+                    Self::Ground
+                }
+                (Self::Esc, b'[') => Self::Csi,
+                (Self::Esc, b']' | b'P' | b'X' | b'^' | b'_') => Self::Str,
+                (Self::Esc, 0x20..=0x2f) => Self::Esc,
+                (Self::Csi, 0x40..=0x7e) | (Self::Esc, _) => Self::Ground,
+                (Self::Str, 0x07) | (Self::StrEsc, b'\\') => Self::Ground,
+                (Self::Str | Self::StrEsc, _) => Self::Str,
+                (state, _) => state,
+            };
+        }
+        visible
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TerminalStream {
+    ansi: AnsiState,
     parser: Parser,
     grid: ansi::Processor<ExternalSync>,
     deadline: Option<Instant>,
@@ -361,7 +401,7 @@ impl TerminalStream {
             if self.deadline.is_some() {
                 self.buffered.extend_from_slice(bytes);
             } else {
-                Self::apply_bytes(&mut self.grid, state, bytes, &mut output);
+                Self::apply_bytes(&mut self.grid, &mut self.ansi, state, bytes, &mut output);
             }
             match scan.0 {
                 Some(Action::Sync(true)) => {
@@ -387,16 +427,23 @@ impl TerminalStream {
         self.deadline = None;
         let mut start = 0;
         for (end, action) in self.actions.drain(..) {
-            Self::apply_bytes(&mut self.grid, state, &self.buffered[start..end], output);
+            Self::apply_bytes(
+                &mut self.grid,
+                &mut self.ansi,
+                state,
+                &self.buffered[start..end],
+                output,
+            );
             action.apply(state);
             start = end;
         }
-        Self::apply_bytes(&mut self.grid, state, &self.buffered[start..], output);
+        Self::apply_bytes(&mut self.grid, &mut self.ansi, state, &self.buffered[start..], output);
         self.buffered.clear();
     }
 
     fn apply_bytes(
         grid: &mut ansi::Processor<ExternalSync>,
+        ansi: &mut AnsiState,
         state: &mut TermState,
         bytes: &[u8],
         output: &mut AppliedOutput,
@@ -404,7 +451,7 @@ impl TerminalStream {
         if !bytes.is_empty() {
             feed_bytes(state, grid, bytes);
             output.changed = true;
-            output.visible |= super::has_visible_text_change(bytes);
+            output.visible |= ansi.has_visible_text(bytes);
             output.approval_hint |= bytes
                 .iter()
                 .any(|b| matches!(b, b'?' | b']' | b':' | b'\n'));

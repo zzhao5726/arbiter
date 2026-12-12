@@ -610,16 +610,16 @@ fn render_task_detail_header(
                 );
             } else {
                 right = right.child(
-                        Button::new("task-detail-advance")
-                            .primary()
-                            .with_size(Size::XSmall)
-                            .icon(LucideIcon::Play)
+                    Button::new("task-detail-advance")
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .icon(LucideIcon::Play)
                         .label("派发执行")
-                            .tooltip("派发该任务给执行终端开始实施")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.board_dispatch_task(key_adv.clone(), None, window, cx);
-                            })),
-                    );
+                        .tooltip("派发该任务给执行终端开始实施")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.board_dispatch_task(key_adv.clone(), None, window, cx);
+                        })),
+                );
             }
         }
         SwarmTaskStatus::Doing => {
@@ -667,7 +667,7 @@ fn render_task_detail_header(
             } else {
                 let key_reopen = key.clone();
                 let primary = Button::new("task-detail-advance")
-                            .primary()
+                    .primary()
                     .with_size(Size::XSmall);
                 right = right
                     .child(if offline {
@@ -1038,15 +1038,22 @@ fn render_task_detail_attrs(
                     }),
             )
     } else {
-        let label = cur_rev
-            .as_deref()
-            .map(|r| format!("自动检查 · 审查 @{r}"))
-            .unwrap_or_else(|| "自动检查 · 内部自审".to_string());
         h_flex()
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(ui_tokens::status_pill(label, &tokens.info))
+            .child(ui_tokens::status_pill("自动检查 + 审查", &tokens.info))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.text_secondary)
+                    .child(
+                        cur_rev
+                            .as_deref()
+                            .map(|r| format!("审查 @{r}"))
+                            .unwrap_or_else(|| "待人工审查 / 手动派发".to_string()),
+                    ),
+            )
     };
 
     v_flex()
@@ -1584,7 +1591,7 @@ fn render_task_detail_pane(
                                 .text_color(tokens.warning.fg)
                                 .child(offline_msg),
                         ),
-                )
+                ),
         );
     }
 
@@ -1928,6 +1935,25 @@ pub(crate) fn render_tasks_view(
     } else {
         None
     };
+    // 单槽互斥优先级：dispatch_bar_el > drift_banner_el > external_review_off_banner_el
+    let external_review_off_banner_el = if dispatch_bar_el.is_none()
+        && drift_banner_el.is_none()
+        && !external_code_review
+        && !tasks.is_empty()
+    {
+        Some(subbar::render_drift_banner(
+            "tasks-external-review-off-banner",
+            &tokens.warning,
+            "外部代码审查已关闭 · 任务提交后待人工审查 / 手动派发",
+            "一键开启",
+            |this, _, cx| {
+                this.toggle_external_code_review(cx);
+            },
+            cx,
+        ))
+    } else {
+        None
+    };
 
     let filtered: Vec<&FlowTask> = tasks
         .iter()
@@ -2003,6 +2029,7 @@ pub(crate) fn render_tasks_view(
         .overflow_hidden()
         .child(subbar_el)
         .when_some(drift_banner_el, |el, banner| el.child(banner))
+        .when_some(external_review_off_banner_el, |el, banner| el.child(banner))
         .when_some(dispatch_bar_el, |el, bar| el.child(bar))
         .child(dual_pane)
         .into_any_element()

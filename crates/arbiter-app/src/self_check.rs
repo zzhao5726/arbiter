@@ -468,6 +468,7 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
             approval_patterns: Vec::new(),
             created_at_unix: 0,
             spawned_unix: 0,
+            initial_ready_confirmed: Some(true),
         },
         bin: pty_bin,
         args: pty_args,
@@ -722,16 +723,9 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
                 anyhow::bail!("grok 启动命令缺少 -s 预分配会话 ID: {:?}", launch.args);
             }
         }
-        if p.id == "gemini"
-            && let Some(settings_path) = launch.env.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH")
-        {
-            let raw = fs::read_to_string(settings_path)?;
-            let _: serde_json::Value = serde_json::from_str(&raw)
-                .with_context(|| format!("Gemini 会话配置 JSON 无效: {settings_path}"))?;
-        }
     }
     if let Some(pf) = agy_prompt_file {
-        for hook_kind in ["agy-session-start", "gemini-session-start"] {
+        for hook_kind in ["agy-session-start"] {
             let out = Command::new(&ctl_exe)
                 .args(["hook", hook_kind])
                 .stdin(std::process::Stdio::null())

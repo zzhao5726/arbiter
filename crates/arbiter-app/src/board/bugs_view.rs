@@ -1099,23 +1099,23 @@ fn render_bug_detail_pane(
                     if external_pending {
                         header_actions = header_actions.child(
                             Button::new("bug-hdr-link-ext")
-                                        .primary()
-                                        .with_size(Size::XSmall)
-                                        .icon(LucideIcon::GitPullRequest)
+                                .primary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::GitPullRequest)
                                 .label(if is_local_mode {
                                     "一键关联"
                                 } else {
                                     "拉取关联"
                                 })
-                                        .tooltip(if is_local_mode {
-                                            "检测本地 proposal.md 变化并关联到当前 Bug"
-                                        } else {
-                                            "拉取远端 proposal.md 更新并关联到当前 Bug"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.link_external_proposal_for_bug(bug_id, cx);
-                                        })),
-                            );
+                                .tooltip(if is_local_mode {
+                                    "检测本地 proposal.md 变化并关联到当前 Bug"
+                                } else {
+                                    "拉取远端 proposal.md 更新并关联到当前 Bug"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.link_external_proposal_for_bug(bug_id, cx);
+                                })),
+                        );
                     } else {
                         let synced =
                             bug.req_change_status == Some(BugReqChangeStatus::ProposalSynced);
@@ -1127,40 +1127,40 @@ fn render_bug_detail_pane(
                             }));
                         let open_inline_req = open_inline_req.clone();
                         if synced {
-                        header_actions = header_actions
-                            .child(
+                            header_actions = header_actions
+                                .child(
                                     Button::new("bug-hdr-absorbed")
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .icon(LucideIcon::CircleCheck)
+                                        .primary()
+                                        .with_size(Size::XSmall)
+                                        .icon(LucideIcon::CircleCheck)
                                         .label("无需修复")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             open_inline_req(
                                                 this,
                                                 InlineReqAction::CloseAbsorbed,
                                                 window,
                                                 cx,
                                             );
-                                    })),
-                            )
+                                        })),
+                                )
                                 .child(dev_amend.secondary());
                         } else {
                             header_actions = header_actions
                                 .child(dev_amend.primary().icon(LucideIcon::FilePenLine))
-                            .child(
+                                .child(
                                     Button::new("bug-hdr-ext-wait")
-                                    .secondary()
-                                    .with_size(Size::XSmall)
+                                        .secondary()
+                                        .with_size(Size::XSmall)
                                         .label("待外部更新")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             open_inline_req(
                                                 this,
                                                 InlineReqAction::MarkExternalPending,
                                                 window,
                                                 cx,
                                             );
-                                    })),
-                            );
+                                        })),
+                                );
                         }
                     }
                 }
@@ -1670,12 +1670,12 @@ fn render_bug_detail_pane(
             .disabled(is_current_confirmed)
             .on_click(cx.listener(move |this, _, _, cx| {
                 ls.update(cx, |s, _| s.inline_req_action = None);
-                    let reason = if is_ai_suggested {
-                        String::new()
-                    } else {
-                        format!("用户改判为 {}", bug_kind_label(kind))
-                    };
-                    this.bug_confirm_triage(bug_id, kind, reason, cx);
+                let reason = if is_ai_suggested {
+                    String::new()
+                } else {
+                    format!("用户改判为 {}", bug_kind_label(kind))
+                };
+                this.bug_confirm_triage(bug_id, kind, reason, cx);
             }));
             let styled_btn = if is_current_confirmed || is_ai_suggested {
                 btn.primary()

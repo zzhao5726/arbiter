@@ -553,8 +553,8 @@ pub struct WorkspaceFlowConfig {
     /// 挑刺阻塞后是否自动回流给规划终端增量修订（默认开启，可持久化关闭）
     #[serde(default = "default_true_bool")]
     pub auto_critic_replan: bool,
-    /// 并行开发 / 提交审查是否开启外部代码交叉互审（默认关闭，与方案挑刺解耦）
-    #[serde(default)]
+    /// 并行开发 / 提交审查是否开启外部代码交叉互审（缺省开启；存量显式 false 原样保留，与方案挑刺解耦）
+    #[serde(default = "default_true_bool")]
     pub external_code_review: bool,
     /// 工作区变更绑定代次（切换 spec_root / active_change / mode 时递增）
     #[serde(default)]
@@ -568,9 +568,6 @@ pub struct WorkspaceFlowConfig {
     /// 挑刺阻塞自动回流修订的工作区独立最大轮次覆写（`None` 表示跟随全局默认）
     #[serde(default)]
     pub auto_critic_replan_max_rounds: Option<u32>,
-    /// 独立代码审查投递单调递增 ID 计数器（持久化，防重启重提撞号）
-    #[serde(default)]
-    pub next_review_dispatch_id: u64,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -592,12 +589,11 @@ impl Default for WorkspaceFlowConfig {
             auto_mount_missing_repos: true,
             stage_agent_routes: None,
             auto_critic_replan: true,
-            external_code_review: false,
+            external_code_review: true,
             flow_bind_gen: 0,
             next_critic_dispatch_id: 0,
             critic_dispatch_counts_by_agent: HashMap::new(),
             auto_critic_replan_max_rounds: None,
-            next_review_dispatch_id: 0,
         }
     }
 }
@@ -645,9 +641,16 @@ pub struct FlowTask {
     /// 最近一次进入 `Review` 态时是否已成功向独立代码审查终端自动投递审查交接包
     #[serde(default)]
     pub review_delivered: bool,
-    /// 当前有效审查投递的轮次令牌（`None` 表示无有效投递，存量无令牌投递会被自动失效）
+    /// 审查投递状态机；冷加载时由旧 `review_delivered: true` 映射为 `Delivered`
     #[serde(default)]
-    pub active_review_dispatch_id: Option<u64>,
+    pub review_dispatch_state: ReviewDispatchState,
+    #[serde(default, deserialize_with = "deserialize_review_dispatch_id")]
+    pub active_review_dispatch_id: Option<String>,
+    #[serde(default)]
+    pub review_dispatch_actor: Option<String>,
+    /// 仅供派发失败对账，看板不读取
+    #[serde(default)]
+    pub review_dispatch_note: String,
     /// 提交审查时显式声明的本任务已确认改动文件列表
     #[serde(default)]
     pub submitted_files: Vec<String>,
@@ -657,6 +660,46 @@ pub struct FlowTask {
     /// 任务认领时记录的各挂载仓库基准 HEAD 提交 SHA
     #[serde(default)]
     pub base_head_commits: HashMap<String, String>,
+}
+
+/// 外部代码审查包投递阶段（落盘后才对外放行，崩溃可对账自愈）
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDispatchState {
+    #[default]
+    Idle,
+    Queued,
+    InFlight,
+    Delivered,
+    Failed,
+}
+
+/// 兼容旧预览版持久化和 IPC 请求中的数字轮次。
+pub(crate) fn deserialize_review_dispatch_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum DispatchId {
+        Text(String),
+        Legacy(u64),
+    }
+
+    Ok(Option::<DispatchId>::deserialize(deserializer)?.map(|id| match id {
+        DispatchId::Text(value) => value,
+        DispatchId::Legacy(value) => value.to_string(),
+    }))
+}
+
+impl FlowTask {
+    /// 退出或重置审查态时统一清零投递状态机（含旧 `review_delivered` 镜像）
+    pub fn clear_review_dispatch(&mut self) {
+        self.review_delivered = false;
+        self.review_dispatch_state = ReviewDispatchState::Idle;
+        self.active_review_dispatch_id = None;
+        self.review_dispatch_actor = None;
+        self.review_dispatch_note.clear();
+    }
 }
 
 /// Proposal 文档基线快照元数据（用于检测外部规范仓与本地内容漂移）
@@ -1360,8 +1403,10 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
 
         let mut task = if let Some(mut prev) = matched {
             if prev.key != md.task_key || prev.group != md.group || prev.title != md.text {
-                if prev.active_review_dispatch_id.take().is_some() {
-                    prev.review_delivered = false;
+                if prev.review_dispatch_state != ReviewDispatchState::Idle
+                    || prev.active_review_dispatch_id.is_some()
+                {
+                    prev.clear_review_dispatch();
                     prev.reviewer = None;
                 }
                 changed = true;
@@ -1372,8 +1417,7 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
             let is_manual = is_manual_acceptance_task(&prev);
             if is_manual && prev.reviewer.is_some() {
                 prev.reviewer = None;
-                prev.review_delivered = false;
-                prev.active_review_dispatch_id = None;
+                prev.clear_review_dispatch();
                 changed = true;
             }
             if is_manual
@@ -1386,8 +1430,7 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 prev.status = SwarmTaskStatus::Todo;
                 prev.assignee = None;
                 prev.reviewer = None;
-                prev.review_delivered = false;
-                prev.active_review_dispatch_id = None;
+                prev.clear_review_dispatch();
                 prev.stop_hook_hint = false;
                 prev.updated_at = now;
                 changed = true;
@@ -1431,8 +1474,7 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 }
                 if reviewer_conflict {
                     prev.reviewer = None;
-                    prev.review_delivered = false;
-                    prev.active_review_dispatch_id = None;
+                    prev.clear_review_dispatch();
                     changed = true;
                 }
                 if !is_manual && prev.status == SwarmTaskStatus::Review {
@@ -1444,8 +1486,7 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 } else if has_review_gate {
                     prev.status = SwarmTaskStatus::Review;
                     prev.reviewer = None;
-                    prev.review_delivered = false;
-                    prev.active_review_dispatch_id = None;
+                    prev.clear_review_dispatch();
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
                     prev.history.push(FlowTaskEvent {
@@ -1459,16 +1500,14 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                     changed = true;
                 } else {
                     prev.status = SwarmTaskStatus::Done;
-                    prev.review_delivered = false;
-                    prev.active_review_dispatch_id = None;
+                    prev.clear_review_dispatch();
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
                     changed = true;
                 }
             } else if !md.done && prev.status == SwarmTaskStatus::Done {
                 prev.status = SwarmTaskStatus::Todo;
-                prev.review_delivered = false;
-                prev.active_review_dispatch_id = None;
+                prev.clear_review_dispatch();
                 prev.updated_at = now;
                 changed = true;
             }
@@ -1497,7 +1536,10 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 findings: Vec::new(),
                 escalated: false,
                 review_delivered: false,
+                review_dispatch_state: Default::default(),
                 active_review_dispatch_id: None,
+                review_dispatch_actor: None,
+                review_dispatch_note: String::new(),
                 submitted_files: Vec::new(),
                 submitted_commits: Vec::new(),
                 base_head_commits: HashMap::new(),
@@ -1762,7 +1804,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1792,7 +1837,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1815,7 +1863,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -1849,7 +1900,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2182,7 +2236,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2294,7 +2351,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),
@@ -2347,7 +2407,10 @@ mod tests {
                     findings: Vec::new(),
                     escalated: false,
                     review_delivered: false,
+                    review_dispatch_state: Default::default(),
                     active_review_dispatch_id: None,
+                    review_dispatch_actor: None,
+                    review_dispatch_note: String::new(),
                     submitted_files: Vec::new(),
                     submitted_commits: Vec::new(),
                     base_head_commits: HashMap::new(),
@@ -2386,7 +2449,10 @@ mod tests {
     fn v3_flow_config_and_overlay_deserialize_with_safe_defaults() {
         let cfg: WorkspaceFlowConfig = serde_json::from_str("{}").unwrap();
         assert!(cfg.auto_critic_replan);
-        assert!(!cfg.external_code_review);
+        assert!(cfg.external_code_review);
+        let explicit_off: WorkspaceFlowConfig =
+            serde_json::from_str(r#"{"external_code_review":false}"#).unwrap();
+        assert!(!explicit_off.external_code_review);
 
         let overlay: FlowRuntimeOverlay = serde_json::from_str("{}").unwrap();
         assert_eq!(overlay.auto_critic_last_key, None);
@@ -2493,7 +2559,7 @@ mod tests {
         // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false，但仍纳入 revert_done_keys
         overlay.tasks[0].reviewer = Some("rev-1".to_string());
         overlay.tasks[0].review_delivered = true;
-        overlay.tasks[0].active_review_dispatch_id = Some(1);
+        overlay.tasks[0].active_review_dispatch_id = Some("x".into());
         let outcome_2 =
             merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
         assert!(!outcome_2.changed);

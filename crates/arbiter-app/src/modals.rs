@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use arbiter_git::{MergeDirection, resolve_workspace_repo_targets};
 use arbiter_plugin::{
     AgentQuotaCard, ModelSourceMode, UsageModalTab, UsageRange, detect_native_default_model,
-    dir_has_openspec, format_tokens_human, is_builtin_provider_id, resolve_effective_uninstall_cmd,
+    dir_has_openspec, format_tokens_human, is_builtin_provider_id, resolve_effective_install_cmd,
+    resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_openspec_install_cmd, resolve_openspec_uninstall_cmd,
     resolve_openspec_upgrade_cmd,
 };
@@ -2752,13 +2753,10 @@ pub(crate) fn render_cli_settings_content(
         let pid_reupgrade = provider.id.clone();
         let pid_uninstall = provider.id.clone();
         let pname_term = provider.name.clone();
-        let install_cmd_term = provider.install_cmd.clone();
+        let install_cmd_term = resolve_effective_install_cmd(&provider);
         let effective_upgrade_cmd = resolve_effective_upgrade_cmd(&provider);
         let effective_uninstall_cmd = resolve_effective_uninstall_cmd(&provider);
-        let has_install = provider
-            .install_cmd
-            .as_ref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_install = install_cmd_term.is_some();
         let has_upgrade = effective_upgrade_cmd.is_some();
         let has_uninstall = effective_uninstall_cmd.is_some();
         let is_builtin = is_builtin_provider_id(&provider.id);
@@ -7384,8 +7382,8 @@ fn render_continue_probe_button(
         } else {
             "继续查询更早的发布版本".to_string()
         })
-                .on_click(cx.listener(move |this, _, _, cx| match target {
-                    ProbeContinueTarget::ReleaseUpdate => this.continue_probe_update_async(cx),
+        .on_click(cx.listener(move |this, _, _, cx| match target {
+            ProbeContinueTarget::ReleaseUpdate => this.continue_probe_update_async(cx),
             ProbeContinueTarget::TestReleaseList => this.continue_probe_test_releases_async(cx),
         }))
 }
@@ -8156,12 +8154,12 @@ pub(crate) fn render_updater_settings_content(
         Some(Ok(rel)) => {
             if rel.probe_truncated && (rel.empty_repo_hint.is_some() || !rel.has_update) {
                 summary_box = summary_box.child(render_continue_probe_button(
-                        "modal-updater-continue-probe",
-                        rel.skipped_incomplete_count,
-                        busy,
-                        ProbeContinueTarget::ReleaseUpdate,
-                        cx,
-                    ));
+                    "modal-updater-continue-probe",
+                    rel.skipped_incomplete_count,
+                    busy,
+                    ProbeContinueTarget::ReleaseUpdate,
+                    cx,
+                ));
             } else if rel.empty_repo_hint.is_none() {
                 let is_ready_for_this = app.updater_installed_app.is_some()
                     && app.updater_ready_tag.as_deref() == Some(rel.latest_tag.as_str());
@@ -12538,12 +12536,12 @@ fn render_new_req_modal(app: &mut ArbiterApp, cx: &mut Context<ArbiterApp>) -> A
                 .child(
                     Button::new("modal-new-req-submit")
                         .primary()
-                            .with_size(Size::Small)
+                        .with_size(Size::Small)
                         .icon(LucideIcon::Sparkles)
                         .label(if is_direct { "创建提案" } else { "开始孵化" })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_new_requirement(window, cx);
-                            })),
+                        })),
                 ),
 
         );
@@ -13136,10 +13134,10 @@ fn render_amend_requirement_modal(
                                     cx.notify();
                                 })),
                         )
-                            .child(
+                        .child(
                             Button::new("modal-amend-submit")
-                                    .primary()
-                                    .with_size(Size::Small)
+                                .primary()
+                                .with_size(Size::Small)
                                 .disabled(explore_running)
                                 .icon(if read_only { LucideIcon::Compass } else { LucideIcon::FileCheck })
                                 .label(if read_only {
@@ -13148,10 +13146,10 @@ fn render_amend_requirement_modal(
                                     "拍板更新"
                                 } else {
                                     "更新文档"
-                        })
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_amend_requirement(window, cx);
-                                    })),
+                                })),
                         ),
                 ),
         )
@@ -14126,14 +14124,14 @@ fn render_external_drift_diff_modal(
                         .gap_1()
                         .child(tools)
                         .child(
-                    Button::new("modal-drift-close-x")
-                        .ghost()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_external_drift_diff_modal = false;
-                            cx.notify();
-                        })),
+                            Button::new("modal-drift-close-x")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::X)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_external_drift_diff_modal = false;
+                                    cx.notify();
+                                })),
                 ),
                 ),
         )

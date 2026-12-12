@@ -199,6 +199,9 @@ pub struct IpcRequestEnvelope {
     pub from_agent: String,
     #[serde(default)]
     pub auth_token: String,
+    /// 终端私密令牌明文（`ARBITER_TERMINAL_TOKEN`），仅用于审批身份校验，不落盘、不对外展示
+    #[serde(default)]
+    pub caller_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_flavor: Option<String>,
     pub request: IpcRequest,
@@ -226,9 +229,9 @@ pub enum IpcRequest {
         status: SwarmTaskStatus,
         #[serde(default)]
         note: Option<String>,
-        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
-        #[serde(default)]
-        review_dispatch_id: Option<u64>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     Send {
         target: String,
@@ -239,6 +242,9 @@ pub enum IpcRequest {
     },
     NotifyState {
         state: AgentState,
+        /// SessionStart 静音就绪：仅 `Idle` 时有效，不触发完成通知；旧客户端缺省为 false
+        #[serde(default)]
+        silent: bool,
     },
     RepoList,
     RepoAdd {
@@ -288,18 +294,18 @@ pub enum IpcRequest {
         key: String,
         #[serde(default)]
         note: Option<String>,
-        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
-        #[serde(default)]
-        review_dispatch_id: Option<u64>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     SpecReject {
         key: String,
         note: String,
         #[serde(default)]
         findings: Vec<crate::flow::ReviewFinding>,
-        /// 审查结论对应的轮次令牌（`None` 表示旧 CLI 裸命令，Fail-Closed 拒收）
-        #[serde(default)]
-        review_dispatch_id: Option<u64>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     SpecAmend {
         reason: String,

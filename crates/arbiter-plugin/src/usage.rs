@@ -12,7 +12,7 @@ use crate::models::{is_valid_cli_model_id, load_model_cache};
 use crate::provider::{collect_search_paths, resolve_executable_in_env};
 use crate::sessions::{
     encode_claude_dir, filter_most_specific_paths, is_uuid_like, matches_strict_workspace,
-    json_ts_secs, load_agy_history_cwds, opencode_db_path, read_gemini_proj_cwd, run_sqlite_json,
+    json_ts_secs, load_agy_history_cwds, opencode_db_path, run_sqlite_json,
     user_home_dir,
 };
 
@@ -244,9 +244,6 @@ pub fn collect_local_token_usage(
         && let Some(cursor_row) = collect_cursor_usage(&home, cutoff, &mut usage.models)
     {
         providers.push(cursor_row);
-    }
-    if is_enabled("gemini") && let Some(row) = collect_gemini_usage(&home, cutoff, ws_filter, &mut usage) {
-        providers.push(row);
     }
     if is_enabled("opencode") && let Some(row) = collect_opencode_usage(&home, cutoff, ws_filter, &mut usage) {
         providers.push(row);
@@ -716,84 +713,6 @@ fn in_usage_range(ts: u64, file_ts: u64, cutoff: u64) -> bool {
 
 fn usage_matches_workspace(cwd: Option<&Path>, filter: Option<(&Path, &[PathBuf], &Path)>) -> bool {
     filter.is_none_or(|(path, mounted, root)| cwd.is_some_and(|p| matches_strict_workspace(p, path, mounted, root)))
-}
-
-fn collect_gemini_usage(
-    home: &Path,
-    cutoff: u64,
-    filter: Option<(&Path, &[PathBuf], &Path)>,
-    usage: &mut UsageAccumulator,
-) -> Option<ProviderUsageRow> {
-    let gemini = std::env::var_os("GEMINI_CLI_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.to_path_buf())
-        .join(".gemini");
-    let projects = fs::read_dir(gemini.join("tmp")).ok()?;
-    let mut row = ProviderUsageRow {
-        provider_id: "gemini".into(),
-        provider_name: "Gemini CLI".into(),
-        ..Default::default()
-    };
-    let mut seen = HashSet::new();
-    let mut sessions = HashSet::new();
-    for project in projects.flatten() {
-        let p = project.path();
-        let project_root = read_gemini_proj_cwd(&p);
-        let Ok(files) = fs::read_dir(p.join("chats")) else { continue };
-        for file in files.flatten() {
-            let path = file.path();
-            let mtime = file_mtime(&path);
-            if mtime < cutoff || path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(session) = read_json_file(&path) else { continue };
-            let cwd = project_root.as_deref().or_else(|| {
-                session["projectRoot"].as_str().map(Path::new)
-            });
-            if !usage_matches_workspace(cwd, filter) {
-                continue;
-            }
-            let session_id = session["sessionId"].as_str()
-                .map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let before = row.steps;
-            if let Some(messages) = session["messages"].as_array() {
-                for message in messages {
-                    let ts = json_ts_secs(message.get("timestamp"));
-                    if !in_usage_range(ts, mtime, cutoff) {
-                        continue;
-                    }
-                    let model = message["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("gemini");
-                    let t = &message["tokens"];
-                    let input = number(t, "input");
-                    let cached = number(t, "cached").min(input);
-                    let mut tokens = Tokens::split(
-                        input - cached,
-                        cached,
-                        number(t, "output").saturating_add(number(t, "thoughts")),
-                    );
-                    let has_breakdown = tokens.total != 0;
-                    if !has_breakdown {
-                        tokens.total = number(t, "total");
-                    }
-                    if tokens.total == 0 {
-                        continue;
-                    }
-                    if let Some(mid) = message["id"].as_str()
-                        && !seen.insert((session_id.clone(), mid.to_owned()))
-                    {
-                        continue;
-                    }
-                    usage.record(&mut row, model, cwd, ts, tokens, has_breakdown);
-                }
-            }
-            if row.steps != before {
-                sessions.insert(session_id);
-            }
-        }
-    }
-    row.sessions = sessions.len();
-    (row.steps > 0).then_some(row)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -1540,33 +1459,6 @@ fn read_native_agy_meta(home: &Path) -> (Option<String>, Option<String>, Option<
     (route, user, plan)
 }
 
-fn extract_gemini_model(val: &Value) -> Option<String> {
-    non_empty_trimmed(val.get("model").and_then(|m| m.get("name").or(Some(m)))).map(str::to_string)
-}
-
-fn read_native_gemini_model(home: &Path) -> Option<String> {
-    let raw = fs::read_to_string(home.join(".gemini").join("settings.json")).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    extract_gemini_model(&val)
-}
-
-fn read_native_gemini_meta(home: &Path) -> (Option<String>, Option<String>) {
-    let mut route = None;
-    let mut plan = None;
-    if let Ok(raw) = fs::read_to_string(home.join(".gemini").join("settings.json"))
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-    {
-        route = extract_gemini_model(&val);
-        plan = non_empty_trimmed(
-            val.get("security")
-                .and_then(|s| s.get("auth"))
-                .and_then(|a| a.get("selectedType")),
-        )
-        .map(str::to_string);
-    }
-    (route, plan)
-}
-
 fn extract_first_nonempty_str(obj: &Value, keys: &[&str]) -> Option<String> {
     for &k in keys {
         if let Some(s) = obj
@@ -1669,7 +1561,6 @@ fn detect_native_default_model_in_home(provider_id: &str, home: &Path) -> Option
         "claude" => read_native_claude_model(home),
         "agy" => read_native_agy_route(home),
         "codex" => read_native_codex_model(home),
-        "gemini" => read_native_gemini_model(home),
         "cursor-agent" => read_native_cursor_model(home),
         _ => None,
     };
@@ -2333,17 +2224,6 @@ pub fn query_single_agent_native_quota(agent_id: &str, agent_name: &str) -> Agen
                 );
             }
         }
-        "gemini" => {
-            if let Some(h) = home.as_deref() {
-                let (route, plan) = read_native_gemini_meta(h);
-                card.route_label = route;
-                card.plan_label = plan;
-            }
-            card.note = Some(
-                "已读取 ~/.gemini/settings.json 原生配置（详细用量可查看「本地 Token 消耗」）"
-                    .to_string(),
-            );
-        }
         "grok" => {
             if let Some(h) = home.as_deref() {
                 let (route, user, plan) = read_native_grok_meta(h);
@@ -2524,10 +2404,6 @@ mod tests {
             "model = \"gpt-5-codex\"\napproval_policy = \"on-request\"\n",
         );
         home.write_file(
-            ".gemini/settings.json",
-            r#"{"model": {"name": "gemini-2.5-pro"}}"#,
-        );
-        home.write_file(
             ".gemini/antigravity-cli/settings.json",
             r#"{"model": "gemini-2.5-flash"}"#,
         );
@@ -2541,10 +2417,6 @@ mod tests {
             Some("gpt-5-codex")
         );
         assert_eq!(
-            detect_native_default_model_in_home("gemini", &home.0).as_deref(),
-            Some("gemini-2.5-pro")
-        );
-        assert_eq!(
             detect_native_default_model_in_home("agy", &home.0).as_deref(),
             Some("gemini-2.5-flash")
         );
@@ -2552,7 +2424,7 @@ mod tests {
             detect_native_default_model_in_home("cursor-agent", &home.0).as_deref(),
             Some("claude-4-sonnet")
         );
-        assert_eq!(detect_native_default_model_in_home("aider", &home.0), None);
+        assert_eq!(detect_native_default_model_in_home("gemini", &home.0), None);
     }
 
     #[test]

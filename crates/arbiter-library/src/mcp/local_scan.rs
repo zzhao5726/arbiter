@@ -108,11 +108,11 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
             "mcp_servers",
         ),
         (
-            "gemini",
-            home.join(".gemini"),
-            &["GEMINI.md"][..],
-            &["settings.json", "mcp.json"][..],
-            "mcpServers",
+            "hermes",
+            crate::agents::resolve_hermes_home_dir(&home),
+            &["AGENTS.md"][..],
+            &["config.yaml"][..],
+            "mcp_servers",
         ),
         (
             "agy",
@@ -164,7 +164,7 @@ pub fn scan_local_agent_configs() -> io::Result<LocalConfigScan> {
                     for (id, config) in found {
                         // Antigravity CLI 和 IDE 分别读取自己的文件，不是同一配置的覆盖层。
                         let key = (agent, id.clone(), (agent == "agy").then(|| path.clone()));
-                        match to_server(agent, &id, config) {
+                        match to_server(&id, config) {
                             Ok(Some(server)) => {
                                 servers.insert(
                                     key,
@@ -255,11 +255,19 @@ fn read_mcp(path: &Path, namespace: &str) -> io::Result<BTreeMap<String, Value>>
     if source.len() as u64 > MAX_CONFIG {
         return Err(document::invalid("原生 MCP 配置超过大小限制"));
     }
-    let mut config: Value = if path
-        .extension()
-        .is_some_and(|extension| extension == "toml")
-    {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let mut config: Value = if extension == Some("toml") {
         toml_edit::de::from_str(&source).map_err(io::Error::other)?
+    } else if extension == Some("yaml") {
+        // 空文档没有任何 MCP 配置，按空表处理。
+        let Some(config) = serde_saphyr::from_multiple::<Value>(&source)
+            .map_err(io::Error::other)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(BTreeMap::new());
+        };
+        config
     } else {
         jsonc_parser::parse_to_serde_value(&source, &Default::default())
             .map_err(io::Error::other)?
@@ -273,6 +281,10 @@ fn read_mcp(path: &Path, namespace: &str) -> io::Result<BTreeMap<String, Value>>
     }) else {
         return Ok(BTreeMap::new());
     };
+    // YAML 中 `mcp_servers:` 留空解析为 null，与缺键等价
+    if entries.is_null() {
+        return Ok(BTreeMap::new());
+    }
     serde_json::from_value(entries).map_err(io::Error::other)
 }
 
@@ -307,7 +319,7 @@ struct NativeServer {
     bearer_token_file: Option<String>,
 }
 
-fn to_server(agent: &str, id: &str, config: Value) -> io::Result<Option<McpServer>> {
+fn to_server(id: &str, config: Value) -> io::Result<Option<McpServer>> {
     if id == super::ROUTER_NAME || !config.is_object() {
         return Ok(None);
     }
@@ -337,8 +349,7 @@ fn to_server(agent: &str, id: &str, config: Value) -> io::Result<Option<McpServe
             env: config.env,
         }
     } else {
-        let sse = config.transport.as_deref() == Some("sse")
-            || (agent == "gemini" && config.http_url.is_none());
+        let sse = config.transport.as_deref() == Some("sse");
         let url = config
             .http_url
             .or(config.server_url)

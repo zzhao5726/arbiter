@@ -1539,8 +1539,8 @@ fn render_history_subtab(
                                                 this.check_external_proposal_drift(true, cx);
                                             });
                                         }
-                }),
-        );
+                                    }),
+                            );
                             if has_active_change && !explore_pending {
                                 let app = app_weak.clone();
                                 menu = menu.item(PopupMenuItem::new("影响探索").on_click(

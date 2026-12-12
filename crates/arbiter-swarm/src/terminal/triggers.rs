@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
@@ -51,7 +51,21 @@ enum Action {
 #[derive(Default)]
 pub(super) struct TriggerEngine {
     rules: Vec<(Regex, Action)>,
+    ready: Vec<Regex>,
+    previous_approval: ApprovalObservation,
     active_notices: HashSet<(usize, String)>,
+}
+
+#[derive(Default)]
+struct ApprovalObservation {
+    lines: HashMap<String, usize>,
+    actions: HashMap<(usize, String, usize), String>,
+}
+
+pub(super) enum ApprovalDeliveryCheck {
+    Clear,
+    Repainting,
+    Detected,
 }
 
 impl TriggerEngine {
@@ -99,25 +113,121 @@ impl TriggerEngine {
             });
         Self {
             rules: approval_rules.chain(custom_rules).collect(),
-            active_notices: HashSet::new(),
+            ..Default::default()
         }
     }
 
-    pub(super) fn needs_screen(&self, check_approval: bool) -> bool {
-        check_approval
-            || self
-                .rules
-                .iter()
-                .any(|(_, action)| matches!(action, Action::Notify { .. }))
+    /// provider 的 `ready_patterns`：非法正则忽略，空集合永不命中。
+    pub(super) fn with_ready(mut self, ready_patterns: &[String]) -> Self {
+        self.ready = ready_patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
+        self
     }
 
-    pub(super) fn approval_matches(&self, lines: &[String]) -> bool {
-        lines.iter().rev().take(6).any(|text| {
-            !text.is_empty()
-                && self.rules.iter().any(|(regex, action)| {
-                    matches!(action, Action::ApprovalDetect) && regex.is_match(text)
+    pub(super) fn tail_has_ready(&self, lines: &[String]) -> bool {
+        lines
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(20)
+            .any(|line| self.ready.iter().any(|regex| regex.is_match(line)))
+    }
+
+    pub(super) fn has_notices(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|(_, action)| matches!(action, Action::Notify { .. }))
+    }
+
+    pub(super) fn rewrote_approval_action(&self, rewritten: &[bool]) -> bool {
+        self.previous_approval.actions
+            .keys()
+            .any(|(_, _, row)| rewritten.get(*row) == Some(&true))
+    }
+
+    /// 进入 Idle 时把屏幕上既有的残留审批记为基线：仅它们不再触发，上方新出现或重绘的审批仍然是 fresh。
+    pub(super) fn snapshot_current_approval_baseline(&mut self, lines: &[String]) {
+        self.previous_approval = self.observe_approval(lines, &[]).1;
+    }
+
+    pub(super) fn approval_matches(&mut self, lines: &[String], rewritten: &[bool]) -> bool {
+        let (fresh, observed) = self.observe_approval(lines, rewritten);
+        self.previous_approval = observed;
+        fresh
+    }
+
+    /// 非消费式检查尾屏 20 行非空行是否仍有审批/未信任目录弹窗，不更新去重基线。
+    pub(super) fn tail_has_approval(&self, lines: &[String]) -> bool {
+        lines
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(20)
+            .any(|line| {
+                self.rules.iter().any(|(regex, action)| {
+                    matches!(action, Action::ApprovalDetect) && regex.is_match(line)
                 })
-        })
+            })
+    }
+
+    pub(super) fn approval_before_delivery(
+        &mut self,
+        lines: &[String],
+        rewritten: &[bool],
+    ) -> ApprovalDeliveryCheck {
+        let (fresh, observed) = self.observe_approval(lines, rewritten);
+        if fresh {
+            self.previous_approval = observed;
+            ApprovalDeliveryCheck::Detected
+        } else if self.rewrote_approval_action(rewritten) {
+            ApprovalDeliveryCheck::Repainting
+        } else {
+            ApprovalDeliveryCheck::Clear
+        }
+    }
+
+    fn observe_approval(
+        &self,
+        lines: &[String],
+        rewritten: &[bool],
+    ) -> (bool, ApprovalObservation) {
+        let tail: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .take(20)
+            .collect();
+        let mut observed = ApprovalObservation::default();
+        let mut redrawn = false;
+        for &(row, line) in &tail {
+            if !self.rules.iter().any(|(regex, action)| {
+                matches!(action, Action::ApprovalDetect) && regex.is_match(line)
+            }) {
+                continue;
+            }
+            *observed.lines.entry(line.clone()).or_default() += 1;
+            // 动作可以与批准问题隔着标题和说明。尾部追加的输出不属于旧权限框。
+            let before = row.saturating_sub(8);
+            for (offset, text) in lines[before..row].iter().enumerate() {
+                let action_row = before + offset;
+                let Some(action) = approval_action(text) else {
+                    continue;
+                };
+                let key = (row, line.clone(), action_row);
+                if rewritten.get(action_row) == Some(&true)
+                    && self.previous_approval.actions.get(&key)
+                        .is_some_and(|previous| previous != action)
+                {
+                    redrawn = true;
+                }
+                observed.actions.insert(key, action.to_string());
+            }
+        }
+        // 同位置、同文案的权限框只有在其原动作行确实被改写时才重新触发。
+        let fresh = redrawn || observed.lines.iter().any(|(line, count)| {
+            *count > self.previous_approval.lines.get(line).copied().unwrap_or_default()
+        });
+        (fresh, observed)
     }
 
     pub(super) fn notices(&mut self, lines: &[String]) -> Vec<TerminalNotification> {
@@ -167,6 +277,24 @@ impl TriggerEngine {
             }
         }
     }
+}
+
+fn approval_action(text: &str) -> Option<&str> {
+    let text =
+        text.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '│' | '┃' | '║'));
+    let (label, action) = text.split_once([':', '：'])?;
+    let action = action
+        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '│' | '┃' | '║'))
+        .trim_start();
+    let labels = [
+        "Command", "Shell command", "Tool", "Tool call", "Action", "Run",
+        "命令", "执行命令", "工具", "操作",
+    ];
+    (!action.is_empty()
+        && labels
+            .iter()
+            .any(|allowed| label.trim_end().eq_ignore_ascii_case(allowed)))
+    .then_some(action)
 }
 
 /// 读取当前输出画面，与用户滚回去查看的历史区域无关。

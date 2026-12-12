@@ -83,7 +83,8 @@ pub use provider::{
     extract_clean_version, init_or_load_env_probe, is_builtin_provider_id, is_remote_version_newer,
     load_cached_cli_version_statuses, probe_and_check_cli_updates, probe_provider_version,
     provider_has_stop_hook, refresh_env_probe_disk, render_workspace_custom_prompt,
-    resolve_effective_uninstall_cmd, resolve_effective_upgrade_cmd, resolve_executable_in_env,
+    resolve_effective_install_cmd, resolve_effective_uninstall_cmd, resolve_effective_upgrade_cmd,
+    resolve_executable_in_env,
     run_provider_shell_cmd_only, run_provider_shell_task, save_provider_toml,
 };
 pub use runtime::PluginHost;

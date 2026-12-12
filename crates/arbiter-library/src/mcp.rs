@@ -263,7 +263,9 @@ impl McpStore {
         };
         let mut items = Vec::new();
         let caps = AgentCapabilities {
-            hermes_mcp_json: ctx.home.join(".hermes/mcp.json").is_file(),
+            hermes_mcp_json: crate::agents::hermes_home_path("mcp.json")
+                .resolve(ctx)
+                .is_file(),
             mimo_mcp_settings: !ctx.home.join(".mimo/mcp.json").is_file()
                 && ctx.home.join(".mimo/settings.json").is_file(),
             ..AgentCapabilities::default()
@@ -401,7 +403,7 @@ fn native(agent: &str, transport: &McpTransport) -> io::Result<Vec<u8>> {
                 "opencode" => {
                     json!({"type": "remote", "url": url, "headers": headers, "enabled": true})
                 }
-                "gemini" | "qwen" if !sse => json!({"httpUrl": url, "headers": headers}),
+                "qwen" if !sse => json!({"httpUrl": url, "headers": headers}),
                 "claude" => {
                     json!({"type": if sse { "sse" } else { "http" }, "url": url, "headers": headers})
                 }

@@ -28,10 +28,10 @@ pub use flow::{
     unblocked_next_todo,
 };
 pub use hub::{
-    ActiveCriticDispatch, BusyTerminalSummary, CodeReviewDeliveryIdentity, DeliveryDisposition,
-    MAX_AUTO_HOPS, MAX_SAME_TASK_REJECT_HOPS, PendingCodeReviewDecision,
-    PendingCodeReviewRequest, PendingDeliveryMeta, PendingMessage, PersistedWorkspaceInbox,
-    RepoTopologyEvent, SavedTerminalEntry, SwarmHub, WorkspaceAggregatedState,
+    ActiveCriticDispatch, BusyTerminalSummary, MAX_AUTO_HOPS, MAX_SAME_TASK_REJECT_HOPS,
+    PendingCodeReviewDecision, PendingCodeReviewRequest, PendingDeliveryMeta, PendingMessage,
+    PersistedWorkspaceInbox, RepoTopologyEvent, ReviewCommitOutcome, SavedTerminalEntry, SwarmHub,
+    WorkspaceAggregatedState,
     WorkspaceSessionRecord,
 };
 pub use ipc_server::{
@@ -43,7 +43,7 @@ pub use protocol::{
     PeerInfo, SwarmTask, SwarmTaskStatus, TimelineEvent, WorkspaceBoard,
 };
 pub use terminal::{
-    DEFAULT_SCROLLBACK_LINES, ManagedTerminal, PasteCommitToken, PasteInjectError,
+    DEFAULT_SCROLLBACK_LINES, ManagedTerminal, PasteInjectError,
     TerminalCursorShape, TerminalRow, TerminalSearchMatch, TerminalSearchOptions,
     TerminalSnapshot, TerminalSpan, TerminalSpawnConfig, is_explicit_cancel_input,
 };

@@ -1,6 +1,10 @@
 //! 内置 Agent 的默认路径表；配置格式和读者声明使用同一来源。
 
-use std::{collections::BTreeSet, io};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+};
 
 use crate::adapters::{ConfigFormat, NativeAdapter, config_key, json_array_member};
 use crate::{
@@ -115,15 +119,6 @@ const PROFILES: &[Profile] = &[
         mcp_key: MCP_SERVERS,
     },
     Profile {
-        id: "gemini",
-        dir: ".gemini",
-        rules: (".gemini/GEMINI.md", Some("GEMINI.md")),
-        skills: (".gemini/skills", None),
-        mcp: (".gemini/settings.json", Some(".gemini/settings.json")),
-        hooks: Some((".gemini/settings.json", Some(".gemini/settings.json"))),
-        mcp_key: MCP_SERVERS,
-    },
-    Profile {
         id: "cursor-agent",
         dir: ".cursor",
         rules: (
@@ -176,9 +171,43 @@ const PROFILES: &[Profile] = &[
     },
 ];
 
+/// Hermes 全局目录受 `HERMES_HOME` / Windows `%LOCALAPPDATA%` 影响，其余 Agent 固定在 `~` 下。
+const HERMES_DEFAULT_REL: &str = if cfg!(windows) {
+    "AppData/Local/hermes"
+} else {
+    ".hermes"
+};
+
+fn hermes_env_dir() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    var("HERMES_HOME").map(PathBuf::from).or_else(|| {
+        cfg!(windows)
+            .then(|| var("LOCALAPPDATA"))
+            .flatten()
+            .map(|dir| PathBuf::from(dir).join("hermes"))
+    })
+}
+
+/// Hermes 主目录唯一解析点：`HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `<home>` 下默认目录。
+pub(crate) fn resolve_hermes_home_dir(home: &Path) -> PathBuf {
+    hermes_env_dir().unwrap_or_else(|| home.join(HERMES_DEFAULT_REL))
+}
+
+pub(crate) fn hermes_home_path(file: &str) -> PathPattern {
+    match hermes_env_dir() {
+        Some(dir) => PathPattern::Absolute(dir.join(file).to_string_lossy().into_owned()),
+        None => PathPattern::home(format!("{HERMES_DEFAULT_REL}/{file}")),
+    }
+}
+
+fn home_path(rel: &str) -> PathPattern {
+    rel.strip_prefix(".hermes/")
+        .map_or_else(|| PathPattern::home(rel), hermes_home_path)
+}
+
 fn scoped(scope: SyncScope, (global, project): ScopedPaths) -> Option<PathPattern> {
     match scope {
-        SyncScope::Global => Some(PathPattern::home(global)),
+        SyncScope::Global => Some(home_path(global)),
         SyncScope::Project => project.map(PathPattern::project),
     }
 }
@@ -337,7 +366,7 @@ pub fn config_target(
 }
 
 pub(crate) fn read_specs() -> Vec<AgentReadSpec> {
-    let (h, p) = (PathPattern::home, PathPattern::project);
+    let (h, p) = (home_path, PathPattern::project);
     PROFILES
         .iter()
         .map(|profile| {
@@ -414,7 +443,7 @@ pub(crate) fn read_specs() -> Vec<AgentReadSpec> {
                     ]);
                 }
                 "mimo" => auto.push(h(".mimo/settings.json")),
-                "hermes" => auto.push(h(".hermes/mcp.json")),
+                "hermes" => auto.push(hermes_home_path("mcp.json")),
                 _ => {}
             }
             let mut exclusive = if profile.id == "opencode" {
@@ -453,7 +482,7 @@ impl NativeAdapter {
             }
         }
         for path in [
-            PathPattern::home(".hermes/mcp.json"),
+            hermes_home_path("mcp.json"),
             PathPattern::home(".mimo/settings.json"),
             PathPattern::home(AGY_IDE_MCP),
             opencode_home_path("opencode.jsonc"),

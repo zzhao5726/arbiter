@@ -225,6 +225,9 @@ pub struct HostTerminalMeta {
     pub created_at_unix: u64,
     #[serde(default)]
     pub spawned_unix: u64,
+    /// 首次就绪三态：`None` 为旧版宿主记录，`Some(false)` 仍在首次启动阶段，`Some(true)` 已完成首次就绪
+    #[serde(default)]
+    pub initial_ready_confirmed: Option<bool>,
 }
 
 /// Host 枚举返回的托管终端状态信息
@@ -292,6 +295,11 @@ pub enum ClientMessage {
         #[serde(default)]
         pixel_height: u16,
     },
+    WritePty {
+        req_id: u64,
+        terminal_id: Uuid,
+        data: Vec<u8>,
+    },
     KillTerminal {
         req_id: u64,
         terminal_id: Uuid,
@@ -316,8 +324,13 @@ pub enum ServerMessage {
         protocol_version: u32,
         host_version: String,
         host_pid: u32,
+        #[serde(default)]
+        pty_write_ack: bool,
     },
     Pong {
+        req_id: u64,
+    },
+    PtyWriteAck {
         req_id: u64,
     },
     TerminalList {

@@ -250,13 +250,24 @@ pub fn render_swarm_view(
         .filter(|t| t.is_waiting_cooldown())
         .map(|t| t.agent_name.clone())
         .collect();
+    let submission_reviews = app.hub.pending_submission_review_agents(ws_id);
     let all_queued_peers: Vec<(String, usize)> = app
         .hub
         .list_peers(ws_id)
         .into_iter()
-        .filter(|p| p.queued_messages > 0 && !cooldown_agents.iter().any(|c| c == &p.agent_name))
+        .filter(|peer| {
+            peer.queued_messages > 0
+                && !cooldown_agents.contains(&peer.agent_name)
+                && !submission_reviews.contains(&peer.agent_name)
+        })
         .map(|p| (p.agent_name, p.queued_messages))
         .collect();
+    let submission_review = app
+        .active_terminal
+        .as_ref()
+        .and_then(|name| submission_reviews.iter().find(|agent| *agent == name))
+        .or_else(|| submission_reviews.first())
+        .cloned();
     let non_dirty_queued_peers: Vec<(String, usize)> = all_queued_peers
         .iter()
         .filter(|(ag, _)| !dirty_locked_agents.iter().any(|d| d == ag))
@@ -1302,7 +1313,7 @@ pub fn render_swarm_view(
                         .on_click(cx.listener(move |this, _, _, cx| {
                             match this.hub.flush_pending_cooldown(ws_id, &first_agent) {
                                 Ok(n) => {
-                                    this.set_notice(false, format!("已立即注入 {n} 条队列消息"), cx)
+                                    this.set_notice(false, format!("已请求投递 {n} 条队列消息"), cx)
                                 }
                                 Err(e) => this.set_notice(true, format!("注入失败: {e:#}"), cx),
                             }
@@ -1312,8 +1323,56 @@ pub fn render_swarm_view(
         );
     }
 
-    // 排队消息「一键立即发送」人工逃生阀横条
-    if !non_dirty_queued_peers.is_empty() {
+    if let Some(agent) = submission_review {
+        let copy_agent = agent.clone();
+        let warning = ui_tokens::semantic_warning(&theme);
+        root = root.child(
+            h_flex()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(ui_tokens::banner_warning_bg(&theme))
+                .border_b_1()
+                .border_color(warning.opacity(0.25))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(format!("@{agent} 有消息提交待确认，已暂停后续投递")),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("swarm-copy-unconfirmed-message")
+                                .with_size(Size::XSmall)
+                                .label("复制原消息")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(text) = this
+                                        .hub
+                                        .pending_submission_review_message(ws_id, &copy_agent)
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("swarm-resolve-unconfirmed-message")
+                                .with_size(Size::XSmall)
+                                .label("标记已处理")
+                                .tooltip("提交或清除终端草稿后，移除此记录并恢复队列")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) = this.hub.resolve_pending_submission(ws_id, &agent) {
+                                        this.set_notice(true, format!("处理待确认消息失败: {error:#}"), cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+    } else if !non_dirty_queued_peers.is_empty() {
         let active_name = app.active_terminal.as_deref();
         let (target_agent, target_count) = active_name
             .and_then(|name| non_dirty_queued_peers.iter().find(|(ag, _)| ag == name))

@@ -77,7 +77,7 @@ use arbiter_plugin::{
     probe_and_check_cli_updates, probe_openspec_cli_status, probe_provider_version,
     probe_repo_commits_ahead_of_base, probe_spec_repo_remote_proposal, query_session_title,
     query_single_agent_native_quota, refresh_env_probe_disk, rename_native_session,
-    resolve_archive_target_base_branch, resolve_effective_uninstall_cmd,
+    resolve_archive_target_base_branch, resolve_effective_install_cmd, resolve_effective_uninstall_cmd,
     resolve_effective_upgrade_cmd, resolve_executable_in_env, resolve_openspec_install_cmd,
     resolve_openspec_uninstall_cmd, resolve_openspec_upgrade_cmd, resolve_subrepo_change_dir,
     run_provider_shell_cmd_only, run_provider_shell_task, safe_ff_pull_spec_repo,
@@ -3121,6 +3121,8 @@ pub struct ArbiterApp {
     pub cli_req_env_input: Entity<InputState>,
     pub cli_env_pairs_input: Entity<InputState>,
     pub cli_install_cmd_input: Entity<InputState>,
+    /// 编辑弹窗打开时回填的安装命令，保存时仅在变化后写回当前平台字段。
+    pub cli_install_cmd_initial: String,
     pub cli_upgrade_cmd_input: Entity<InputState>,
     pub cli_uninstall_cmd_input: Entity<InputState>,
     pub cli_bin_pending: Option<String>,
@@ -3612,6 +3614,14 @@ impl ArbiterApp {
             .map(|p| (p.id, p.approval_patterns))
             .collect();
         hub.set_provider_approval_patterns(approval_patterns);
+        hub.set_provider_ready_patterns(
+            plugin_host
+                .providers()
+                .into_iter()
+                .filter(|p| !p.ready_patterns.is_empty())
+                .map(|p| (p.id, p.ready_patterns))
+                .collect(),
+        );
         let compact_cmds: HashMap<String, String> = plugin_host
             .providers()
             .into_iter()
@@ -3858,7 +3868,7 @@ impl ArbiterApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("启动参数（可选，空格分隔）"));
         let cli_auto_approve_args_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(r#"例如 ["-a", "never", "-s", "workspace-write"]"#)
+                .placeholder(r#"例如 ["-a", "never", "-s", "danger-full-access"]"#)
         });
         let cli_req_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("必需环境变量（可选，逗号分隔）"));
@@ -4632,6 +4642,7 @@ impl ArbiterApp {
             cli_req_env_input,
             cli_env_pairs_input,
             cli_install_cmd_input,
+            cli_install_cmd_initial: String::new(),
             cli_upgrade_cmd_input,
             cli_uninstall_cmd_input,
             cli_bin_pending: None,
@@ -10046,7 +10057,7 @@ impl ArbiterApp {
         self.bug_modal_open = false;
         self.bug_pending_action = None;
         self.pending_bug_fix = None;
-            self.show_new_workspace = false;
+        self.show_new_workspace = false;
         self.new_ws_spec_hub_branch_preset = None;
         self.pending_repo_remove_confirm = None;
         self.pending_specs_modal_project_id = None;
@@ -12216,6 +12227,7 @@ impl ArbiterApp {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.cli_env_pairs_input
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.cli_install_cmd_initial.clear();
         self.cli_install_cmd_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.cli_upgrade_cmd_input
@@ -12247,7 +12259,8 @@ impl ArbiterApp {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let install_cmd = p.install_cmd.clone().unwrap_or_default();
+        let install_cmd = resolve_effective_install_cmd(p).unwrap_or_default();
+        self.cli_install_cmd_initial = install_cmd.clone();
         let upgrade_cmd = p.upgrade_cmd.clone().unwrap_or_default();
         let uninstall_cmd = p.uninstall_cmd.clone().unwrap_or_default();
         self.cli_id_input
@@ -12349,6 +12362,7 @@ impl ArbiterApp {
                 extra_dir_args: Vec::new(),
                 version_args: Vec::new(),
                 install_cmd: None,
+                install_cmd_win: None,
                 upgrade_cmd: None,
                 uninstall_cmd: None,
                 homepage: None,
@@ -12358,6 +12372,7 @@ impl ArbiterApp {
                 session_config: None,
                 resume: None,
                 approval_patterns: Vec::new(),
+                ready_patterns: Vec::new(),
                 auto_approve: true,
                 auto_approve_args: Vec::new(),
                 pre_launch_cmd: None,
@@ -12402,7 +12417,15 @@ impl ArbiterApp {
         provider.auto_approve_args = approval_args;
         provider.required_env = required_env;
         provider.env = env;
-        provider.install_cmd = (!install_cmd_raw.is_empty()).then_some(install_cmd_raw);
+        // 仅安装框相对初始值变化时写当前平台字段（清空写 Some("")），另一平台字段原样保留。
+        if install_cmd_raw != self.cli_install_cmd_initial {
+            let target = if cfg!(windows) {
+                &mut provider.install_cmd_win
+            } else {
+                &mut provider.install_cmd
+            };
+            *target = Some(install_cmd_raw);
+        }
         provider.upgrade_cmd = (!upgrade_cmd_raw.is_empty()).then_some(upgrade_cmd_raw);
         provider.uninstall_cmd = (!uninstall_cmd_raw.is_empty()).then_some(uninstall_cmd_raw);
 
@@ -12694,7 +12717,7 @@ impl ArbiterApp {
         let cmd_opt = if is_upgrade {
             resolve_effective_upgrade_cmd(&provider)
         } else {
-            provider.install_cmd.clone()
+            resolve_effective_install_cmd(&provider)
         };
         let Some(cmd_str) = cmd_opt.filter(|s| !s.trim().is_empty()) else {
             self.set_notice(
@@ -19471,6 +19494,7 @@ impl ArbiterApp {
 
     /// 跨工作区顺序消费待后台拉起/投递的代码审查请求（复用已有 `code_review:<skey>` 会话，失败写兜底）
     fn process_pending_code_reviews(&mut self, cx: &mut Context<Self>) {
+        self.hub.reconcile_pending_review_commits();
         let pending = self.hub.take_pending_code_reviews();
         if pending.is_empty() {
             return;
@@ -19878,7 +19902,7 @@ impl ArbiterApp {
     pub fn is_amend_finalize_targeting_online_explore(&self, ws_id: WorkspaceId) -> bool {
         self.hub.flow_get_overlay(ws_id).pending_amend_explore.as_ref().is_some_and(|pending| {
             matches!(
-            self.amend_explore_session_choice_for(ws_id),
+                self.amend_explore_session_choice_for(ws_id),
                 BoardSessionChoice::Existing(ref agent) if agent == &pending.agent_name
             ) && self.pending_amend_explore_terminal(ws_id, pending).is_some()
         })
@@ -19899,7 +19923,7 @@ impl ArbiterApp {
             if self.board_req_dispatch_state.get(&ws_id).is_some_and(|state| {
                 state.active_phase.as_deref() == Some("amend_explore")
             }) {
-            self.board_req_dispatch_state.remove(&ws_id);
+                self.board_req_dispatch_state.remove(&ws_id);
             }
             self.amend_explore_session_choices.remove(&ws_id);
         }
@@ -23347,7 +23371,7 @@ impl ArbiterApp {
     ) {
         if let Some(ws_id) = self.active_workspace_id {
             if self.hub.flow_get_overlay(ws_id).pending_amend_explore.is_some() {
-            self.amend_explore_session_choices.insert(ws_id, choice);
+                self.amend_explore_session_choices.insert(ws_id, choice);
             } else {
                 self.set_board_dispatch_session(ws_id, choice, cx);
                 return;
@@ -31591,7 +31615,7 @@ impl ArbiterApp {
                         } else {
                             app.git_ops_error = Some(format!(
                                 "删除 {full_rb} 完成：成功 {} 仓，失败 {} 仓\n{}",
-                                    ok_repos.len(),
+                                ok_repos.len(),
                                 errs.len(),
                                 errs.join("\n")
                             ));
@@ -33740,9 +33764,9 @@ impl ArbiterApp {
             return;
         }
         let feedback_seq = self.begin_updater_feedback();
-                self.updater_pending_switch_target = None;
+        self.updater_pending_switch_target = None;
         if target_channel == self.updater_config.channel {
-                self.check_github_update_async(false, cx);
+            self.check_github_update_async(false, cx);
             return;
         }
         self.updater_busy = Some(format!("正在校验{}通道目标版本...", target_channel.label()));
@@ -33948,8 +33972,8 @@ impl ArbiterApp {
                                             format!("已安装 {tag}，请点击「立即重启」")
                                         };
                                         if feedback_seq.is_none() && !app.updater_settings_visible() {
-                                        app.set_notice(false, notice, cx);
-                                    }
+                                            app.set_notice(false, notice, cx);
+                                        }
                                     }
                                     InstallOutcome::WindowsRelaunchReady { pkg_path } => {
                                         app.updater_installed_app = Some(pkg_path);
@@ -33970,8 +33994,8 @@ impl ArbiterApp {
                                             )
                                         };
                                         if feedback_seq.is_none() && !app.updater_settings_visible() {
-                                        app.set_notice(false, notice, cx);
-                                    }
+                                            app.set_notice(false, notice, cx);
+                                        }
                                     }
                                     InstallOutcome::ManualPackageReady {
                                         pkg_path,
@@ -34003,8 +34027,8 @@ impl ArbiterApp {
                                             )
                                         };
                                         if feedback_seq.is_none() && !app.updater_settings_visible() {
-                                        app.set_notice(false, notice, cx);
-                                    }
+                                            app.set_notice(false, notice, cx);
+                                        }
                                     }
                                     InstallOutcome::SideBySideInstalled { app_path } => {
                                         app.updater_side_by_side_app = Some(app_path);
@@ -35097,6 +35121,7 @@ fn sync_bug_proposal_link_via_hub(
         workspace_id: ws_id,
         from_agent: "user".to_string(),
         auth_token: String::new(),
+        caller_token: String::new(),
         client_flavor: Some(
             arbiter_workspace::app_flavor_id(arbiter_workspace::current_app_flavor())
                 .to_string(),
@@ -36214,7 +36239,10 @@ mod tests {
             findings: Vec::new(),
             escalated: false,
             review_delivered: false,
+            review_dispatch_state: Default::default(),
             active_review_dispatch_id: None,
+            review_dispatch_actor: None,
+            review_dispatch_note: String::new(),
             submitted_files: Vec::new(),
             submitted_commits: Vec::new(),
             base_head_commits: HashMap::new(),

@@ -612,6 +612,7 @@ fn handle_connection(state: Arc<HostState>, mut reader_stream: IpcStream) {
         protocol_version: PTY_HOST_PROTOCOL_VERSION,
         host_version: arbiter_workspace::CURRENT_VERSION.to_string(),
         host_pid: std::process::id(),
+        pty_write_ack: true,
     }) {
         client.close();
         return;
@@ -641,7 +642,7 @@ fn handle_connection(state: Arc<HostState>, mut reader_stream: IpcStream) {
             }
             FRAME_TYPE_PTY_DATA => match decode_pty_data_payload(&frame.payload) {
                 Ok((terminal_id, data)) => {
-                    write_pty_input(&state, terminal_id, data);
+                    let _ = write_pty_input(&state, terminal_id, data);
                 }
                 Err(err) => {
                     client.send_control(&ServerMessage::Error {
@@ -684,6 +685,19 @@ fn handle_control_message(state: &Arc<HostState>, client: &Arc<ClientHandle>, ms
         }
         ClientMessage::Ping { req_id } => {
             client.send_control(&ServerMessage::Pong { req_id });
+        }
+        ClientMessage::WritePty { req_id, terminal_id, data } => {
+            match write_pty_input(state, terminal_id, &data) {
+                Ok(()) => {
+                    client.send_control(&ServerMessage::PtyWriteAck { req_id });
+                }
+                Err(error) => {
+                    client.send_control(&ServerMessage::Error {
+                        req_id: Some(req_id),
+                        message: format!("{error:#}"),
+                    });
+                }
+            }
         }
         ClientMessage::ListTerminals { req_id } => {
             let slot_arcs: Vec<Arc<HostedPtySlot>> = {
@@ -1279,24 +1293,28 @@ fn finalize_slot_exit(inner: &mut SlotInner, slot: &HostedPtySlot, terminal_id: 
     }
 }
 
-fn write_pty_input(state: &Arc<HostState>, terminal_id: Uuid, data: &[u8]) {
+fn write_pty_input(state: &HostState, terminal_id: Uuid, data: &[u8]) -> anyhow::Result<()> {
     if data.is_empty() {
-        return;
+        return Ok(());
     }
-    let slot_opt = state
+    let slot = state
         .slots
         .lock()
-        .ok()
-        .and_then(|slots| slots.get(&terminal_id).cloned());
-    let Some(slot_arc) = slot_opt else {
-        return;
-    };
-    if let Ok(mut writer_guard) = slot_arc.writer.lock()
-        && let Some(writer) = writer_guard.as_mut()
-        && (writer.write_all(data).is_err() || writer.flush().is_err())
-    {
+        .map_err(|error| anyhow::anyhow!("读取终端槽位表失败: {error}"))?
+        .get(&terminal_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("未找到托管终端 {terminal_id}"))?;
+    let mut writer_guard = slot
+        .writer
+        .lock()
+        .map_err(|error| anyhow::anyhow!("PTY writer 锁异常 ({terminal_id}): {error}"))?;
+    let writer = writer_guard.as_mut()
+        .ok_or_else(|| anyhow::anyhow!("托管终端 {terminal_id} 的 PTY writer 已关闭"))?;
+    if let Err(error) = writer.write_all(data).and_then(|()| writer.flush()) {
         let _ = writer_guard.take();
+        return Err(anyhow::Error::new(error).context(format!("写入托管终端 {terminal_id} 失败")));
     }
+    Ok(())
 }
 
 fn detach_client_subscriptions(state: &Arc<HostState>, conn_id: u64) {
