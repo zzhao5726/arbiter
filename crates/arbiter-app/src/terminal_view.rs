@@ -429,6 +429,12 @@ impl TerminalView {
             .is_some_and(|a| a.read(cx).has_blocking_modal_for_terminal_shortcuts())
     }
 
+    fn rail_close_modal_open(&self, cx: &App) -> bool {
+        self.app
+            .upgrade()
+            .is_some_and(|app| app.read(cx).pending_rail_close_sessions.is_some())
+    }
+
     fn refresh_search_matches_for_snap(
         &mut self,
         snap: &TerminalSnapshot,
@@ -1071,6 +1077,9 @@ impl TerminalView {
     }
 
     fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rail_close_modal_open(cx) {
+            return;
+        }
         let item = cx.read_from_clipboard();
 
         let mut ext_paths: Vec<PathBuf> = Vec::new();
@@ -1852,8 +1861,8 @@ impl TerminalView {
 }
 
 impl EntityInputHandler for TerminalView {
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        true
+    fn accepts_text_input(&self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.rail_close_modal_open(cx)
     }
 
     fn text_for_range(
@@ -1876,9 +1885,12 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        // 必须始终返回 Some，macOS NSTextInputClient 才能稳定开启候选词窗口
+        if self.rail_close_modal_open(cx) {
+            return None;
+        }
+        // 接受输入时必须返回 Some，macOS NSTextInputClient 才能稳定开启候选词窗口
         if self.ime_preedit.is_some() {
             Some(UTF16Selection {
                 range: self.ime_selected_utf16.clone(),
@@ -1915,9 +1927,14 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 原生 IME 回调可使用上一帧的 handler，且不经过 KeyDown 捕获。
+        if self.rail_close_modal_open(cx) {
+            self.unmark_text(window, cx);
+            return;
+        }
         self.ime_preedit = None;
         self.ime_selected_utf16 = 0..0;
         self.send_bytes_with_submit(text.as_bytes(), matches!(text, "\r" | "\n"), cx);
@@ -1928,9 +1945,13 @@ impl EntityInputHandler for TerminalView {
         _range: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.rail_close_modal_open(cx) {
+            self.unmark_text(window, cx);
+            return;
+        }
         if new_text.is_empty() {
             self.ime_preedit = None;
             self.ime_selected_utf16 = 0..0;
@@ -2435,6 +2456,10 @@ impl Render for TerminalView {
         let cursor_visible = self.cursor_blink_visible(prefs.cursor_blink && focused, cx);
         let primary_color: Hsla = term_pal.cursor_bg;
         let link_color: Hsla = tokens.info.fg;
+        if self.ime_preedit.is_some() && self.rail_close_modal_open(cx) {
+            self.ime_preedit = None;
+            self.ime_selected_utf16 = 0..0;
+        }
         let ime_preedit = self.ime_preedit.clone();
         let snap_render = self.term.snapshot_arc();
         self.sync_layout_epoch(snap_render.layout_epoch);
@@ -2494,6 +2519,9 @@ impl Render for TerminalView {
                 }
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                if this.rail_close_modal_open(cx) {
+                    return;
+                }
                 fh_drop.focus(window, cx);
                 let items: Vec<PathBuf> = paths
                     .paths()
@@ -2518,7 +2546,9 @@ impl Render for TerminalView {
             }))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
-                    this.copy_selection_with_toast(false, cx);
+                    if !this.rail_close_modal_open(cx) {
+                        this.copy_selection_with_toast(false, cx);
+                    }
                 }),
             )
             .on_action(
@@ -2528,7 +2558,9 @@ impl Render for TerminalView {
             )
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::SelectAll, _, cx| {
-                    this.select_all(cx);
+                    if !this.rail_close_modal_open(cx) {
+                        this.select_all(cx);
+                    }
                 }),
             )
             .on_mouse_down(
@@ -2891,9 +2923,12 @@ impl Render for TerminalView {
                         let need_resize = view_prepaint.update(cx, |this, _| {
                             this.cell_metrics = (cell_w, line_h, pad_x, pad_y);
                             this.last_bounds = Some(bounds);
-                            if this.last_pty_size != (target_cols, target_rows)
-                                || this.last_pty_pixels != pixels
-                            {
+                                // 提交冷却后再补发 resize；字符尺寸和像素尺寸都要稳定。
+                                if (this.last_pty_size != (target_cols, target_rows)
+                                    || this.last_pty_pixels != pixels)
+                                    && !this.term.is_paste_submitting()
+                                    && this.term.last_inject_elapsed_ms().is_none_or(|ms| ms > 300)
+                                {
                                 this.last_pty_size = (target_cols, target_rows);
                                 this.last_pty_pixels = pixels;
                                 true
@@ -2987,11 +3022,16 @@ impl Render for TerminalView {
                         }
                     },
                     move |bounds, prepaint, window, cx| {
-                        window.handle_input(
-                            &fh_paint,
-                            ElementInputHandler::new(bounds, view_paint.clone()),
-                            cx,
-                        );
+                        // 保留焦点；关闭弹窗后下一帧自动恢复原生输入注册。
+                        if fh_paint.is_focused(window)
+                            && !view_paint.read(cx).rail_close_modal_open(cx)
+                        {
+                            window.handle_input(
+                                &fh_paint,
+                                ElementInputHandler::new(bounds, view_paint.clone()),
+                                cx,
+                            );
+                        }
 
                         let view_scroll = view_paint.clone();
                         window.on_mouse_event::<ScrollEvent>(move |ev, phase, _, cx| {

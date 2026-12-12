@@ -256,6 +256,7 @@ dependencies = [
  "async-channel",
  "chrono",
  "gpui-kit",
+ "image",
  "lsp-types",
  "mermaid-rs-renderer",
  "regex",

@@ -5,13 +5,15 @@ pub mod env_probe;
 pub mod gateway_credentials;
 pub mod model;
 pub mod scanner;
+pub mod standard_import;
 pub mod store;
 pub mod worktree_ops;
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +97,22 @@ pub const fn app_display_name() -> &'static str {
     }
 }
 
+/// 返回指定风味的标识字符串（`"standard"` / `"test"`）
+pub const fn app_flavor_id(flavor: AppFlavor) -> &'static str {
+    match flavor {
+        AppFlavor::Standard => "standard",
+        AppFlavor::Test => "test",
+    }
+}
+
+/// 返回与给定风味相反的另一风味
+pub const fn opposite_app_flavor(flavor: AppFlavor) -> AppFlavor {
+    match flavor {
+        AppFlavor::Standard => AppFlavor::Test,
+        AppFlavor::Test => AppFlavor::Standard,
+    }
+}
+
 /// 返回当前风味的应用唯一标识（Bundle ID / Window app_id）
 pub const fn app_id() -> &'static str {
     match current_app_flavor() {
@@ -103,9 +121,20 @@ pub const fn app_id() -> &'static str {
     }
 }
 
-/// 数据目录架构版本不兼容错误（存储架构高于当前构建所能识别的最高版本）
+/// 启动目录护栏阻断原因
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupGuardReason {
+    SchemaTooNew,
+    FlavorMismatch {
+        stored_flavor: String,
+        current_flavor: String,
+    },
+}
+
+/// 数据目录启动护栏错误（架构版本过高或风味冲突）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupGuardError {
+    pub reason: StartupGuardReason,
     pub stored_version: String,
     pub stored_schema_version: u32,
     pub current_version: String,
@@ -115,15 +144,31 @@ pub struct StartupGuardError {
 
 impl std::fmt::Display for StartupGuardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "数据目录 {} 已由更高架构版本 v{} (schema v{}) 写入，当前版本 v{} (schema v{}) 禁止降级运行，请升级后再启动",
-            self.home_path.display(),
-            self.stored_version,
-            self.stored_schema_version,
-            self.current_version,
-            self.current_schema_version
-        )
+        match &self.reason {
+            StartupGuardReason::SchemaTooNew => write!(
+                f,
+                "数据目录 {} 已由更高架构版本 v{} (schema v{}) 写入，当前版本 v{} (schema v{}) 禁止降级运行，请升级后再启动",
+                self.home_path.display(),
+                self.stored_version,
+                self.stored_schema_version,
+                self.current_version,
+                self.current_schema_version
+            ),
+            StartupGuardReason::FlavorMismatch {
+                stored_flavor,
+                current_flavor,
+            } => {
+                let guard_file = self.home_path.join("last_run.json");
+                write!(
+                    f,
+                    "数据目录 {} 风味冲突：目录记录风味为 \"{}\"，当前程序风味为 \"{}\"。建议取消自定义 ARBITER_HOME 环境变量，或在确认数据归属无误后手动删除 {} 再重启",
+                    self.home_path.display(),
+                    stored_flavor,
+                    current_flavor,
+                    guard_file.display()
+                )
+            }
+        }
     }
 }
 
@@ -136,19 +181,38 @@ pub struct LastRunRecord {
     pub schema_version: u32,
     #[serde(default)]
     pub build_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
 }
 
-/// 启动级数据架构防降级护栏：校验 `last_run.json` 并在需要时原子更新（返回更新前记录的 `previous_version`）
+/// 启动级数据架构与风味护栏：校验 `last_run.json` 并在需要时原子更新（返回更新前记录的 `previous_version`）
 pub fn check_startup_schema_guard(write_if_changed: bool) -> Result<Option<String>, StartupGuardError> {
     let home = arbiter_home();
     let guard_path = home.join("last_run.json");
     let stored = fs::read_to_string(&guard_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<LastRunRecord>(&raw).ok());
+    let current_flavor = app_flavor_id(current_app_flavor());
 
     let previous_version = if let Some(ref rec) = stored {
+        if let Some(ref stored_flavor) = rec.flavor
+            && stored_flavor != current_flavor
+        {
+            return Err(StartupGuardError {
+                reason: StartupGuardReason::FlavorMismatch {
+                    stored_flavor: stored_flavor.clone(),
+                    current_flavor: current_flavor.to_string(),
+                },
+                stored_version: rec.version.clone(),
+                stored_schema_version: rec.schema_version,
+                current_version: CURRENT_VERSION.to_string(),
+                current_schema_version: DATA_SCHEMA_VERSION,
+                home_path: home,
+            });
+        }
         if rec.schema_version > DATA_SCHEMA_VERSION {
             return Err(StartupGuardError {
+                reason: StartupGuardReason::SchemaTooNew,
                 stored_version: rec.version.clone(),
                 stored_schema_version: rec.schema_version,
                 current_version: CURRENT_VERSION.to_string(),
@@ -166,7 +230,11 @@ pub fn check_startup_schema_guard(write_if_changed: bool) -> Result<Option<Strin
     }
 
     let needs_write = match &stored {
-        Some(rec) => rec.schema_version != DATA_SCHEMA_VERSION || rec.version != CURRENT_VERSION,
+        Some(rec) => {
+            rec.schema_version != DATA_SCHEMA_VERSION
+                || rec.version != CURRENT_VERSION
+                || rec.flavor.as_deref() != Some(current_flavor)
+        }
         None => true,
     };
 
@@ -175,6 +243,7 @@ pub fn check_startup_schema_guard(write_if_changed: bool) -> Result<Option<Strin
             version: CURRENT_VERSION.to_string(),
             schema_version: DATA_SCHEMA_VERSION,
             build_seq: if DATA_SCHEMA_VERSION > 1 { u64::MAX } else { 0 },
+            flavor: Some(current_flavor.to_string()),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
             let _ = atomic_write_bytes(&guard_path, &bytes, false);
@@ -197,6 +266,10 @@ pub use model::{
     WorkspaceKind, WorkspaceRegistry, WorktreeSpec,
 };
 pub use scanner::{discover_project, refresh_project};
+pub use standard_import::{
+    StandardImportProjectPreview, StandardImportReport, StandardImportScanResult,
+    import_selected_from_standard, scan_standard_flavor_for_import,
+};
 pub use store::ProjectStore;
 pub use worktree_ops::{
     RemoveGuardError, RemoveSubRepoOptions, RepoMountPlan, RepoRemoveReadiness,
@@ -225,6 +298,47 @@ pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// 规范化路径并剥离 Windows `\\?\` verbatim 前缀
 pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_windows_verbatim_prefix)
+}
+
+/// 归一化待比较路径：优先 `canonicalize_clean`，失败时剥离 verbatim 前缀并词法消除 `.` 与折叠 `..`
+pub fn normalize_compare_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = canonicalize_clean(path) {
+        return canon;
+    }
+    let stripped = strip_windows_verbatim_prefix(path.to_path_buf());
+    let mut out = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+/// 比较两条路径在归一化后是否等价（Windows 忽略 ASCII 大小写）
+pub fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    let na = normalize_compare_path(a);
+    let nb = normalize_compare_path(b);
+    #[cfg(windows)]
+    {
+        na.to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
 }
 
 /// 规范化用户输入路径（去除空白/成对引号，展开 `~` 与 `~/...`）
@@ -281,20 +395,37 @@ pub fn is_home_root(path: &Path) -> bool {
     )
 }
 
-/// 获取 Arbiter 本地持久化根目录（支持环境变量 ARBITER_HOME 覆盖，否则按编译期风味隔离）
-pub fn arbiter_home() -> PathBuf {
-    if let Some(custom) = std::env::var_os("ARBITER_HOME")
-        && !custom.is_empty()
-    {
-        return PathBuf::from(custom);
-    }
-    let dot_dir = match current_app_flavor() {
+/// 判断给定路径是否为用户主目录下受保护的 macOS 系统直接子目录（仅检查父目录为 `$HOME` 的直接子目录，放行 `~/Documents/<repo>` 等子项目）
+pub fn is_protected_home_subdir(path: &Path) -> bool {
+    const PROTECTED_DIRS: &[&str] = &[
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library",
+        "Pictures",
+        "Movies",
+        "Music",
+        "Public",
+        "Applications",
+    ];
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    PROTECTED_DIRS
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir))
+        && path.parent().is_some_and(is_home_root)
+}
+
+/// 返回指定风味的默认持久化根目录（不受 `current_app_flavor()` 与 `ARBITER_HOME` 环境变量影响）
+pub fn arbiter_home_for_flavor(flavor: AppFlavor) -> PathBuf {
+    let dot_dir = match flavor {
         AppFlavor::Standard => ".arbiter",
         AppFlavor::Test => ".arbiter-test",
     };
     #[cfg(target_os = "windows")]
     {
-        let appdata_dir = match current_app_flavor() {
+        let appdata_dir = match flavor {
             AppFlavor::Standard => "arbiter",
             AppFlavor::Test => "arbiter-test",
         };
@@ -309,6 +440,92 @@ pub fn arbiter_home() -> PathBuf {
         return PathBuf::from(home).join(dot_dir);
     }
     std::env::temp_dir().join(dot_dir)
+}
+
+static ARBITER_HOME_FALLBACK_WARNED: OnceLock<()> = OnceLock::new();
+static ARBITER_HOME_FALLBACK_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// 校验并净化自定义 `ARBITER_HOME` 环境变量；若指向对端风味默认目录则记录告警并回退返回 `None`
+pub fn sanitize_custom_arbiter_home_env() -> Option<PathBuf> {
+    let custom = std::env::var_os("ARBITER_HOME").filter(|v| !v.is_empty())?;
+    let custom_path = PathBuf::from(custom);
+    let current_flavor = current_app_flavor();
+    let opposite_flavor = opposite_app_flavor(current_flavor);
+    let opposite_home = arbiter_home_for_flavor(opposite_flavor);
+
+    if paths_equal_normalized(&custom_path, &opposite_home) {
+        let current_default = arbiter_home_for_flavor(current_flavor);
+        ARBITER_HOME_FALLBACK_WARNED.get_or_init(|| {
+            let opposite_label = match opposite_flavor {
+                AppFlavor::Standard => "正式版",
+                AppFlavor::Test => "测试版",
+            };
+            let current_label = match current_flavor {
+                AppFlavor::Standard => "正式版",
+                AppFlavor::Test => "测试版",
+            };
+            let notice = format!(
+                "检测到环境变量 ARBITER_HOME 指向{}默认目录 ({})，已自动回退到{}默认目录 ({})",
+                opposite_label,
+                custom_path.display(),
+                current_label,
+                current_default.display()
+            );
+            eprintln!("[arbiter-workspace] {notice}");
+            if let Ok(mut guard) = ARBITER_HOME_FALLBACK_NOTICE.lock() {
+                *guard = Some(notice);
+            }
+        });
+        return None;
+    }
+
+    Some(custom_path)
+}
+
+/// 取出（消费）一次 `ARBITER_HOME` 污染回退首帧可见通知文案
+pub fn take_arbiter_home_fallback_notice() -> Option<String> {
+    ARBITER_HOME_FALLBACK_NOTICE
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+/// 获取 Arbiter 本地持久化根目录（支持合法自定义 `ARBITER_HOME` 覆盖，否则按编译期风味隔离）
+pub fn arbiter_home() -> PathBuf {
+    sanitize_custom_arbiter_home_env()
+        .unwrap_or_else(|| arbiter_home_for_flavor(current_app_flavor()))
+}
+
+/// 返回用于 UI/提示展示的可读 Arbiter 数据根目录路径
+pub fn arbiter_home_display_path() -> String {
+    let home = arbiter_home();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            && let Ok(rest) = home.strip_prefix(&appdata)
+        {
+            return if rest.as_os_str().is_empty() {
+                "%APPDATA%".to_string()
+            } else {
+                format!(r"%APPDATA%\{}", rest.display())
+            };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(user_home) = user_home_dir()
+            && let Ok(rest) = home.strip_prefix(&user_home)
+        {
+            return if rest.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    home.display().to_string()
 }
 
 fn list_repo_remotes_sorted(repo_dir: &Path) -> Vec<String> {

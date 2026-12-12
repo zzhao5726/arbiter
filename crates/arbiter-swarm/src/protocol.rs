@@ -82,7 +82,15 @@ impl AgentRole {
                 "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【编码实现 (coder)】：负责认领并落实任务（`arbiter-ctl spec claim <task-key>`）；完成编译与静态校验（未明确要求时不新增测试类、不执行测试方法、编译默认跳过测试）并通过 `arbiter-ctl spec submit <task-key> \"改动与校验摘要\"` 提交审查，或根据打回/重开意见修改。"
             }
             AgentRole::Reviewer => {
-                "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【独立审查员 (reviewer)】：负责严格审核队友提交的改动（重点查逻辑漏洞、边界异常与跨仓回归），通过执行 `arbiter-ctl spec approve <task-key> \"通过结论\"`，打回执行 `arbiter-ctl spec reject <task-key> \"具体修改意见\"`。"
+                static REVIEWER_PROMPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                REVIEWER_PROMPT
+                    .get_or_init(|| {
+                        format!(
+                            "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【独立审查员 (reviewer)】：负责严格审核队友提交的改动（重点查逻辑漏洞、边界异常与跨仓回归），通过执行 `arbiter-ctl spec approve <task-key> \"通过结论\"`，打回执行 `arbiter-ctl spec reject <task-key> \"具体修改意见\"`。{}",
+                            arbiter_plugin::CODE_REVIEW_SCOPE_GUARD
+                        )
+                    })
+                    .as_str()
             }
             AgentRole::Worker => {
                 "【规则优先级】用户全局规则与仓库规则优先级高于 Arbiter 内置流程模板。\n你担任【通用协作 (worker)】：与工作区内队友协同完成分配任务，用 `arbiter-ctl spec status` 查看需求与任务状态，按分工认领/提交/审查或通过 `arbiter-ctl send` 沟通。"
@@ -194,6 +202,8 @@ pub struct IpcRequestEnvelope {
     /// 终端私密令牌明文（`ARBITER_TERMINAL_TOKEN`），仅用于审批身份校验，不落盘、不对外展示
     #[serde(default)]
     pub caller_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_flavor: Option<String>,
     pub request: IpcRequest,
 }
 
@@ -219,6 +229,9 @@ pub enum IpcRequest {
         status: SwarmTaskStatus,
         #[serde(default)]
         note: Option<String>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     Send {
         target: String,
@@ -272,17 +285,27 @@ pub enum IpcRequest {
         key: String,
         #[serde(default)]
         note: Option<String>,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        commits: Vec<String>,
     },
     SpecApprove {
         key: String,
         #[serde(default)]
         note: Option<String>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     SpecReject {
         key: String,
         note: String,
         #[serde(default)]
         findings: Vec<crate::flow::ReviewFinding>,
+        /// 审查结论对应的轮次令牌（与任务 `active_review_dispatch_id` 同为字符串；`None` 或空串 Fail-Closed 拒收）
+        #[serde(default, deserialize_with = "crate::flow::deserialize_review_dispatch_id")]
+        review_dispatch_id: Option<String>,
     },
     SpecAmend {
         reason: String,
@@ -324,6 +347,14 @@ pub enum IpcRequest {
         verdict: String,
         #[serde(default)]
         summary: String,
+        #[serde(default)]
+        expected_change_key: Option<String>,
+        #[serde(default)]
+        expected_proposal_version: Option<u32>,
+        #[serde(default)]
+        expected_design_revision: Option<u32>,
+        #[serde(default)]
+        dispatch_id: Option<u64>,
     },
     SpecBugAdd {
         title: String,
@@ -389,6 +420,8 @@ pub enum IpcRequest {
 
 /// IPC 鉴权令牌无效错误码
 pub const IPC_ERR_AUTH_INVALID: &str = "auth_invalid";
+/// IPC 客户端与服务端应用风味不一致错误码
+pub const IPC_ERR_FLAVOR_MISMATCH: &str = "flavor_mismatch";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcResponse {

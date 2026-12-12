@@ -7,17 +7,18 @@ use arbiter_swarm::{
     SwarmTaskStatus, WorkspaceFlowConfig, critic_version, is_proposal_design_drifted,
     is_task_blocked,
 };
+use gpui_kit::component::switch::Switch;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::{Popover, PopoverState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, Size, Theme};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::board::req_view::render_shared_physical_repo_compact_banner;
 use crate::board::subbar::render_board_session_selector_weak;
 use crate::state::{
     ArbiterApp, BoardSessionChoice, BoardSubView, NewRequirementMode, ReqSubTab,
@@ -534,6 +535,8 @@ fn render_dispatch_target(
         Size::XSmall,
         app,
         ws_id,
+        slot,
+        Some(&format!("{}:{sub_stage}", slot.as_tag())),
         &choice,
         move |this, choice, cx| {
             if is_amend {
@@ -550,7 +553,8 @@ fn render_dispatch_target(
                     BoardSessionChoice::NewSession {
                         provider_id: Some(provider_id),
                         model,
-                    } => StageDispatchOverride::TempProvider { provider_id, model },
+                        effort,
+                    } => StageDispatchOverride::TempProvider { provider_id, model, effort },
                     _ => {
                         this.clear_stage_dispatch_override(ws_id, slot, cx);
                         return;
@@ -580,7 +584,7 @@ pub fn render_board_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Kanban,
                 "请先选择工作区",
-                "在左侧工作空间栏选择或新建一个工作区后查看看板",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -1105,6 +1109,7 @@ pub fn render_board_view(
                 .filter(|_| app_ref.openspec_snapshot_ws_id == Some(ws_id))
                 .cloned();
             let ws_override = cfg_now.stage_agent_routes.is_some();
+            let effective_routes = app_ref.hub.effective_stage_agent_routes(ws_id);
             let history_expanded = app_ref.stage_history_expanded;
             let history_len = overlay_now.stage_history.len();
             let picker_input =
@@ -1167,7 +1172,7 @@ pub fn render_board_view(
                 menu_action_row(
                     "board-overflow-new-req",
                     LucideIcon::Plus,
-                    "+ 新建需求",
+                    "新建需求",
                     None,
                     false,
                     &theme,
@@ -1352,6 +1357,38 @@ pub fn render_board_view(
                     })),
                 );
             }
+            let mut pre_compact = h_flex().items_center().gap_1();
+            for slot in StageSlot::ALL {
+                let enabled = effective_routes.slot(slot).pre_compact_on_reuse;
+                let w_pre_compact = w_menu_act.clone();
+                let button = Button::new(SharedString::from(format!(
+                    "board-overflow-pre-compact-{}", slot.as_tag(),
+                )))
+                .with_size(Size::XSmall)
+                .label(slot.label())
+                .tooltip("复用空闲会话前先发送原生压缩命令，挑刺也覆盖代码审查")
+                .on_click(move |_, _, cx| {
+                    if let Some(ent) = w_pre_compact.upgrade() {
+                        ent.update(cx, |this, cx| {
+                            this.toggle_ws_stage_slot_pre_compact(ws_id, slot, cx);
+                        });
+                    }
+                });
+                pre_compact = pre_compact.child(if enabled {
+                    button.icon(LucideIcon::Check).primary()
+                } else {
+                    button.secondary()
+                });
+            }
+            col = col.child(
+                h_flex()
+                    .px_1p5()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("复用前压缩"))
+                    .child(pre_compact),
+            );
+
             if let Some((slot, sub_stage)) = target {
                 let w_route = w_menu_act.clone();
                 col = col.child(
@@ -1368,7 +1405,9 @@ pub fn render_board_view(
                         if let Some(ent) = w_route.upgrade() {
                             ent.update(cx, |this, cx| {
                                 if cur_sub_view == BoardSubView::Requirement {
-                                    if sub_stage == "amend" {
+                                    if matches!(sub_stage, "amend" | "amend_explore")
+                                        && this.hub.flow_get_overlay(ws_id).pending_amend_explore.is_some()
+                                    {
                                         this.amend_explore_session_choices.remove(&ws_id);
                                     } else {
                                         this.board_dispatch_session.remove(&ws_id);
@@ -1563,23 +1602,13 @@ pub fn render_board_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::BookOpen,
                 "当前工作区未绑定变更",
-                "新建需求开始规划，或绑定工作区中已有的 OpenSpec 变更",
+                "",
                 &theme,
             ))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        Button::new("board-empty-new-req")
-                            .primary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Plus)
-                            .label("+ 新建需求")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-                            })),
-                    )
                     .child(bind_popover),
             )
             .into_any_element()
@@ -1630,12 +1659,6 @@ pub fn render_board_view(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .child(c.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("proposal 正文提及"),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_plan_precheck_candidate(ws_id, repo_name.clone(), cx);
@@ -1719,12 +1742,18 @@ pub fn render_board_view(
                 .into_any_element()
         });
 
+    let shared_repo_banner = render_shared_physical_repo_compact_banner(
+        "board-shared-physical-repo-banner",
+        &tokens,
+    );
+
     v_flex()
         .flex_1()
         .h_full()
         .overflow_hidden()
         .bg(theme.background)
         .child(top_bar)
+        .when_some(shared_repo_banner, |el, banner| el.child(banner))
         .when_some(precheck_banner, |el, banner| el.child(banner))
         .child(div().flex_1().overflow_hidden().child(main_body))
         .into_any_element()

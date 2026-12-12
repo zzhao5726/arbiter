@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arbiter_swarm::AgentState;
+use arbiter_plugin::{DiscoveredModel, detect_native_default_model};
+use arbiter_swarm::{AgentState, StageSlot, phase_tag_display_label};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
@@ -621,18 +622,77 @@ fn truncate_model_summary(model: &str, max_chars: usize) -> String {
     }
 }
 
-/// 看板 AI 派发目标会话选择器（支持复用已有在线会话或新建指定 CLI + 模型会话）
+fn resolve_model_paseo_meta(
+    models: &[DiscoveredModel],
+    model_id: Option<&str>,
+) -> (Option<String>, Vec<String>, Option<String>) {
+    let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, Vec::new(), None);
+    };
+    if let Some(found) = models.iter().find(|m| m.id == mid) {
+        let display_name = found
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != found.id.as_str())
+            .map(str::to_string);
+        return (
+            display_name,
+            found.efforts.clone(),
+            found.default_effort.clone(),
+        );
+    }
+    (None, Vec::new(), None)
+}
+
+fn next_effort_after_model_change(
+    supports_effort: bool,
+    models: &[DiscoveredModel],
+    next_model: Option<&str>,
+    current_effort: Option<&str>,
+) -> Option<String> {
+    if !supports_effort {
+        return None;
+    }
+    let clean_effort = current_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(eff) = clean_effort else {
+        return None;
+    };
+    let (_, efforts, _) = resolve_model_paseo_meta(models, next_model);
+    if !efforts.is_empty() && !efforts.iter().any(|e| e == &eff) {
+        None
+    } else {
+        Some(eff)
+    }
+}
+
+/// 看板 AI 派发目标会话选择器（支持复用兼容阶段已有在线会话或新建指定 CLI + 模型 + 推理强度会话）
 #[allow(dead_code)]
 pub(crate) fn render_board_session_selector(
     id: &'static str,
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    target_slot: StageSlot,
+    target_phase_tag: Option<&str>,
     choice: &Result<BoardSessionChoice, String>,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     cx: &mut Context<ArbiterApp>,
 ) -> impl IntoElement {
-    render_board_session_selector_weak(id, size, app, ws_id, choice, on_select, cx.weak_entity())
+    render_board_session_selector_weak(
+        id,
+        size,
+        app,
+        ws_id,
+        target_slot,
+        target_phase_tag,
+        choice,
+        on_select,
+        cx.weak_entity(),
+    )
 }
 
 pub(crate) fn render_board_session_selector_weak(
@@ -640,41 +700,44 @@ pub(crate) fn render_board_session_selector_weak(
     size: Size,
     app: &ArbiterApp,
     ws_id: uuid::Uuid,
+    target_slot: StageSlot,
+    target_phase_tag: Option<&str>,
     choice: &Result<BoardSessionChoice, String>,
     on_select: impl Fn(&mut ArbiterApp, BoardSessionChoice, &mut Context<ArbiterApp>) + Clone + 'static,
     app_weak: WeakEntity<ArbiterApp>,
 ) -> AnyElement {
-    let ai_providers: Vec<(String, String, bool)> = app
+    let ai_providers: Vec<(String, String, bool, bool)> = app
         .plugin_host
         .available_providers()
         .into_iter()
         .filter(|p| p.id != "shell")
         .map(|p| {
             let supports_model = crate::state::provider_supports_model_flag(&p);
-            (p.id, p.name, supports_model)
+            let supports_effort = crate::state::provider_supports_effort_flag(&p);
+            (p.id, p.name, supports_model, supports_effort)
         })
         .collect();
     let live_ai_terms: Vec<(String, String, String)> = app
-        .hub
-        .workspace_terminals(ws_id)
+        .collect_compatible_live_stage_snapshots(ws_id, target_slot, target_phase_tag)
         .into_iter()
-        .filter(|t| t.is_alive() && t.provider_id != "shell")
-        .map(|t| {
-            (
-                t.agent_name.clone(),
-                t.provider_id.clone(),
-                t.display_title(),
-            )
-        })
+        .map(|t| (t.agent_name, t.provider_id, t.display_title))
         .collect();
 
     let default_pid = ai_providers
         .iter()
-        .find(|(pid, _, _)| *pid == app.selected_provider_id)
+        .find(|(pid, _, _, _)| *pid == app.selected_provider_id)
         .or_else(|| ai_providers.first())
-        .map(|(pid, _, _)| pid.clone());
+        .map(|(pid, _, _, _)| pid.clone());
 
     let is_new_session = matches!(choice, Ok(BoardSessionChoice::NewSession { .. }));
+
+    let target_phase_label = phase_tag_display_label(target_phase_tag).unwrap_or_else(|| {
+        match target_slot {
+            StageSlot::Planning => "规划",
+            StageSlot::Critic => "挑刺",
+            StageSlot::Implement => "实施",
+        }
+    });
 
     let (
         btn_icon,
@@ -682,10 +745,17 @@ pub(crate) fn render_board_session_selector_weak(
         btn_tip,
         active_new_pid,
         active_new_model,
+        active_new_effort,
         active_new_supports_model,
+        active_new_supports_effort,
         active_existing,
     ) = match choice {
         Ok(BoardSessionChoice::Existing(name)) => {
+            let default_entry = default_pid
+                .as_deref()
+                .and_then(|pid| ai_providers.iter().find(|(p, _, _, _)| p == pid));
+            let default_supports_model = default_entry.is_some_and(|(_, _, s, _)| *s);
+            let default_supports_effort = default_entry.is_some_and(|(_, _, _, e)| *e);
             if let Some((agent_name, _, display_title)) = live_ai_terms.iter().find(|(n, _, _)| n == name) {
                 (
                     LucideIcon::Terminal,
@@ -693,37 +763,53 @@ pub(crate) fn render_board_session_selector_weak(
                     format!("发往已有会话：{display_title} (@{agent_name})"),
                     default_pid.clone(),
                     None,
-                    default_pid
-                        .as_deref()
-                        .and_then(|pid| ai_providers.iter().find(|(p, _, _)| p == pid))
-                        .is_some_and(|(_, _, s)| *s),
+                    None,
+                    default_supports_model,
+                    default_supports_effort,
                     Some(agent_name.clone()),
                 )
             } else {
+                let incompatible_phase = app
+                    .collect_live_stage_snapshots(ws_id)
+                    .into_iter()
+                    .find(|t| t.agent_name == *name)
+                    .and_then(|t| phase_tag_display_label(t.phase_tag.as_deref()));
+                let (lbl, tip) = match incompatible_phase {
+                    Some(phase_lbl) => (
+                        format!("@{name} ({phase_lbl}) ▾"),
+                        format!(
+                            "会话 @{name} 当前属于「{phase_lbl}」阶段，与{target_phase_label}阶段不兼容，请改选已有兼容会话或新建会话"
+                        ),
+                    ),
+                    None => (
+                        format!("@{name} (离线) ▾"),
+                        "指定会话已退出，请改选已有在线会话或新建会话".to_string(),
+                    ),
+                };
                 (
                     LucideIcon::Terminal,
-                    format!("@{name} (离线) ▾"),
-                    "指定会话已退出，请改选已有在线会话或新建会话".to_string(),
+                    lbl,
+                    tip,
                     default_pid.clone(),
                     None,
-                    default_pid
-                        .as_deref()
-                        .and_then(|pid| ai_providers.iter().find(|(p, _, _)| p == pid))
-                        .is_some_and(|(_, _, s)| *s),
+                    None,
+                    default_supports_model,
+                    default_supports_effort,
                     None,
                 )
             }
         }
-        Ok(BoardSessionChoice::NewSession { provider_id, model }) => {
+        Ok(BoardSessionChoice::NewSession { provider_id, model, effort }) => {
             let resolved_pid = provider_id.as_ref()
-                .filter(|pid| ai_providers.iter().any(|(id, _, _)| id == *pid))
+                .filter(|pid| ai_providers.iter().any(|(id, _, _, _)| id == *pid))
                 .cloned()
                 .or_else(|| default_pid.clone());
             let resolved_entry = resolved_pid
                 .as_deref()
-                .and_then(|pid| ai_providers.iter().find(|(id, _, _)| id == pid));
-            let pname = resolved_entry.map(|(_, name, _)| name.as_str());
-            let supports_model = resolved_entry.is_some_and(|(_, _, s)| *s);
+                .and_then(|pid| ai_providers.iter().find(|(id, _, _, _)| id == pid));
+            let pname = resolved_entry.map(|(_, name, _, _)| name.as_str());
+            let supports_model = resolved_entry.is_some_and(|(_, _, s, _)| *s);
+            let supports_effort = resolved_entry.is_some_and(|(_, _, _, e)| *e);
             let resolved_model = if supports_model {
                 model.as_deref()
                     .map(str::trim)
@@ -732,15 +818,59 @@ pub(crate) fn render_board_session_selector_weak(
             } else {
                 None
             };
-            let label = match (pname, resolved_model.as_deref()) {
-                (Some(n), Some(m)) => {
+            let resolved_effort = if supports_effort {
+                effort.as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let model_display_name = resolved_pid
+                .as_deref()
+                .zip(resolved_model.as_deref())
+                .and_then(|(pid, mid)| {
+                    let cached = app.cached_models_for_provider(pid);
+                    resolve_model_paseo_meta(&cached, Some(mid)).0
+                });
+            let model_badge = model_display_name.as_deref().or(resolved_model.as_deref());
+            let label = match (pname, model_badge, resolved_effort.as_deref()) {
+                (Some(n), Some(m), Some(eff)) => {
+                    format!(
+                        "新建会话 ({n} · {} · {eff}) ▾",
+                        truncate_model_summary(m, 14)
+                    )
+                }
+                (Some(n), Some(m), None) => {
                     format!("新建会话 ({n} · {}) ▾", truncate_model_summary(m, 16))
                 }
-                (Some(n), None) => format!("新建会话 ({n}) ▾"),
-                (None, _) => "新建会话 ▾".to_string(),
+                (Some(n), None, Some(eff)) => format!("新建会话 ({n} · {eff}) ▾"),
+                (Some(n), None, None) => format!("新建会话 ({n}) ▾"),
+                (None, _, _) => "新建会话 ▾".to_string(),
             };
-            let tip = match (pname, resolved_model.as_deref()) {
-                (Some(n), Some(m)) => format!("新建 {n} 会话（模型: {m}），不复用已有终端"),
+            let tip = match (
+                pname,
+                model_display_name.as_deref(),
+                resolved_model.as_deref(),
+                resolved_effort.as_deref(),
+            ) {
+                (Some(n), Some(dname), Some(mid), Some(eff)) => {
+                    format!(
+                        "新建 {n} 会话（模型: {dname} [{mid}] · 推理强度: {eff}），不复用已有终端"
+                    )
+                }
+                (Some(n), Some(dname), Some(mid), None) => {
+                    format!("新建 {n} 会话（模型: {dname} [{mid}]），不复用已有终端")
+                }
+                (Some(n), None, Some(mid), Some(eff)) => {
+                    format!("新建 {n} 会话（模型: {mid} · 推理强度: {eff}），不复用已有终端")
+                }
+                (Some(n), None, Some(mid), None) => {
+                    format!("新建 {n} 会话（模型: {mid}），不复用已有终端")
+                }
+                (Some(n), _, None, Some(eff)) => {
+                    format!("新建 {n} 会话（推理强度: {eff}），不复用已有终端")
+                }
                 _ => "新建会话接收本次指令，不复用已有终端".to_string(),
             };
             (
@@ -749,7 +879,9 @@ pub(crate) fn render_board_session_selector_weak(
                 tip,
                 resolved_pid,
                 resolved_model,
+                resolved_effort,
                 supports_model,
+                supports_effort,
                 None,
             )
         }
@@ -762,6 +894,8 @@ pub(crate) fn render_board_session_selector_weak(
             ),
             default_pid.clone(),
             None,
+            None,
+            false,
             false,
             None,
         ),
@@ -783,7 +917,7 @@ pub(crate) fn render_board_session_selector_weak(
             Popover::new(SharedString::from(format!("{id}-popover")))
                 .anchor(Anchor::TopLeft)
                 .p_2()
-                .w(px(300.))
+                .w(px(340.))
                 .trigger(trigger_btn)
                 .content(move |_, window, cx| {
                     let theme = cx.theme().clone();
@@ -887,12 +1021,19 @@ pub(crate) fn render_board_session_selector_weak(
                                 .child("新建会话"),
                         );
                         let mut cli_list = v_flex().w_full().gap(px(2.));
-                        for (idx, (pid, pname, _)) in ai_providers.iter().enumerate() {
-                            let checked =
-                                is_new_session && active_new_pid.as_deref() == Some(pid.as_str());
+                        for (idx, (pid, pname, _, supports_effort)) in
+                            ai_providers.iter().enumerate()
+                        {
+                            let same_pid = active_new_pid.as_deref() == Some(pid.as_str());
+                            let checked = is_new_session && same_pid;
                             let pid_c = pid.clone();
-                            let next_model = if active_new_pid.as_deref() == Some(pid.as_str()) {
+                            let next_model = if same_pid {
                                 active_new_model.clone()
+                            } else {
+                                None
+                            };
+                            let next_effort = if same_pid && *supports_effort {
+                                active_new_effort.clone()
                             } else {
                                 None
                             };
@@ -928,6 +1069,7 @@ pub(crate) fn render_board_session_selector_weak(
                                                     BoardSessionChoice::NewSession {
                                                         provider_id: Some(pid_c.clone()),
                                                         model: next_model.clone(),
+                                                        effort: next_effort.clone(),
                                                     },
                                                     app_cx,
                                                 );
@@ -965,10 +1107,14 @@ pub(crate) fn render_board_session_selector_weak(
                         if let Some(pid_sel) = active_new_pid.clone() {
                             let pid_for_model = pid_sel.clone();
                             let cur_model = active_new_model.clone();
+                            let cur_effort = active_new_effort.clone();
                             let cb_model = on_select.clone();
-                            let picker_opt = app_weak.upgrade().map(|ent| {
+                            let picker_bundle = app_weak.upgrade().map(|ent| {
                                 ent.update(cx, |this, app_cx| {
-                                    crate::modals::render_searchable_model_picker(
+                                    let cached_models = this.cached_models_for_provider(&pid_sel);
+                                    let cached_for_cb = cached_models.clone();
+                                    let cur_effort_for_cb = cur_effort.clone();
+                                    let picker_el = crate::modals::render_searchable_model_picker(
                                         format!("{id}-model"),
                                         &pid_sel,
                                         cur_model.as_deref(),
@@ -977,35 +1123,91 @@ pub(crate) fn render_board_session_selector_weak(
                                         window,
                                         app_cx,
                                         move |app_mut, picked_model, cb_cx| {
+                                            let next_effort = next_effort_after_model_change(
+                                                active_new_supports_effort,
+                                                &cached_for_cb,
+                                                picked_model.as_deref(),
+                                                cur_effort_for_cb.as_deref(),
+                                            );
                                             cb_model(
                                                 app_mut,
                                                 BoardSessionChoice::NewSession {
                                                     provider_id: Some(pid_for_model.clone()),
                                                     model: picked_model,
+                                                    effort: next_effort,
                                                 },
                                                 cb_cx,
                                             );
                                         },
-                                    )
+                                    );
+                                    (cached_models, picker_el)
                                 })
                             });
-                            if let Some(picker_el) = picker_opt {
-                                col = col
-                                    .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                            if let Some((cached_models, picker_el)) = picker_bundle {
+                                let lookup_id = cur_model
+                                    .clone()
+                                    .or_else(|| detect_native_default_model(&pid_sel));
+                                let (model_display_name, _, _) =
+                                    resolve_model_paseo_meta(&cached_models, lookup_id.as_deref());
+
+                                let mut model_section = v_flex()
+                                    .w_full()
+                                    .gap_1()
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .items_center()
+                                            .justify_between()
                                             .gap_2()
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
                                                     .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.muted_foreground)
                                                     .child("模型"),
+                                            ),
+                                    )
+                                    .child(div().w_full().min_w(px(0.)).child(picker_el));
+
+                                if let Some(mid) = cur_model.as_deref()
+                                    && let Some(dname) = model_display_name
+                                {
+                                    model_section = model_section.child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .rounded(px(ui_tokens::RADIUS_SM))
+                                            .bg(tokens.row_active)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child(dname),
                                             )
-                                            .child(div().flex_1().min_w(px(0.)).child(picker_el)),
+                                            .child(
+                                                div()
+                                                    .max_w(px(150.))
+                                                    .truncate()
+                                                    .font_family("Menlo")
+                                                    .text_size(px(11.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(mid.to_string()),
+                                            ),
                                     );
+                                }
+
+                                col = col
+                                    .child(div().h(px(1.)).bg(theme.border.opacity(0.6)))
+                                    .child(model_section);
                             }
                         }
                     }

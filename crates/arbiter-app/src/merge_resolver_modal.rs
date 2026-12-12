@@ -381,7 +381,7 @@ fn render_file_list_layer(
         list_box = list_box.child(ui_tokens::empty_state_view(
             LucideIcon::CircleCheck,
             "当前工作树无未解决冲突文件",
-            "可点击「刷新状态」复检，或直接点击下方按钮完成合并提交",
+            "可直接完成合并提交",
             theme,
         ));
     } else {
@@ -986,7 +986,7 @@ fn render_three_way_layer(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Columns2,
                 "正在加载三路文件内容...",
-                "如长时间未就绪可返回文件列表重试",
+                "",
                 theme,
             ))
             .into_any_element()

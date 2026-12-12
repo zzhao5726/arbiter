@@ -716,7 +716,8 @@ pub fn start_pull_into_current(
     }
 
     let cur_branch = current_branch(repo_dir);
-    let merge_out = run_git_raw(repo_dir, &["merge", "--no-edit", src])
+    let merge_msg = format!("chore(合并): 合并 {src} 至 {cur_branch}");
+    let merge_out = run_git_raw(repo_dir, &["merge", "--no-edit", "-m", &merge_msg, src])
         .with_context(|| format!("执行 git merge {src} 失败"))?;
     let raw = combine_output(&merge_out);
 
@@ -876,7 +877,11 @@ fn start_push_to_target_in(
         }
     }
 
-    let merge_out = match run_git_raw(&worktree_path, &["merge", "--no-edit", &current_head_oid]) {
+    let merge_msg = format!("chore(合并): 合并 {cur_branch} 至 {bare_target}");
+    let merge_out = match run_git_raw(
+        &worktree_path,
+        &["merge", "--no-edit", "-m", &merge_msg, &current_head_oid],
+    ) {
         Ok(out) => out,
         Err(e) => {
             let _ = cleanup_merge_lease(&lease);
@@ -1272,8 +1277,26 @@ pub fn finalize_merge_session(session: &ActiveMergeSession) -> Result<String> {
         bail!("仍有未解决的冲突文件: {}", paths.join(", "));
     }
 
-    let commit_out = run_git_raw(&session.merge_work_dir, &["commit", "--no-edit"])
-        .with_context(|| format!("执行 git commit --no-edit 失败: {}", session.merge_work_dir.display()))?;
+    let commit_msg = match session.direction {
+        MergeDirection::PullIntoCurrent => format!(
+            "chore(合并): 解决冲突并合并 {} 至 {}",
+            session.target_branch, session.current_branch
+        ),
+        MergeDirection::PushToTarget => format!(
+            "chore(合并): 解决冲突并合并 {} 至 {}",
+            session.current_branch, session.target_branch
+        ),
+    };
+    let commit_out = run_git_raw(
+        &session.merge_work_dir,
+        &["commit", "--no-edit", "-m", &commit_msg],
+    )
+    .with_context(|| {
+        format!(
+            "执行 git commit --no-edit 失败: {}",
+            session.merge_work_dir.display()
+        )
+    })?;
     let commit_raw = combine_output(&commit_out);
     if !commit_out.status.success() {
         bail!("完成合并提交失败: {commit_raw}");

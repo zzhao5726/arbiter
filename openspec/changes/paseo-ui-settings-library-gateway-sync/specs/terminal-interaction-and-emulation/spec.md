@@ -34,7 +34,7 @@
 - **THEN** 终端画布立即按新字体度量重算网格与 `PtySize` 并应用主题色板，配置原子写入 `~/.arbiter/terminal.json`，重启后完整保留
 
 ### Requirement: PTY 协议异步回写防泄漏与 OSC 52 单向/工作区隔离同步
-底层 `TermConfig` MUST 配 `osc52: Osc52::OnlyCopy` 禁读剪贴板，容量 64 写回线程消费 `PtyWrite` 与 `ColorRequest`（退出/`.kill()` `.take()` 零泄漏）；`OSC 10/11/12` 响应返回当前主题真实 RGB；`BEL` 与 `OSC 9/99/777` 上报铃铛；`ClipboardStore` 仅限 `ClipboardType::Clipboard` 且 `<= 1MB` 由当前活跃可见终端在 UI 主线程消费并切区排空旧缓存。
+底层 `TermConfig` MUST 配 `osc52: Osc52::OnlyCopy` 禁读剪贴板，容量 64 写回线程消费 `PtyWrite` 与 `ColorRequest`，读 EOF、`kill()` 或 `detach()` 时 MUST 用 `.take()` 释放发送端且 `detach()` 保留远端托管 PTY；回放时 MUST 静默丢弃 `PtyWrite`、`ColorRequest`、`ClipboardStore`（保留 `Title`/`ResetTitle`）；`OSC 10/11/12` 响应返回当前主题真实 RGB；`BEL` 与 `OSC 9/99/777` 上报铃铛；`ClipboardStore` 仅限 `ClipboardType::Clipboard` 且 `<= 1MB` 由当前活跃可见终端在 UI 主线程消费并切区排空旧缓存。
 
 #### Scenario: TUI 查询异步响应、退出无线程泄漏与后台工作区 OSC 52 隔离
 - **WHEN** 后台工作区 B 与当前活跃工作区 A 的终端先后收到 `OSC 10/11` 查询及 `OSC 52` 写入（含超 `1MB` 或 `Selection` 写入测试），随后退出并 `kill()` 其中一个终端
@@ -43,6 +43,10 @@
 #### Scenario: OSC 10/11/12 动态主题色响应与 BEL/OSC 9/99/777 通知上报
 - **WHEN** 用户切换终端为亮色配色主题后 TUI 发送 `OSC 10/11/12` 探测，或后台/当前终端触发 `BEL` / `OSC 9` / `OSC 99` / `OSC 777` 通知
 - **THEN** `ColorRequest` 返回亮色主题对应的真实 RGB 值供 TUI 正确识别明暗背景；通知事件直连 Wave 1 全局通知铃铛并可一键瞬移聚焦该终端
+
+#### Scenario: 重连历史回放静默屏蔽副作用且 detach 释放写回线程不杀远端 PTY
+- **WHEN** 托管终端历史输出中包含 `OSC 10/11` 颜色查询、设备属性查询（`PtyWrite`）、`OSC 52` 剪贴板写入与 `OSC Title` 标题设置，GUI 先执行 `detach()` 保活重启，再重新 `attach` 回放该段历史缓冲
+- **THEN** `detach()` 后本地 `PtyEventListener` 写回通道发送端立即 `.take()` 释放且后台写回 OS 线程退出，同时远端 `arbiter-pty-host` 子进程保持存活；`attach` 回放期间因 `replaying == true` 完全不向远端写入任何查询应答字节、不覆写系统剪贴板（仅恢复窗口标题），直到收到 `AttachReady` 解除 `replaying` 后恢复正常实时交互
 
 ## ADDED Requirements
 

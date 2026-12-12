@@ -2,6 +2,7 @@ use arbiter_git::DiffLineKind;
 use arbiter_swarm::SwarmTaskStatus;
 use arbiter_workspace::WorkspaceId;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -13,7 +14,7 @@ use gpui_kit::*;
 
 use crate::code_view::render_review_target_picker;
 use crate::modals::render_modern_checkbox;
-use crate::state::{ArbiterApp, InlineReviewDraft};
+use crate::state::{ArbiterApp, CommitAiSurface, InlineReviewDraft};
 use crate::ui_tokens;
 
 /// 单仓更多操作下拉菜单按钮
@@ -596,46 +597,111 @@ pub fn render_changes_subview(
                 let rpath_c1 = rpath.clone();
                 let rname_c2 = rname.clone();
                 let rpath_c2 = rpath.clone();
+                let rname_ai = rname.clone();
+                let rpath_ai = rpath.clone();
+                let ai_generating =
+                    app.is_ai_commit_generating(ws_id, CommitAiSurface::Diff, &rname);
+                let ai_selected_files: Vec<String> = files
+                    .iter()
+                    .filter(|f| {
+                        !app.diff_unchecked_files
+                            .contains(&(rname.clone(), f.rel_path.clone()))
+                    })
+                    .map(|f| f.rel_path.clone())
+                    .collect();
+                let ai_tooltip = if ai_generating {
+                    "正在生成提交说明（手改输入将自动保留）"
+                } else {
+                    "基于选中文件生成提交说明（手改输入不覆盖）"
+                };
                 g_box = g_box.child(
                     v_flex()
                         .pt_1()
                         .gap_1()
-                        .child(Input::new(&commit_input).small())
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .justify_end()
-                                .child(
-                                    Button::new(SharedString::from(format!("diff-commit-{rname}")))
-                                        .secondary()
-                                        .with_size(Size::XSmall)
-                                        .label("提交")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.commit_repo_from_diff(
-                                                rname_c1.clone(),
-                                                rpath_c1.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "diff-commit-push-{rname}"
-                                    )))
-                                    .primary()
+                            Input::new(&commit_input).small().suffix(
+                                Button::new(SharedString::from(format!("diff-gen-msg-{rname}")))
+                                    .ghost()
                                     .with_size(Size::XSmall)
-                                    .label("提交并推送")
+                                    .compact()
+                                    .loading(ai_generating)
+                                    .disabled(ai_generating)
+                                    .when(!ai_generating, |b| b.label("✨"))
+                                    .tooltip(ai_tooltip)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.commit_repo_from_diff(
-                                            rname_c2.clone(),
-                                            rpath_c2.clone(),
+                                        if this.is_ai_commit_generating(
+                                            ws_id,
+                                            CommitAiSurface::Diff,
+                                            &rname_ai,
+                                        ) {
+                                            return;
+                                        }
+                                        this.trigger_ai_commit_message(
+                                            ws_id,
+                                            CommitAiSurface::Diff,
+                                            rname_ai.clone(),
+                                            rpath_ai.clone(),
+                                            ai_selected_files.clone(),
+                                            None,
                                             true,
-                                            window,
+                                            Some(window.window_handle()),
                                             cx,
                                         );
                                     })),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .when(ai_generating, |el| el.child("AI 生成中...")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "diff-commit-{rname}"
+                                            )))
+                                            .secondary()
+                                            .with_size(Size::XSmall)
+                                            .label("提交")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.commit_repo_from_diff(
+                                                    rname_c1.clone(),
+                                                    rpath_c1.clone(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "diff-commit-push-{rname}"
+                                            )))
+                                            .primary()
+                                            .with_size(Size::XSmall)
+                                            .label("提交并推送")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.commit_repo_from_diff(
+                                                    rname_c2.clone(),
+                                                    rpath_c2.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                        ),
                                 ),
                         ),
                 );
@@ -900,7 +966,7 @@ pub fn render_history_subview(
         commit_list = commit_list.child(ui_tokens::empty_state_view(
             LucideIcon::GitCommitHorizontal,
             "暂无提交记录",
-            "当前工作区关联仓库还没有可展示的历史提交。",
+            "关联仓库尚无历史提交",
             &theme,
         ));
     } else {
@@ -1478,7 +1544,7 @@ fn render_diff_reader_pane(
                 .child(ui_tokens::empty_state_view(
                     LucideIcon::FileDiff,
                     empty_hint,
-                    "从左侧变更列表或提交记录选择任意文件即可预览逐行差异，并支持选中行向 Agent 发起评审。",
+                    "点选文件预览差异与评审",
                     theme,
                 )),
         );

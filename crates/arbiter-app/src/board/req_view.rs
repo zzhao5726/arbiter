@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arbiter_plugin::{parse_proposal_version_header, OpenSpecWorkspaceSnapshot};
-use arbiter_swarm::{is_proposal_design_drifted, FlowMode, FlowRuntimeOverlay, WorkspaceFlowConfig};
+use arbiter_swarm::{
+    is_proposal_design_drifted, FlowMode, FlowRuntimeOverlay, WorkspaceFlowConfig,
+};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,9 +22,51 @@ use crate::board::subbar::{
 };
 use crate::state::{
     extract_amend_short_summary, ArbiterApp, BoardSubView, DiscoveryRecord,
-    ExternalProposalDriftState, NewRequirementMode, ReqSubTab, SpecCollabMode,
+    ExternalProposalDriftState, ReqSubTab, SpecCollabMode,
 };
 use crate::ui_tokens::{self, UiTokens};
+
+pub(crate) const SHARED_PHYSICAL_REPO_NOTICE_COMPACT: &str =
+    "共享物理仓提示：与正式版共用磁盘仓，建议新建 Worktree 或切换测试分支。";
+
+pub(crate) fn render_shared_physical_repo_compact_banner(
+    id: impl Into<SharedString>,
+    tokens: &UiTokens,
+) -> Option<AnyElement> {
+    if !arbiter_workspace::is_test_flavor() {
+        return None;
+    }
+    let id_str: SharedString = id.into();
+    Some(
+        h_flex()
+            .id(id_str)
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(6.0))
+            .gap(px(8.0))
+            .items_center()
+            .bg(tokens.warning.bg)
+            .border_b_1()
+            .border_color(tokens.warning.border)
+            .child(
+                Icon::new(LucideIcon::TriangleAlert)
+                    .size(px(13.0))
+                    .text_color(tokens.warning.fg),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.warning.fg)
+                    .child(SHARED_PHYSICAL_REPO_NOTICE_COMPACT),
+            )
+            .into_any_element(),
+    )
+}
 
 #[derive(Clone)]
 struct HistoryListEntry {
@@ -109,13 +153,13 @@ fn collab_mode_description(mode: SpecCollabMode) -> &'static str {
             "本地目录模式：提案文档保存在本地规范目录并锁定内容指纹基线，不触发 Git 提交与推送。"
         }
         SpecCollabMode::RemoteBranchPr => {
-            "远程分支模式：需求变更在独立规范分支维护，可在右侧交付抽屉按「需求」作用域单独提交并推送审查。"
+            "远程分支模式：需求变更在独立规范分支维护，可在交付页按「需求」作用域单独提交并推送审查。"
         }
         SpecCollabMode::RemoteMainDirect => {
             "直连主干模式：推送前自动校验远端领先状态并快进拉取，提交范围严格限定为当前变更提案文件。"
         }
         SpecCollabMode::SingleRepoRemote => {
-            "单仓远程模式：提案文档位于当前业务仓内，可在右侧交付抽屉单独勾选提案文件提交推送，与代码改动隔离。"
+            "单仓远程模式：提案文档位于当前业务仓内，可在交付页单独勾选提案文件提交推送，与代码改动隔离。"
         }
     }
 }
@@ -183,7 +227,7 @@ pub(crate) fn render_req_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "请先选择工作区",
-                "在左侧选择或新建工作区后查看需求",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -357,7 +401,10 @@ pub(crate) fn render_req_view(
         drift.has_upstream_update() || drift.has_default_branch_update()
     });
 
-    let drift_banner = if can_safe_pull && dispatch_bar.is_none() {
+    let drift_banner = if can_safe_pull
+        && dispatch_bar.is_none()
+        && subtab != ReqSubTab::History
+    {
         Some(render_drift_banner(
             "req-external-drift-banner",
             &tokens.warning,
@@ -519,7 +566,7 @@ fn render_proposal_subtab(
             }),
             None,
             "基线与协同",
-            Some(div().child(collab_mode.label()).into_any_element()),
+            None,
             theme,
             move |_, _, cx| {
                 sel_base.update(cx, |idx, cx| {
@@ -539,9 +586,9 @@ fn render_proposal_subtab(
         .map(ToString::to_string);
 
     let baseline_meta = if let Some(bl) = overlay.proposal_baseline.as_ref() {
-        format!("基线 v{} · {}", bl.version, collab_mode.label())
+        format!("基线 v{}", bl.version)
     } else {
-        format!("{} · 尚无基线", collab_mode.label())
+        "尚无基线".to_string()
     };
     let meta_text = if selected_idx == 0 && prop_nonempty {
         format!("v{display_ver} · {baseline_meta}")
@@ -658,7 +705,7 @@ fn render_proposal_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "当前工作区未绑定需求变更",
-                "可前往「孵化」查看并转正需求记录，或直接新建需求",
+                "",
                 theme,
             ))
             .child(
@@ -676,17 +723,7 @@ fn render_proposal_subtab(
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        Button::new("req-prop-new-req")
-                            .secondary()
-                            .with_size(Size::Small)
-                            .icon(LucideIcon::Plus)
-                            .label("新建需求")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-                            })),
-                    ),
+                    }),
             )
             .into_any_element()
     } else if app.openspec_loading && snap.is_none() {
@@ -697,7 +734,7 @@ fn render_proposal_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::RefreshCw,
                 "正在加载需求文档",
-                "正在读取工作区 OpenSpec 规范目录",
+                "",
                 theme,
             ))
             .into_any_element()
@@ -718,7 +755,7 @@ fn render_proposal_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "尚未生成 proposal.md",
-                "点击右上角「定稿需求」生成完整需求提案",
+                "请点击右上角定稿需求",
                 theme,
             ))
             .into_any_element()
@@ -776,8 +813,7 @@ fn render_baseline_collab_detail(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text_primary)
                             .child("协同模式"),
-                    )
-                    .child(ui_tokens::status_pill(collab_mode.label(), &tokens.info)),
+                    ),
             )
             .child(
                 div()
@@ -1205,7 +1241,7 @@ fn render_discovery_subtab(
                 .child(ui_tokens::empty_state_view(
                     LucideIcon::Compass,
                     "暂无孵化报告正文",
-                    "孵化终端完成后将在此展示完整分析报告与结论",
+                    "孵化完成后在此展示",
                     theme,
                 ))
                 .into_any_element()
@@ -1283,19 +1319,9 @@ fn render_discovery_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Compass,
                 "暂无孵化记录",
-                "点击「新建孵化」启动只读需求分析，完成后可一键转正为正式需求",
+                "",
                 theme,
             ))
-            .child(
-                Button::new("req-disc-empty-new")
-                    .primary()
-                    .with_size(Size::Small)
-                    .icon(LucideIcon::Plus)
-                    .label("新建孵化")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_req_modal(NewRequirementMode::Incubate, window, cx);
-                    })),
-            )
             .into_any_element()
     };
 

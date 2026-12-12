@@ -265,7 +265,7 @@ pub(crate) fn render_design_view(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::Layers,
                 "请先选择工作区",
-                "在左侧工作空间栏选择或新建一个工作区后查看方案",
+                "选择工作区后查看",
                 &theme,
             ))
             .into_any_element();
@@ -284,6 +284,9 @@ pub(crate) fn render_design_view(
         .copied()
         .unwrap_or_default();
     let has_active_change = cfg.mode != FlowMode::Scratch && cfg.active_change.is_some();
+    let has_existing_plan = snap_opt
+        .as_ref()
+        .is_some_and(|s| s.artifacts.iter().any(|a| a.id != "proposal" && a.exists));
 
     let ds = app.active_board_dispatch_state();
     let active_phase = ds.and_then(|d| d.active_phase.as_deref());
@@ -300,7 +303,8 @@ pub(crate) fn render_design_view(
                 | "overall-design"
         )
     );
-    let replan_in_flight = app.auto_replan_in_flight.contains(&ws_id);
+    let skey = overlay_storage_key(cfg.active_change.as_deref());
+    let replan_in_flight = app.is_auto_replan_in_flight_for_change(ws_id, &skey);
     let plan_revising = plan_generating || replan_in_flight;
     let current_design_ver = arbiter_swarm::critic_version(&overlay);
     let cur_design_rev = overlay.design_revision;
@@ -340,7 +344,25 @@ pub(crate) fn render_design_view(
         Some(_) => ("未审查", tokens.text_muted),
     };
 
-    let right_slot = (cur_subtab != DesignSubTab::Critic).then(|| {
+    let dispatch_bar = subbar::render_active_dispatch_bar(
+        app,
+        ws_id,
+        &[
+            "critic",
+            "plan_bundle",
+            "incremental_recompute",
+            "design",
+            "specs",
+            "tasks",
+            "test-plan",
+            "overall-design",
+        ],
+        &theme,
+        cx,
+    );
+
+    let right_slot =
+        (cur_subtab != DesignSubTab::Critic && dispatch_bar.is_none()).then(|| {
         h_flex()
             .id("design-subbar-critic-status")
             .gap(px(6.0))
@@ -422,23 +444,6 @@ pub(crate) fn render_design_view(
         right_slot
     };
     let subbar_el = subbar::render_board_subbar(subbar_items, right_slot, &theme, cx);
-
-    let dispatch_bar = subbar::render_active_dispatch_bar(
-        app,
-        ws_id,
-        &[
-            "critic",
-            "plan_bundle",
-            "incremental_recompute",
-            "design",
-            "specs",
-            "tasks",
-            "test-plan",
-            "overall-design",
-        ],
-        &theme,
-        cx,
-    );
 
     let feedback_bar = app.task_design_feedback_context.clone().map(|fb| {
         let note_tip = fb.note.trim().to_string();
@@ -565,11 +570,10 @@ pub(crate) fn render_design_view(
             app,
             ws_id,
             has_active_change,
+            has_existing_plan,
             &cfg,
             &overlay,
             &critic_in,
-            plan_generating,
-            replan_in_flight,
             current_design_ver,
             &theme,
             cx,
@@ -634,7 +638,7 @@ fn render_docs_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "当前未绑定变更",
-                "请先在「需求」阶段新建或绑定一个 OpenSpec 变更",
+                "请在「需求」页绑定变更",
                 theme,
             ))
             .into_any_element();
@@ -649,7 +653,7 @@ fn render_docs_subtab(
                 .child(ui_tokens::empty_state_view(
                     LucideIcon::RefreshCw,
                     "正在加载方案文档…",
-                    "正在读取工作区 OpenSpec 工件清单，请稍候",
+                    "",
                     theme,
                 ))
                 .into_any_element();
@@ -662,7 +666,7 @@ fn render_docs_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FolderPlus,
                 "尚未加载 OpenSpec 目录",
-                "在工作区初始化 OpenSpec 目录后即可管理方案文档",
+                "",
                 theme,
             ))
             .child(
@@ -686,7 +690,7 @@ fn render_docs_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "当前未绑定变更",
-                "请先选择一个 OpenSpec 变更后查看方案文档",
+                "请先选择一个变更",
                 theme,
             ))
             .into_any_element();
@@ -782,7 +786,7 @@ fn render_docs_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "暂无方案工件",
-                "可点击顶栏主按钮或 AI 撰写生成技术方案文档",
+                "点击顶栏生成方案文档",
                 theme,
             ))
             .into_any_element();
@@ -981,7 +985,7 @@ fn render_docs_subtab(
             .child(ui_tokens::empty_state_view(
                 LucideIcon::FileText,
                 "当前文档为空",
-                "可点击右上角「AI 修订」补充内容或外部打开编辑",
+                "右上角可「AI 修订」",
                 theme,
             ))
             .into_any_element(),
@@ -997,9 +1001,9 @@ fn render_docs_subtab(
                     "该文档尚未生成"
                 },
                 if sel_skipped {
-                    "当前为轻量变更模式，无需编写 specs 文档"
+                    "轻量模式无需编写规范"
                 } else {
-                    "可点击右上角「AI 撰写」自动生成该工件文档"
+                    "右上角可「AI 撰写」"
                 },
                 theme,
             ))
@@ -1040,11 +1044,10 @@ fn render_critic_subtab(
     app: &ArbiterApp,
     ws_id: Uuid,
     has_active_change: bool,
+    has_existing_plan: bool,
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
-    plan_generating: bool,
-    replan_in_flight: bool,
     current_design_ver: u32,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
@@ -1128,16 +1131,17 @@ fn render_critic_subtab(
         ))
         .into_any_element();
 
+    let effective_replan_max_rounds = app.effective_auto_critic_replan_max_rounds(ws_id);
     let detail_pane = match selected_item {
         CriticListItem::Critic => render_critic_detail_pane(
             ws_id,
             has_active_change,
+            has_existing_plan,
             cfg,
             overlay,
             critic_in,
-            plan_generating,
-            replan_in_flight,
             current_design_ver,
+            effective_replan_max_rounds,
             auto_suppressed,
             theme,
             cx,
@@ -1160,12 +1164,12 @@ fn render_critic_subtab(
 fn render_critic_detail_pane(
     ws_id: Uuid,
     has_active_change: bool,
+    has_existing_plan: bool,
     cfg: &WorkspaceFlowConfig,
     overlay: &arbiter_swarm::FlowRuntimeOverlay,
     critic_in: &CriticStepInput,
-    plan_generating: bool,
-    replan_in_flight: bool,
     current_design_ver: u32,
+    effective_replan_max_rounds: u32,
     auto_suppressed: bool,
     theme: &Theme,
     cx: &mut Context<ArbiterApp>,
@@ -1179,6 +1183,12 @@ fn render_critic_detail_pane(
         Some("已挑刺·待确认" | "已修订 · 待重审" | "已过期 · 需重审") => &tokens.warning,
         Some(_) => &tokens.info,
     };
+
+    let is_cur_block = overlay.design_critic_verdict.as_ref().is_some_and(|v| {
+        v.outcome == CriticOutcome::Block
+            && v.version == critic_in.cur_ver
+            && (critic_in.cur_design_rev == 0 || v.design_revision == critic_in.cur_design_rev)
+    });
 
     let top_bar = h_flex()
         .w_full()
@@ -1225,48 +1235,29 @@ fn render_critic_detail_pane(
                             this.set_design_critic_reviewed(Some(current_design_ver), cx);
                         })),
                 )
-                .child(
-                    Button::new("design-critic-rerun")
-                        .secondary()
-                        .with_size(Size::XSmall)
-                        .icon(LucideIcon::Sparkles)
-                        .label("重新挑刺")
-                        .disabled(!has_active_change || critic_in.running || critic_in.plan_revising)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.board_dispatch_design_critic(window, cx);
-                        })),
+                .when(
+                    has_existing_plan && (critic_in.verdict_ok() || is_cur_block),
+                    |el| {
+                        el.child(
+                            Button::new("design-critic-rerun")
+                                .secondary()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Sparkles)
+                                .label("重新挑刺")
+                                .disabled(
+                                    !has_active_change
+                                        || critic_in.running
+                                        || critic_in.plan_revising,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.board_dispatch_design_critic(window, cx);
+                                })),
+                        )
+                    },
                 ),
         );
 
-    let status_desc = match critic_in.badge() {
-        None => "Reviewer 正在执行只读方案挑刺，完成后将回传结论并通知看板。",
-        Some("方案修订中") => "方案正在针对阻塞结论生成或增量修订中，完成后将自动或手动重新发起挑刺审查。",
-        Some("已通过") => "当前方案与需求基线已完成挑刺对齐并确认通过，可进入「生成开发」或「开发」阶段。",
-        Some("已跳过") => "当前版本已记录显式跳过挑刺。",
-        Some("挑刺阻塞") => "Reviewer 发现阻塞性方案缺陷，请查看下方完整挑刺结论并修订方案后重新挑刺。",
-        Some("已挑刺·待确认") => "已派发当前版本的方案挑刺；若人工确认方案已达标，可点击右上角「标为通过」。",
-        Some("已修订 · 待重审") => "上版挑刺阻塞后方案已完成修订，请等待自动重新挑刺或点击右上角「重新挑刺」复核。",
-        Some("已过期 · 需重审") => "方案或需求在最近一次挑刺后发生了变更，历史结论已失效，建议点击「重新挑刺」或确认后「标为通过」。",
-        Some(_) => "当前方案尚未执行挑刺审查，点击「重新挑刺」派发只读 Reviewer 检查架构、边界与任务覆盖度。",
-    };
-
-    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0)).child(
-        v_flex()
-            .w_full()
-            .p(px(12.0))
-            .gap(px(8.0))
-            .rounded(px(ui_tokens::RADIUS_MD))
-            .border_1()
-            .border_color(badge_tone.border)
-            .bg(badge_tone.bg)
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(18.0))
-                    .text_color(tokens.text_primary)
-                    .child(status_desc),
-            ),
-    );
+    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0));
 
     // 双版本对齐信息
     let reviewed_ver_text = critic_in
@@ -1300,49 +1291,127 @@ fn render_critic_detail_pane(
             .child(meta_kv("已确认方案修订", reviewed_rev_text, &tokens)),
     );
 
-    let max_rounds = cfg.max_auto_review_rounds.max(1);
-    content = content.child(
-        h_flex()
-            .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .rounded(px(ui_tokens::RADIUS_MD))
-            .border_1()
-            .border_color(tokens.border_default)
-            .bg(tokens.surface_elevated)
-            .child(
-                Switch::new("design-auto-critic-replan-switch")
-                    .with_size(Size::XSmall)
-                    .checked(cfg.auto_critic_replan)
-                    .label("挑刺阻塞自动回流修订")
-                    .on_change(cx.listener(|this, _, _, cx| {
-                        this.toggle_auto_critic_replan(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .text_color(tokens.text_muted)
-                    .child(format!(
-                        "自动回流轮次: {}/{max_rounds}",
-                        overlay.auto_critic_replan_rounds
-                    )),
-            ),
-    );
+    let max_rounds = effective_replan_max_rounds.clamp(1, 10);
+    let is_ws_override = cfg.auto_critic_replan_max_rounds.is_some();
+    let mut replan_row = h_flex()
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .rounded(px(ui_tokens::RADIUS_MD))
+        .border_1()
+        .border_color(tokens.border_default)
+        .bg(tokens.surface_elevated)
+        .child(
+            Switch::new("design-auto-critic-replan-switch")
+                .with_size(Size::XSmall)
+                .checked(cfg.auto_critic_replan)
+                .label("挑刺阻塞自动回流修订")
+                .on_change(cx.listener(|this, _, _, cx| {
+                    this.toggle_auto_critic_replan(cx);
+                })),
+        );
+
+    if cfg.auto_critic_replan {
+        let can_dec = max_rounds > 1;
+        let can_inc = max_rounds < 10;
+        let dec_val = max_rounds.saturating_sub(1).max(1);
+        let inc_val = (max_rounds + 1).min(10);
+        replan_row = replan_row.child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(tokens.text_muted)
+                        .child(format!(
+                            "已用 {}/{}",
+                            overlay.auto_critic_replan_rounds, max_rounds
+                        )),
+                )
+                .child(div().w(px(1.0)).h(px(12.0)).bg(tokens.border_subtle))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            Button::new("design-auto-replan-max-dec")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Minus)
+                                .disabled(!can_dec)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flow_set_auto_critic_replan_max_rounds(
+                                        ws_id,
+                                        Some(dec_val),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .font_family("Menlo")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_primary)
+                                .child(format!("{max_rounds} 次")),
+                        )
+                        .child(
+                            Button::new("design-auto-replan-max-inc")
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(LucideIcon::Plus)
+                                .disabled(!can_inc)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flow_set_auto_critic_replan_max_rounds(
+                                        ws_id,
+                                        Some(inc_val),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .when(is_ws_override, |el| {
+                    el.child(
+                        Button::new("design-auto-replan-max-reset")
+                            .ghost()
+                            .with_size(Size::XSmall)
+                            .label("恢复全局")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.flow_set_auto_critic_replan_max_rounds(ws_id, None, cx);
+                            })),
+                    )
+                })
+                .when(!is_ws_override, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.text_muted)
+                            .child("全局"),
+                    )
+                }),
+        );
+    } else {
+        replan_row = replan_row.child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(tokens.text_muted)
+                .child(format!(
+                    "已用 {}/{}",
+                    overlay.auto_critic_replan_rounds, max_rounds
+                )),
+        );
+    }
+    content = content.child(replan_row);
 
     if let Some(verdict) = overlay.design_critic_verdict.as_ref() {
-        let outcome_label = match verdict.outcome {
-            CriticOutcome::Pass => "Pass（通过）",
-            CriticOutcome::Block => "Block（阻塞）",
-        };
-        let outcome_tone = match verdict.outcome {
-            CriticOutcome::Pass => &tokens.success,
-            CriticOutcome::Block => &tokens.danger,
-        };
         let version_aligned = verdict.version == critic_in.cur_ver
             && (critic_in.cur_design_rev == 0
                 || verdict.design_revision == critic_in.cur_design_rev);
@@ -1386,7 +1455,6 @@ fn render_critic_detail_pane(
                                         .text_color(tokens.text_primary)
                                         .child("最近挑刺结论"),
                                 )
-                                .child(ui_tokens::status_pill(outcome_label, outcome_tone))
                                 .when(!version_aligned, |el| {
                                     el.child(ui_tokens::status_pill(
                                         stale_verdict_pill_label(verdict.outcome),
@@ -1404,7 +1472,7 @@ fn render_critic_detail_pane(
                                         .text_xs()
                                         .text_color(tokens.text_muted)
                                         .child(format!(
-                                            "proposal_version={} · design_revision={}",
+                                            "提案 {} · 修订 {}",
                                             verdict.version, verdict.design_revision
                                         )),
                                 )
@@ -1430,60 +1498,25 @@ fn render_critic_detail_pane(
                         .child(summary_text),
                 )
                 .when(
-                    verdict.outcome == CriticOutcome::Block && version_aligned,
+                    verdict.outcome == CriticOutcome::Block
+                        && version_aligned
+                        && (overlay.auto_critic_replan_rounds >= max_rounds || auto_suppressed),
                     |el| {
-                        let hint = if critic_in.running || plan_generating || replan_in_flight {
-                            "方案侧正在执行派发，完成后可查看最新结论或继续修订".to_string()
-                        } else if overlay.auto_critic_replan_rounds >= max_rounds {
+                        let hint = if overlay.auto_critic_replan_rounds >= max_rounds {
                             format!(
-                                "已达自动回流上限（{}/{max_rounds}），请人工裁决或点击「修订方案」继续增量修订",
+                                "已达回流上限 {}/{max_rounds}",
                                 overlay.auto_critic_replan_rounds
                             )
-                        } else if auto_suppressed {
-                            "当前版本已手动取消自动闭环，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
-                        } else if !cfg.auto_critic_replan {
-                            "自动回流修订已关闭，可点击「修订方案」携带最新阻塞结论增量修订".to_string()
                         } else {
-                            format!(
-                                "自动回流修订已开启（已用 {}/{max_rounds} 轮）；若未自动拉起或需立即处理，可点击「修订方案」携带最新阻塞结论增量修订",
-                                overlay.auto_critic_replan_rounds
-                            )
+                            "已手动暂停当前版本自动回流".to_string()
                         };
                         el.child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
                             .child(
-                                h_flex()
+                                div()
                                     .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_xs()
-                                            .text_color(tokens.warning.fg)
-                                            .child(hint),
-                                    )
-                                    .child(
-                                        Button::new("design-critic-revise-plan")
-                                            .primary()
-                                            .with_size(Size::XSmall)
-                                            .label("修订方案")
-                                            .disabled(
-                                                !has_active_change
-                                                    || critic_in.running
-                                                    || plan_generating
-                                                    || replan_in_flight,
-                                            )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.dispatch_critic_block_revision(
-                                                    ws_id,
-                                                    false,
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                    .text_xs()
+                                    .text_color(tokens.warning.fg)
+                                    .child(hint),
                             )
                     },
                 ),
@@ -1492,7 +1525,7 @@ fn render_critic_detail_pane(
         content = content.child(ui_tokens::empty_state_view(
             LucideIcon::SearchCheck,
             "暂无挑刺结论",
-            "点击右上角「重新挑刺」发起只读方案审查，或人工核验后点击「标为通过」",
+            "右上角可发起方案挑刺",
             theme,
         ));
     }
@@ -1696,7 +1729,7 @@ fn render_validate_detail_pane(
         content = content.child(ui_tokens::empty_state_view(
             LucideIcon::FileCheck,
             "尚未运行规范校验",
-            "点击右上角「重新校验」执行 OpenSpec 多仓结构与引用校验",
+            "右上角可运行规范校验",
             theme,
         ));
     }
@@ -1734,7 +1767,7 @@ fn meta_kv(label: &'static str, value: String, tokens: &UiTokens) -> AnyElement 
 }
 
 // ---------------------------------------------------------------------------
-// 子视图 3：涉及仓库（Worktree 同构双栏 + 三选一建议决策卡）
+// 子视图 3：涉及仓库（Worktree 同构双栏 + 二选一建议决策卡）
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -1745,7 +1778,6 @@ struct WorktreeRepoEntry {
     path: PathBuf,
     dirty_count: usize,
     is_primary: bool,
-    is_biz: bool,
     has_pending_sug: bool,
 }
 
@@ -1877,7 +1909,6 @@ fn render_repos_subtab(
     };
     let biz_entries = wt_spec.business_repos();
     let biz_names: Vec<String> = biz_entries.iter().map(|r| r.repo_name.clone()).collect();
-    let ref_names = wt_spec.ref_repos.clone();
     let cur_primary = wt_spec
         .resolved_primary_repo()
         .or_else(|| biz_names.first().cloned());
@@ -1885,7 +1916,7 @@ fn render_repos_subtab(
     let pending_sug_repos: std::collections::HashSet<&str> = overlay
         .repo_scope_suggestions
         .iter()
-        .filter(|s| s.status == RepoScopeSuggestionStatus::Pending)
+        .filter(|s| s.is_active_scope_suggestion() && s.status == RepoScopeSuggestionStatus::Pending)
         .map(|s| s.repo_name.as_str())
         .collect();
 
@@ -1905,7 +1936,6 @@ fn render_repos_subtab(
             path: hub_mount.worktree_path.clone(),
             dirty_count,
             is_primary: false,
-            is_biz: false,
             has_pending_sug: has_pending,
         });
     } else if let Some(hub_cfg) = project_opt.as_ref().and_then(|p| p.spec_hub.as_ref()) {
@@ -1924,7 +1954,6 @@ fn render_repos_subtab(
             path: hub_cfg.path.clone(),
             dirty_count,
             is_primary: false,
-            is_biz: false,
             has_pending_sug: has_pending,
         });
     }
@@ -1947,38 +1976,15 @@ fn render_repos_subtab(
             path: r.worktree_path.clone(),
             dirty_count,
             is_primary,
-            is_biz: true,
             has_pending_sug: has_pending,
         });
     }
 
-    // 3. 只读参考仓
-    for rname in &ref_names {
-        let meta_opt = project_opt
-            .as_ref()
-            .and_then(|p| p.discovered_repos.iter().find(|m| &m.name == rname));
-        let path = meta_opt.map(|m| m.abs_path.clone()).unwrap_or_default();
-        let (dirty_count, cached_branch) = lookup_dirty_count_and_branch(app, rname, &path);
-        let branch = cached_branch
-            .or_else(|| meta_opt.map(|m| m.default_branch.clone()))
-            .unwrap_or_else(|| "-".to_string());
-        let has_pending = pending_sug_repos.contains(rname.as_str());
-        seen_names.insert(rname.clone());
-        entries.push(WorktreeRepoEntry {
-            name: rname.clone(),
-            role: "只读参考仓",
-            branch,
-            path,
-            dirty_count,
-            is_primary: false,
-            is_biz: false,
-            has_pending_sug: has_pending,
-        });
-    }
-
-    // 4. 存在未处理建议但尚未挂载的候选仓（如 Missing）
+    // 3. 存在未处理建议但尚未挂载的候选仓（如 Missing）
     for sug in &overlay.repo_scope_suggestions {
-        if sug.status == RepoScopeSuggestionStatus::Pending && !seen_names.contains(&sug.repo_name)
+        if sug.is_active_scope_suggestion()
+            && sug.status == RepoScopeSuggestionStatus::Pending
+            && !seen_names.contains(&sug.repo_name)
         {
             let meta_opt = project_opt
                 .as_ref()
@@ -1995,7 +2001,6 @@ fn render_repos_subtab(
                 path,
                 dirty_count: 0,
                 is_primary: false,
-                is_biz: false,
                 has_pending_sug: true,
             });
         }
@@ -2029,15 +2034,6 @@ fn render_repos_subtab(
         let trailing = h_flex()
             .gap(px(4.0))
             .items_center()
-            .when(entry.has_pending_sug, |el| {
-                el.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(tokens.warning.fg),
-                )
-            })
             .child(
                 div()
                     .text_xs()
@@ -2079,7 +2075,6 @@ fn render_repos_subtab(
         &wt_spec,
         project_opt.as_ref(),
         &biz_names,
-        &ref_names,
         cur_primary.as_deref(),
         selected_entry.as_ref(),
         theme,
@@ -2104,7 +2099,6 @@ fn render_worktree_repo_detail_pane(
     wt_spec: &arbiter_workspace::WorktreeSpec,
     project_opt: Option<&arbiter_workspace::RootProject>,
     biz_names: &[String],
-    ref_names: &[String],
     cur_primary: Option<&str>,
     selected_entry: Option<&WorktreeRepoEntry>,
     theme: &Theme,
@@ -2212,7 +2206,13 @@ fn render_worktree_repo_detail_pane(
                 ),
         );
 
-    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0));
+    let mut content = v_flex().w_full().p(px(16.0)).gap(px(12.0)).child(
+        div()
+            .w_full()
+            .text_xs()
+            .text_color(tokens.text_muted)
+            .child("聚合根其余未挂载子仓天然只读可读，仅需改动代码时再挂载。"),
+    );
 
     if biz_names.is_empty() {
         content = content.child(
@@ -2251,27 +2251,13 @@ fn render_worktree_repo_detail_pane(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text_primary)
                             .child("仓库信息"),
-                    )
-                    .when(entry.is_biz && !entry.is_primary && biz_names.len() >= 2, |el| {
-                        let r_set = entry.name.clone();
-                        el.child(
-                            Button::new("design-repo-set-primary-btn")
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .icon(LucideIcon::Star)
-                                .label("设为主仓")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_active_worktree_primary_repo(r_set.clone(), cx);
-                                })),
-                        )
-                    }),
+                    ),
             )
             .child(
                 h_flex()
                     .w_full()
                     .flex_wrap()
                     .gap(px(20.0))
-                    .child(meta_kv("仓库角色", entry.role.to_string(), &tokens))
                     .child(meta_kv("当前分支", entry.branch.clone(), &tokens))
                     .child(meta_kv(
                         "变动文件数",
@@ -2298,7 +2284,7 @@ fn render_worktree_repo_detail_pane(
     let pending_paused_count = overlay
         .repo_scope_suggestions
         .iter()
-        .filter(|s| s.status == RepoScopeSuggestionStatus::Pending && s.paused_planning)
+        .filter(|s| s.is_pending_paused_blocker())
         .count();
 
     if pending_paused_count > 0 {
@@ -2353,7 +2339,7 @@ fn render_worktree_repo_detail_pane(
         let kind_label = match sug.kind {
             RepoScopeSuggestionKind::Missing => "漏选业务仓",
             RepoScopeSuggestionKind::AutoMounted => "已自动补充",
-            RepoScopeSuggestionKind::Reference => "参考仓建议",
+            RepoScopeSuggestionKind::Reference => "历史建议",
             RepoScopeSuggestionKind::Redundant => "冗余子仓",
         };
         let status_label = match (sug.kind, sug.status) {
@@ -2361,7 +2347,7 @@ fn render_worktree_repo_detail_pane(
             (_, RepoScopeSuggestionStatus::Pending) => "待处理",
             (RepoScopeSuggestionKind::Redundant, RepoScopeSuggestionStatus::Applied) => "已移除",
             (_, RepoScopeSuggestionStatus::Applied) => "已挂载",
-            (_, RepoScopeSuggestionStatus::ConvertedToRef) => "已转为只读参考仓",
+            (_, RepoScopeSuggestionStatus::ConvertedToRef) => "已忽略",
             (_, RepoScopeSuggestionStatus::Reverted) => "已撤销",
             (_, RepoScopeSuggestionStatus::Dismissed) => "保持不变",
         };
@@ -2424,9 +2410,6 @@ fn render_worktree_repo_detail_pane(
                     let sid1 = sid.clone();
                     let rn1 = rname.clone();
                     let sa1 = src_agent.clone();
-                    let sid2 = sid.clone();
-                    let rn2 = rname.clone();
-                    let sa2 = src_agent.clone();
                     let sid3 = sid.clone();
                     let sa3 = src_agent.clone();
                     btn_row = btn_row
@@ -2441,28 +2424,8 @@ fn render_worktree_repo_detail_pane(
                                         ws_id,
                                         sid1.clone(),
                                         rn1.clone(),
-                                        false,
                                         paused,
                                         sa1.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("design-sug-tref-{sid}")))
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .disabled(busy)
-                                .label("转为只读参考仓")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.remove_redundant_repo_suggestion(
-                                        ws_id,
-                                        sid2.clone(),
-                                        rn2.clone(),
-                                        true,
-                                        paused,
-                                        sa2.clone(),
                                         window,
                                         cx,
                                     );
@@ -2490,9 +2453,6 @@ fn render_worktree_repo_detail_pane(
                     let sid1 = sid.clone();
                     let rn1 = rname.clone();
                     let sa1 = src_agent.clone();
-                    let sid2 = sid.clone();
-                    let rn2 = rname.clone();
-                    let sa2 = src_agent.clone();
                     let sid3 = sid.clone();
                     let sa3 = src_agent.clone();
                     btn_row = btn_row
@@ -2509,24 +2469,6 @@ fn render_worktree_repo_detail_pane(
                                         rn1.clone(),
                                         paused,
                                         sa1.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("design-sug-ref-{sid}")))
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .disabled(busy)
-                                .label("转为只读参考仓")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_repo_scope_suggestion_ref(
-                                        ws_id,
-                                        sid2.clone(),
-                                        rn2.clone(),
-                                        paused,
-                                        sa2.clone(),
                                         window,
                                         cx,
                                     );
@@ -2550,70 +2492,7 @@ fn render_worktree_repo_detail_pane(
                                 })),
                         );
                 }
-                RepoScopeSuggestionKind::Reference => {
-                    let sid1 = sid.clone();
-                    let rn1 = rname.clone();
-                    let sa1 = src_agent.clone();
-                    let sid2 = sid.clone();
-                    let rn2 = rname.clone();
-                    let sa2 = src_agent.clone();
-                    let sid3 = sid.clone();
-                    let sa3 = src_agent.clone();
-                    btn_row = btn_row
-                        .child(
-                            Button::new(SharedString::from(format!("design-sug-setref-{sid}")))
-                                .primary()
-                                .with_size(Size::XSmall)
-                                .disabled(busy)
-                                .label("转为只读参考仓")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_repo_scope_suggestion_ref(
-                                        ws_id,
-                                        sid1.clone(),
-                                        rn1.clone(),
-                                        paused,
-                                        sa1.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("design-sug-tomount-{sid}")))
-                                .secondary()
-                                .with_size(Size::XSmall)
-                                .disabled(busy)
-                                .label(if busy { "处理中" } else { "挂载到 Worktree" })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.apply_repo_scope_suggestion_mount(
-                                        ws_id,
-                                        sid2.clone(),
-                                        rn2.clone(),
-                                        paused,
-                                        sa2.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("design-sug-refkeep-{sid}")))
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .disabled(busy)
-                                .label("保持不变")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.dismiss_repo_scope_suggestion(
-                                        ws_id,
-                                        sid3.clone(),
-                                        paused,
-                                        sa3.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        );
-                }
+                RepoScopeSuggestionKind::Reference => {}
                 RepoScopeSuggestionKind::AutoMounted => {
                     let sid1 = sid.clone();
                     let sid2 = sid.clone();
@@ -2693,7 +2572,6 @@ fn render_worktree_repo_detail_pane(
             }
             let rname = repo.name.clone();
             let is_biz = biz_names.contains(&rname);
-            let is_ref = ref_names.contains(&rname);
             let is_busy = app.is_repo_op_busy(ws_id, &rname);
             let mut row = h_flex()
                 .w_full()
@@ -2712,132 +2590,55 @@ fn render_worktree_repo_detail_pane(
                             format!("{rname} (处理中)")
                         } else if is_biz {
                             format!("{rname} [业务]")
-                        } else if is_ref {
-                            format!("{rname} [参考]")
                         } else {
                             rname.clone()
                         }),
                 );
 
             if is_biz {
-                let r_ref = rname.clone();
                 let r_un = rname.clone();
-                row = row
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-toref-{rname}")))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("转参考")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.convert_sub_repo_to_ref(
-                                    ws_id,
-                                    r_ref.clone(),
-                                    has_spec_hub,
-                                    None,
-                                    None,
-                                    false,
-                                    None,
-                                    Some(window.window_handle()),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-unmount-{rname}")))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("卸载")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.unmount_sub_repo_ex(
-                                    ws_id,
-                                    r_un.clone(),
-                                    false,
-                                    has_spec_hub,
-                                    None,
-                                    None,
-                                    false,
-                                    None,
-                                    Some(window.window_handle()),
-                                    cx,
-                                );
-                            })),
-                    );
-            } else if is_ref {
-                let r_m = rname.clone();
-                let r_ur = rname.clone();
-                row = row
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-refmount-{rname}")))
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("挂载")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.mount_sub_repos_batch(
-                                    ws_id,
-                                    vec![r_m.clone()],
-                                    None,
-                                    false,
-                                    None,
-                                    None,
-                                    Some(window.window_handle()),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-rmref-{rname}")))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("取消参考")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_worktree_ref_repo_action(ws_id, r_ur.clone(), cx);
-                            })),
-                    );
+                row = row.child(
+                    Button::new(SharedString::from(format!("design-adj-unmount-{rname}")))
+                        .ghost()
+                        .with_size(Size::XSmall)
+                        .disabled(is_busy)
+                        .label("卸载")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.unmount_sub_repo_ex(
+                                ws_id,
+                                r_un.clone(),
+                                false,
+                                has_spec_hub,
+                                None,
+                                None,
+                                false,
+                                None,
+                                Some(window.window_handle()),
+                                cx,
+                            );
+                        })),
+                );
             } else {
                 let r_m = rname.clone();
-                let r_ar = rname.clone();
-                row = row
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-mount-{rname}")))
-                            .secondary()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("挂载")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.mount_sub_repos_batch(
-                                    ws_id,
-                                    vec![r_m.clone()],
-                                    None,
-                                    false,
-                                    None,
-                                    None,
-                                    Some(window.window_handle()),
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("design-adj-setref-{rname}")))
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .disabled(is_busy)
-                            .label("设为参考")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.add_worktree_ref_repo_action(
-                                    ws_id,
-                                    r_ar.clone(),
-                                    None,
-                                    false,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    );
+                row = row.child(
+                    Button::new(SharedString::from(format!("design-adj-mount-{rname}")))
+                        .secondary()
+                        .with_size(Size::XSmall)
+                        .disabled(is_busy)
+                        .label("挂载")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.mount_sub_repos_batch(
+                                ws_id,
+                                vec![r_m.clone()],
+                                None,
+                                false,
+                                None,
+                                None,
+                                Some(window.window_handle()),
+                                cx,
+                            );
+                        })),
+                );
             }
             adjust_box = adjust_box.child(row);
         }
@@ -2848,6 +2649,7 @@ fn render_worktree_repo_detail_pane(
     // 可持久化「自动补充漏选仓」开关
     content = content.child(
         h_flex()
+            .id("design-auto-mount-missing-row")
             .w_full()
             .px(px(14.0))
             .py(px(10.0))
@@ -2858,6 +2660,10 @@ fn render_worktree_repo_detail_pane(
             .border_1()
             .border_color(tokens.border_default)
             .bg(tokens.surface_elevated)
+            .tooltip(|window, cx| {
+                Tooltip::new("开启后 AI 确认漏选需改代码的业务仓将自动挂载；关闭则暂停等待确认")
+                    .build(window, cx)
+            })
             .child(
                 Switch::new("design-auto-mount-missing-switch")
                     .checked(cfg.auto_mount_missing_repos)
@@ -2865,21 +2671,6 @@ fn render_worktree_repo_detail_pane(
                     .on_change(cx.listener(move |this, next: &bool, _, cx| {
                         this.toggle_auto_mount_missing_repos(ws_id, *next, cx);
                     })),
-            )
-            .child(
-                div()
-                    .id("design-auto-mount-hint")
-                    .text_xs()
-                    .text_color(tokens.text_muted)
-                    .tooltip(|window, cx| {
-                        Tooltip::new("开启后 AI 确认漏选需改代码的业务仓将自动挂载；关闭则暂停等待确认")
-                            .build(window, cx)
-                    })
-                    .child(if cfg.auto_mount_missing_repos {
-                        "自动挂载"
-                    } else {
-                        "手动确认"
-                    }),
             ),
     );
 

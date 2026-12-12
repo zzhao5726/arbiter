@@ -114,7 +114,11 @@ pub struct StageRouteSlot {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub session_policy: StageSessionPolicy,
+    #[serde(default)]
+    pub pre_compact_on_reuse: bool,
 }
 
 /// 3 能力槽位完整路由表
@@ -184,6 +188,98 @@ fn default_revision() -> u32 {
 
 fn default_max_auto_review_rounds() -> u32 {
     2
+}
+
+/// 挑刺阻塞自动回流默认最大轮次
+pub const DEFAULT_AUTO_CRITIC_REPLAN_MAX_ROUNDS: u32 = 2;
+
+fn default_auto_critic_replan_max_rounds() -> u32 {
+    DEFAULT_AUTO_CRITIC_REPLAN_MAX_ROUNDS
+}
+
+/// 将挑刺阻塞自动回流轮次钳位至 `1..=10`
+pub fn clamp_auto_critic_replan_max_rounds(rounds: u32) -> u32 {
+    rounds.clamp(1, 10)
+}
+
+/// 全局工作流默认配置（持久化于 `~/.arbiter/flow_defaults.json`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalFlowDefaults {
+    #[serde(default = "default_auto_critic_replan_max_rounds")]
+    pub auto_critic_replan_max_rounds: u32,
+}
+
+impl Default for GlobalFlowDefaults {
+    fn default() -> Self {
+        Self {
+            auto_critic_replan_max_rounds: default_auto_critic_replan_max_rounds(),
+        }
+    }
+}
+
+/// 返回全局工作流默认配置文件路径（`~/.arbiter/flow_defaults.json`）
+pub fn flow_defaults_path(arbiter_home: &Path) -> PathBuf {
+    arbiter_home.join("flow_defaults.json")
+}
+
+/// 读取全局工作流默认配置（文件缺失或损坏时回退默认值，并将轮次钳位至 `1..=10`）
+pub fn load_global_flow_defaults(arbiter_home: &Path) -> GlobalFlowDefaults {
+    let path = flow_defaults_path(arbiter_home);
+    let mut defaults: GlobalFlowDefaults = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    defaults.auto_critic_replan_max_rounds =
+        clamp_auto_critic_replan_max_rounds(defaults.auto_critic_replan_max_rounds);
+    defaults
+}
+
+/// 写入全局工作流默认配置（自动钳位至 `1..=10` 并创建父目录）
+pub fn save_global_flow_defaults(
+    arbiter_home: &Path,
+    defaults: &GlobalFlowDefaults,
+) -> anyhow::Result<()> {
+    let normalized = GlobalFlowDefaults {
+        auto_critic_replan_max_rounds: clamp_auto_critic_replan_max_rounds(
+            defaults.auto_critic_replan_max_rounds,
+        ),
+    };
+    let path = flow_defaults_path(arbiter_home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&normalized)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+/// 读取全局挑刺阻塞自动回流默认上限（已钳位 `1..=10`）
+pub fn global_auto_critic_replan_max_rounds(arbiter_home: &Path) -> u32 {
+    load_global_flow_defaults(arbiter_home).auto_critic_replan_max_rounds
+}
+
+/// 保存全局挑刺阻塞自动回流默认上限（自动钳位 `1..=10`）
+pub fn save_global_auto_critic_replan_max_rounds(
+    arbiter_home: &Path,
+    max_rounds: u32,
+) -> anyhow::Result<()> {
+    save_global_flow_defaults(
+        arbiter_home,
+        &GlobalFlowDefaults {
+            auto_critic_replan_max_rounds: max_rounds,
+        },
+    )
+}
+
+/// 解析工作区生效的挑刺阻塞自动回流上限（工作区覆写优先，缺失时回退全局默认，并钳位 `1..=10`）
+pub fn effective_auto_critic_replan_max_rounds(
+    ws_cfg: &WorkspaceFlowConfig,
+    global_default: u32,
+) -> u32 {
+    ws_cfg
+        .auto_critic_replan_max_rounds
+        .unwrap_or(global_default)
+        .clamp(1, 10)
 }
 
 /// 协同队形预设
@@ -407,6 +503,20 @@ pub struct RepoScopeSuggestion {
     pub updated_at: i64,
 }
 
+impl RepoScopeSuggestion {
+    /// 判断是否为当前有效范围调整建议（排除历史遗留 `Reference` 类型）
+    pub fn is_active_scope_suggestion(&self) -> bool {
+        self.kind != RepoScopeSuggestionKind::Reference
+    }
+
+    /// 判断是否为当前正在阻塞规划续跑的待处理建议
+    pub fn is_pending_paused_blocker(&self) -> bool {
+        self.is_active_scope_suggestion()
+            && self.status == RepoScopeSuggestionStatus::Pending
+            && self.paused_planning
+    }
+}
+
 /// 工作区级 SpecFlow 配置（持久化于 ~/.arbiter/workspaces/<ws>/spec_flow.json）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceFlowConfig {
@@ -446,6 +556,18 @@ pub struct WorkspaceFlowConfig {
     /// 并行开发 / 提交审查是否开启外部代码交叉互审（缺省开启；存量显式 false 原样保留，与方案挑刺解耦）
     #[serde(default = "default_true_bool")]
     pub external_code_review: bool,
+    /// 工作区变更绑定代次（切换 spec_root / active_change / mode 时递增）
+    #[serde(default)]
+    pub flow_bind_gen: u64,
+    /// 方案挑刺派发单调递增 ID 计数器
+    #[serde(default)]
+    pub next_critic_dispatch_id: u64,
+    /// 各终端历史上发起挑刺派发的累计次数（单调递增，永不回减）
+    #[serde(default)]
+    pub critic_dispatch_counts_by_agent: HashMap<String, u32>,
+    /// 挑刺阻塞自动回流修订的工作区独立最大轮次覆写（`None` 表示跟随全局默认）
+    #[serde(default)]
+    pub auto_critic_replan_max_rounds: Option<u32>,
 }
 
 impl Default for WorkspaceFlowConfig {
@@ -468,6 +590,10 @@ impl Default for WorkspaceFlowConfig {
             stage_agent_routes: None,
             auto_critic_replan: true,
             external_code_review: true,
+            flow_bind_gen: 0,
+            next_critic_dispatch_id: 0,
+            critic_dispatch_counts_by_agent: HashMap::new(),
+            auto_critic_replan_max_rounds: None,
         }
     }
 }
@@ -518,12 +644,22 @@ pub struct FlowTask {
     /// 审查投递状态机；冷加载时由旧 `review_delivered: true` 映射为 `Delivered`
     #[serde(default)]
     pub review_dispatch_state: ReviewDispatchState,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_review_dispatch_id")]
     pub active_review_dispatch_id: Option<String>,
     #[serde(default)]
     pub review_dispatch_actor: Option<String>,
+    /// 仅供派发失败对账，看板不读取
     #[serde(default)]
     pub review_dispatch_note: String,
+    /// 提交审查时显式声明的本任务已确认改动文件列表
+    #[serde(default)]
+    pub submitted_files: Vec<String>,
+    /// 提交审查时显式声明的本任务已确认提交列表
+    #[serde(default)]
+    pub submitted_commits: Vec<String>,
+    /// 任务认领时记录的各挂载仓库基准 HEAD 提交 SHA
+    #[serde(default)]
+    pub base_head_commits: HashMap<String, String>,
 }
 
 /// 外部代码审查包投递阶段（落盘后才对外放行，崩溃可对账自愈）
@@ -536,6 +672,23 @@ pub enum ReviewDispatchState {
     InFlight,
     Delivered,
     Failed,
+}
+
+/// 兼容旧预览版持久化和 IPC 请求中的数字轮次。
+pub(crate) fn deserialize_review_dispatch_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum DispatchId {
+        Text(String),
+        Legacy(u64),
+    }
+
+    Ok(Option::<DispatchId>::deserialize(deserializer)?.map(|id| match id {
+        DispatchId::Text(value) => value,
+        DispatchId::Legacy(value) => value.to_string(),
+    }))
 }
 
 impl FlowTask {
@@ -718,6 +871,41 @@ pub struct FlowRuntimeOverlay {
     /// 方案同步写盘置位的自动挑刺事件门禁键（存量未挑刺旧变更默认 `None` 不误触发）
     #[serde(default)]
     pub pending_auto_critic_key: Option<(u32, u32)>,
+    /// 当前或最近一次持久化方案挑刺唯一派发绑定记录
+    #[serde(default)]
+    pub active_critic_dispatch: Option<PersistedCriticDispatch>,
+    /// 存量兼容：升级前未写入 `active_critic_dispatch` 时的挑刺派发终端名
+    #[serde(default)]
+    pub design_critic_dispatched_agent: Option<String>,
+    /// 按变更隔离的静态预检忽略仓库列表
+    #[serde(default)]
+    pub precheck_ignored_repos: Vec<String>,
+    /// 存量 `WorktreeSpec.ref_repos` 是否已一次性迁入本变更 `precheck_ignored_repos`
+    #[serde(default)]
+    pub precheck_ignored_migrated: bool,
+}
+
+/// 持久化方案挑刺派发状态（三阶段提交与消费防重）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticDispatchState {
+    PendingCommit,
+    Committed,
+    Consumed,
+}
+
+/// 持久化方案挑刺唯一派发绑定记录
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedCriticDispatch {
+    pub dispatch_id: u64,
+    pub change_key: String,
+    pub proposal_version: u32,
+    pub design_revision: u32,
+    pub bind_gen: u64,
+    pub agent_name: String,
+    pub state: CriticDispatchState,
+    #[serde(default)]
+    pub require_explicit_dispatch_id: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +927,8 @@ pub struct CriticVerdict {
     #[serde(default)]
     pub reporter: String,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_auto_replan: bool,
 }
 
 /// 规范校验结果快照（source 为 `ui` 或 `ctl`）
@@ -965,8 +1155,123 @@ impl Default for FlowRuntimeOverlay {
             auto_replan_last_key: None,
             auto_critic_replan_rounds: 0,
             pending_auto_critic_key: None,
+            active_critic_dispatch: None,
+            design_critic_dispatched_agent: None,
+            precheck_ignored_repos: Vec::new(),
+            precheck_ignored_migrated: false,
         }
     }
+}
+
+/// 需求窗口专属阶段标签（与 `StageSlot::Planning` 的 `"planning"` 硬隔离）
+pub const REQUIREMENT_PHASE_TAG: &str = "requirement";
+
+/// 校验终端 `phase_tag` 是否为需求阶段会话
+pub fn is_requirement_phase_tag(tag: Option<&str>) -> bool {
+    tag.map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case(REQUIREMENT_PHASE_TAG))
+}
+
+/// 返回终端 `phase_tag` 的可读阶段名称（用于侧栏 Tooltip 等展示）
+pub fn phase_tag_display_label(tag: Option<&str>) -> Option<&'static str> {
+    let clean = tag.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = clean.to_ascii_lowercase();
+    if lower == REQUIREMENT_PHASE_TAG {
+        Some("需求")
+    } else if lower.starts_with(CODE_REVIEW_PHASE_PREFIX) {
+        Some("代码审查")
+    } else {
+        match StageSlot::from_tag(&lower)? {
+            StageSlot::Planning => Some("技术方案"),
+            StageSlot::Critic => Some(StageSlot::Critic.label()),
+            StageSlot::Implement => Some(StageSlot::Implement.label()),
+        }
+    }
+}
+
+/// 校验终端阶段标签是否兼容目标派发阶段（无标签终端放行，跨阶段已打标终端禁止直连）
+pub fn is_terminal_compatible_with_target_phase(
+    term_phase_tag: Option<&str>,
+    slot: StageSlot,
+    target_phase_tag: Option<&str>,
+) -> bool {
+    let Some(term_tag) = term_phase_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Some(target) = target_phase_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_requirement_phase_tag(Some(target)) {
+            return is_requirement_phase_tag(Some(term_tag));
+        }
+        if let Some(target_slot) = StageSlot::from_tag(target) {
+            return StageSlot::from_tag(term_tag) == Some(target_slot);
+        }
+        return term_tag.eq_ignore_ascii_case(target);
+    }
+    StageSlot::from_tag(term_tag) == Some(slot)
+}
+
+/// 迁移存量旧 `"planning"` 会话阶段标签（严禁读取 `custom_title`，仅对 `auto_titled == true` 按受信任前缀判定）
+///
+/// 返回 `true` 表示字段已修改并需要落盘。
+pub fn normalize_legacy_phase_tag(
+    phase_tag: &mut Option<String>,
+    phase_tag_migrated: &mut bool,
+    auto_titled: bool,
+    session_title: Option<&str>,
+) -> bool {
+    if *phase_tag_migrated {
+        return false;
+    }
+    let is_legacy_planning = phase_tag
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("planning"));
+    if !is_legacy_planning {
+        return false;
+    }
+    let prefix = if auto_titled {
+        session_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|title| {
+                title
+                    .split_once(" · ")
+                    .map(|(p, _)| p)
+                    .unwrap_or(title)
+                    .trim()
+            })
+    } else {
+        None
+    };
+    match prefix {
+        Some(
+            "需求孵化"
+            | "需求提案"
+            | "需求探索"
+            | "影响探索"
+            | "需求修订"
+            | "修订提案"
+            | "提案定稿"
+            | "需求定稿",
+        ) => {
+            *phase_tag = Some(REQUIREMENT_PHASE_TAG.to_string());
+        }
+        Some(
+            "方案规划"
+            | "技术方案"
+            | "增量重算"
+            | "方案设计"
+            | "方案修订"
+            | "Bug 方案修订",
+        ) => {
+            *phase_tag = Some(StageSlot::Planning.as_tag().to_string());
+        }
+        _ => {
+            *phase_tag = None;
+        }
+    }
+    *phase_tag_migrated = true;
+    true
 }
 
 /// 变更专属代码审查会话 `phase_tag` 前缀（与 `StageSlot` 严格隔离）
@@ -1060,6 +1365,19 @@ pub fn merge_openspec_tasks_with_revision_ex(
     current_revision: u32,
     external_code_review: bool,
 ) -> MergeTasksOutcome {
+    merge_openspec_tasks_with_review_reservation(
+        md_tasks, overlay, default_reviewer, current_revision, external_code_review, |_, _| true,
+    )
+}
+
+pub(crate) fn merge_openspec_tasks_with_review_reservation(
+    md_tasks: &[OpenSpecTaskItem],
+    overlay: &mut FlowRuntimeOverlay,
+    default_reviewer: Option<&str>,
+    current_revision: u32,
+    external_code_review: bool,
+    mut reserve_review: impl FnMut(&str, Option<&str>) -> bool,
+) -> MergeTasksOutcome {
     let mut old_by_key: HashMap<String, FlowTask> = HashMap::new();
     let mut old_by_norm: HashMap<String, String> = HashMap::new();
     let mut changed = false;
@@ -1085,6 +1403,12 @@ pub fn merge_openspec_tasks_with_revision_ex(
 
         let mut task = if let Some(mut prev) = matched {
             if prev.key != md.task_key || prev.group != md.group || prev.title != md.text {
+                if prev.review_dispatch_state != ReviewDispatchState::Idle
+                    || prev.active_review_dispatch_id.is_some()
+                {
+                    prev.clear_review_dispatch();
+                    prev.reviewer = None;
+                }
                 changed = true;
             }
             prev.key = md.task_key.clone();
@@ -1124,35 +1448,36 @@ pub fn merge_openspec_tasks_with_revision_ex(
                     .map(|r| r.trim().trim_start_matches('@'))
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                if !is_manual
+                let reviewer_conflict = !is_manual
                     && clean_assignee.is_some()
-                    && clean_prev_reviewer == clean_assignee
-                {
-                    prev.reviewer = None;
-                    prev.clear_review_dispatch();
-                    changed = true;
-                }
+                    && clean_prev_reviewer == clean_assignee;
                 let clean_default_rev = default_reviewer
                     .map(|r| r.trim().trim_start_matches('@'))
                     .filter(|s| !s.is_empty());
                 let effective_rev = if is_manual {
                     None
                 } else {
-                    prev.reviewer
-                        .as_deref()
-                        .map(|r| r.trim().trim_start_matches('@'))
-                        .filter(|s| !s.is_empty())
+                    clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict)
                         .or(clean_default_rev)
                 };
                 let independent_rev =
                     effective_rev.filter(|r| clean_assignee.as_deref() != Some(*r));
                 let has_review_gate =
                     !is_manual && (external_code_review || independent_rev.is_some());
+                if has_review_gate && prev.status != SwarmTaskStatus::Review
+                    && external_code_review
+                    && !reserve_review(&prev.key, clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict))
+                {
+                    revert_done_keys.push(prev.key.clone());
+                    next_tasks.push(prev);
+                    continue;
+                }
+                if reviewer_conflict {
+                    prev.reviewer = None;
+                    prev.clear_review_dispatch();
+                    changed = true;
+                }
                 if !is_manual && prev.status == SwarmTaskStatus::Review {
-                    if prev.reviewer.is_none() && independent_rev.is_some() {
-                        prev.reviewer = independent_rev.map(str::to_string);
-                        changed = true;
-                    }
                     if prev.stop_hook_hint {
                         prev.stop_hook_hint = false;
                         changed = true;
@@ -1160,7 +1485,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
                     revert_done_keys.push(prev.key.clone());
                 } else if has_review_gate {
                     prev.status = SwarmTaskStatus::Review;
-                    prev.reviewer = independent_rev.map(str::to_string);
+                    prev.reviewer = None;
                     prev.clear_review_dispatch();
                     prev.stop_hook_hint = false;
                     prev.updated_at = now;
@@ -1215,6 +1540,9 @@ pub fn merge_openspec_tasks_with_revision_ex(
                 active_review_dispatch_id: None,
                 review_dispatch_actor: None,
                 review_dispatch_note: String::new(),
+                submitted_files: Vec::new(),
+                submitted_commits: Vec::new(),
+                base_head_commits: HashMap::new(),
             };
             if !is_manual_acceptance_task(&t)
                 && let Some(rev) = default_reviewer
@@ -1226,6 +1554,7 @@ pub fn merge_openspec_tasks_with_revision_ex(
             t
         };
         if task.reviewer.is_none()
+            && !(task.status == SwarmTaskStatus::Review && !task.review_delivered)
             && !is_manual_acceptance_task(&task)
             && let Some(rev) = default_reviewer
                 .map(|r| r.trim().trim_start_matches('@'))
@@ -1479,6 +1808,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         };
         assert!(check_claim_conflict(&doing_task, "claude-1").is_some());
         assert!(check_claim_conflict(&doing_task, "codex-1").is_none());
@@ -1509,6 +1841,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         });
         overlay.tasks.push(FlowTask {
             key: "STAGE-critic".to_string(),
@@ -1532,6 +1867,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         });
 
         let md = vec![mk_md("1.1", "1.1 真实任务", false)];
@@ -1566,6 +1904,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         });
         assert!(merge_openspec_tasks(&[], &mut overlay, None));
         assert!(overlay.tasks.is_empty());
@@ -1899,6 +2240,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         };
         let mk_bug = || BugRecord {
             id: 1,
@@ -2011,6 +2355,9 @@ mod tests {
             active_review_dispatch_id: None,
             review_dispatch_actor: None,
             review_dispatch_note: String::new(),
+            submitted_files: Vec::new(),
+            submitted_commits: Vec::new(),
+            base_head_commits: HashMap::new(),
         };
 
         assert!(is_manual_acceptance_task(&mk_task(
@@ -2064,6 +2411,9 @@ mod tests {
                     active_review_dispatch_id: None,
                     review_dispatch_actor: None,
                     review_dispatch_note: String::new(),
+                    submitted_files: Vec::new(),
+                    submitted_commits: Vec::new(),
+                    base_head_commits: HashMap::new(),
                 }
             };
 
@@ -2197,7 +2547,7 @@ mod tests {
         assert_eq!(outcome.newly_intercepted, vec!["1.1".to_string()]);
         assert_eq!(outcome.revert_done_keys, vec!["1.1".to_string()]);
         assert_eq!(overlay.tasks[0].status, SwarmTaskStatus::Review);
-        assert_eq!(overlay.tasks[0].reviewer.as_deref(), Some("rev-1"));
+        assert_eq!(overlay.tasks[0].reviewer, None);
         assert!(!overlay.tasks[0].review_delivered);
         assert_eq!(overlay.tasks[0].history.len(), 1);
         assert_eq!(overlay.tasks[0].history[0].kind, "md_checked_pending_review");
@@ -2207,7 +2557,9 @@ mod tests {
         assert_eq!(overlay.tasks[2].reviewer, None);
 
         // 2. 二次合并幂等：1.1 保持 Review 不穿透 Done、不重复追加事件、无变更返回 false，但仍纳入 revert_done_keys
+        overlay.tasks[0].reviewer = Some("rev-1".to_string());
         overlay.tasks[0].review_delivered = true;
+        overlay.tasks[0].active_review_dispatch_id = Some("x".into());
         let outcome_2 =
             merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
         assert!(!outcome_2.changed);
