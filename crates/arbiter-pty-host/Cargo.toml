@@ -1,0 +1,16 @@
+[package]
+name = "arbiter-pty-host"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "arbiter-pty-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+arbiter-workspace.workspace = true
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

@@ -1,0 +1,1776 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{OnceLock, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::models::{is_valid_cli_model_id, load_model_cache};
+use crate::provider::{collect_search_paths, resolve_executable_in_env};
+use crate::sessions::{run_sqlite_json, user_home_dir};
+
+#[derive(Debug, Clone, Default)]
+pub struct QuotaWindowItem {
+    pub name: String,
+    pub used_percent: f64,
+    pub remaining_percent: f64,
+    pub display: Option<String>,
+    pub used_display: Option<String>,
+    pub remaining_display: Option<String>,
+    pub window_duration_secs: Option<u64>,
+    pub resets_at_unix: Option<u64>,
+    pub resets_at_label: Option<String>,
+    pub is_aside: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentQuotaCard {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub is_installed_agent: bool,
+    pub queried: bool,
+    pub queried_at_unix: Option<u64>,
+    pub route_label: Option<String>,
+    pub user_label: Option<String>,
+    pub plan_label: Option<String>,
+    pub balance_label: Option<String>,
+    pub reset_cards: Option<u32>,
+    pub windows: Vec<QuotaWindowItem>,
+    pub note: Option<String>,
+    pub is_error: bool,
+    pub refresh_key: Option<String>,
+}
+
+fn file_mtime(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 将常见 RFC3339 时间戳（YYYY-MM-DDTHH:MM:SSZ）转换为 UNIX 秒
+pub(crate) fn parse_rfc3339_unix(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+
+    // Howard Hinnant civil-from-days inverse
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    (secs >= 0).then_some(secs as u64)
+}
+
+fn base64_decode_standard(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks_exact(4) {
+        let a = decode_val(chunk[0])?;
+        let b = decode_val(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            0
+        } else {
+            decode_val(chunk[2])?
+        };
+        let d = if chunk[3] == b'=' {
+            0
+        } else {
+            decode_val(chunk[3])?
+        };
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            out.push((b << 4) | (c >> 2));
+        }
+        if chunk[3] != b'=' {
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_password(service: &str, account: Option<&str>) -> Option<String> {
+    let mut cmd = Command::new("security");
+    cmd.arg("find-generic-password").arg("-s").arg(service);
+    if let Some(acct) = account {
+        cmd.arg("-a").arg(acct);
+    }
+    cmd.arg("-w")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_macos_keychain_password(_service: &str, _account: Option<&str>) -> Option<String> {
+    None
+}
+
+fn find_magpie_bin_opt() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mac_app = PathBuf::from("/Applications/magpie.app/Contents/MacOS/magpie");
+        if mac_app.is_file() {
+            return Some(mac_app);
+        }
+    }
+    resolve_executable_in_env("magpie")
+}
+
+pub fn format_reset_unix_cst(resets_at_secs: u64, now_secs: u64) -> String {
+    let cst_secs = (resets_at_secs + 8 * 3600) as i64;
+    let total_days = cst_secs.div_euclid(86_400);
+    let rem_secs = cst_secs.rem_euclid(86_400);
+    let hh = rem_secs / 3600;
+    let mm = (rem_secs % 3600) / 60;
+
+    let (_, m, d) = civil_from_unix_day(total_days);
+
+    let base = format!("{m:02}-{d:02} {hh:02}:{mm:02} 重置");
+    if resets_at_secs > now_secs {
+        let diff = resets_at_secs - now_secs;
+        if diff >= 86_400 {
+            format!(
+                "{base} (剩余 {}天{}小时)",
+                diff / 86_400,
+                (diff % 86_400) / 3600
+            )
+        } else if diff >= 3600 {
+            format!("{base} (剩余 {}小时{}分)", diff / 3600, (diff % 3600) / 60)
+        } else {
+            format!("{base} (剩余 {}分钟)", (diff / 60).max(1))
+        }
+    } else {
+        base
+    }
+}
+
+fn civil_from_unix_day(day: i64) -> (i64, i64, i64) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let date = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, date)
+}
+
+fn format_balance_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((num_part, rest)) = trimmed.split_once(' ')
+        && let Ok(f) = num_part.parse::<f64>()
+    {
+        return if (f.fract()).abs() < 1e-6 {
+            format!("{} {rest}", f as i64)
+        } else {
+            format!("{f:.2} {rest}")
+        };
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        return if (f.fract()).abs() < 1e-6 {
+            format!("{} credits", f as i64)
+        } else {
+            format!("{f:.2} credits")
+        };
+    }
+    trimmed.to_string()
+}
+
+/// 通过官方 `codex app-server` JSON-RPC 获取实时额度与账号套餐（带 4 秒超时）
+fn query_codex_app_server_quota(now_secs: u64) -> Option<AgentQuotaCard> {
+    let bin = resolve_executable_in_env("codex")?;
+    let mut cmd = Command::new(bin);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
+        cmd.env("PATH", joined);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().flatten() {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let init_req = format!(
+        "{}\n",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "arbiter",
+                    "version": arbiter_workspace::CURRENT_VERSION,
+                }
+            }
+        })
+    );
+    if stdin.write_all(init_req.as_bytes()).is_err() || stdin.flush().is_err() {
+        let _ = child.kill();
+        return None;
+    }
+
+    let start = Instant::now();
+    let timeout = Duration::from_secs(4);
+    let mut init_ok = false;
+    while start.elapsed() < timeout {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(120))
+            && v.get("id").and_then(|x| x.as_i64()) == Some(1)
+        {
+            init_ok = true;
+            break;
+        }
+    }
+    if !init_ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let query_reqs = concat!(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"account/rateLimits/read\",\"params\":null}\n"
+    );
+    let _ = stdin.write_all(query_reqs.as_bytes());
+    let _ = stdin.flush();
+
+    let mut acct_res: Option<Value> = None;
+    let mut rate_res: Option<Value> = None;
+    while start.elapsed() < timeout && (acct_res.is_none() || rate_res.is_none()) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(120)) {
+            match v.get("id").and_then(|x| x.as_i64()) {
+                Some(2) => acct_res = v.get("result").cloned(),
+                Some(3) => rate_res = v.get("result").cloned(),
+                _ => {}
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let rate = rate_res?;
+    let mut card = AgentQuotaCard {
+        agent_id: "codex".to_string(),
+        agent_name: "OpenAI Codex CLI".to_string(),
+        is_installed_agent: true,
+        refresh_key: Some("codex".to_string()),
+        ..Default::default()
+    };
+
+    if let Some(acct) = acct_res.as_ref().and_then(|r| r.get("account")) {
+        card.user_label = acct
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        card.plan_label = acct
+            .get("planType")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
+
+    if let Some(rl) = rate.get("rateLimits") {
+        if card.plan_label.is_none() {
+            card.plan_label = rl
+                .get("planType")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        parse_codex_rl_windows(rl, &mut card, now_secs);
+    }
+    if let Some(cnt) = rate
+        .get("rateLimitResetCredits")
+        .and_then(|r| r.get("availableCount"))
+        .and_then(|v| v.as_u64())
+    {
+        card.reset_cards = Some(cnt as u32);
+    }
+    Some(card)
+}
+
+fn parse_codex_rl_windows(rl: &Value, card: &mut AgentQuotaCard, now_secs: u64) {
+    for (field, default_name, is_aside) in [
+        ("primary", "主限额窗口", false),
+        ("secondary", "辅助限额窗口", true),
+    ] {
+        let Some(win) = rl.get(field).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let used = win
+            .get("usedPercent")
+            .or_else(|| win.get("used_percent"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
+        let remaining = (100.0 - used).clamp(0.0, 100.0);
+        let mins = win
+            .get("windowDurationMins")
+            .or_else(|| win.get("window_minutes"))
+            .and_then(|v| v.as_u64());
+        let name = match mins {
+            Some(10080) => "7 天限额".to_string(),
+            Some(300) => "5 小时限额".to_string(),
+            Some(m) if m >= 1440 => format!("{} 天限额", m / 1440),
+            Some(m) if m >= 60 => format!("{} 小时限额", m / 60),
+            _ => default_name.to_string(),
+        };
+        let resets_raw = win
+            .get("resetsAt")
+            .or_else(|| win.get("resets_at"))
+            .and_then(|v| v.as_u64());
+        let resets_at_unix = resets_raw.filter(|&ts| ts > 86_400);
+        let resets_at_label = resets_raw.map(|ts| format_reset_unix_cst(ts, now_secs));
+        let window_duration_secs = mins.filter(|&m| m > 0).map(|m| m * 60);
+        card.windows.push(QuotaWindowItem {
+            name,
+            used_percent: used,
+            remaining_percent: remaining,
+            display: None,
+            resets_at_unix,
+            window_duration_secs,
+            resets_at_label,
+            is_aside,
+            ..Default::default()
+        });
+    }
+    if let Some(credits) = rl.get("credits").filter(|v| v.is_object())
+        && let Some(bal) = credits.get("balance").and_then(|v| v.as_str())
+    {
+        card.balance_label = Some(format_balance_string(bal));
+    }
+}
+
+/// 从最近 Codex rollout JSONL 回退读取 rate_limits 快照
+fn collect_codex_rollout_quota_fallback(home: &Path, now_secs: u64) -> Option<AgentQuotaCard> {
+    let sessions_dir = home.join(".codex").join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut jsonls: Vec<(u64, PathBuf)> = Vec::new();
+    collect_recent_jsonl_files(&sessions_dir, &mut jsonls, 0);
+    jsonls.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in jsonls.into_iter().take(3) {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in raw.lines().rev() {
+            if !line.contains("rate_limits") {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(line)
+                && let Some(rl) = val.get("payload").and_then(|p| p.get("rate_limits"))
+                && rl.is_object()
+            {
+                let mut card = AgentQuotaCard {
+                    agent_id: "codex".to_string(),
+                    agent_name: "OpenAI Codex CLI".to_string(),
+                    is_installed_agent: true,
+                    plan_label: rl
+                        .get("plan_type")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    note: Some("来自最近本地会话速率快照".to_string()),
+                    refresh_key: Some("codex".to_string()),
+                    ..Default::default()
+                };
+                parse_codex_rl_windows(rl, &mut card, now_secs);
+                if !card.windows.is_empty() || card.balance_label.is_some() {
+                    return Some(card);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_recent_jsonl_files(dir: &Path, out: &mut Vec<(u64, PathBuf)>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_recent_jsonl_files(&p, out, depth + 1);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+            out.push((file_mtime(&p), p));
+        }
+    }
+}
+
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn read_native_claude_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".claude").join("settings.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    non_empty_trimmed(val.get("model"))
+        .or_else(|| non_empty_trimmed(val.get("env").and_then(|e| e.get("ANTHROPIC_MODEL"))))
+        .map(str::to_string)
+}
+
+fn read_native_claude_meta(home: &Path) -> (Option<String>, Option<String>) {
+    let mut route = None;
+    if let Ok(raw) = fs::read_to_string(home.join(".claude").join("settings.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        let model = non_empty_trimmed(val.get("model"));
+        let base_host = val
+            .get("env")
+            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+            .and_then(|v| v.as_str())
+            .and_then(|u| u.split("//").nth(1))
+            .and_then(|s| s.split('/').next());
+        route = match (model, base_host) {
+            (Some(m), Some(h)) => Some(format!("{m} · {h}")),
+            (Some(m), None) => Some(m.to_string()),
+            (None, Some(h)) => Some(format!("自定义端点 · {h}")),
+            _ => None,
+        };
+    }
+
+    let mut plan = None;
+    let creds_json = fs::read_to_string(home.join(".claude").join(".credentials.json"))
+        .ok()
+        .or_else(|| read_macos_keychain_password("Claude Code-credentials", None));
+    if let Some(raw) = creds_json
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(oauth) = val.get("claudeAiOauth")
+    {
+        plan = non_empty_trimmed(oauth.get("subscriptionType")).map(str::to_string);
+    }
+    (route, plan)
+}
+
+fn read_native_agy_raw_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+    )
+    .ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    non_empty_trimmed(val.get("model"))
+        .or_else(|| {
+            val.get("model").and_then(|m| {
+                non_empty_trimmed(m.get("id"))
+                    .or_else(|| non_empty_trimmed(m.get("model")))
+                    .or_else(|| non_empty_trimmed(m.get("name")))
+            })
+        })
+        .map(str::to_string)
+}
+
+fn resolve_agy_display_name_to_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_valid_cli_model_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let cache = load_model_cache();
+    if let Some(entry) = cache.entries.get("agy")
+        && let Some(matched) = entry.models.iter().find(|m| {
+            m.name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(trimmed))
+                && is_valid_cli_model_id(&m.id)
+        })
+    {
+        return Some(matched.id.clone());
+    }
+    let known_id = match trimmed.to_ascii_lowercase().as_str() {
+        "orchestrator (neon)" => Some("gemini-pro-orchestrator-neon"),
+        "orchestrator (carbon)" => Some("gemini-pro-orchestrator"),
+        "orchestrator (argon)" => Some("gemini-pro-orchestrator-argon"),
+        _ => None,
+    };
+    known_id
+        .filter(|id| is_valid_cli_model_id(id))
+        .map(str::to_string)
+}
+
+fn read_native_agy_route(home: &Path) -> Option<String> {
+    read_native_agy_raw_model(home).and_then(|raw| resolve_agy_display_name_to_model_id(&raw))
+}
+
+fn read_native_codex_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_native_agy_meta(home: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let agy_dir = home.join(".gemini").join("antigravity-cli");
+    let route = read_native_agy_route(home).or_else(|| read_native_agy_raw_model(home));
+    let mut user = None;
+    let mut plan = None;
+
+    if let Some(raw) = read_macos_keychain_password("gemini", Some("antigravity"))
+        .or_else(|| read_macos_keychain_password("gemini", None))
+    {
+        let json_str = if let Some(b64) = raw.strip_prefix("go-keyring-base64:") {
+            base64_decode_standard(b64).and_then(|bytes| String::from_utf8(bytes).ok())
+        } else {
+            Some(raw)
+        };
+        if let Some(s) = json_str
+            && let Ok(val) = serde_json::from_str::<Value>(&s)
+        {
+            user = val
+                .get("id_token_email")
+                .or_else(|| val.get("email"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    if user.is_none()
+        && let Ok(raw) = fs::read_to_string(agy_dir.join("oauth_creds.json"))
+            .or_else(|_| fs::read_to_string(home.join(".gemini").join("oauth_creds.json")))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        user = val
+            .get("email")
+            .or_else(|| val.get("account_email"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    if user.is_none()
+        && let Ok(raw) = fs::read_to_string(home.join(".gemini").join("google_accounts.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        user = val
+            .get("active")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                val.get("old")
+                    .and_then(|a| a.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    if let Some(magpie) = find_magpie_bin_opt()
+        && let Ok(out) = Command::new(magpie)
+            .args(["accounts", "agy-cli", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
+        && let Some(first) = val.as_array().and_then(|a| a.first())
+    {
+        if user.is_none() {
+            user = first
+                .get("user")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        plan = first
+            .get("plan")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    if plan.is_none() && (user.is_some() || agy_dir.join("oauth_creds.json").is_file()) {
+        plan = Some("Google AI / Antigravity".to_string());
+    }
+    (route, user, plan)
+}
+
+fn extract_first_nonempty_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn read_native_grok_token(home: &Path) -> Option<String> {
+    let auth_path = home.join(".grok").join("auth.json");
+    if let Ok(raw) = fs::read_to_string(&auth_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        let keys = ["key", "accessToken", "access_token", "token", "apiKey"];
+        if let Some(tok) = extract_first_nonempty_str(&val, &keys) {
+            return Some(tok);
+        }
+        if let Some(map) = val.as_object() {
+            for sub in map.values() {
+                if sub.is_object()
+                    && let Some(tok) = extract_first_nonempty_str(sub, &keys)
+                {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    std::env::var("XAI_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_native_grok_meta(home: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let auth_path = home.join(".grok").join("auth.json");
+    let mut user = None;
+    let mut plan = None;
+    if let Ok(raw) = fs::read_to_string(&auth_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        user = extract_first_nonempty_str(&val, &["email", "username", "handle"]);
+        plan = extract_first_nonempty_str(&val, &["plan", "tier"]);
+        let mut has_nested_account = false;
+        if let Some(map) = val.as_object() {
+            for sub in map.values() {
+                if !sub.is_object() {
+                    continue;
+                }
+                has_nested_account = true;
+                if user.is_none() {
+                    user = extract_first_nonempty_str(sub, &["email", "username", "handle"]);
+                }
+                if plan.is_none() {
+                    plan = extract_first_nonempty_str(sub, &["plan", "tier"]);
+                }
+            }
+        }
+        if plan.is_none() && (user.is_some() || has_nested_account) {
+            plan = Some("SuperGrok / X Auth".to_string());
+        }
+    }
+    let route = if std::env::var_os("XAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+        Some("XAI_API_KEY".to_string())
+    } else {
+        None
+    };
+    (route, user, plan)
+}
+
+fn read_native_cursor_model(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".cursor").join("cli-config.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    non_empty_trimmed(
+        val.get("model")
+            .and_then(|m| m.get("modelId").or_else(|| m.get("displayName")).or(Some(m)))
+            .or_else(|| val.get("selectedModel").and_then(|m| m.get("modelId"))),
+    )
+    .filter(|s| *s != "default")
+    .map(str::to_string)
+}
+
+fn read_native_hermes_model(home: &Path) -> Option<String> {
+    let hermes_home = std::env::var_os("HERMES_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".hermes"));
+    let raw = fs::read_to_string(hermes_home.join("config.yaml")).ok()?;
+    let config = crate::models::parse_hermes_yaml(&raw).ok()?;
+    let model = config.get("model")?;
+    non_empty_trimmed(model.get("default"))
+        .or_else(|| non_empty_trimmed(model.get("model")))
+        .map(str::to_string)
+}
+
+const NATIVE_MODEL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type NativeModelCacheMap = HashMap<String, (Instant, Option<String>)>;
+
+static NATIVE_MODEL_CACHE: OnceLock<RwLock<NativeModelCacheMap>> = OnceLock::new();
+
+fn native_model_cache_store() -> &'static RwLock<NativeModelCacheMap> {
+    NATIVE_MODEL_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn detect_native_default_model_in_home(provider_id: &str, home: &Path) -> Option<String> {
+    let candidate = match provider_id.trim() {
+        "claude" => read_native_claude_model(home),
+        "agy" => read_native_agy_route(home),
+        "codex" => read_native_codex_model(home),
+        "cursor-agent" => read_native_cursor_model(home),
+        "hermes" => read_native_hermes_model(home),
+        _ => None,
+    };
+    candidate.filter(|id| is_valid_cli_model_id(id))
+}
+
+fn detect_native_default_model_cached_with(
+    cache: &RwLock<NativeModelCacheMap>,
+    provider_id: &str,
+    resolve_home: impl FnOnce() -> Option<PathBuf>,
+    now: Instant,
+    ttl: Duration,
+) -> Option<String> {
+    let key = provider_id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(guard) = cache.read()
+        && let Some((cached_at, model)) = guard.get(key)
+        && now.saturating_duration_since(*cached_at) < ttl
+    {
+        return model.clone();
+    }
+    let detected = resolve_home().and_then(|home| detect_native_default_model_in_home(key, &home));
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(key.to_string(), (now, detected.clone()));
+    }
+    detected
+}
+
+/// 只读探测指定 CLI Provider 在本机原生配置文件中的默认模型名（纯模型名，含 30 秒 TTL 内存缓存）
+pub fn detect_native_default_model(provider_id: &str) -> Option<String> {
+    detect_native_default_model_cached_with(
+        native_model_cache_store(),
+        provider_id,
+        user_home_dir,
+        Instant::now(),
+        NATIVE_MODEL_CACHE_TTL,
+    )
+}
+
+fn read_native_cursor_meta(home: &Path) -> (Option<String>, Option<String>) {
+    let mut route = None;
+    let mut user = None;
+    if let Ok(raw) = fs::read_to_string(home.join(".cursor").join("cli-config.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        route = val
+            .get("model")
+            .and_then(|m| {
+                m.get("displayName")
+                    .or_else(|| m.get("modelId"))
+                    .or(Some(m))
+            })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(str::to_string)
+            .or_else(|| {
+                val.get("selectedModel")
+                    .and_then(|m| m.get("modelId"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| if s == "default" { "Auto" } else { s })
+                    .map(str::to_string)
+            });
+        user = val
+            .get("authInfo")
+            .and_then(|a| a.get("email"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    (route, user)
+}
+
+fn cursor_vscdb_path(home: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        return Some(
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(
+            home.join(".config")
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb"),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("Cursor")
+                    .join("User")
+                    .join("globalStorage")
+                    .join("state.vscdb"),
+            );
+        }
+        return None;
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn read_cursor_access_token(home: &Path) -> Option<String> {
+    read_macos_keychain_password("cursor-access-token", None).or_else(|| {
+        let db = cursor_vscdb_path(home)?;
+        if !db.is_file() {
+            return None;
+        }
+        let rows = run_sqlite_json(
+            &db,
+            "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1;",
+        )?;
+        rows.first()
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn parse_cursor_millis_ts(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    let ms = v
+        .as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    Some(if ms > 10_000_000_000 { ms / 1000 } else { ms })
+}
+
+fn run_curl_json(
+    url: &str,
+    method: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Option<(u16, Value)> {
+    let curl_bin = resolve_executable_in_env("curl").unwrap_or_else(|| PathBuf::from("curl"));
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-sS",
+        "-X",
+        method,
+        "--max-time",
+        &timeout_secs.to_string(),
+        "-w",
+        "\n%{http_code}",
+    ]);
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    if let Some(b) = body {
+        cmd.arg("-d").arg(b);
+    }
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (json_part, code_str) = raw.rsplit_once('\n')?;
+    let status = code_str.trim().parse::<u16>().ok()?;
+    let val = serde_json::from_str::<Value>(json_part.trim()).unwrap_or(Value::Null);
+    Some((status, val))
+}
+
+/// 参考 magpie 实现：按需请求 Cursor 账单接口获取套餐与周期用量
+fn query_cursor_live_quota(card: &mut AgentQuotaCard, token: &str, now_secs: u64) -> Result<(), u16> {
+    let headers = [
+        ("Authorization", format!("Bearer {token}")),
+        ("Connect-Protocol-Version", "1".to_string()),
+        ("Content-Type", "application/json".to_string()),
+    ];
+
+    if let Some((200, plan_resp)) = run_curl_json(
+        "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo",
+        "POST",
+        &headers,
+        Some("{}"),
+        6,
+    ) && let Some(info) = plan_resp.get("planInfo")
+    {
+        let pname = info.get("planName").and_then(|v| v.as_str()).map(str::trim);
+        let price = info.get("price").and_then(|v| v.as_str()).map(str::trim);
+        card.plan_label = match (pname, price) {
+            (Some(n), Some(p)) if !n.is_empty() && !p.is_empty() => Some(format!("{n} ({p})")),
+            (Some(n), _) if !n.is_empty() => Some(n.to_string()),
+            _ => card.plan_label.clone(),
+        };
+    }
+
+    let Some((status, usage)) = run_curl_json(
+        "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+        "POST",
+        &headers,
+        Some("{}"),
+        6,
+    ) else {
+        return Err(0);
+    };
+    if status != 200 {
+        return Err(status);
+    }
+
+    let cycle_end = parse_cursor_millis_ts(usage.get("billingCycleEnd"));
+    let resets_at_unix = cycle_end.filter(|&ts| ts > 86_400);
+    let resets_at_label = cycle_end.map(|ts| format_reset_unix_cst(ts, now_secs));
+    let cycle_start =
+        parse_cursor_millis_ts(usage.get("billingCycleStart")).filter(|&ts| ts > 86_400);
+    let window_duration_secs = match (cycle_start, resets_at_unix) {
+        (Some(start), Some(end)) if end > start => Some(end - start),
+        _ => None,
+    };
+
+    if let Some(pu) = usage.get("planUsage") {
+        let remaining_cents = pu.get("remaining").and_then(|v| v.as_f64());
+        let limit_cents = pu.get("limit").and_then(|v| v.as_f64());
+        let tot_used = pu
+            .get("totalPercentUsed")
+            .and_then(|v| v.as_f64())
+            .or_else(|| match (remaining_cents, limit_cents) {
+                (Some(rem), Some(lim)) if lim > 0.0 => Some(((lim - rem) / lim) * 100.0),
+                _ => None,
+            });
+        if let Some(raw_used) = tot_used {
+            let used = raw_used.clamp(0.0, 100.0);
+            let (used_display, remaining_display) = match (remaining_cents, limit_cents) {
+                (Some(rem), Some(lim)) if lim > 0.0 => (
+                    Some(format!(
+                        "已用 ${:.2} / ${:.2}",
+                        ((lim - rem).max(0.0)) / 100.0,
+                        lim / 100.0
+                    )),
+                    Some(format!(
+                        "余 ${:.2} / ${:.2}",
+                        (rem.max(0.0)) / 100.0,
+                        lim / 100.0
+                    )),
+                ),
+                _ => (None, None),
+            };
+            card.windows.push(QuotaWindowItem {
+                name: "套餐总用量 (Total)".to_string(),
+                used_percent: used,
+                remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+                display: remaining_display.clone(),
+                used_display,
+                remaining_display,
+                window_duration_secs,
+                resets_at_unix,
+                resets_at_label: resets_at_label.clone(),
+                is_aside: false,
+            });
+        }
+        if let Some(auto_used) = pu.get("autoPercentUsed").and_then(|v| v.as_f64()) {
+            let used = auto_used.clamp(0.0, 100.0);
+            card.windows.push(QuotaWindowItem {
+                name: "Cursor Auto 模型".to_string(),
+                used_percent: used,
+                remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+                display: None,
+                resets_at_label: resets_at_label.clone(),
+                window_duration_secs,
+                resets_at_unix,
+                is_aside: false,
+                ..Default::default()
+            });
+        }
+        if let Some(api_used) = pu.get("apiPercentUsed").and_then(|v| v.as_f64()) {
+            let used = api_used.clamp(0.0, 100.0);
+            card.windows.push(QuotaWindowItem {
+                name: "API / 其他模型".to_string(),
+                used_percent: used,
+                remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+                display: None,
+                resets_at_label: resets_at_label.clone(),
+                window_duration_secs,
+                resets_at_unix,
+                is_aside: true,
+                ..Default::default()
+            });
+        }
+        if let Some(bonus_cents) = pu.get("bonusSpend").and_then(|v| v.as_u64())
+            && bonus_cents > 0
+        {
+            card.balance_label = Some(format!("赠送额度 +${:.2}", bonus_cents as f64 / 100.0));
+        }
+    }
+
+    if let Some(sl) = usage.get("spendLimitUsage")
+        && let (Some(rem), Some(lim)) = (
+            sl.get("individualRemaining").and_then(|v| v.as_f64()),
+            sl.get("individualLimit").and_then(|v| v.as_f64()),
+        )
+        && lim > 0.0
+    {
+        let used = (((lim - rem) / lim) * 100.0).clamp(0.0, 100.0);
+        let used_display = Some(format!(
+            "已用 ${:.2} / ${:.2}",
+            ((lim - rem).max(0.0)) / 100.0,
+            lim / 100.0
+        ));
+        let remaining_display = Some(format!(
+            "余 ${:.2} / ${:.2}",
+            (rem.max(0.0)) / 100.0,
+            lim / 100.0
+        ));
+        card.windows.push(QuotaWindowItem {
+            name: "个人消费上限 (Spend Limit)".to_string(),
+            used_percent: used,
+            remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+            display: remaining_display.clone(),
+            used_display,
+            remaining_display,
+            window_duration_secs,
+            resets_at_unix,
+            resets_at_label,
+            is_aside: true,
+        });
+    }
+
+    if let Some(msg) = usage
+        .get("displayMessage")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card.note = Some(format!("{msg}（仅点击刷新按需查询）"));
+    } else {
+        card.note = Some("已通过 Cursor 账单接口获取当前周期用量（仅点击刷新按需查询）".to_string());
+    }
+    Ok(())
+}
+
+/// 参考 magpie 实现：按需请求 Grok 官方 `cli-chat-proxy` 账单接口
+fn query_grok_live_quota(card: &mut AgentQuotaCard, token: &str, now_secs: u64) -> Result<(), u16> {
+    let headers = [
+        ("Authorization", format!("Bearer {token}")),
+        ("Accept", "application/json".to_string()),
+        ("x-grok-client-version", "1.0.98".to_string()),
+    ];
+    let Some((status, resp)) = run_curl_json(
+        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
+        "GET",
+        &headers,
+        None,
+        6,
+    ) else {
+        return Err(0);
+    };
+    if status != 200 {
+        return Err(status);
+    }
+
+    let cfg = resp.get("config").unwrap_or(&resp);
+    if let Some(tier) = extract_first_nonempty_str(cfg, &["subscription_tier", "subscriptionTier"]) {
+        card.plan_label = Some(tier);
+    }
+
+    let period_obj = cfg.get("currentPeriod");
+    let period_type = period_obj
+        .and_then(|p| p.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let period_name = match period_type {
+        "USAGE_PERIOD_TYPE_WEEKLY" => "当前周额度",
+        "USAGE_PERIOD_TYPE_MONTHLY" => "当前月额度",
+        "USAGE_PERIOD_TYPE_DAILY" => "当前日额度",
+        _ => "当前周期额度",
+    };
+
+    let end_iso = period_obj
+        .and_then(|p| p.get("end"))
+        .and_then(|v| v.as_str())
+        .or_else(|| cfg.get("billingPeriodEnd").and_then(|v| v.as_str()));
+    let resets_at_unix = end_iso
+        .and_then(parse_rfc3339_unix)
+        .filter(|&ts| ts > 86_400);
+    let resets_at_label = resets_at_unix.map(|ts| format_reset_unix_cst(ts, now_secs));
+    let start_unix = period_obj
+        .and_then(|p| p.get("start"))
+        .and_then(|v| v.as_str())
+        .or_else(|| cfg.get("billingPeriodStart").and_then(|v| v.as_str()))
+        .and_then(parse_rfc3339_unix)
+        .filter(|&ts| ts > 86_400);
+    let window_duration_secs = match (start_unix, resets_at_unix) {
+        (Some(start), Some(end)) if end > start => Some(end - start),
+        _ => match period_type {
+            "USAGE_PERIOD_TYPE_DAILY" => Some(86_400),
+            "USAGE_PERIOD_TYPE_WEEKLY" => Some(604_800),
+            "USAGE_PERIOD_TYPE_MONTHLY" => Some(2_592_000),
+            _ => None,
+        },
+    };
+
+    let credit_used_opt = cfg
+        .get("creditUsagePercent")
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            cfg.get("isUnifiedBillingUser")
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b)
+                .map(|_| 0.0)
+        });
+    if let Some(raw_used) = credit_used_opt {
+        let used = raw_used.clamp(0.0, 100.0);
+        card.windows.push(QuotaWindowItem {
+            name: period_name.to_string(),
+            used_percent: used,
+            remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+            display: None,
+            resets_at_label: resets_at_label.clone(),
+            window_duration_secs,
+            resets_at_unix,
+            is_aside: false,
+            ..Default::default()
+        });
+    }
+
+    let od_cap = cfg
+        .get("onDemandCap")
+        .and_then(|o| o.get("val"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let od_used = cfg
+        .get("onDemandUsed")
+        .and_then(|o| o.get("val"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if od_cap > 0.0 {
+        let od_rem = (od_cap - od_used).max(0.0);
+        let used = ((od_used / od_cap) * 100.0).clamp(0.0, 100.0);
+        let used_display = Some(format!("已用 {od_used:.0} / {od_cap:.0}"));
+        let remaining_display = Some(format!("余 {od_rem:.0} / {od_cap:.0}"));
+        card.windows.push(QuotaWindowItem {
+            name: "按需额度 (On-Demand)".to_string(),
+            used_percent: used,
+            remaining_percent: (100.0 - used).clamp(0.0, 100.0),
+            display: used_display.clone(),
+            used_display,
+            remaining_display,
+            window_duration_secs,
+            resets_at_unix,
+            resets_at_label,
+            is_aside: true,
+        });
+    }
+
+    if let Some(prepaid) = cfg
+        .get("prepaidBalance")
+        .and_then(|o| o.get("val"))
+        .and_then(|v| v.as_f64())
+        && prepaid > 0.0
+    {
+        card.balance_label = Some(format!("预付余额 {prepaid:.2}"));
+    }
+
+    if card.windows.is_empty() {
+        return Err(0);
+    }
+    card.note = Some("已通过 Grok 官方账单接口获取当前周期用量（仅点击刷新按需查询）".to_string());
+    Ok(())
+}
+
+/// 0ms 生成当前已启用 Agent 的未查询初始卡片（不触发外部工具或网络调用）
+pub fn init_unqueried_agent_cards(active_agents: &[(String, String)]) -> Vec<AgentQuotaCard> {
+    active_agents
+        .iter()
+        .map(|(agent_id, agent_name)| AgentQuotaCard {
+            agent_id: agent_id.clone(),
+            agent_name: agent_name.clone(),
+            is_installed_agent: true,
+            queried: false,
+            refresh_key: Some(agent_id.clone()),
+            note: Some("点击卡片按需查询账号与配额余量".to_string()),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// 执行 CLI 子命令并带超时读取标准输出文本
+fn run_cli_stdout_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Ok(joined) = std::env::join_paths(collect_search_paths()) {
+        cmd.env("PATH", joined);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let Ok(bytes) = rx.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// 通过官方 `cursor-agent about` 读取当前模型、订阅档位与账号邮箱
+fn query_cursor_cli_about_meta(
+    timeout: Duration,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(bin) = resolve_executable_in_env("cursor-agent") else {
+        return (None, None, None);
+    };
+    let Some(text) = run_cli_stdout_with_timeout(&bin, &["about"], timeout) else {
+        return (None, None, None);
+    };
+    let mut route = None;
+    let mut user = None;
+    let mut plan = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Model")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let v = rest.trim();
+            if !v.is_empty() {
+                route = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Subscription Tier")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let v = rest.trim();
+            if !v.is_empty() {
+                plan = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("User Email")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let v = rest.trim();
+            if !v.is_empty() {
+                user = Some(v.to_string());
+            }
+        }
+    }
+    (route, user, plan)
+}
+
+/// 执行官方 `agy usage --json`（或回退 `-p /usage --output-format json`）并带超时解析 JSON
+fn run_agy_usage_json_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Option<Value> {
+    let text = run_cli_stdout_with_timeout(bin, args, timeout)?;
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    for line in trimmed.lines().rev() {
+        let l = line.trim();
+        if l.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(l)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_agy_usage_windows(val: &Value, now_secs: u64) -> Option<Vec<QuotaWindowItem>> {
+    let groups = val.pointer("/command/data/groups")?.as_array()?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let group_name = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Antigravity");
+        let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut group_items: Vec<(u8, QuotaWindowItem)> = Vec::new();
+        for bucket in buckets {
+            let Some(frac) = bucket.get("remaining_fraction").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let remaining_percent = (frac * 100.0).clamp(0.0, 100.0);
+            let used_percent = (100.0 - remaining_percent).clamp(0.0, 100.0);
+            let win_kind = bucket.get("window").and_then(|v| v.as_str()).unwrap_or("");
+            let bucket_name = bucket
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("配额");
+            let (order, label, window_duration_secs) = match win_kind {
+                "5h" => (0u8, format!("{group_name} · 5 小时限额"), Some(18_000)),
+                "weekly" => (1u8, format!("{group_name} · 7 天限额"), Some(604_800)),
+                _ => (2u8, format!("{group_name} · {bucket_name}"), None),
+            };
+            let resets_at_unix = bucket
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .and_then(parse_rfc3339_unix)
+                .filter(|&ts| ts > 86_400);
+            let resets_at_label = resets_at_unix.map(|ts| format_reset_unix_cst(ts, now_secs));
+            group_items.push((
+                order,
+                QuotaWindowItem {
+                    name: label,
+                    used_percent,
+                    remaining_percent,
+                    display: None,
+                    resets_at_unix,
+                    window_duration_secs,
+                    resets_at_label,
+                    is_aside: false,
+                    ..Default::default()
+                },
+            ));
+        }
+        group_items.sort_by_key(|(order, _)| *order);
+        windows.extend(group_items.into_iter().map(|(_, item)| item));
+    }
+    (!windows.is_empty()).then_some(windows)
+}
+
+/// 通过官方 `agy usage --json`（回退 `agy -p /usage --output-format json`）获取实时配额窗口
+fn query_agy_cli_quota_windows(now_secs: u64) -> Option<Vec<QuotaWindowItem>> {
+    let bin = resolve_executable_in_env("agy")?;
+    let timeout = Duration::from_secs(12);
+    if let Some(val) = run_agy_usage_json_cmd(&bin, &["usage", "--json"], timeout)
+        && let Some(windows) = parse_agy_usage_windows(&val, now_secs)
+    {
+        return Some(windows);
+    }
+    if let Some(val) =
+        run_agy_usage_json_cmd(&bin, &["-p", "/usage", "--output-format", "json"], timeout)
+        && let Some(windows) = parse_agy_usage_windows(&val, now_secs)
+    {
+        return Some(windows);
+    }
+    None
+}
+
+pub fn provider_supports_native_quota(agent_id: &str) -> bool {
+    matches!(
+        agent_id,
+        "codex" | "agy" | "cursor-agent" | "grok" | "claude"
+    )
+}
+
+/// 仅按单个 Agent 原生配置文件 / 官方协议按需读取（严格规避非官方直连外部私有接口带来的风控风险）
+pub fn query_single_agent_native_quota(agent_id: &str, agent_name: &str) -> AgentQuotaCard {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let completed_secs = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    let home = user_home_dir();
+
+    let mut card = AgentQuotaCard {
+        agent_id: agent_id.to_string(),
+        agent_name: agent_name.to_string(),
+        is_installed_agent: true,
+        queried: true,
+        refresh_key: Some(agent_id.to_string()),
+        ..Default::default()
+    };
+
+    match agent_id {
+        "codex" => {
+            let route_model = home.as_deref().and_then(read_native_codex_model);
+            let native = query_codex_app_server_quota(now_secs).or_else(|| {
+                home.as_deref()
+                    .and_then(|h| collect_codex_rollout_quota_fallback(h, now_secs))
+            });
+            if let Some(mut nat) = native {
+                nat.agent_name = agent_name.to_string();
+                nat.queried = true;
+                nat.route_label = route_model;
+                nat.queried_at_unix = Some(completed_secs());
+                return nat;
+            }
+            card.route_label = route_model;
+            card.is_error = true;
+            card.note =
+                Some("未读取到 Codex 登录态或额度信息，请确认已执行 `codex login`".to_string());
+        }
+        "claude" => {
+            if let Some(h) = home.as_deref() {
+                let (route, plan) = read_native_claude_meta(h);
+                card.route_label = route;
+                card.plan_label = plan;
+            }
+            card.note = Some("已采用零风控本地只读模式读取原生配置".to_string());
+        }
+        "agy" => {
+            if let Some(h) = home.as_deref() {
+                let (route, user, plan) = read_native_agy_meta(h);
+                card.route_label = route;
+                card.user_label = user;
+                card.plan_label = plan;
+            }
+            if let Some(windows) = query_agy_cli_quota_windows(now_secs) {
+                card.windows = windows;
+                card.note = Some(
+                    "已通过官方 `agy usage --json` 获取实时配额窗口（零外部私有接口）".to_string(),
+                );
+            } else {
+                card.note = Some(
+                    "未能通过 `agy usage --json` 获取实时配额，请确认 `agy` 已登录并升级至最新版本"
+                        .to_string(),
+                );
+            }
+        }
+        "grok" => {
+            if let Some(h) = home.as_deref() {
+                let (route, user, plan) = read_native_grok_meta(h);
+                card.route_label = route;
+                card.user_label = user;
+                card.plan_label = plan;
+                if let Some(tok) = read_native_grok_token(h) {
+                    match query_grok_live_quota(&mut card, &tok, now_secs) {
+                        Ok(()) => {}
+                        Err(401 | 403) => {
+                            card.is_error = true;
+                            card.note = Some(
+                                "Grok 登录令牌已过期或无权限，请在终端执行 `grok login` 刷新登录态"
+                                    .to_string(),
+                            );
+                        }
+                        Err(_) => {
+                            card.note = Some(
+                                "已读取 Grok 本地登录态，但暂未拉取到实时账单配额（请检查网络或确认账号已开通套餐）"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                } else {
+                    card.note = Some(
+                        "尚未检测到 ~/.grok/auth.json 或 XAI_API_KEY，请在终端运行 `grok login` 登录"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "cursor-agent" => {
+            if let Some(h) = home.as_deref() {
+                let (route, user) = read_native_cursor_meta(h);
+                card.route_label = route;
+                card.user_label = user;
+            }
+            let (cli_route, cli_user, cli_plan) =
+                query_cursor_cli_about_meta(Duration::from_secs(5));
+            if cli_route.is_some() {
+                card.route_label = cli_route;
+            }
+            if cli_user.is_some() {
+                card.user_label = cli_user;
+            }
+            if cli_plan.is_some() {
+                card.plan_label = cli_plan;
+            }
+            if let Some(tok) = home.as_deref().and_then(read_cursor_access_token) {
+                match query_cursor_live_quota(&mut card, &tok, now_secs) {
+                    Ok(()) => {}
+                    Err(401 | 403) => {
+                        card.is_error = true;
+                        card.note = Some(
+                            "Cursor 登录凭据已过期，请执行 `cursor-agent login` 或重新登录 Cursor 客户端"
+                                .to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        card.note = Some(
+                            "已读取 `cursor-agent about` 订阅档位，实时账单接口暂不可达"
+                                .to_string(),
+                        );
+                    }
+                }
+            } else {
+                card.note = Some(
+                    "已读取 `cursor-agent about` 订阅档位；未检测到 Keychain / Cursor 客户端访问令牌"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            card.route_label = detect_native_default_model(agent_id);
+            card.queried_at_unix = Some(completed_secs());
+            card.note = Some("该 Agent 暂无公开实时余量查询接口".to_string());
+        }
+    }
+
+    card.queried_at_unix = Some(completed_secs());
+    card
+}
+
+/// 兼容旧调用：按已启用列表返回未查询初始卡片（如需实时余量需由用户逐卡片点击触发）
+pub fn collect_agent_quotas(active_agents: &[(String, String)]) -> Vec<AgentQuotaCard> {
+    init_unqueried_agent_cards(active_agents)
+}
+
+/// 兼容旧调用：单个 Agent 原生按需查询
+pub fn refresh_single_agent_quota(
+    agent_id: &str,
+    agent_name: &str,
+    _refresh_key: &str,
+) -> Option<AgentQuotaCard> {
+    Some(query_single_agent_native_quota(agent_id, agent_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "arbiter-usage-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp home");
+            Self(dir)
+        }
+
+        fn write_file(&self, rel: &str, content: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(path, content).expect("write test config");
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn detect_claude_model_strips_base_url_while_meta_preserves_route() {
+        let home = TempHome::new("claude");
+        home.write_file(
+            ".claude/settings.json",
+            r#"{
+  "model": " claude-sonnet-4-20250514 ",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.com/v1"
+  }
+}"#,
+        );
+
+        assert_eq!(
+            detect_native_default_model_in_home("claude", &home.0).as_deref(),
+            Some("claude-sonnet-4-20250514")
+        );
+        let (route, _) = read_native_claude_meta(&home.0);
+        assert_eq!(
+            route.as_deref(),
+            Some("claude-sonnet-4-20250514 · relay.example.com")
+        );
+
+        // 仅配置自定义端点而无模型字段时，纯模型探测返回 None，meta 仍展示自定义端点
+        home.write_file(
+            ".claude/settings.json",
+            r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.com/v1"
+  }
+}"#,
+        );
+        assert_eq!(detect_native_default_model_in_home("claude", &home.0), None);
+        let (route_only_endpoint, _) = read_native_claude_meta(&home.0);
+        assert_eq!(
+            route_only_endpoint.as_deref(),
+            Some("自定义端点 · relay.example.com")
+        );
+    }
+
+    #[test]
+    fn detect_other_providers_pure_model_names() {
+        let home = TempHome::new("others");
+        home.write_file(
+            ".codex/config.toml",
+            "model = \"gpt-5-codex\"\napproval_policy = \"on-request\"\n",
+        );
+        home.write_file(
+            ".gemini/antigravity-cli/settings.json",
+            r#"{"model": "gemini-2.5-flash"}"#,
+        );
+        home.write_file(
+            ".cursor/cli-config.json",
+            r#"{"model": {"modelId": "claude-4-sonnet", "displayName": "Claude 4 Sonnet"}}"#,
+        );
+
+        assert_eq!(
+            detect_native_default_model_in_home("codex", &home.0).as_deref(),
+            Some("gpt-5-codex")
+        );
+        assert_eq!(
+            detect_native_default_model_in_home("agy", &home.0).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert_eq!(
+            detect_native_default_model_in_home("cursor-agent", &home.0).as_deref(),
+            Some("claude-4-sonnet")
+        );
+        assert_eq!(detect_native_default_model_in_home("gemini", &home.0), None);
+    }
+
+    #[test]
+    fn detect_native_default_model_ttl_cache_hits_expires_and_isolates_keys() {
+        let home = TempHome::new("cache");
+        home.write_file(".codex/config.toml", "model = \"gpt-5-codex\"\n");
+        home.write_file(".claude/settings.json", r#"{"model": "claude-opus-4-1"}"#);
+
+        let cache = RwLock::new(HashMap::new());
+        let t0 = Instant::now();
+
+        // 首次探测写缓存
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || Some(home.0.clone()),
+                t0,
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // 修改磁盘文件，29 秒内命中缓存不会重复读盘
+        home.write_file(".codex/config.toml", "model = \"o4-mini\"\n");
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || panic!("cache hit should not resolve home or read disk"),
+                t0 + Duration::from_secs(29),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // 不同 key 独立探测与缓存
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "claude",
+                || Some(home.0.clone()),
+                t0 + Duration::from_secs(29),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("claude-opus-4-1")
+        );
+
+        // 满 30 秒 TTL 过期后重新读盘刷新
+        assert_eq!(
+            detect_native_default_model_cached_with(
+                &cache,
+                "codex",
+                || Some(home.0.clone()),
+                t0 + Duration::from_secs(30),
+                NATIVE_MODEL_CACHE_TTL,
+            )
+            .as_deref(),
+            Some("o4-mini")
+        );
+    }
+}
