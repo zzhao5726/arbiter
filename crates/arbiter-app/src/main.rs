@@ -885,7 +885,7 @@ impl Render for ArbiterApp {
                     } else if this.orca.overlay.is_some() {
                         this.orca.close_overlay();
                     } else if this.side_chat.visible {
-                        this.side_chat.visible = false;
+                        this.close_side_chat(cx);
                     } else if workspace_canvas && this.close_active_ws_terminal_context_menu(cx) {
                     } else if let Some(resolver) = this
                         .merge_resolver

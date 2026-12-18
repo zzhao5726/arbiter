@@ -3,9 +3,10 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::sync::mpsc;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -161,7 +162,8 @@ pub fn refine_native_session_title(
 
     match ran {
         Err(RunError::Isolate) => NativeTitleAiResult::skipped(),
-        Err(RunError::Failed) => {
+        Err(RunError::Cancelled) => NativeTitleAiResult::skipped(),
+        Err(RunError::Failed) | Err(RunError::TimedOut) => {
             record_failure(session_provider_id, session_id, &fingerprint);
             NativeTitleAiResult::skipped()
         }
@@ -250,7 +252,7 @@ fn ensure_cli(bin: &Path, id: &str) -> Result<(), RunError> {
     }
 }
 
-fn cli_identity_ok(path: &Path, id: &str) -> bool {
+pub(crate) fn cli_identity_ok(path: &Path, id: &str) -> bool {
     if names_foreign_cli(path, id) {
         return false;
     }
@@ -351,7 +353,7 @@ fn run_claude(bin: &Path, prompt: &str, model: &str) -> Result<String, RunError>
         cmd.arg("--model").arg(model);
     }
     cmd.arg(prompt);
-    let output = run_timed(cmd, None)?;
+    let output = run_timed(cmd, None, TIMEOUT, None)?;
     if !output.status.success() {
         return Err(RunError::Failed);
     }
@@ -381,7 +383,7 @@ fn run_codex(bin: &Path, prompt: &str, model: &str) -> Result<String, RunError> 
         cmd.arg("-m").arg(model);
     }
     cmd.arg("-");
-    let output = run_timed(cmd, Some(prompt.as_bytes().to_vec()))?;
+    let output = run_timed(cmd, Some(prompt.as_bytes().to_vec()), TIMEOUT, None)?;
     if !output.status.success() {
         return Err(RunError::Failed);
     }
@@ -415,19 +417,26 @@ fn run_grok(bin: &Path, prompt: &str, model: &str) -> Result<String, RunError> {
     if !model.is_empty() {
         cmd.arg("-m").arg(model);
     }
-    let output = run_timed(cmd, None)?;
+    let output = run_timed(cmd, None, TIMEOUT, None)?;
     if !output.status.success() {
         return Err(RunError::Failed);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-enum RunError {
+pub(crate) enum RunError {
     Isolate,
     Failed,
+    Cancelled,
+    TimedOut,
 }
 
-fn run_timed(mut cmd: Command, stdin_bytes: Option<Vec<u8>>) -> Result<std::process::Output, RunError> {
+pub(crate) fn run_timed(
+    mut cmd: Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::process::Output, RunError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -451,15 +460,20 @@ fn run_timed(mut cmd: Command, stdin_bytes: Option<Vec<u8>>) -> Result<std::proc
     }
     let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
     let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut out_buf = None;
     let mut err_buf = None;
     let mut status = None;
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            kill_child(&mut child);
+            reap_child(&mut child);
+            return Err(RunError::Cancelled);
+        }
         if Instant::now() >= deadline {
             kill_child(&mut child);
             reap_child(&mut child);
-            return Err(RunError::Failed);
+            return Err(RunError::TimedOut);
         }
         if status.is_none() {
             match child.try_wait() {
@@ -515,7 +529,7 @@ fn recv_pipe(rx: Option<&mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8>> {
     }
 }
 
-fn reap_child(child: &mut std::process::Child) {
+pub(crate) fn reap_child(child: &mut std::process::Child) {
     let end = Instant::now() + Duration::from_millis(200);
     while Instant::now() < end {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -525,7 +539,7 @@ fn reap_child(child: &mut std::process::Child) {
     }
 }
 
-fn kill_child(child: &mut std::process::Child) {
+pub(crate) fn kill_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
@@ -539,13 +553,13 @@ fn kill_child(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-struct TempRoot {
-    path: PathBuf,
+pub(crate) struct TempRoot {
+    pub(crate) path: PathBuf,
 }
 
 impl TempRoot {
-    fn create(label: &str) -> Result<Self, ()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
+    pub(crate) fn create(label: &str) -> Result<Self, ()> {
+        use std::sync::atomic::AtomicU64;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
         for _ in 0..16 {
@@ -583,15 +597,15 @@ impl Drop for TempRoot {
     }
 }
 
-struct CodexRun {
+pub(crate) struct CodexRun {
     _root: TempRoot,
-    codex_home: PathBuf,
-    cwd: PathBuf,
-    output_file: PathBuf,
+    pub(crate) codex_home: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) output_file: PathBuf,
 }
 
 impl CodexRun {
-    fn prepare() -> Result<Self, ()> {
+    pub(crate) fn prepare() -> Result<Self, ()> {
         let root = TempRoot::create("codex")?;
         let codex_home = root.path.join("codex_home");
         let cwd = root.path.join("cwd");
@@ -649,15 +663,15 @@ fn isolated_codex_config() -> Result<String, ()> {
     Ok(doc.to_string())
 }
 
-struct GrokRun {
+pub(crate) struct GrokRun {
     _root: TempRoot,
-    grok_home: PathBuf,
-    home: PathBuf,
-    cwd: PathBuf,
+    pub(crate) grok_home: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) cwd: PathBuf,
 }
 
 impl GrokRun {
-    fn prepare() -> Result<Self, ()> {
+    pub(crate) fn prepare() -> Result<Self, ()> {
         let root = TempRoot::create("grok")?;
         let grok_home = root.path.join("grok_home");
         let home = root.path.join("home");
