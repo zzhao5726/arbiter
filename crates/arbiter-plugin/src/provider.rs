@@ -731,7 +731,7 @@ impl CliProvider {
                 provider.approval_patterns = def.approval_patterns.clone();
                 soft_dirty = true;
             }
-            if provider.id == "claude" {
+            if matches!(provider.id.as_str(), "claude" | "agy") {
                 // 增量并入首启信任弹窗识别，保留用户自定义 pattern。
                 for pattern in &def.approval_patterns {
                     if !provider.approval_patterns.contains(pattern) {
@@ -2556,7 +2556,12 @@ upgrade_cmd = "agy update"
 uninstall_cmd = "brew uninstall --cask antigravity 2>/dev/null || rm -f \"$HOME/.local/bin/agy\""
 model_flag = "--model"
 effort_flag = "--effort"
-approval_patterns = ["Allow .*\\?", "Do you want to proceed"]
+approval_patterns = [
+  "Allow .*\\?",
+  "Do you want to proceed",
+  '^ *Do you trust the contents of this project\?$',
+  '^ *>? *Yes, I trust this folder$',
+]
 
 [prompt_injection]
 mode = "agy_plugin"

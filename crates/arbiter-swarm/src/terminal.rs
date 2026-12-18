@@ -642,6 +642,18 @@ impl TermState {
         self.pty_io_revision = self.pty_io_revision.wrapping_add(1);
     }
 
+    fn has_main_screen_bracketed_paste(&self) -> bool {
+        let mode = self.term.mode();
+        mode.contains(TermMode::BRACKETED_PASTE) && !mode.contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Pi 等常驻备用屏的终端仅靠括号粘贴确认首次就绪；agy 的目录信任弹窗也在备用屏显示，不能作为就绪证据。
+    fn initial_ready_bracketed_paste_evidence(&self, provider_id: &str) -> bool {
+        let mode = self.term.mode();
+        mode.contains(TermMode::BRACKETED_PASTE)
+            && (provider_id != "agy" || !mode.contains(TermMode::ALT_SCREEN))
+    }
+
     /// 投递与人工提交只在识别到新审批时更新基线。
     fn check_approval_before_delivery(&mut self) -> ApprovalDeliveryCheck {
         if !matches!(self.state, AgentState::WaitingApproval | AgentState::Exited)
@@ -2449,7 +2461,8 @@ impl ManagedTerminal {
                         Some(confirmed) => !confirmed,
                         None => {
                             approval
-                                || !(guard.term.mode().contains(TermMode::BRACKETED_PASTE)
+                                || !(guard
+                                    .initial_ready_bracketed_paste_evidence(&meta.provider_id)
                                     || (last_output_age_ms >= 3500
                                         && guard.triggers.tail_has_ready(&lines))
                                     || has_idle_input_prompt(&guard))
@@ -3684,11 +3697,7 @@ impl ManagedTerminal {
 
     /// 持锁内复核版本，供 `try_inject_bracketed_paste` 在已持有 `self.state` 锁时复用。
     fn auto_direct_deliver_allowed_in(&self, guard: &TermState) -> bool {
-        if self.provider_id == "shell" {
-            return false;
-        }
-        let mode = guard.term.mode();
-        mode.contains(TermMode::BRACKETED_PASTE) && !mode.contains(TermMode::ALT_SCREEN)
+        self.provider_id != "shell" && guard.has_main_screen_bracketed_paste()
     }
 
     /// 根据静默时间、终端提示符及可用的进程采样恢复空闲状态。
@@ -3729,12 +3738,12 @@ impl ManagedTerminal {
         let no_typing = guard
             .last_unsubmitted_keystroke_at
             .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(10));
-        // 路径 A：显式 SessionStart 短防抖后静音结算，不依赖提示符与键入冷却
-        let positive_initial_ready = (guard.term.mode().contains(TermMode::BRACKETED_PASTE)
+        let positive_initial_ready = (guard
+            .initial_ready_bracketed_paste_evidence(&self.provider_id)
             && elapsed >= Duration::from_millis(1200))
-            || (elapsed >= Duration::from_millis(3500)
-                && guard.triggers.tail_has_ready(&lines))
+            || (elapsed >= Duration::from_millis(3500) && guard.triggers.tail_has_ready(&lines))
             || stable >= Duration::from_millis(1500);
+        // 路径 A：显式 SessionStart 短防抖后静音结算，不依赖提示符与键入冷却
         let path_a = self.provider_id != "shell"
             && !approval_visible
             && !active_work_visible
