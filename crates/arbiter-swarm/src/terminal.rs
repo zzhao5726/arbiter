@@ -1958,6 +1958,12 @@ pub struct ManagedTerminal {
     pub use_first_message_hint: bool,
     first_message_hint: Mutex<String>,
     session_id: Mutex<Option<String>>,
+    /// 仅新建 Pi 预分配且尚未确认落盘的 ID 可以按新建契约重启。
+    pub(crate) pi_preassigned_pending: AtomicBool,
+    /// 宿主脱离期间的同目录活动不可追溯，重挂后仅匹配此后新写入的文件。
+    pub(crate) pi_reattached_at_ms: u64,
+    /// 同目录未绑定 Pi 曾并存时，本实例之后只接受进程强证据。
+    pub(crate) pi_dir_fallback_blocked: AtomicBool,
     title_state: Arc<Mutex<TerminalTitleState>>,
     approval_patterns: Vec<String>,
     backend: TerminalBackend,
@@ -2114,6 +2120,9 @@ impl ManagedTerminal {
             use_first_message_hint: cfg.use_first_message_hint,
             first_message_hint: Mutex::new(cfg.first_message_hint),
             session_id: Mutex::new(cfg.session_id),
+            pi_preassigned_pending: AtomicBool::new(false),
+            pi_reattached_at_ms: 0,
+            pi_dir_fallback_blocked: AtomicBool::new(false),
             title_state: rt.title_state,
             approval_patterns: cfg.approval_patterns,
             backend: TerminalBackend::Local {
@@ -2302,6 +2311,9 @@ impl ManagedTerminal {
             use_first_message_hint: cfg.use_first_message_hint,
             first_message_hint: Mutex::new(cfg.first_message_hint),
             session_id: Mutex::new(clean_session_id),
+            pi_preassigned_pending: AtomicBool::new(false),
+            pi_reattached_at_ms: 0,
+            pi_dir_fallback_blocked: AtomicBool::new(false),
             title_state: rt.title_state,
             approval_patterns: cfg.approval_patterns,
             backend: TerminalBackend::Hosted {
@@ -2564,6 +2576,10 @@ impl ManagedTerminal {
             use_first_message_hint: meta.use_first_message_hint,
             first_message_hint: Mutex::new(meta.first_message_hint),
             session_id: Mutex::new(clean_session_id),
+            // Hub 按宿主 UUID 还原预分配及并发标记后才对巡检可见。
+            pi_preassigned_pending: AtomicBool::new(false),
+            pi_reattached_at_ms: unix_now_ms(),
+            pi_dir_fallback_blocked: AtomicBool::new(false),
             title_state: rt.title_state,
             approval_patterns: effective_approval_patterns,
             backend: TerminalBackend::Hosted {
@@ -2941,6 +2957,10 @@ impl ManagedTerminal {
 
     pub fn session_id(&self) -> Option<String> {
         self.session_id.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn pi_preassigned_pending(&self) -> bool {
+        self.pi_preassigned_pending.load(Ordering::Relaxed)
     }
 
     pub fn set_session_id(&self, sid: Option<String>) -> bool {

@@ -3,15 +3,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arbiter_plugin::sessions::{
     HermesDetectMode, NativeSessionExistence, check_native_session_exists,
-    detect_live_process_session_with_mode, normalize_compare_path as normalize_compare_cwd,
-    verify_bound_hermes_session_for_delete,
+    detect_live_process_session_with_mode, detect_pi_session,
+    normalize_compare_path as normalize_compare_cwd, verify_bound_hermes_session_for_delete,
 };
 use arbiter_plugin::{
     CODE_REVIEW_SCOPE_GUARD, CliProvider, DEV_IGNORE_MANUAL_ITEMS_CLAUSE_PARALLEL,
@@ -548,6 +548,11 @@ pub struct SavedTerminalEntry {
     /// 关联的 `arbiter-pty-host` 托管终端 UUID（存量记录缺省为 `None`）
     #[serde(default)]
     pub host_terminal_id: Option<Uuid>,
+    /// 旧快照没有预分配来源证据，保留原 ID 恢复。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pi_preassigned_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pi_dir_fallback_blocked: bool,
 }
 
 /// 持久化在 ~/.arbiter/workspaces/<id>/sessions.json 的工作空间级会话归属记录
@@ -567,6 +572,28 @@ pub struct WorkspaceSessionRecord {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+impl WorkspaceSessionRecord {
+    fn from_terminal(term: &ManagedTerminal, session_id: String) -> Self {
+        Self {
+            provider_id: term.provider_id.clone(),
+            session_id,
+            title: term.session_title().unwrap_or_default(),
+            title_detail: term.title_detail(),
+            custom_title: term.custom_title(),
+            auto_titled: term.auto_titled(),
+            cwd: Some(term.cwd.clone()),
+            updated_at: now_unix().max(0) as u64,
+        }
+    }
+}
+
+struct DetectedSession {
+    sid: String,
+    title: Option<String>,
+    /// 仅 Pi 目录回退携带探测时的时间下界，供锁内复核。
+    pi_dir_floor_ms: Option<u64>,
 }
 
 /// 删前归属核验采集的终端实例身份指纹（防同名替换 / 后台并发重绑 / 终端消失）。
@@ -818,6 +845,7 @@ pub struct SwarmHub {
     ipc_token: String,
     store: Mutex<Option<Arc<Mutex<ProjectStore>>>>,
     workspaces: Mutex<HashMap<Uuid, WorkspaceSwarmState>>,
+    last_unbound_pi_close_ms: Mutex<HashMap<PathBuf, u64>>,
     active_workspace_id: Mutex<Option<Uuid>>,
     running: Arc<AtomicBool>,
     scheduler_active: AtomicBool,
@@ -892,6 +920,7 @@ impl SwarmHub {
             ipc_token: token,
             store: Mutex::new(None),
             workspaces: Mutex::new(HashMap::new()),
+            last_unbound_pi_close_ms: Mutex::new(HashMap::new()),
             active_workspace_id: Mutex::new(None),
             running: Arc::new(AtomicBool::new(true)),
             scheduler_active: AtomicBool::new(false),
@@ -1515,21 +1544,14 @@ impl SwarmHub {
                     struct SessionProbeTask {
                         ws_id: Uuid,
                         orig_term: Arc<ManagedTerminal>,
-                        terminal_instance_id: Uuid,
-                        agent_name: String,
-                        provider_id: String,
                         pids: Vec<u32>,
-                        cwd: PathBuf,
-                        spawned_unix: u64,
-                        spawned_unix_ms: u64,
-                        resumed_from_existing: bool,
                         has_same_cwd_unbound_peer: bool,
                         cur_sid: Option<String>,
                         has_custom: bool,
                         has_auto_title: bool,
                     }
                     let mut probe_tasks: Vec<SessionProbeTask> = Vec::new();
-                    let mut sync_candidates: Vec<(Uuid, String, String)> = Vec::new();
+                    let mut sync_candidates = Vec::new();
                     let mut global_claimed_sids: HashSet<String> = HashSet::new();
                     let mut fp_targets: Vec<(Uuid, PathBuf, String, WorkspaceFlowConfig, u64)> =
                         Vec::new();
@@ -1539,22 +1561,37 @@ impl SwarmHub {
                         let now_secs = now_unix().max(0) as u64;
 
                         global_claimed_sids = hub.collect_all_claimed_session_ids_locked(&mut map);
-                        // Normal 模式允许 ended_at 非空，因此统计同目录未绑定同僚时同时计入活跃与已退出 Hermes 终端
-                        let mut unbound_hermes_counts: HashMap<PathBuf, usize> = HashMap::new();
-                        for ws_state in map.values() {
-                            for t in &ws_state.terminals {
-                                if t.provider_id == "hermes" && t.session_id().is_none() {
-                                    *unbound_hermes_counts
-                                        .entry(normalize_compare_cwd(&t.cwd))
-                                        .or_insert(0) += 1;
-                                }
+                        // 已退出但尚未移除的实例也可能留下同一时间窗的候选。
+                        let mut unbound_peer_counts: HashMap<(String, PathBuf), usize> =
+                            HashMap::new();
+                        for t in map.values().flat_map(|ws| &ws.terminals) {
+                            if matches!(t.provider_id.as_str(), "hermes" | "pi")
+                                && t.session_id().is_none()
+                            {
+                                *unbound_peer_counts
+                                    .entry((t.provider_id.clone(), normalize_compare_cwd(&t.cwd)))
+                                    .or_default() += 1;
                             }
                         }
 
                         for (ws_id, ws_state) in map.iter_mut() {
                             let mut idle_agents: Vec<String> = Vec::new();
                             let mut busy_agents: Vec<String> = Vec::new();
+                            let mut pi_snapshot_dirty = false;
                             for term in &ws_state.terminals {
+                                let has_same_cwd_unbound_peer =
+                                    matches!(term.provider_id.as_str(), "hermes" | "pi")
+                                        && term.session_id().is_none()
+                                        && unbound_peer_counts
+                                            .get(&(
+                                                term.provider_id.clone(),
+                                                normalize_compare_cwd(&term.cwd),
+                                            ))
+                                            .is_some_and(|count| *count > 1);
+                                if has_same_cwd_unbound_peer && term.provider_id == "pi" {
+                                    pi_snapshot_dirty |=
+                                        !term.pi_dir_fallback_blocked.swap(true, Ordering::Relaxed);
+                                }
                                 let settled_idle = term.try_settle_idle(sys.as_ref(), 2000);
                                 if settled_idle {
                                     changed = true;
@@ -1590,7 +1627,7 @@ impl SwarmHub {
                                         if needs_sync {
                                             sync_candidates.push((
                                                 *ws_id,
-                                                term.provider_id.clone(),
+                                                term.clone(),
                                                 existing_sid.clone(),
                                             ));
                                         }
@@ -1601,13 +1638,6 @@ impl SwarmHub {
                                         || (periodic_probe
                                             && (cur_sid.is_none() || recently_started));
                                     if need_probe {
-                                        let has_same_cwd_unbound_peer = cur_sid.is_none()
-                                            && term.provider_id == "hermes"
-                                            && unbound_hermes_counts
-                                                .get(&normalize_compare_cwd(&term.cwd))
-                                                .copied()
-                                                .unwrap_or(0)
-                                                > 1;
                                         let live_pids = term.child_pid().and_then(|root_pid| {
                                             let sys_ref = sys.as_ref()?;
                                             sys_ref
@@ -1617,8 +1647,10 @@ impl SwarmHub {
                                         let pids_opt = if let Some(pids) = live_pids {
                                             Some(pids)
                                         } else if cur_sid.is_some()
-                                            || (term.provider_id == "hermes"
-                                                && !has_same_cwd_unbound_peer)
+                                            || (matches!(
+                                                term.provider_id.as_str(),
+                                                "hermes" | "pi"
+                                            ) && !has_same_cwd_unbound_peer)
                                         {
                                             Some(Vec::new())
                                         } else {
@@ -1628,14 +1660,7 @@ impl SwarmHub {
                                             probe_tasks.push(SessionProbeTask {
                                                 ws_id: *ws_id,
                                                 orig_term: term.clone(),
-                                                terminal_instance_id: term.terminal_instance_id(),
-                                                agent_name: term.agent_name.clone(),
-                                                provider_id: term.provider_id.clone(),
                                                 pids,
-                                                cwd: term.cwd.clone(),
-                                                spawned_unix: term.spawned_unix,
-                                                spawned_unix_ms: term.spawned_unix_ms(),
-                                                resumed_from_existing: term.resumed_from_existing(),
                                                 has_same_cwd_unbound_peer,
                                                 cur_sid,
                                                 has_custom: term.custom_title().is_some(),
@@ -1646,35 +1671,25 @@ impl SwarmHub {
                                 } else if !term.is_alive()
                                     && term.provider_id == "hermes"
                                     && term.session_id().is_none()
+                                    && !has_same_cwd_unbound_peer
                                     && (settled_idle || periodic_probe)
                                 {
-                                    // 已退出的未绑定 Hermes 终端：无同目录未绑定同僚时以空 PID 走 Normal SQLite 唯一回退
-                                    let has_same_cwd_unbound_peer = unbound_hermes_counts
-                                        .get(&normalize_compare_cwd(&term.cwd))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        > 1;
-                                    if !has_same_cwd_unbound_peer {
-                                        probe_tasks.push(SessionProbeTask {
-                                            ws_id: *ws_id,
-                                            orig_term: term.clone(),
-                                            terminal_instance_id: term.terminal_instance_id(),
-                                            agent_name: term.agent_name.clone(),
-                                            provider_id: term.provider_id.clone(),
-                                            pids: Vec::new(),
-                                            cwd: term.cwd.clone(),
-                                            spawned_unix: term.spawned_unix,
-                                            spawned_unix_ms: term.spawned_unix_ms(),
-                                            resumed_from_existing: term.resumed_from_existing(),
-                                            has_same_cwd_unbound_peer: false,
-                                            cur_sid: None,
-                                            has_custom: term.custom_title().is_some(),
-                                            has_auto_title: term.auto_titled(),
-                                        });
-                                    }
+                                    // 已退出终端的空 PID 回退仅限无同目录未绑定同僚的 Hermes。
+                                    probe_tasks.push(SessionProbeTask {
+                                        ws_id: *ws_id,
+                                        orig_term: term.clone(),
+                                        pids: Vec::new(),
+                                        has_same_cwd_unbound_peer,
+                                        cur_sid: None,
+                                        has_custom: term.custom_title().is_some(),
+                                        has_auto_title: term.auto_titled(),
+                                    });
                                 }
                             }
 
+                            if pi_snapshot_dirty {
+                                hub.save_terminals_disk(*ws_id, ws_state);
+                            }
                             for agent in idle_agents {
                                 if Self::mark_stop_hook_hint_locked(
                                     &hub.arbiter_home,
@@ -2362,151 +2377,120 @@ impl SwarmHub {
 
                     // 锁外执行进程会话句柄探测、标题刷新及待落盘会话校验，避免持锁 I/O（已绑定 session_id 永不改绑）
                     if !probe_tasks.is_empty() || !sync_candidates.is_empty() {
-                        let mut updates: Vec<(
-                            Uuid,
-                            Arc<ManagedTerminal>,
-                            Uuid,
-                            String,
-                            bool,
-                            Option<String>,
-                            Option<String>,
-                        )> = Vec::new();
+                        let mut updates = Vec::new();
                         for task in probe_tasks {
-                            if let Some(existing_sid) = &task.cur_sid {
-                                if !task.has_custom
-                                    && !task.has_auto_title
-                                    && let Some(t) = query_session_title(
-                                        &task.provider_id,
-                                        existing_sid,
-                                        Some(&task.cwd),
-                                    )
-                                {
-                                    updates.push((
-                                        task.ws_id,
-                                        task.orig_term,
-                                        task.terminal_instance_id,
-                                        task.agent_name,
-                                        task.has_same_cwd_unbound_peer,
-                                        None,
-                                        Some(t),
-                                    ));
+                            let term = &task.orig_term;
+                            let detected = if let Some(sid) = &task.cur_sid {
+                                if task.has_custom || task.has_auto_title {
+                                    continue;
+                                }
+                                let Some(title) =
+                                    query_session_title(&term.provider_id, sid, Some(&term.cwd))
+                                else {
+                                    continue;
+                                };
+                                DetectedSession {
+                                    sid: sid.clone(),
+                                    title: Some(title),
+                                    pi_dir_floor_ms: None,
                                 }
                             } else {
-                                // 排队后原实例若已退出：弃用旧 PID，无同僚 Hermes 以空 PID 走 Normal SQLite 回退，有同僚或非 Hermes 直接跳过
-                                let effective_pids: &[u32] = if task.orig_term.is_alive() {
+                                // 排队后原实例若已退出，弃用旧 PID。
+                                let pids: &[u32] = if term.is_alive() {
                                     &task.pids
-                                } else if task.provider_id == "hermes"
+                                } else if term.provider_id == "hermes"
                                     && !task.has_same_cwd_unbound_peer
                                 {
                                     &[]
                                 } else {
                                     continue;
                                 };
-                                if let Some((sid, title_opt)) =
-                                    detect_live_process_session_with_mode(
-                                        &task.provider_id,
-                                        effective_pids,
-                                        &task.cwd,
-                                        task.spawned_unix,
-                                        task.spawned_unix_ms,
-                                        task.resumed_from_existing,
-                                        task.has_same_cwd_unbound_peer,
-                                        &global_claimed_sids,
-                                        HermesDetectMode::Normal,
-                                    )
-                                {
-                                    global_claimed_sids.insert(sid.clone());
-                                    updates.push((
-                                        task.ws_id,
-                                        task.orig_term,
-                                        task.terminal_instance_id,
-                                        task.agent_name,
-                                        task.has_same_cwd_unbound_peer,
-                                        Some(sid),
-                                        if task.has_custom || task.has_auto_title {
-                                            None
-                                        } else {
-                                            title_opt
-                                        },
-                                    ));
-                                }
-                            }
+                                let Some(detected) = hub.detect_unbound_session(
+                                    term,
+                                    pids,
+                                    task.has_same_cwd_unbound_peer,
+                                    &global_claimed_sids,
+                                    HermesDetectMode::Normal,
+                                ) else {
+                                    continue;
+                                };
+                                global_claimed_sids.insert(detected.sid.clone());
+                                detected
+                            };
+                            updates.push((task, detected));
                         }
 
-                        let confirmed_sync_ws: HashSet<Uuid> = sync_candidates
-                            .into_iter()
-                            .filter(|(_, pid, sid)| {
-                                check_native_session_exists(pid, sid)
+                        // Pi 的预分配或进程证据只确认归属，入库还需锁外按实例和 SID 确认落盘。
+                        let mut confirmed_pi = HashMap::new();
+                        let mut confirmed_sync_ws = HashSet::new();
+                        for (ws_id, term, sid) in sync_candidates {
+                            if check_native_session_exists(&term.provider_id, &sid)
+                                == NativeSessionExistence::Exists
+                            {
+                                if term.provider_id == "pi" {
+                                    confirmed_pi.insert(term.terminal_instance_id(), sid);
+                                }
+                                confirmed_sync_ws.insert(ws_id);
+                            }
+                        }
+                        for (task, detected) in &updates {
+                            let term = &task.orig_term;
+                            if term.provider_id == "pi"
+                                && !confirmed_pi.contains_key(&term.terminal_instance_id())
+                                && check_native_session_exists("pi", &detected.sid)
                                     == NativeSessionExistence::Exists
-                            })
-                            .map(|(ws_id, _, _)| ws_id)
-                            .collect();
+                            {
+                                confirmed_pi
+                                    .insert(term.terminal_instance_id(), detected.sid.clone());
+                            }
+                        }
 
                         if (!updates.is_empty() || !confirmed_sync_ws.is_empty())
                             && let Ok(mut map) = hub.workspaces.lock()
                         {
                             let mut dirty_ws: HashSet<Uuid> = confirmed_sync_ws;
-                            for (
-                                ws_id,
-                                orig_term,
-                                orig_instance_id,
-                                agent_name,
-                                had_peer,
-                                new_sid,
-                                new_title,
-                            ) in updates
-                            {
-                                let target_term = map.get(&ws_id).and_then(|ws_state| {
-                                    ws_state
-                                        .terminals
-                                        .iter()
-                                        .find(|t| {
-                                            Arc::ptr_eq(t, &orig_term)
-                                                && t.terminal_instance_id() == orig_instance_id
-                                                && t.agent_name == agent_name
-                                        })
-                                        .cloned()
-                                });
-                                if let Some(term) = target_term {
-                                    let mut term_dirty = false;
-                                    let mut sid_rejected = false;
-                                    if let Some(sid) = new_sid {
-                                        let peer_blocked = term.provider_id == "hermes"
-                                            && !had_peer
-                                            && SwarmHub::has_same_cwd_unbound_hermes_peer_locked(
-                                                &map, &term, &term.cwd,
-                                            );
-                                        let can_bind = !peer_blocked
-                                            && term.session_id().is_none()
-                                            && !hub.is_sid_claimed_by_other_locked(
-                                                &mut map,
-                                                ws_id,
-                                                &term,
-                                                &term.provider_id,
-                                                &term.cwd,
-                                                &sid,
-                                                false,
-                                            );
-                                        if can_bind {
-                                            if term.set_session_id(Some(sid)) {
-                                                term_dirty = true;
-                                            }
-                                        } else {
-                                            sid_rejected = true;
-                                        }
+                            for (task, detected) in updates {
+                                let ws_id = task.ws_id;
+                                let term = &task.orig_term;
+                                if !map.get(&ws_id).is_some_and(|ws| {
+                                    ws.terminals.iter().any(|t| Arc::ptr_eq(t, term))
+                                }) || term.session_id() != task.cur_sid
+                                    || (term.provider_id == "pi" && !term.is_alive())
+                                {
+                                    continue;
+                                }
+                                let mut term_dirty = false;
+                                if task.cur_sid.is_none() {
+                                    if hub.probe_blocked_locked(
+                                        &mut map,
+                                        term,
+                                        task.has_same_cwd_unbound_peer,
+                                        detected.pi_dir_floor_ms,
+                                    ) || hub.is_sid_claimed_by_other_locked(
+                                        &mut map,
+                                        ws_id,
+                                        term,
+                                        &term.provider_id,
+                                        &term.cwd,
+                                        &detected.sid,
+                                        false,
+                                    ) {
+                                        continue;
                                     }
-                                    if !sid_rejected
-                                        && let Some(title) = new_title
-                                        && term.custom_title().is_none()
-                                        && !term.auto_titled()
-                                        && term.set_session_title(Some(title))
-                                    {
-                                        term_dirty = true;
-                                    }
-                                    if term_dirty {
-                                        dirty_ws.insert(ws_id);
-                                        changed = true;
-                                    }
+                                    term_dirty = term.set_session_id(Some(detected.sid));
+                                }
+                                if !task.has_custom
+                                    && !task.has_auto_title
+                                    && let Some(title) = detected.title
+                                    && term.custom_title().is_none()
+                                    && !term.auto_titled()
+                                    && term.set_session_title(Some(title))
+                                {
+                                    term_dirty = true;
+                                }
+                                if term_dirty {
+                                    dirty_ws.insert(ws_id);
+                                    changed = true;
                                 }
                             }
                             for ws_id in dirty_ws {
@@ -2516,26 +2500,21 @@ impl SwarmHub {
                                         .terminals
                                         .iter()
                                         .filter_map(|term| {
-                                            if term.provider_id != "shell"
-                                                && let Some(sid) = term.session_id()
-                                                && check_native_session_exists(
-                                                    &term.provider_id,
-                                                    &sid,
-                                                ) == NativeSessionExistence::Exists
-                                            {
-                                                Some(WorkspaceSessionRecord {
-                                                    provider_id: term.provider_id.clone(),
-                                                    session_id: sid,
-                                                    title: term.session_title().unwrap_or_default(),
-                                                    title_detail: term.title_detail(),
-                                                    custom_title: term.custom_title(),
-                                                    auto_titled: term.auto_titled(),
-                                                    cwd: Some(term.cwd.clone()),
-                                                    updated_at: now_unix().max(0) as u64,
-                                                })
-                                            } else {
-                                                None
-                                            }
+                                            let sid = term.session_id()?;
+                                            let exists = match term.provider_id.as_str() {
+                                                "shell" => false,
+                                                "pi" => {
+                                                    confirmed_pi.get(&term.terminal_instance_id())
+                                                        == Some(&sid)
+                                                }
+                                                pid => {
+                                                    check_native_session_exists(pid, &sid)
+                                                        == NativeSessionExistence::Exists
+                                                }
+                                            };
+                                            exists.then(|| {
+                                                WorkspaceSessionRecord::from_terminal(term, sid)
+                                            })
                                         })
                                         .collect();
                                     for rec in recs {
@@ -2812,7 +2791,23 @@ impl SwarmHub {
     ) -> Result<Arc<ManagedTerminal>> {
         let mut normalized = entry.clone();
         Self::normalize_legacy_phase_tag(&mut normalized);
-        self.spawn_terminal_inner(
+        // Pi 空开不会生成文件。仅有预分配来源、明确未落盘且从未入库时走普通新建。
+        if provider.id == "pi"
+            && let Some(sid) = normalized.session_id.as_deref()
+        {
+            if normalized.pi_preassigned_pending
+                && check_native_session_exists("pi", sid) == NativeSessionExistence::NotFound
+                && !self
+                    .workspace_session_records(workspace_id)
+                    .iter()
+                    .any(|r| r.provider_id == "pi" && r.session_id == sid)
+            {
+                normalized.session_id = None;
+            } else if !provider.supports_resume_by_id() {
+                bail!("当前 Pi 配置不支持按 ID 恢复会话 {sid}");
+            }
+        }
+        let term = self.spawn_terminal_inner(
             workspace_id,
             normalized.agent_name,
             normalized.role,
@@ -2835,7 +2830,84 @@ impl SwarmHub {
             )),
             normalized.created_at_unix,
             None,
-        )
+        )?;
+        // 重建后宿主 UUID 已变，恢复基线中不再保留旧预分配快照。
+        if provider.id == "pi"
+            && entry.pi_preassigned_pending
+            && let Some(old_id) = entry.host_terminal_id
+            && let Ok(mut map) = self.workspaces.lock()
+            && let Some(ws) = map.get_mut(&workspace_id)
+            && let Some(saved) = ws.saved_terminals.as_mut()
+            && let Some(i) = saved
+                .iter()
+                .position(|e| e.host_terminal_id == Some(old_id))
+        {
+            saved.remove(i);
+            self.save_terminals_disk(workspace_id, ws);
+        }
+        Ok(term)
+    }
+
+    /// Pi 在其他目录按 ID 打开会要求派生新会话。只允许进入当前工作区实际管辖的原目录。
+    pub fn pi_resume_cwd(&self, workspace_id: Uuid, sid: &str) -> Result<PathBuf> {
+        let cwd = arbiter_plugin::sessions::pi_session_cwd(sid)?;
+        let physical = cwd.canonicalize()?;
+        let mut roots = Vec::new();
+        {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Store 锁异常: {e}"))?;
+            let store = guard
+                .as_ref()
+                .context("尚未挂载 ProjectStore")?
+                .lock()
+                .map_err(|e| anyhow::anyhow!("Store 锁异常: {e}"))?;
+            let target = store
+                .get_workspace(workspace_id)
+                .with_context(|| format!("未找到工作区: {workspace_id}"))?;
+            for project in &store.registry.projects {
+                let owned = project.id == target.project_id
+                    && matches!(target.kind, WorkspaceKind::Virtual);
+                roots.push((project.root_path.clone(), owned, true));
+            }
+            for ws in &store.registry.workspaces {
+                if let WorkspaceKind::Physical {
+                    path,
+                    worktree_spec,
+                } = &ws.kind
+                {
+                    let owned = ws.id == workspace_id;
+                    roots.push((path.clone(), owned, false));
+                    if let Some(spec) = worktree_spec {
+                        for repo in &spec.mounted_repos {
+                            roots.push((repo.worktree_path.clone(), owned, false));
+                        }
+                    }
+                }
+            }
+        }
+        // 根项目的虚拟空间共享目录；嵌套项目与物理工作区按最长匹配划分归属。
+        let best = roots
+            .into_iter()
+            .filter_map(|(root, owned, project)| {
+                let root = root.canonicalize().ok()?;
+                if !physical.starts_with(&root) {
+                    return None;
+                }
+                // 保留排除目录的匹配深度，防止未注册的子项目 Worktree 落回祖先项目。
+                let excluded = project
+                    && (physical.starts_with(root.join(".worktrees"))
+                        || (physical != root && arbiter_workspace::is_home_root(&root)));
+                Some((root.components().count(), owned && !excluded))
+            })
+            .max();
+        anyhow::ensure!(
+            best.is_some_and(|(_, owned)| owned),
+            "Pi 会话原目录不属于当前工作区: {}",
+            cwd.display()
+        );
+        Ok(cwd)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2916,6 +2988,13 @@ impl SwarmHub {
             None
         };
 
+        let cwd_override = if provider.id == "pi"
+            && let Some(sid) = explicit_resume_sid.as_deref()
+        {
+            Some(self.pi_resume_cwd(workspace_id, sid)?)
+        } else {
+            cwd_override
+        };
         let (cwd, root_dir, mounted_paths, ws_ctx) = {
             let store_guard = self
                 .store
@@ -3192,6 +3271,7 @@ impl SwarmHub {
                 .as_deref()
                 .and_then(|sid| query_session_title(&provider.id, sid, Some(&cwd)))
         });
+        let pi_preassigned = provider.id == "pi" && preassigned_sid.is_some();
         let effective_session_id = explicit_resume_sid.clone().or(preassigned_sid);
         let pre_existing_old: Vec<Arc<ManagedTerminal>> = {
             let map = self
@@ -3370,6 +3450,13 @@ impl SwarmHub {
             }
         }
 
+        let pi_persisted = provider.id == "pi"
+            && term.session_id().is_some_and(|sid| {
+                check_native_session_exists("pi", &sid) == NativeSessionExistence::Exists
+            });
+        if pi_preassigned && !pi_persisted {
+            term.pi_preassigned_pending.store(true, Ordering::Relaxed);
+        }
         let is_active_ws = self.active_workspace_id() == Some(workspace_id);
         let mut conflict = false;
         let mut extra_old: Vec<Arc<ManagedTerminal>> = Vec::new();
@@ -3386,14 +3473,20 @@ impl SwarmHub {
             {
                 conflict = true;
             } else {
-                ws_state.terminals.retain(|t| {
-                    if t.agent_name == clean_name {
-                        extra_old.push(t.clone());
-                        false
-                    } else {
-                        true
+                extra_old.extend(
+                    ws_state
+                        .terminals
+                        .iter()
+                        .filter(|t| t.agent_name == clean_name)
+                        .cloned(),
+                );
+                for old in &extra_old {
+                    if old.provider_id == "pi" && old.session_id().is_none() {
+                        self.note_unbound_pi_close_locked(&mut map, old);
                     }
-                });
+                }
+                let ws_state = map.entry(workspace_id).or_default();
+                ws_state.terminals.retain(|t| t.agent_name != clean_name);
                 if let Ok(rules) = self.terminal_trigger_rules.read()
                     && !rules.is_empty()
                 {
@@ -3412,23 +3505,21 @@ impl SwarmHub {
                     ws_state.backgrounded_at = Some(Instant::now());
                 }
                 self.save_terminals_disk(workspace_id, ws_state);
-                if provider.id != "shell"
-                    && let Some(sid) = term.session_id()
-                    && (resumed_by_explicit_id
-                        || check_native_session_exists(&term.provider_id, &sid)
-                            == NativeSessionExistence::Exists)
-                {
-                    let rec = WorkspaceSessionRecord {
-                        provider_id: term.provider_id.clone(),
-                        session_id: sid,
-                        title: term.session_title().unwrap_or_default(),
-                        title_detail: term.title_detail(),
-                        custom_title: term.custom_title(),
-                        auto_titled: term.auto_titled(),
-                        cwd: Some(term.cwd.clone()),
-                        updated_at: now_unix().max(0) as u64,
-                    };
+                let initial_sid = term.session_id().filter(|sid| match provider.id.as_str() {
+                    "shell" => false,
+                    "pi" => pi_persisted,
+                    pid => {
+                        resumed_by_explicit_id
+                            || check_native_session_exists(pid, sid)
+                                == NativeSessionExistence::Exists
+                    }
+                });
+                if let Some(sid) = initial_sid {
+                    let rec = WorkspaceSessionRecord::from_terminal(&term, sid);
                     self.upsert_session_record_in_state(workspace_id, ws_state, rec);
+                }
+                if provider.id == "pi" {
+                    self.has_same_cwd_unbound_peer_locked(&mut map, &term);
                 }
             }
         }
@@ -3786,7 +3877,112 @@ impl SwarmHub {
         (released, overlay_dirty)
     }
 
-    /// 终止并从工作区移除指定终端（释放标签与队列，刷新持久化记录）
+    fn confirm_closed_pi_session(
+        &self,
+        workspace_id: Uuid,
+        term: &Arc<ManagedTerminal>,
+    ) -> Option<DetectedSession> {
+        let mut detected = {
+            let mut map = self.workspaces.lock().ok()?;
+            let ws = map.get(&workspace_id)?;
+            if !ws.terminals.iter().any(|t| Arc::ptr_eq(t, term)) {
+                return None;
+            }
+            if let Some(sid) = term.session_id() {
+                DetectedSession {
+                    sid,
+                    title: None,
+                    pi_dir_floor_ms: None,
+                }
+            } else {
+                if self.has_same_cwd_unbound_peer_locked(&mut map, term)
+                    || term.pi_dir_fallback_blocked.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                let claimed = self.collect_all_claimed_session_ids_locked(&mut map);
+                drop(map);
+                // 已停机，禁止复用原 PID；仅允许唯一目录候选。
+                self.detect_unbound_session(term, &[], false, &claimed, HermesDetectMode::Normal)?
+            }
+        };
+        if check_native_session_exists("pi", &detected.sid) != NativeSessionExistence::Exists {
+            return None;
+        }
+        if detected.title.is_none() && term.session_title().is_none_or(|t| t.trim().is_empty()) {
+            detected.title = query_session_title("pi", &detected.sid, Some(&term.cwd));
+        }
+        Some(detected)
+    }
+
+    fn note_unbound_pi_close_locked(
+        &self,
+        map: &mut HashMap<Uuid, WorkspaceSwarmState>,
+        term: &Arc<ManagedTerminal>,
+    ) {
+        self.has_same_cwd_unbound_peer_locked(map, term);
+        let cwd = normalize_compare_cwd(&term.cwd);
+        self.last_unbound_pi_close_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cwd, now_unix_ms());
+    }
+
+    /// 停机后锁外确认 Pi 落盘；归属复核、补写、移除必须在同一次持锁内完成。
+    fn lock_after_shutdown(
+        &self,
+        workspace_id: Uuid,
+        terms: &[Arc<ManagedTerminal>],
+    ) -> Result<MutexGuard<'_, HashMap<Uuid, WorkspaceSwarmState>>> {
+        let checked: Vec<_> = terms
+            .iter()
+            .filter(|term| term.provider_id == "pi")
+            .map(|term| (term, self.confirm_closed_pi_session(workspace_id, term)))
+            .collect();
+        let mut map = self
+            .workspaces
+            .lock()
+            .map_err(|e| anyhow::anyhow!("关闭终端后锁定工作区状态失败: {e}"))?;
+        for (term, detected) in checked {
+            if !map
+                .get(&workspace_id)
+                .is_some_and(|ws| ws.terminals.iter().any(|t| Arc::ptr_eq(t, term)))
+            {
+                continue;
+            }
+            let confirmed = match term.session_id() {
+                Some(sid) => detected.filter(|d| d.sid == sid),
+                None => {
+                    let valid = detected.filter(|d| {
+                        !self.probe_blocked_locked(&mut map, term, false, d.pi_dir_floor_ms)
+                            && !self.is_sid_claimed_by_other_locked(
+                                &mut map,
+                                workspace_id,
+                                term,
+                                "pi",
+                                &term.cwd,
+                                &d.sid,
+                                false,
+                            )
+                    });
+                    // 即使没有可补写的记录，也要封住其他实例的重叠时间窗。
+                    self.note_unbound_pi_close_locked(&mut map, term);
+                    valid
+                }
+            };
+            if let Some(detected) = confirmed
+                && let Some(ws) = map.get_mut(&workspace_id)
+            {
+                let mut record = WorkspaceSessionRecord::from_terminal(term, detected.sid);
+                if record.title.trim().is_empty() {
+                    record.title = detected.title.unwrap_or_default();
+                }
+                self.upsert_session_record_in_state(workspace_id, ws, record);
+            }
+        }
+        Ok(map)
+    }
+
     /// 安全关闭终端：先阻塞确认底层子进程真实退出，失败时保留终端与持久化记录并返回 Err；
     /// 传入 `expected_terminal` 时严格核对目标终端实例，实例缺失或被替换一律返回 Err。
     /// 仅在确认停机成功后移除终端并清理关联运行时状态。
@@ -3837,10 +4033,7 @@ impl SwarmHub {
         let mut removed = false;
         let mut inbox_removed = false;
         {
-            let mut map = self
-                .workspaces
-                .lock()
-                .map_err(|e| anyhow::anyhow!("关闭终端后锁定工作区状态失败: {e}"))?;
+            let mut map = self.lock_after_shutdown(workspace_id, &to_kill)?;
             let Some(ws_state) = map.get_mut(&workspace_id) else {
                 anyhow::bail!("关闭终端 @{agent_clean} 后目标工作区已不存在，无法确认移除");
             };
@@ -4028,10 +4221,7 @@ impl SwarmHub {
         let mut removed = false;
         let mut inbox_removed = false;
         {
-            let mut map = self
-                .workspaces
-                .lock()
-                .map_err(|e| anyhow::anyhow!("关闭终端后锁定工作区状态失败: {e}"))?;
+            let mut map = self.lock_after_shutdown(workspace_id, &to_kill)?;
             let Some(ws_state) = map.get_mut(&workspace_id) else {
                 if to_kill.is_empty() {
                     return Ok(false);
@@ -4208,7 +4398,7 @@ impl SwarmHub {
     /// 目录级一键批量关闭：锁内按 `include_running` 二次复核并占位关闭准备（防 TOCTOU 误杀），
     /// 不可逆停机前完成快照基线可读等可行预检；锁外逐项阻塞确认底层子进程真实退出，
     /// 并逐项提交已停机终端的移除、持久化、任务释放与收尾，仅对未确认停机的目标回滚关闭准备。
-    /// 绝不触碰 `sessions.json` 与原生 CLI 历史。
+    /// 仅 Pi 在确认已落盘时补写 `sessions.json`，不改动任何原生 CLI 历史。
     pub fn close_terminals_batch(
         &self,
         workspace_id: Uuid,
@@ -4259,15 +4449,15 @@ impl SwarmHub {
                 continue;
             }
             // 已确认停机：后续收尾即便出错也不得再把该终端留在跟踪状态中（进程已真实退出）
-            let finalize_res = match self.workspaces.lock() {
-                Ok(mut map) => Ok(match map.get_mut(&workspace_id) {
-                    Some(ws_state) if ws_state.terminals.iter().any(|t| Arc::ptr_eq(t, &term)) => {
-                        Some(self.finalize_closed_terminal_locked(workspace_id, ws_state, &term))
-                    }
-                    _ => None,
-                }),
-                Err(err) => Err(anyhow::anyhow!("Hub 锁异常: {err}")),
-            };
+            let finalize_res = self
+                .lock_after_shutdown(workspace_id, std::slice::from_ref(&term))
+                .map(|mut map| {
+                    let ws = map.get_mut(&workspace_id)?;
+                    ws.terminals
+                        .iter()
+                        .any(|t| Arc::ptr_eq(t, &term))
+                        .then(|| self.finalize_closed_terminal_locked(workspace_id, ws, &term))
+                });
             match finalize_res {
                 Ok(Some(Ok(()))) => {}
                 Ok(Some(Err(err))) => {
@@ -4696,6 +4886,7 @@ impl SwarmHub {
             self.save_terminals_disk(workspace_id, ws_state);
             if term.provider_id != "shell"
                 && let Some(sid) = term.session_id()
+                && self.can_sync_title_locked(workspace_id, ws_state, &term.provider_id, &sid)
             {
                 let rec = WorkspaceSessionRecord {
                     provider_id: term.provider_id.clone(),
@@ -4741,6 +4932,7 @@ impl SwarmHub {
             self.save_terminals_disk(workspace_id, ws_state);
             if pid != "shell"
                 && let Some(ref sid_val) = sid
+                && self.can_sync_title_locked(workspace_id, ws_state, &pid, sid_val)
             {
                 if custom_title.is_none() {
                     let list = self.ensure_session_records_loaded(workspace_id, ws_state);
@@ -4777,6 +4969,21 @@ impl SwarmHub {
         info
     }
 
+    // 新 Pi 终端的标题先存入终端快照，待周期同步或关闭确认落盘后随会话写入历史。
+    fn can_sync_title_locked(
+        &self,
+        workspace_id: Uuid,
+        ws: &mut WorkspaceSwarmState,
+        provider_id: &str,
+        sid: &str,
+    ) -> bool {
+        provider_id != "pi"
+            || self
+                .ensure_session_records_loaded(workspace_id, ws)
+                .iter()
+                .any(|r| r.provider_id == "pi" && r.session_id == sid)
+    }
+
     fn collect_all_claimed_session_ids_locked(
         &self,
         map: &mut HashMap<Uuid, WorkspaceSwarmState>,
@@ -4795,26 +5002,116 @@ impl SwarmHub {
         claimed
     }
 
-    fn has_same_cwd_unbound_hermes_peer_locked(
-        map: &HashMap<Uuid, WorkspaceSwarmState>,
-        orig_term: &Arc<ManagedTerminal>,
-        target_cwd: &Path,
+    fn has_same_cwd_unbound_peer_locked(
+        &self,
+        map: &mut HashMap<Uuid, WorkspaceSwarmState>,
+        term: &Arc<ManagedTerminal>,
     ) -> bool {
-        let target_norm = normalize_compare_cwd(target_cwd);
-        for ws_state in map.values() {
-            for t in &ws_state.terminals {
-                if Arc::ptr_eq(t, orig_term) {
-                    continue;
-                }
-                if t.provider_id == "hermes"
-                    && t.session_id().is_none()
-                    && normalize_compare_cwd(&t.cwd) == target_norm
-                {
+        if !matches!(term.provider_id.as_str(), "hermes" | "pi") || term.session_id().is_some() {
+            return false;
+        }
+        let cwd = normalize_compare_cwd(&term.cwd);
+        let mut found = false;
+        let mut dirty = HashSet::new();
+        for peer in map.values().flat_map(|ws| &ws.terminals) {
+            if !Arc::ptr_eq(peer, term)
+                && peer.provider_id == term.provider_id
+                && peer.session_id().is_none()
+                && normalize_compare_cwd(&peer.cwd) == cwd
+            {
+                if term.provider_id == "hermes" {
                     return true;
                 }
+                if !peer.pi_dir_fallback_blocked.swap(true, Ordering::Relaxed) {
+                    dirty.insert(peer.workspace_id());
+                }
+                found = true;
             }
         }
-        false
+        if found && !term.pi_dir_fallback_blocked.swap(true, Ordering::Relaxed) {
+            dirty.insert(term.workspace_id());
+        }
+        // 同 cwd 可能分属多个工作空间，不能只刷新本次启动或关闭的一侧。
+        for ws_id in dirty {
+            if let Some(ws) = map.get_mut(&ws_id) {
+                self.save_terminals_disk(ws_id, ws);
+            }
+        }
+        found
+    }
+
+    fn pi_dir_floor_ms(&self, term: &ManagedTerminal) -> u64 {
+        let cwd = normalize_compare_cwd(&term.cwd);
+        let closed = self
+            .last_unbound_pi_close_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        term.spawned_unix_ms()
+            .max(term.pi_reattached_at_ms)
+            .max(closed.get(&cwd).copied().unwrap_or(0))
+    }
+
+    fn detect_unbound_session(
+        &self,
+        term: &ManagedTerminal,
+        pids: &[u32],
+        has_peer: bool,
+        exclude_ids: &HashSet<String>,
+        mode: HermesDetectMode,
+    ) -> Option<DetectedSession> {
+        if term.provider_id == "pi" {
+            let floor_ms = self.pi_dir_floor_ms(term);
+            let (sid, title, strong) = detect_pi_session(
+                pids,
+                &term.cwd,
+                floor_ms,
+                term.pi_dir_fallback_blocked.load(Ordering::Relaxed),
+                has_peer,
+                exclude_ids,
+            )?;
+            return Some(DetectedSession {
+                sid,
+                title,
+                pi_dir_floor_ms: (!strong).then_some(floor_ms),
+            });
+        }
+        let (sid, title) = detect_live_process_session_with_mode(
+            &term.provider_id,
+            pids,
+            &term.cwd,
+            term.spawned_unix,
+            term.spawned_unix_ms(),
+            term.resumed_from_existing(),
+            has_peer,
+            exclude_ids,
+            mode,
+        )?;
+        Some(DetectedSession {
+            sid,
+            title,
+            pi_dir_floor_ms: None,
+        })
+    }
+
+    fn probe_blocked_locked(
+        &self,
+        map: &mut HashMap<Uuid, WorkspaceSwarmState>,
+        term: &Arc<ManagedTerminal>,
+        had_peer: bool,
+        pi_dir_floor_ms: Option<u64>,
+    ) -> bool {
+        match term.provider_id.as_str() {
+            "hermes" => !had_peer && self.has_same_cwd_unbound_peer_locked(map, term),
+            "pi" => {
+                let has_peer = self.has_same_cwd_unbound_peer_locked(map, term);
+                pi_dir_floor_ms.is_some_and(|floor| {
+                    has_peer
+                        || term.pi_dir_fallback_blocked.load(Ordering::Relaxed)
+                        || floor < self.pi_dir_floor_ms(term)
+                })
+            }
+            _ => false,
+        }
     }
 
     /// 删除原生会话前的两阶段归属探测与核验（Mode A 首次发现 / Mode B 已绑定核验）。
@@ -4878,7 +5175,7 @@ impl SwarmHub {
         agent_name: &str,
     ) -> Result<VerifiedTerminalForDelete> {
         let agent_clean = agent_name.trim().trim_start_matches('@').to_string();
-        let (orig_term, fingerprint, snapshot) = {
+        let (orig_term, fingerprint, root_pid_opt, has_peer, exclude_ids) = {
             let mut map = self
                 .workspaces
                 .lock()
@@ -4896,28 +5193,20 @@ impl SwarmHub {
                     session_id: None,
                 });
             }
-            let cur_sid = fingerprint.initial_session_id.clone();
             let live_root_pid = if term.is_alive() {
                 fingerprint.child_pid
             } else {
                 None
             };
-            let provider_id = fingerprint.provider_id.clone();
-            let cwd = fingerprint.cwd.clone();
-            let spawned_unix = fingerprint.spawned_unix;
-            let spawned_unix_ms = fingerprint.spawned_unix_ms;
-            let resumed_from_existing = term.resumed_from_existing();
-            let resumed_by_explicit_id = term.resumed_by_explicit_id();
-
-            if let Some(bound_sid) = cur_sid {
+            if let Some(bound_sid) = &fingerprint.initial_session_id {
                 // Mode B: 仅允许自身工作区、同 Provider 且确认归一化目录一致的自身持久记录
                 if self.is_sid_claimed_by_other_locked(
                     &mut map,
                     workspace_id,
                     &term,
-                    &provider_id,
-                    &cwd,
-                    &bound_sid,
+                    &term.provider_id,
+                    &term.cwd,
+                    bound_sid,
                     true,
                 ) {
                     return Ok(VerifiedTerminalForDelete {
@@ -4926,63 +5215,18 @@ impl SwarmHub {
                         session_id: None,
                     });
                 }
-                (
-                    term,
-                    fingerprint,
-                    (
-                        Some(bound_sid),
-                        live_root_pid,
-                        provider_id,
-                        cwd,
-                        spawned_unix,
-                        spawned_unix_ms,
-                        resumed_from_existing,
-                        resumed_by_explicit_id,
-                        false,
-                        HashSet::new(),
-                    ),
-                )
+                (term, fingerprint, live_root_pid, false, HashSet::new())
             } else {
                 // Mode A: 全集 claimed + 同 cwd 未绑定同僚检测
                 let claimed = self.collect_all_claimed_session_ids_locked(&mut map);
-                let has_peer = if provider_id == "hermes" {
-                    Self::has_same_cwd_unbound_hermes_peer_locked(&map, &term, &cwd)
-                } else {
-                    false
-                };
-                (
-                    term,
-                    fingerprint,
-                    (
-                        None,
-                        live_root_pid,
-                        provider_id,
-                        cwd,
-                        spawned_unix,
-                        spawned_unix_ms,
-                        resumed_from_existing,
-                        resumed_by_explicit_id,
-                        has_peer,
-                        claimed,
-                    ),
-                )
+                let has_peer = self.has_same_cwd_unbound_peer_locked(&mut map, &term);
+                (term, fingerprint, live_root_pid, has_peer, claimed)
             }
         };
-
-        let (
-            bound_sid_opt,
-            root_pid_opt,
-            provider_id,
-            cwd,
-            spawned_unix,
-            spawned_unix_ms,
-            resumed_from_existing,
-            resumed_by_explicit_id,
-            has_same_cwd_unbound_peer,
-            exclude_ids,
-        ) = snapshot;
-
-        if let Some(bound_sid) = bound_sid_opt {
+        let provider_id = &orig_term.provider_id;
+        let cwd = &orig_term.cwd;
+        let resumed_by_explicit_id = orig_term.resumed_by_explicit_id();
+        if let Some(bound_sid) = fingerprint.initial_session_id.clone() {
             if provider_id == "hermes" && !resumed_by_explicit_id {
                 // 已退出或无活跃进程时禁止删原生库（防退出后经 Normal 探测绑定再删误删 state.db）
                 let Some(root_pid) = root_pid_opt else {
@@ -5011,8 +5255,12 @@ impl SwarmHub {
                     });
                 }
                 let pids = collect_descendant_pids(root_pid, sys_ref);
-                if !verify_bound_hermes_session_for_delete(&bound_sid, &pids, &cwd, spawned_unix_ms)
-                {
+                if !verify_bound_hermes_session_for_delete(
+                    &bound_sid,
+                    &pids,
+                    cwd,
+                    fingerprint.spawned_unix_ms,
+                ) {
                     return Ok(VerifiedTerminalForDelete {
                         terminal: orig_term,
                         fingerprint,
@@ -5020,6 +5268,8 @@ impl SwarmHub {
                     });
                 }
             }
+            let persist = provider_id != "pi"
+                || check_native_session_exists("pi", &bound_sid) == NativeSessionExistence::Exists;
             let mut map = self
                 .workspaces
                 .lock()
@@ -5052,8 +5302,8 @@ impl SwarmHub {
                 &mut map,
                 workspace_id,
                 &orig_term,
-                &provider_id,
-                &cwd,
+                provider_id,
+                cwd,
                 &bound_sid,
                 true,
             ) {
@@ -5061,17 +5311,8 @@ impl SwarmHub {
                     "会话 {bound_sid} 在核验期间已被其他活跃终端或他仓/异目录记录占用，拒绝删除"
                 );
             }
-            if let Some(ws_state) = map.get_mut(&workspace_id) {
-                let rec = WorkspaceSessionRecord {
-                    provider_id,
-                    session_id: bound_sid.clone(),
-                    title: orig_term.session_title().unwrap_or_default(),
-                    title_detail: orig_term.title_detail(),
-                    custom_title: orig_term.custom_title(),
-                    auto_titled: orig_term.auto_titled(),
-                    cwd: Some(orig_term.cwd.clone()),
-                    updated_at: now_unix().max(0) as u64,
-                };
+            if persist && let Some(ws_state) = map.get_mut(&workspace_id) {
+                let rec = WorkspaceSessionRecord::from_terminal(&orig_term, bound_sid.clone());
                 self.upsert_session_record_in_state(workspace_id, ws_state, rec);
             }
             return Ok(VerifiedTerminalForDelete {
@@ -5091,18 +5332,18 @@ impl SwarmHub {
                 return None;
             }
             let pids = collect_descendant_pids(root_pid, sys_ref);
-            detect_live_process_session_with_mode(
-                &provider_id,
+            self.detect_unbound_session(
+                &orig_term,
                 &pids,
-                &cwd,
-                spawned_unix,
-                spawned_unix_ms,
-                resumed_from_existing,
-                has_same_cwd_unbound_peer,
+                has_peer,
                 &exclude_ids,
                 HermesDetectMode::StrictDelete,
             )
         });
+        let persist = provider_id != "pi"
+            || probed.as_ref().is_some_and(|d| {
+                check_native_session_exists("pi", &d.sid) == NativeSessionExistence::Exists
+            });
 
         let mut map = self
             .workspaces
@@ -5118,15 +5359,22 @@ impl SwarmHub {
         if !still_same_instance {
             anyhow::bail!("终端 @{agent_clean} 已消失或被同名替换，拒绝使用过期探测结果");
         }
-        // 与 Mode B 一致：若锁外探测期间未绑定 Hermes 终端已退出，严禁写回候选或删除原生记录，仅关终端
-        if provider_id == "hermes" && !resumed_by_explicit_id && !orig_term.is_alive() {
+        // 锁外探测期间已退出，不再使用旧进程证据绑定或删除。
+        if (provider_id == "pi" || (provider_id == "hermes" && !resumed_by_explicit_id))
+            && !orig_term.is_alive()
+        {
             return Ok(VerifiedTerminalForDelete {
                 terminal: orig_term,
                 fingerprint,
                 session_id: None,
             });
         }
-        let Some((sid, title_opt)) = probed else {
+        let Some(DetectedSession {
+            sid,
+            title,
+            pi_dir_floor_ms,
+        }) = probed
+        else {
             if orig_term.session_id() != fingerprint.initial_session_id {
                 anyhow::bail!("终端 @{agent_clean} 在探测期间已被后台绑定会话，请重试删除");
             }
@@ -5147,8 +5395,7 @@ impl SwarmHub {
         }
         let already_bound_same = cur_sid_now.as_deref() == Some(sid.as_str());
         if !already_bound_same
-            && provider_id == "hermes"
-            && Self::has_same_cwd_unbound_hermes_peer_locked(&map, &orig_term, &cwd)
+            && self.probe_blocked_locked(&mut map, &orig_term, false, pi_dir_floor_ms)
         {
             return Ok(VerifiedTerminalForDelete {
                 terminal: orig_term,
@@ -5160,8 +5407,8 @@ impl SwarmHub {
             &mut map,
             workspace_id,
             &orig_term,
-            &provider_id,
-            &cwd,
+            provider_id,
+            cwd,
             &sid,
             already_bound_same,
         ) {
@@ -5175,23 +5422,16 @@ impl SwarmHub {
         }
         if orig_term.custom_title().is_none()
             && !orig_term.auto_titled()
-            && let Some(title) = title_opt
+            && let Some(title) = title
         {
             orig_term.set_session_title(Some(title));
         }
         if let Some(ws_state) = map.get_mut(&workspace_id) {
             self.save_terminals_disk(workspace_id, ws_state);
-            let rec = WorkspaceSessionRecord {
-                provider_id,
-                session_id: sid.clone(),
-                title: orig_term.session_title().unwrap_or_default(),
-                title_detail: orig_term.title_detail(),
-                custom_title: orig_term.custom_title(),
-                auto_titled: orig_term.auto_titled(),
-                cwd: Some(orig_term.cwd.clone()),
-                updated_at: now_unix().max(0) as u64,
-            };
-            self.upsert_session_record_in_state(workspace_id, ws_state, rec);
+            if persist {
+                let rec = WorkspaceSessionRecord::from_terminal(&orig_term, sid.clone());
+                self.upsert_session_record_in_state(workspace_id, ws_state, rec);
+            }
         }
         Ok(VerifiedTerminalForDelete {
             terminal: orig_term,
@@ -5206,18 +5446,7 @@ impl SwarmHub {
         workspace_id: Uuid,
         agent_name: &str,
     ) -> Option<String> {
-        let (
-            orig_term,
-            orig_instance_id,
-            provider_id,
-            live_root_pid,
-            cwd,
-            spawned_unix,
-            spawned_unix_ms,
-            resumed_from_existing,
-            has_peer,
-            exclude_ids,
-        ) = {
+        let (orig_term, live_root_pid, has_peer, exclude_ids) = {
             let mut map = self.workspaces.lock().ok()?;
             let orig_term = map
                 .get(&workspace_id)
@@ -5226,13 +5455,8 @@ impl SwarmHub {
             if let Some(existing) = orig_term.session_id() {
                 return Some(existing);
             }
-            let orig_instance_id = orig_term.terminal_instance_id();
             let is_alive = orig_term.is_alive();
-            let has_peer = if orig_term.provider_id == "hermes" {
-                Self::has_same_cwd_unbound_hermes_peer_locked(&map, &orig_term, &orig_term.cwd)
-            } else {
-                false
-            };
+            let has_peer = self.has_same_cwd_unbound_peer_locked(&mut map, &orig_term);
             let live_root_pid = if !is_alive {
                 // 已退出终端严禁用旧 child_pid 快照采集进程树或查 TTY；仅无同僚 hermes 走 SQLite 唯一回退
                 if orig_term.provider_id == "hermes" && !has_peer {
@@ -5242,26 +5466,16 @@ impl SwarmHub {
                 }
             } else if let Some(pid) = orig_term.child_pid() {
                 Some(pid)
-            } else if orig_term.provider_id == "hermes" && !has_peer {
+            } else if matches!(orig_term.provider_id.as_str(), "hermes" | "pi") && !has_peer {
                 None
             } else {
                 return None;
             };
             let exclude = self.collect_all_claimed_session_ids_locked(&mut map);
-            (
-                orig_term.clone(),
-                orig_instance_id,
-                orig_term.provider_id.clone(),
-                live_root_pid,
-                orig_term.cwd.clone(),
-                orig_term.spawned_unix,
-                orig_term.spawned_unix_ms(),
-                orig_term.resumed_from_existing(),
-                has_peer,
-                exclude,
-            )
+            (orig_term, live_root_pid, has_peer, exclude)
         };
-        let probed_sid = {
+        let provider_id = &orig_term.provider_id;
+        let probed = {
             let pids_opt = if let Some(root_pid) = live_root_pid {
                 let mut sys = None;
                 refresh_process_tree(&mut sys);
@@ -5270,7 +5484,9 @@ impl SwarmHub {
                     && sys_ref.process(sysinfo::Pid::from_u32(root_pid)).is_some()
                 {
                     Some(collect_descendant_pids(root_pid, sys_ref))
-                } else if provider_id == "hermes" && !has_peer {
+                } else if !has_peer
+                    && (provider_id == "hermes" || (provider_id == "pi" && orig_term.is_alive()))
+                {
                     Some(Vec::new())
                 } else {
                     None
@@ -5279,29 +5495,24 @@ impl SwarmHub {
                 Some(Vec::new())
             };
             pids_opt.and_then(|pids| {
-                detect_live_process_session_with_mode(
-                    &provider_id,
+                self.detect_unbound_session(
+                    &orig_term,
                     &pids,
-                    &cwd,
-                    spawned_unix,
-                    spawned_unix_ms,
-                    resumed_from_existing,
                     has_peer,
                     &exclude_ids,
                     HermesDetectMode::Normal,
                 )
-                .map(|(sid, _)| sid)
             })
         };
+        let persist = provider_id != "pi"
+            || probed.as_ref().is_some_and(|d| {
+                check_native_session_exists("pi", &d.sid) == NativeSessionExistence::Exists
+            });
         let mut map = self.workspaces.lock().ok()?;
         // ① 核对原终端实例仍在场（同名重启/已消失直接丢弃过期探测值返回 None）
-        let still_same_instance = map.get(&workspace_id).is_some_and(|ws| {
-            ws.terminals.iter().any(|t| {
-                Arc::ptr_eq(t, &orig_term)
-                    && t.terminal_instance_id() == orig_instance_id
-                    && t.agent_name == agent_name
-            })
-        });
+        let still_same_instance = map
+            .get(&workspace_id)
+            .is_some_and(|ws| ws.terminals.iter().any(|t| Arc::ptr_eq(t, &orig_term)));
         if !still_same_instance {
             return None;
         }
@@ -5309,39 +5520,35 @@ impl SwarmHub {
         if let Some(existing_sid) = orig_term.session_id() {
             return Some(existing_sid);
         }
-        let sid = probed_sid?;
-        // ③ 复核未被他方占用且未新增同目录未绑定同僚
-        if self.is_sid_claimed_by_other_locked(
-            &mut map,
-            workspace_id,
-            &orig_term,
-            &provider_id,
-            &cwd,
-            &sid,
-            false,
-        ) {
-            return None;
-        }
-        if provider_id == "hermes"
-            && !has_peer
-            && Self::has_same_cwd_unbound_hermes_peer_locked(&map, &orig_term, &cwd)
+        let detected = probed?;
+        // ③ 复核探测证据仍有效且会话未被他方占用。
+        if (provider_id == "pi" && !orig_term.is_alive())
+            || self.probe_blocked_locked(&mut map, &orig_term, has_peer, detected.pi_dir_floor_ms)
+            || self.is_sid_claimed_by_other_locked(
+                &mut map,
+                workspace_id,
+                &orig_term,
+                provider_id,
+                &orig_term.cwd,
+                &detected.sid,
+                false,
+            )
         {
             return None;
         }
+        let sid = detected.sid;
         orig_term.set_session_id(Some(sid.clone()));
+        if provider_id == "pi"
+            && orig_term.custom_title().is_none()
+            && !orig_term.auto_titled()
+            && let Some(title) = detected.title
+        {
+            orig_term.set_session_title(Some(title));
+        }
         if let Some(ws_state) = map.get_mut(&workspace_id) {
             self.save_terminals_disk(workspace_id, ws_state);
-            if provider_id != "shell" {
-                let rec = WorkspaceSessionRecord {
-                    provider_id,
-                    session_id: sid.clone(),
-                    title: orig_term.session_title().unwrap_or_default(),
-                    title_detail: orig_term.title_detail(),
-                    custom_title: orig_term.custom_title(),
-                    auto_titled: orig_term.auto_titled(),
-                    cwd: Some(orig_term.cwd.clone()),
-                    updated_at: now_unix().max(0) as u64,
-                };
+            if provider_id != "shell" && persist {
+                let rec = WorkspaceSessionRecord::from_terminal(&orig_term, sid.clone());
                 self.upsert_session_record_in_state(workspace_id, ws_state, rec);
             }
         }
@@ -10985,6 +11192,8 @@ impl SwarmHub {
                 is_active: next_focus.map_or_else(|| t.is_selected(), |name| name == t.agent_name),
                 created_at_unix: t.created_at_unix,
                 host_terminal_id: t.host_terminal_id(),
+                pi_preassigned_pending: t.pi_preassigned_pending(),
+                pi_dir_fallback_blocked: t.pi_dir_fallback_blocked.load(Ordering::Relaxed),
             })
             .collect();
 
@@ -11069,6 +11278,20 @@ impl SwarmHub {
     ) {
         if record.session_id.trim().is_empty() || record.provider_id == "shell" {
             return;
+        }
+        if record.provider_id == "pi" {
+            let mut changed = false;
+            for term in &ws_state.terminals {
+                if term.pi_preassigned_pending()
+                    && term.session_id().as_deref() == Some(record.session_id.as_str())
+                {
+                    term.pi_preassigned_pending.store(false, Ordering::Relaxed);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_terminals_disk(workspace_id, ws_state);
+            }
         }
         {
             let list = self.ensure_session_records_loaded(workspace_id, ws_state);
@@ -11702,7 +11925,7 @@ impl SwarmHub {
             anyhow::bail!("目标空间已存在同名终端 @{agent_name}");
         }
 
-        let (moved_term, moved_inbox, moved_delivery) = {
+        let (moved_term, moved_inbox, moved_delivery, had_record) = {
             let Some(from_state) = map.get_mut(&from_ws) else {
                 return Ok(None);
             };
@@ -11724,19 +11947,21 @@ impl SwarmHub {
                     agent_name,
                 );
             }
+            let mut had_record = false;
             if term.provider_id != "shell"
                 && let Some(sid) = term.session_id()
             {
                 let list = self.ensure_session_records_loaded(from_ws, from_state);
                 let prev_len = list.len();
                 list.retain(|r| !(r.provider_id == term.provider_id && r.session_id == sid));
-                if list.len() != prev_len {
+                had_record = list.len() != prev_len;
+                if had_record {
                     self.save_session_records_disk(from_ws, from_state);
                 }
             }
             self.save_terminals_disk(from_ws, from_state);
             Self::save_inboxes_disk_locked(&self.arbiter_home, from_ws, from_state);
-            (term, inbox, delivery)
+            (term, inbox, delivery, had_record)
         };
 
         moved_term.set_workspace_id(to_ws);
@@ -11751,18 +11976,10 @@ impl SwarmHub {
                 to_state.in_flight.insert(agent_name.to_string(), delivery);
             }
             if provider_id != "shell"
+                && (provider_id != "pi" || had_record)
                 && let Some(ref sid) = sid_opt
             {
-                let rec = WorkspaceSessionRecord {
-                    provider_id: provider_id.clone(),
-                    session_id: sid.clone(),
-                    title: moved_term.session_title().unwrap_or_default(),
-                    title_detail: moved_term.title_detail(),
-                    custom_title: moved_term.custom_title(),
-                    auto_titled: moved_term.auto_titled(),
-                    cwd: Some(moved_term.cwd.clone()),
-                    updated_at: now_unix().max(0) as u64,
-                };
+                let rec = WorkspaceSessionRecord::from_terminal(&moved_term, sid.clone());
                 self.upsert_session_record_in_state(to_ws, to_state, rec);
             }
             to_state.terminals.push(moved_term);
@@ -29045,6 +29262,32 @@ impl SwarmHub {
                 .entry(ws_id)
                 .or_insert_with(|| self.load_saved_terminals(ws_id));
         }
+        // 巡检与逐个重挂并行，首个实例可见前就要计入尚未挂接的同目录同僚。
+        let mut unbound_pi_counts = HashMap::<PathBuf, usize>::new();
+        for info in &mut host_terms {
+            let meta = &mut info.meta;
+            if meta.provider_id != "pi" || meta.session_id.is_some() {
+                continue;
+            }
+            meta.session_id = saved_by_ws.get(&meta.workspace_id).and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.provider_id == "pi" && e.host_terminal_id == Some(meta.terminal_id))
+                    .and_then(|e| e.session_id.clone())
+            });
+            if meta.session_id.is_none() {
+                let cwd = if meta.cwd.trim().is_empty() {
+                    ws_cwds
+                        .get(&meta.workspace_id)
+                        .map_or(Path::new("."), PathBuf::as_path)
+                } else {
+                    Path::new(meta.cwd.trim())
+                };
+                *unbound_pi_counts
+                    .entry(normalize_compare_cwd(cwd))
+                    .or_default() += 1;
+            }
+        }
         let pending_explores: HashMap<_, _> = saved_by_ws
             .keys()
             .filter_map(|&ws_id| {
@@ -29156,7 +29399,10 @@ impl SwarmHub {
                 if info.meta.phase_tag.is_none() && saved.phase_tag.is_some() {
                     info.meta.phase_tag = saved.phase_tag.clone();
                 }
-                if info.meta.session_id.is_none() && saved.session_id.is_some() {
+                if info.meta.provider_id != "pi"
+                    && info.meta.session_id.is_none()
+                    && saved.session_id.is_some()
+                {
                     info.meta.session_id = saved.session_id.clone();
                 }
                 if info.meta.model.is_none() && saved.model.is_some() {
@@ -29202,6 +29448,26 @@ impl SwarmHub {
                 on_wakeup: wakeup_cb.clone(),
             }) {
                 Ok(term) => {
+                    if term.provider_id == "pi" {
+                        let saved = matched_saved.filter(|e| e.host_terminal_id == Some(tid));
+                        let sid = term.session_id();
+                        if sid.is_some()
+                            && !term.resumed_from_existing()
+                            && !term.resumed_by_explicit_id()
+                            && saved
+                                .is_some_and(|e| e.pi_preassigned_pending && e.session_id == sid)
+                        {
+                            term.pi_preassigned_pending.store(true, Ordering::Relaxed);
+                        }
+                        if saved.is_some_and(|e| e.pi_dir_fallback_blocked)
+                            || (sid.is_none()
+                                && unbound_pi_counts
+                                    .get(&normalize_compare_cwd(&term.cwd))
+                                    .is_some_and(|count| *count > 1))
+                        {
+                            term.pi_dir_fallback_blocked.store(true, Ordering::Relaxed);
+                        }
+                    }
                     // 同进程重连不换牌：按 host_terminal_id 恢复原哈希；查不到则为升级前存量终端（Fail-Closed）
                     term.set_caller_token_hash(
                         self.load_terminal_caller_tokens()
@@ -29282,9 +29548,12 @@ impl SwarmHub {
                                     term.set_title_detail(detail);
                                 }
                             }
-                            ws_state.terminals.push(term);
                             if !is_active_ws && ws_state.backgrounded_at.is_none() {
                                 ws_state.backgrounded_at = Some(Instant::now());
+                            }
+                            ws_state.terminals.push(term.clone());
+                            if term.provider_id == "pi" {
+                                self.has_same_cwd_unbound_peer_locked(&mut map, &term);
                             }
                             attached_workspaces.insert(ws_id);
                             attached_any = true;

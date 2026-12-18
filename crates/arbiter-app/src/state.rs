@@ -16511,7 +16511,9 @@ impl ArbiterApp {
             title_detail: existing.title_detail(),
             is_active: true,
             created_at_unix: existing.created_at_unix,
-            host_terminal_id: None,
+            host_terminal_id: existing.host_terminal_id(),
+            pi_preassigned_pending: existing.pi_preassigned_pending(),
+            pi_dir_fallback_blocked: false,
         };
         match self
             .hub
@@ -17108,7 +17110,8 @@ impl ArbiterApp {
 
                 // 2. 为尚未认领的存量原生会话按路径评分分配唯一初始归属工作空间
                 for s in &native_list {
-                    if s.provider_id == "shell" {
+                    // 旧 Pi 会话由用户从会话中心或导入面板按需认领。
+                    if s.provider_id == "shell" || s.provider_id == "pi" {
                         continue;
                     }
                     let key = (s.provider_id.clone(), s.session_id.clone());
@@ -17622,8 +17625,15 @@ impl ArbiterApp {
             );
             return;
         };
-        let cmd = build_terminal_resume_shell_cmd(&provider, &entry.cwd, &sid);
-        self.copy_text_to_clipboard(cmd, "终端一键打开命令", cx);
+        let cwd = if provider.id == "pi" {
+            self.hub.pi_resume_cwd(entry.ws_id, &sid)
+        } else {
+            Ok(entry.cwd.clone())
+        };
+        match cwd.and_then(|dir| build_terminal_resume_shell_cmd(&provider, &dir, &sid)) {
+            Ok(cmd) => self.copy_text_to_clipboard(cmd, "终端一键打开命令", cx),
+            Err(e) => self.set_notice(true, format!("生成会话恢复命令失败: {e:#}"), cx),
+        }
     }
 
     pub fn toggle_rail_multiselect_mode(
@@ -18287,8 +18297,10 @@ impl ArbiterApp {
             }
         }
 
+        // 未落盘的 Pi 只有预分配 ID，拖动终端时不创建历史。
         if let Some(sid) = &entry.session_id
             && entry.provider_id != "shell"
+            && (entry.provider_id != "pi" || entry.live_agent_name.is_none() || prev_rec.is_some())
         {
             for w in self.workspaces_for_project(entry.project_id) {
                 if w.id != target_ws_id {
