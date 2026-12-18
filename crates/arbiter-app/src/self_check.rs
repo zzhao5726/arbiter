@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arbiter_git::collect_workspace_diffs;
+use arbiter_plugin::provider::build_self_check_resume_commands;
 use arbiter_plugin::{
     PluginHost, PluginRenderContext, UiNode, WorkspacePromptContext, build_launch_command,
-    build_terminal_resume_shell_cmd, ensure_and_load_providers, extract_clean_version,
-    init_unqueried_agent_cards, is_remote_version_newer,
+    ensure_and_load_providers, extract_clean_version, init_unqueried_agent_cards,
+    is_remote_version_newer,
 };
 use arbiter_pty_host::{
     CreateTerminalRequest, HostEndpointRecord, HostTerminalMeta, PTY_HOST_PROTOCOL_VERSION,
@@ -728,51 +729,75 @@ pub fn run_self_check(project_dir: &Path) -> Result<()> {
             Ok(())
         };
         let new_sid = p.has_new_session_id_args().then_some("self-check-new-sid");
-        for ctx in [&sample_ws_ctx, &worktree_ctx] {
-            let cmd = build_terminal_resume_shell_cmd(&p, Path::new(&ctx.cwd), "test-sid-123");
+        if p.id == "pi" {
+            anyhow::ensure!(new_sid.is_some(), "pi 未启用会话 ID 预分配");
+        }
+        for (ctx, pi_dir) in [
+            (&sample_ws_ctx, None),
+            (&worktree_ctx, Some("self-check-dir")),
+        ] {
+            let (cmd, resumed) = build_self_check_resume_commands(
+                &p,
+                "self-check-agent",
+                &tmp_session_dir,
+                ctx,
+                "test-sid-123",
+                pi_dir,
+            )?;
             let (_, command) = cmd.rsplit_once(" && ").context("恢复命令缺少工作目录")?;
-            check_args(&command.split_whitespace().collect::<Vec<_>>())?;
+            for args in [
+                command.split_whitespace().collect::<Vec<_>>(),
+                resumed.args.iter().map(String::as_str).collect::<Vec<_>>(),
+            ] {
+                check_args(&args)?;
+                if p.id == "pi" {
+                    let dir = args
+                        .windows(2)
+                        .find(|w| w[0] == "--session-dir")
+                        .map(|w| w[1]);
+                    anyhow::ensure!(
+                        args.windows(2).any(|w| w == ["--session", "test-sid-123"])
+                            && dir == pi_dir,
+                        "pi 恢复参数异常: {args:?}"
+                    );
+                }
+            }
             if p.id == "codex" && !command.contains("codex resume test-sid-123")
                 || p.id == "claude" && !command.contains("claude -r test-sid-123")
             {
                 anyhow::bail!("{} 一键恢复命令格式异常: {cmd}", p.id);
             }
-            for (resume, new) in [(None, new_sid), (Some("test-sid-123"), None)] {
-                let launch = build_launch_command(
-                    &p,
-                    "self-check-agent",
-                    &tmp_session_dir,
-                    false,
-                    resume,
-                    new,
-                    ctx,
-                )?;
-                check_args(&launch.args.iter().map(String::as_str).collect::<Vec<_>>())?;
-                if resume.is_some() {
-                    continue;
+            let launch = build_launch_command(
+                &p,
+                "self-check-agent",
+                &tmp_session_dir,
+                false,
+                None,
+                new_sid,
+                ctx,
+            )?;
+            check_args(&launch.args.iter().map(String::as_str).collect::<Vec<_>>())?;
+            if p.id == "agy" {
+                agy_prompt_file = launch.env.get("ARBITER_PROMPT_FILE").cloned();
+            }
+            if matches!(p.id.as_str(), "claude" | "pi")
+                && !launch
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--session-id", "self-check-new-sid"])
+            {
+                anyhow::bail!("{} 启动命令缺少 --session-id 注入: {:?}", p.id, launch.args);
+            }
+            if p.id == "grok" {
+                if !launch.args.iter().any(|a| a == "--rules") {
+                    anyhow::bail!("grok 启动命令缺少 --rules 系统提示注入: {:?}", launch.args);
                 }
-                if p.id == "agy" {
-                    agy_prompt_file = launch.env.get("ARBITER_PROMPT_FILE").cloned();
-                }
-                if p.id == "claude"
-                    && !launch
-                        .args
-                        .windows(2)
-                        .any(|w| w == ["--session-id", "self-check-new-sid"])
+                if !launch
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["-s", "self-check-new-sid"])
                 {
-                    anyhow::bail!("claude 启动命令缺少 --session-id 注入: {:?}", launch.args);
-                }
-                if p.id == "grok" {
-                    if !launch.args.iter().any(|a| a == "--rules") {
-                        anyhow::bail!("grok 启动命令缺少 --rules 系统提示注入: {:?}", launch.args);
-                    }
-                    if !launch
-                        .args
-                        .windows(2)
-                        .any(|w| w == ["-s", "self-check-new-sid"])
-                    {
-                        anyhow::bail!("grok 启动命令缺少 -s 预分配会话 ID: {:?}", launch.args);
-                    }
+                    anyhow::bail!("grok 启动命令缺少 -s 预分配会话 ID: {:?}", launch.args);
                 }
             }
         }

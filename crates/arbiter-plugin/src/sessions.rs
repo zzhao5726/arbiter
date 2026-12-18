@@ -302,6 +302,7 @@ fn discover_sessions(
         root_dir,
         full,
     ));
+    out.extend(scan_pi_sessions(workspace_cwd, mounted_repos, root_dir));
 
     out.sort_by(|a, b| {
         b.matches_workspace
@@ -406,6 +407,18 @@ pub fn detect_live_process_session_with_mode(
         let title = query_hermes_title(&sid);
         return Some((sid, title));
     }
+    if provider_id == "pi" {
+        // 通用入口拿不到实例的粘性禁猜状态，只接受进程强证据。
+        return detect_pi_session(
+            pids,
+            term_cwd,
+            spawned_unix_ms,
+            true,
+            has_same_cwd_unbound_peer,
+            exclude_ids,
+        )
+        .map(|(sid, title, _)| (sid, title));
+    }
     let home = user_home_dir()?;
     match provider_id {
         "agy" => {
@@ -446,11 +459,11 @@ pub fn detect_live_process_session_with_mode(
     }
 }
 
-/// 该提供方是否支持只读原生会话标题探查（7 类 CLI）。
+/// 该提供方是否支持只读原生会话标题探查。
 pub fn supports_native_title_probe(provider_id: &str) -> bool {
     matches!(
         provider_id.trim(),
-        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "opencode" | "hermes"
+        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "opencode" | "hermes" | "pi"
     )
 }
 
@@ -487,6 +500,11 @@ pub fn query_session_title_ai_source(
         "grok" => query_grok_title_and_source(&home, sid),
         "cursor-agent" => query_cursor_title_and_source(&home, sid),
         "opencode" => Some(query_opencode_title_and_source(&home, sid)),
+        "pi" => {
+            let dirs = resolve_pi_sessions_dirs().ok()?;
+            let title = dirs.locate_pi_session_file(sid, true).ok()??.title;
+            Some((title.display_title, title.ai_source))
+        }
         _ => None,
     }?;
     (pair.0.is_some() || pair.1.is_some()).then_some(pair)
@@ -559,7 +577,7 @@ pub fn supports_native_session_rename(provider_id: &str) -> bool {
 pub fn supports_native_session_delete(provider_id: &str) -> bool {
     matches!(
         provider_id,
-        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "opencode" | "hermes"
+        "agy" | "claude" | "codex" | "grok" | "cursor-agent" | "opencode" | "hermes" | "pi"
     )
 }
 
@@ -976,6 +994,7 @@ pub fn check_native_session_exists(provider_id: &str, session_id: &str) -> Nativ
         "grok" => check_grok_session_exists(&home, sid),
         "cursor-agent" => check_cursor_session_exists(&home, sid),
         "opencode" => check_opencode_session_exists(&home, sid),
+        "pi" => check_pi_session_exists(sid),
         _ => NativeSessionExistence::Exists,
     }
 }
@@ -1189,6 +1208,14 @@ pub fn delete_native_session(provider_id: &str, session_id: &str) -> Result<bool
         }
         "hermes" => {
             delete_hermes_session(sid)?;
+            Ok(true)
+        }
+        "pi" => {
+            let session = resolve_pi_sessions_dirs()?
+                .locate_pi_session_file(sid, false)?
+                .context("未找到对应 Pi 会话文件")?;
+            verify_pi_session_path(&session.path)?;
+            fs::remove_file(session.path)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -3144,6 +3171,559 @@ fn build_scanned_session(
         matches_workspace: matches_ws,
         ai_title_source,
     }
+}
+
+struct PiSessionDirs {
+    provider_override: bool,
+    flat: Option<PathBuf>,
+    grouped: PathBuf,
+    files: Vec<PathBuf>,
+    error: Option<String>,
+}
+
+// 仅枚举一层，目录和文件均不跟随符号链接。保留遍历错误，仍允许后续目录命中。
+fn pi_entries(dir: &Path, groups: bool, error: &mut Option<String>) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                *error = Some(format!("读取 Pi 会话目录 {} 失败: {err}", dir.display()));
+            }
+            return Vec::new();
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let (path, kind) = match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok(pair) => pair,
+            Err(err) => {
+                *error = Some(format!("读取 Pi 会话目录项 {} 失败: {err}", dir.display()));
+                continue;
+            }
+        };
+        if groups {
+            if kind.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("--") && s.ends_with("--") && s.len() >= 4)
+            {
+                paths.push(path);
+            }
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+            paths.push(path);
+        }
+    }
+    // read_dir 顺序不稳定；同一优先级的重复 ID 固定取路径字典序最小的有效文件。
+    paths.sort_unstable();
+    paths
+}
+
+fn resolve_pi_sessions_dirs() -> Result<PiSessionDirs> {
+    let home = user_home_dir()
+        .filter(|p| p.is_absolute())
+        .context("无法定位用户主目录")?;
+    let expand = |value: &str| {
+        let path = Path::new(value.trim());
+        if let Ok(rest) = path.strip_prefix("~") {
+            Some(home.join(rest))
+        } else {
+            path.is_absolute().then(|| path.to_path_buf())
+        }
+    };
+    // 与 PTY 环境合并顺序一致：Provider 覆盖登录 Shell，最后继承宿主环境。
+    let [agent_dir, session_dir] = crate::provider::PI_DIRECTORY_ENV.read().unwrap().clone();
+    let mut shell = crate::provider::collect_shell_env();
+    let mut provider_override = false;
+    let mut env_dir = |key: &str, configured: Option<String>| {
+        let inherited = shell.remove(key).or_else(|| std::env::var(key).ok());
+        provider_override |= configured.is_some() && configured != inherited;
+        configured.or(inherited).as_deref().and_then(expand)
+    };
+    let agent = env_dir("PI_CODING_AGENT_DIR", agent_dir).unwrap_or_else(|| home.join(".pi/agent"));
+    let settings = agent.join("settings.json");
+    let mut error = None;
+    let configured = match fs::read(&settings) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => v["sessionDir"].as_str().and_then(expand),
+            Err(err) => {
+                error = Some(format!("解析 Pi 设置 {} 失败: {err}", settings.display()));
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            error = Some(format!("读取 Pi 设置 {} 失败: {err}", settings.display()));
+            None
+        }
+    };
+    // 不对不可访问路径做词法折叠，避免绕过出错的路径分量后访问另一个目录。
+    let resolve = |dir: PathBuf| dir.canonicalize().unwrap_or(dir);
+    let grouped = resolve(agent.join("sessions"));
+    let session_dir = env_dir("PI_CODING_AGENT_SESSION_DIR", session_dir);
+    let mut dirs: Vec<_> = [session_dir, configured]
+        .into_iter()
+        .flatten()
+        .map(resolve)
+        .collect();
+    let flat = dirs.first().cloned();
+    dirs.extend(pi_entries(&grouped, true, &mut error));
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for dir in dirs {
+        if seen.insert(dir.clone()) {
+            files.extend(pi_entries(&dir, false, &mut error));
+        }
+    }
+    Ok(PiSessionDirs {
+        provider_override,
+        flat,
+        grouped,
+        files,
+        error,
+    })
+}
+
+// Pi 1.10 的 findById 限制头部扫描字节数；按路径打开时可回退到完整加载。
+const PI_HEADER_SCAN_BYTES: usize = 1024 * 1024;
+
+enum PiHeaderId {
+    Searchable,
+    PathOnly,
+    Invalid,
+}
+
+struct PiSessionFile {
+    path: PathBuf,
+    sid: String,
+    header_id: PiHeaderId,
+    cwd: Option<PathBuf>,
+    timestamp: u64,
+    title: ResolvedNativeTitle,
+}
+
+// path 只能来自已规范化根下的直接目录项。再次解析不得改变路径（包括分组目录）。
+fn verify_pi_session_path(path: &Path) -> Result<()> {
+    if path.extension().is_none_or(|ext| ext != "jsonl")
+        || !path.symlink_metadata()?.is_file()
+        || path.canonicalize()? != path
+    {
+        bail!("Pi 会话路径不在预期存储目录内: {}", path.display());
+    }
+    Ok(())
+}
+
+fn read_pi_session(
+    path: &Path,
+    wanted: Option<&str>,
+    with_title: bool,
+) -> Result<Option<PiSessionFile>> {
+    verify_pi_session_path(path)?;
+    let mut lines = BufReader::new(fs::File::open(path)?).split(b'\n');
+    let Some(line) = lines.next().transpose()? else {
+        return Ok(None);
+    };
+    let Ok(header) = serde_json::from_slice::<Value>(&line) else {
+        return Ok(None);
+    };
+    if header["type"] != "session" {
+        return Ok(None);
+    }
+    let sid = match &header["id"] {
+        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        Value::Null | Value::String(_) => path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.rsplit_once('_'))
+            .map(|(_, id)| id)
+            .filter(|id| uuid::Uuid::try_parse(id).is_ok()),
+        _ => None,
+    };
+    let Some(sid) = sid.filter(|id| is_safe_native_session_id(id)) else {
+        return Ok(None);
+    };
+    // 文件名不能覆盖 header.id；按 ID 查询时其余文件只读首行。
+    if wanted.is_some_and(|id| id != sid) {
+        return Ok(None);
+    }
+    let mut name = None;
+    let mut first_user = None;
+    let mut has_message = false;
+    for line in lines {
+        let Ok(mut event) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("session_info") if with_title => {
+                if let Some(title) = event["name"].as_str().map(str::trim).and_then(nonempty_str) {
+                    name = Some(title.to_owned());
+                }
+            }
+            Some("message") => {
+                let message = &event["message"];
+                let Some(role @ ("user" | "assistant")) = message["role"].as_str() else {
+                    continue;
+                };
+                has_message = true;
+                if !with_title {
+                    break;
+                }
+                if role == "user" && first_user.is_none() {
+                    let content = &mut event["message"]["content"];
+                    if let Some(blocks) = content.as_array_mut() {
+                        blocks.retain(|b| b["type"] == "text");
+                    }
+                    first_user = raw_message_text(content);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_message {
+        return Ok(None);
+    }
+    Ok(Some(PiSessionFile {
+        path: path.to_path_buf(),
+        sid: sid.to_owned(),
+        // 有消息的文件首行必有换行符，Pi 的扫描上限包含该字节。
+        header_id: match header["id"].as_str() {
+            Some(raw) if raw == sid && line.len() < PI_HEADER_SCAN_BYTES => PiHeaderId::Searchable,
+            Some(_) => PiHeaderId::PathOnly,
+            None => PiHeaderId::Invalid,
+        },
+        cwd: header["cwd"]
+            .as_str()
+            .and_then(nonempty_str)
+            .map(PathBuf::from),
+        timestamp: json_ts_secs(header.get("timestamp")),
+        title: resolve_native_title_and_ai_source(name.as_deref(), &[], first_user.as_deref()),
+    }))
+}
+
+impl PiSessionDirs {
+    fn locate_pi_session_file(&self, sid: &str, with_title: bool) -> Result<Option<PiSessionFile>> {
+        let mut error = self.error.clone();
+        for path in &self.files {
+            match read_pi_session(path, Some(sid), with_title) {
+                Ok(Some(file)) => return Ok(Some(file)),
+                Ok(None) => {}
+                Err(err) => error = Some(format!("读取 Pi 会话 {} 失败: {err:#}", path.display())),
+            }
+        }
+        if let Some(reason) = error {
+            bail!("{reason}");
+        }
+        Ok(None)
+    }
+
+    fn resume_file(&self, sid: &str) -> Result<PiSessionFile> {
+        let file = self.locate_pi_session_file(sid, false)?.with_context(|| {
+            format!("未找到 Pi 会话 {sid} 的有效原文件，恢复要求会话头 id 为字符串")
+        })?;
+        if matches!(file.header_id, PiHeaderId::Invalid) {
+            bail!(
+                "Pi 会话头 id 缺失或不是字符串，无法恢复: {}",
+                file.path.display()
+            );
+        }
+        Ok(file)
+    }
+}
+
+fn check_pi_session_exists(sid: &str) -> NativeSessionExistence {
+    match resolve_pi_sessions_dirs().and_then(|dirs| dirs.locate_pi_session_file(sid, false)) {
+        Ok(Some(_)) => NativeSessionExistence::Exists,
+        Ok(None) => NativeSessionExistence::NotFound,
+        Err(err) => NativeSessionExistence::Unknown(format!("{err:#}")),
+    }
+}
+
+impl PiSessionFile {
+    // 仅恢复时检查同目录。Pi 会跟随链接，也可能命中没有消息、首行损坏或名为 .jsonl 的文件。
+    fn has_competing_header(&self, parent: &Path) -> std::io::Result<bool> {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if !entry.file_name().as_encoded_bytes().ends_with(b".jsonl")
+                || entry.path() == self.path
+            {
+                continue;
+            }
+            // 不跟随链接探查存储边界外的内容，也不打开特殊文件。
+            if !entry.file_type()?.is_file() {
+                return Ok(true);
+            }
+            let file = fs::File::open(entry.path())?;
+            let mut reader = BufReader::new(file.take(PI_HEADER_SCAN_BYTES as u64 + 1));
+            let mut line = Vec::new();
+            let mut scanned = 0;
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line)?;
+                scanned += n;
+                if n == 0 || scanned > PI_HEADER_SCAN_BYTES {
+                    break;
+                }
+                // readSessionHeader 跳过空行、坏行和 JSON.parse 得到的假值。
+                let text = String::from_utf8_lossy(&line);
+                let Ok(header) = serde_json::from_str::<Value>(&text) else {
+                    // JSON.parse 可接受超过 serde_json 嵌套深度限制的对象。
+                    if text.trim_start().starts_with('{') {
+                        return Ok(true);
+                    }
+                    continue;
+                };
+                if header.is_null()
+                    || header == false
+                    || header == ""
+                    || header.as_f64() == Some(0.0)
+                {
+                    continue;
+                }
+                if header["type"] == "session" && header["id"].as_str() == Some(self.sid.as_str()) {
+                    return Ok(true);
+                }
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    fn validated_cwd(&self) -> Result<&Path> {
+        let cwd = self.cwd.as_deref().context("Pi 会话缺少原工作目录")?;
+        if !cwd.is_absolute() {
+            bail!("Pi 会话原工作目录不是绝对路径: {}", cwd.display());
+        }
+        let meta = cwd
+            .metadata()
+            .with_context(|| format!("无法访问 Pi 会话原工作目录: {}", cwd.display()))?;
+        if !meta.is_dir() {
+            bail!("Pi 会话原工作目录无效: {}", cwd.display());
+        }
+        Ok(cwd)
+    }
+}
+
+/// 返回权威会话文件中的原始 cwd，由调用方校验工作区归属后用于恢复。
+pub fn pi_session_cwd(sid: &str) -> Result<PathBuf> {
+    let file = resolve_pi_sessions_dirs()?.resume_file(sid)?;
+    Ok(file.validated_cwd()?.to_path_buf())
+}
+
+pub(crate) fn pi_resume_target(
+    sid: &str,
+    cwd: &Path,
+    shell: bool,
+) -> Result<(String, Option<PathBuf>)> {
+    // Pi 1.10 将含路径分隔符或以 .jsonl 结尾的 --session 值直接当作路径。
+    if !is_safe_native_session_id(sid) {
+        bail!("无效的 Pi 会话 ID: {sid}");
+    }
+    let dirs = resolve_pi_sessions_dirs()?;
+    // 精确匹配失败时 Pi 还会按前缀查找，缺失原文件时必须在启动前拦截。
+    let file = dirs.resume_file(sid)?;
+    if file.validated_cwd()? != cwd {
+        bail!("Pi 会话 {sid} 的原工作目录与恢复目录不一致");
+    }
+    // process.cwd() 会解析符号链接，Pi 的平铺目录查找却按路径字符串匹配 header.cwd。
+    let process_cwd = arbiter_workspace::canonicalize_clean(cwd)?;
+    let parent = file.path.parent().context("Pi 会话文件缺少父目录")?;
+    let session = if sid.ends_with(".jsonl")
+        || process_cwd != cwd
+        || matches!(file.header_id, PiHeaderId::PathOnly)
+        // 同目录读取出错时也不让 Pi 猜测文件。
+        || file.has_competing_header(parent).unwrap_or(true)
+    {
+        file.path
+            .to_str()
+            .context("Pi 会话路径不是 UTF-8")?
+            .to_owned()
+    } else {
+        sid.to_owned()
+    };
+    // 同目录排查期间原文件可能已被移除或替换为链接。
+    verify_pi_session_path(&file.path)?;
+    let active = dirs.flat.unwrap_or_else(|| {
+        let encoded = process_cwd
+            .to_string_lossy()
+            .trim_start_matches(['/', '\\'])
+            .replace(['/', '\\', ':'], "-");
+        dirs.grouped.join(format!("--{encoded}--"))
+    });
+    // 复制出的 Shell 命令不携带 Provider 的环境变量。
+    let dir = (parent != active || (shell && dirs.provider_override)).then(|| parent.to_path_buf());
+    Ok((session, dir))
+}
+
+fn scan_pi_sessions(
+    workspace_cwd: &Path,
+    mounted_repos: &[PathBuf],
+    root_dir: &Path,
+) -> Vec<NativeCliSession> {
+    let Ok(dirs) = resolve_pi_sessions_dirs() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for path in dirs.files {
+        let Ok(Some(file)) = read_pi_session(&path, None, true) else {
+            continue;
+        };
+        if !seen.insert(file.sid.clone()) {
+            continue;
+        }
+        let title = file
+            .title
+            .display_title
+            .unwrap_or_else(|| short_id_fallback(&file.sid));
+        out.push(build_scanned_session(
+            "pi",
+            "Pi Coding Agent",
+            file.sid,
+            title,
+            file.cwd,
+            file_mtime_secs(&path).max(file.timestamp),
+            workspace_cwd,
+            mounted_repos,
+            root_dir,
+            file.title.ai_source,
+        ));
+    }
+    out
+}
+
+// collect_descendant_pids 首项是 PTY 主进程。工具子进程可能只是在读其他会话。
+fn pi_process_evidence(pids: &[u32]) -> (HashSet<String>, Vec<String>) {
+    let Some(pid) = pids.first() else {
+        return Default::default();
+    };
+    #[cfg(target_os = "linux")]
+    let args = fs::read_to_string(format!("/proc/{pid}/cmdline")).map(|line| {
+        line.split_terminator('\0')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    #[cfg(not(target_os = "linux"))]
+    let args = Command::new("/bin/ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let Ok(args) = args else {
+        return Default::default();
+    };
+    let executable = args.first().and_then(|arg| Path::new(arg).file_name());
+    let is_pi = executable.is_some_and(|name| name == "pi")
+        || (executable.is_some_and(|name| name == "node")
+            && args.get(1).is_some_and(|script| {
+                Path::new(script)
+                    .file_name()
+                    .is_some_and(|name| name == "pi")
+                    || script.ends_with("/pi-coding-agent/dist/cli.js")
+            }));
+    if !is_pi {
+        return Default::default();
+    }
+    let mut values = HashSet::new();
+    let mut args = args
+        .iter()
+        .map(String::as_str)
+        .skip(1)
+        .take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let value = match arg {
+            "--session" | "--session-id" => args.next(),
+            _ => arg
+                .strip_prefix("--session=")
+                .or_else(|| arg.strip_prefix("--session-id=")),
+        };
+        if let Some(value) = value {
+            values.insert(value.to_owned());
+        }
+    }
+    (values, list_open_files_for_pids(std::slice::from_ref(pid)))
+}
+
+/// 末项标记进程强证据，供 Hub 在锁内复核同目录未绑定终端冲突。
+pub fn detect_pi_session(
+    pids: &[u32],
+    cwd: &Path,
+    spawned_floor_ms: u64,
+    pi_dir_fallback_blocked: bool,
+    has_same_cwd_unbound_peer: bool,
+    exclude_ids: &HashSet<String>,
+) -> Option<(String, Option<String>, bool)> {
+    let (mut ids, handles) = pi_process_evidence(pids);
+    let mut opened: HashSet<_> = handles
+        .into_iter()
+        .filter(|p| p.ends_with(".jsonl"))
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    let allow_fallback = !pi_dir_fallback_blocked && !has_same_cwd_unbound_peer;
+    if !allow_fallback && ids.is_empty() && opened.is_empty() {
+        return None;
+    }
+    let dirs = resolve_pi_sessions_dirs().ok()?;
+    let cwd = normalize_compare_path(cwd);
+    // --session 也接受文件路径。只信任扫描范围内的文件，且句柄与命令行不得互相冲突。
+    let mut expected = None;
+    for value in ids.iter().filter(|v| v.ends_with(".jsonl")) {
+        let path = cwd.join(value).canonicalize().ok()?;
+        if !dirs.files.contains(&path) {
+            return None;
+        }
+        opened.insert(path);
+    }
+    ids.retain(|id| !id.ends_with(".jsonl"));
+    for path in dirs.files.iter().filter(|p| opened.contains(*p)) {
+        let file = read_pi_session(path, None, false).ok()??;
+        if expected.replace(path).is_some() {
+            return None;
+        }
+        ids.insert(file.sid);
+    }
+    let strong = !ids.is_empty();
+    if !strong {
+        if !allow_fallback || dirs.error.is_some() {
+            return None;
+        }
+        for path in &dirs.files {
+            let meta = path.metadata().ok()?;
+            let time = meta.modified().or_else(|_| meta.created()).ok()?;
+            if time.duration_since(UNIX_EPOCH).ok()?.as_millis() < u128::from(spawned_floor_ms) {
+                continue;
+            }
+            let Some(file) = read_pi_session(path, None, false).ok()? else {
+                continue;
+            };
+            if exclude_ids.contains(&file.sid)
+                || file.cwd.as_deref().map(normalize_compare_path).as_ref() != Some(&cwd)
+            {
+                continue;
+            }
+            if expected.replace(path).is_some() {
+                return None;
+            }
+            ids.insert(file.sid);
+        }
+    }
+    if ids.len() != 1 {
+        return None;
+    }
+    let sid = ids.into_iter().next()?;
+    if exclude_ids.contains(&sid) {
+        return None;
+    }
+    let file = dirs.locate_pi_session_file(&sid, true).ok()??;
+    if expected.is_some_and(|path| *path != file.path)
+        || normalize_compare_path(file.cwd.as_deref()?) != cwd
+    {
+        return None;
+    }
+    Some((sid, file.title.display_title, strong))
 }
 
 fn decode_percent_path(raw: &str) -> Option<PathBuf> {

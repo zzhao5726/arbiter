@@ -562,7 +562,9 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
         let builtin = builtin_defaults.get(&provider.id);
         let (provider, patches, soft_dirty) =
             provider.migrate(&path, &raw, &table, builtin, MigrationPurpose::Load);
-        let preserve_disk_format = preserve_provider_format(&raw, &table);
+        // 其他字段的默认值也不应触发重写，避免给用户的 Pi 恢复配置补出空数组。
+        let preserve_disk_format = preserve_provider_format(&raw, &table)
+            || (provider.id == "pi" && table.contains_key("resume"));
         if preserve_disk_format {
             if patches.any() {
                 let patched = patch_mandatory_provider_fields_toml(&raw, &patches)
@@ -585,8 +587,18 @@ pub fn ensure_and_load_providers(providers_dir: &Path) -> Result<Vec<CliProvider
             .cmp(&provider_sort_rank(&b.id))
             .then_with(|| a.id.cmp(&b.id))
     });
+    // 会话扫描没有终端上下文，保留当前宿主的目录配置，避免自检临时模板覆盖。
+    if providers_dir == arbiter_workspace::arbiter_home().join("providers") {
+        let pi = providers.iter().find(|p| p.id == "pi");
+        let dirs = ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"]
+            .map(|key| pi.and_then(|p| p.env.get(key)).cloned());
+        *PI_DIRECTORY_ENV.write().unwrap() = dirs;
+    }
     Ok(providers)
 }
+
+pub(crate) static PI_DIRECTORY_ENV: std::sync::RwLock<[Option<String>; 2]> =
+    std::sync::RwLock::new([None, None]);
 
 enum MigrationPurpose {
     Load,
@@ -720,7 +732,8 @@ impl CliProvider {
             if provider.resume.is_none() && def.resume.is_some() {
                 provider.resume = def.resume.clone();
                 soft_dirty = true;
-            } else if let (Some(res), Some(def_res)) = (provider.resume.as_mut(), def.resume.as_ref())
+            } else if provider.id != "pi"
+                && let (Some(res), Some(def_res)) = (provider.resume.as_mut(), def.resume.as_ref())
                 && res.new_session_id_args.is_empty()
                 && !def_res.new_session_id_args.is_empty()
             {
@@ -1470,6 +1483,11 @@ fn default_resume_for_bin(bin: &str) -> Option<ResumeSpec> {
             resume_id_args: vec!["-r".to_string(), "{{session_id}}".to_string()],
             new_session_id_args: vec!["--session-id".to_string(), "{{session_id}}".to_string()],
         }),
+        "pi" => Some(ResumeSpec {
+            continue_args: vec!["-c".to_string()],
+            resume_id_args: vec!["--session".to_string(), "{{session_id}}".to_string()],
+            new_session_id_args: vec!["--session-id".to_string(), "{{session_id}}".to_string()],
+        }),
         "grok" => Some(ResumeSpec {
             continue_args: vec!["-c".to_string()],
             resume_id_args: vec!["-r".to_string(), "{{session_id}}".to_string()],
@@ -1792,6 +1810,35 @@ fn push_effort_args(args: &mut Vec<String>, flag: &str, effort: &str) {
     }
 }
 
+type PiResumeResolver<'a> = dyn Fn(&str, &Path, bool) -> Result<(String, Option<PathBuf>)> + 'a;
+
+fn apply_pi_resume_target(
+    provider: &CliProvider,
+    args: &mut Vec<String>,
+    cwd: &Path,
+    sid: &str,
+    shell: bool,
+    resolve_pi: &PiResumeResolver<'_>,
+) -> Result<()> {
+    if provider.id != "pi" {
+        return Ok(());
+    }
+    let Some(pos) = args.windows(2).rposition(|pair| pair == ["--session", sid]) else {
+        return Ok(());
+    };
+    let (session, dir) = resolve_pi(sid, cwd, shell)?;
+    args[pos + 1] = session;
+    if let Some(dir) = dir
+        && !args
+            .iter()
+            .any(|arg| arg == "--session-dir" || arg.starts_with("--session-dir="))
+    {
+        let dir = dir.to_str().context("Pi 会话目录不是 UTF-8")?.to_owned();
+        args.splice(pos..pos, ["--session-dir".to_string(), dir]);
+    }
+    Ok(())
+}
+
 /// 根据 Provider 插件构建最终 PTY 启动参数与临时配置文件
 pub fn build_launch_command(
     provider: &CliProvider,
@@ -1852,6 +1899,65 @@ pub fn build_launch_command_with_model_and_effort(
     ws_ctx: &WorkspacePromptContext,
     model_override: Option<&str>,
     effort_override: Option<&str>,
+) -> Result<LaunchCommand> {
+    build_launch_command_with_resolver(
+        provider,
+        agent_name,
+        session_tmp_dir,
+        resume_continue,
+        resume_session_id,
+        new_session_id,
+        ws_ctx,
+        model_override,
+        effort_override,
+        &crate::sessions::pi_resume_target,
+    )
+}
+
+/// 内置参数自检仅模拟 Pi 的定位结果，避免读取用户的配置与会话库。
+pub fn build_self_check_resume_commands(
+    provider: &CliProvider,
+    agent_name: &str,
+    session_tmp_dir: &Path,
+    ws_ctx: &WorkspacePromptContext,
+    sid: &str,
+    pi_session_dir: Option<&str>,
+) -> Result<(String, LaunchCommand)> {
+    let resolve_pi =
+        |sid: &str, _: &Path, _: bool| Ok((sid.to_owned(), pi_session_dir.map(PathBuf::from)));
+    let cmd = build_terminal_resume_shell_cmd_with_resolver(
+        provider,
+        Path::new(&ws_ctx.cwd),
+        sid,
+        &resolve_pi,
+    )?;
+    let launch = build_launch_command_with_resolver(
+        provider,
+        agent_name,
+        session_tmp_dir,
+        false,
+        Some(sid),
+        None,
+        ws_ctx,
+        None,
+        None,
+        &resolve_pi,
+    )?;
+    Ok((cmd, launch))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_launch_command_with_resolver(
+    provider: &CliProvider,
+    agent_name: &str,
+    session_tmp_dir: &Path,
+    resume_continue: bool,
+    resume_session_id: Option<&str>,
+    new_session_id: Option<&str>,
+    ws_ctx: &WorkspacePromptContext,
+    model_override: Option<&str>,
+    effort_override: Option<&str>,
+    resolve_pi: &PiResumeResolver<'_>,
 ) -> Result<LaunchCommand> {
     let clean_model = model_override.map(str::trim).filter(|s| !s.is_empty());
     let effective_model_flag = if provider.id == "shell" {
@@ -2130,6 +2236,17 @@ pub fn build_launch_command_with_model_and_effort(
         args.extend(out.args);
     }
 
+    if let Some(sid) = clean_sid {
+        apply_pi_resume_target(
+            provider,
+            &mut args,
+            Path::new(&ws_ctx.cwd),
+            sid,
+            false,
+            resolve_pi,
+        )?;
+    }
+
     let use_first_message_hint = provider.id != "shell"
         && provider.prompt_injection.mode == PromptInjectionMode::FirstMessage;
     Ok(LaunchCommand {
@@ -2175,7 +2292,21 @@ pub fn build_terminal_resume_shell_cmd(
     provider: &CliProvider,
     cwd: &Path,
     session_id: &str,
-) -> String {
+) -> Result<String> {
+    build_terminal_resume_shell_cmd_with_resolver(
+        provider,
+        cwd,
+        session_id,
+        &crate::sessions::pi_resume_target,
+    )
+}
+
+fn build_terminal_resume_shell_cmd_with_resolver(
+    provider: &CliProvider,
+    cwd: &Path,
+    session_id: &str,
+    resolve_pi: &PiResumeResolver<'_>,
+) -> Result<String> {
     let effective_resume = provider
         .resume
         .clone()
@@ -2217,6 +2348,7 @@ pub fn build_terminal_resume_shell_cmd(
             for tpl in res.resume_id_args {
                 args.push(tpl.replace("{{session_id}}", clean_sid));
             }
+            apply_pi_resume_target(provider, &mut args, cwd, clean_sid, true, resolve_pi)?;
         } else if use_continue {
             args.extend(res.continue_args);
         }
@@ -2230,11 +2362,11 @@ pub fn build_terminal_resume_shell_cmd(
     let cwd_quoted = shell_quote_arg(&cwd.to_string_lossy());
     #[cfg(target_os = "windows")]
     {
-        format!("cd /d {cwd_quoted} && {}", parts.join(" "))
+        Ok(format!("cd /d {cwd_quoted} && {}", parts.join(" ")))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        format!("cd {cwd_quoted} && {}", parts.join(" "))
+        Ok(format!("cd {cwd_quoted} && {}", parts.join(" ")))
     }
 }
 
@@ -2781,6 +2913,11 @@ approval_patterns = ["Allow .*\\?", "Approve\\?", "Do you want to proceed", "\\[
 
 [prompt_injection]
 mode = "first_message"
+
+[resume]
+continue_args = ["-c"]
+resume_id_args = ["--session", "{{session_id}}"]
+new_session_id_args = ["--session-id", "{{session_id}}"]
 "#,
         ),
         (
