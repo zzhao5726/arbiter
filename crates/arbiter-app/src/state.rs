@@ -3556,28 +3556,25 @@ where
         .map(|r| r.slot(slot))
         .unwrap_or_else(|| global_routes.slot(slot));
 
-    let merge_expected_route = if slot == StageSlot::Merge {
-        pick_provider(active_slot.provider_id.as_deref())
-            .ok()
-            .map(|provider| {
-                let supports_model_flag = provider_supports_model_flag(&provider);
-                let explicit_model = if supports_model_flag {
-                    active_slot
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                } else {
-                    None
-                };
-                let expected_model =
-                    explicit_model.or_else(|| native_model_lookup(&provider.id));
-                (provider.id, expected_model)
-            })
-    } else {
-        None
-    };
+    // 所有槽位（Planning/Review/Implement/Merge）复用均须同时符合当前路由的 Agent 与模型，
+    // 避免上次临时覆盖跨会话延续或路由已切换到其他 Agent/模型时仍复用旧终端
+    let expected_route = pick_provider(active_slot.provider_id.as_deref())
+        .ok()
+        .map(|provider| {
+            let supports_model_flag = provider_supports_model_flag(&provider);
+            let explicit_model = if supports_model_flag {
+                active_slot
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let expected_model = explicit_model.or_else(|| native_model_lookup(&provider.id));
+            (provider.id, expected_model)
+        });
     if active_slot.session_policy == StageSessionPolicy::ReusePhase
         && let Some(reused) = live_terminals.iter().find(|t| {
             if t.provider_id == "shell"
@@ -3586,20 +3583,16 @@ where
             {
                 return false;
             }
-            // Merge 复用必须同时符合当前路由的 Agent 与模型，避免上次临时覆盖跨会话延续
-            if slot == StageSlot::Merge {
-                let Some((expected_pid, expected_model)) = merge_expected_route.as_ref() else {
-                    return false;
-                };
-                let terminal_model = t
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                return t.provider_id == *expected_pid && terminal_model == *expected_model;
-            }
-            true
+            let Some((expected_pid, expected_model)) = expected_route.as_ref() else {
+                return false;
+            };
+            let terminal_model = t
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            t.provider_id == *expected_pid && terminal_model == *expected_model
         })
     {
         let model_opt = reused

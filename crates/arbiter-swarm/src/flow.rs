@@ -40,12 +40,7 @@ pub enum StageSlot {
 }
 
 impl StageSlot {
-    pub const ALL: [StageSlot; 4] = [
-        Self::Planning,
-        Self::Review,
-        Self::Implement,
-        Self::Merge,
-    ];
+    pub const ALL: [StageSlot; 4] = [Self::Planning, Self::Review, Self::Implement, Self::Merge];
 
     pub fn as_tag(self) -> &'static str {
         match self {
@@ -255,9 +250,7 @@ impl<'de> Deserialize<'de> for StageAgentRoutes {
         let review = match &raw.review {
             RawRouteSlot::Value(slot) => slot.clone(),
             RawRouteSlot::Null => StageRouteSlot::default(),
-            RawRouteSlot::Missing => {
-                pick_configured_legacy_slot(&[&raw.code_review, &raw.critic])
-            }
+            RawRouteSlot::Missing => pick_configured_legacy_slot(&[&raw.code_review, &raw.critic]),
         };
 
         let implement = match &raw.implement {
@@ -498,12 +491,7 @@ pub fn load_global_flow_defaults(arbiter_home: &Path) -> GlobalFlowDefaults {
         defaults.auto_critic_replan_max_rounds,
         defaults.max_auto_review_rounds,
     );
-    defaults.max_rework_rounds = Some(
-        defaults
-            .max_rework_rounds
-            .unwrap_or(legacy)
-            .clamp(1, 10),
-    );
+    defaults.max_rework_rounds = Some(defaults.max_rework_rounds.unwrap_or(legacy).clamp(1, 10));
     defaults.auto_critic_replan_max_rounds = default_auto_critic_replan_max_rounds();
     defaults.max_auto_review_rounds = default_max_auto_review_rounds();
     defaults
@@ -634,10 +622,7 @@ pub fn effective_auto_critic_replan_max_rounds(
 }
 
 /// 解析工作区生效的自动审阅返工轮次上限（与方案挑刺回流共用单一上限）
-pub fn effective_max_auto_review_rounds(
-    ws_cfg: &WorkspaceFlowConfig,
-    arbiter_home: &Path,
-) -> u32 {
+pub fn effective_max_auto_review_rounds(ws_cfg: &WorkspaceFlowConfig, arbiter_home: &Path) -> u32 {
     effective_max_rework_rounds(ws_cfg, arbiter_home)
 }
 
@@ -911,10 +896,7 @@ pub fn resolve_effective_primary_repo_name(
     configured_primary: Option<&str>,
     effective_repos: &[&MountedSubRepo],
 ) -> Option<String> {
-    if let Some(explicit) = configured_primary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(explicit) = configured_primary.map(str::trim).filter(|s| !s.is_empty()) {
         if effective_repos.iter().any(|r| r.repo_name == explicit) {
             return Some(explicit.to_string());
         }
@@ -1120,10 +1102,12 @@ pub(crate) fn deserialize_review_dispatch_id<'de, D: serde::Deserializer<'de>>(
         Legacy(u64),
     }
 
-    Ok(Option::<DispatchId>::deserialize(deserializer)?.map(|id| match id {
-        DispatchId::Text(value) => value,
-        DispatchId::Legacy(value) => value.to_string(),
-    }))
+    Ok(
+        Option::<DispatchId>::deserialize(deserializer)?.map(|id| match id {
+            DispatchId::Text(value) => value,
+            DispatchId::Legacy(value) => value.to_string(),
+        }),
+    )
 }
 
 impl FlowTask {
@@ -1289,7 +1273,10 @@ impl PendingAmendExplore {
     ) -> bool {
         self.agent_name == agent_name
             && (self.terminal_instance_id == terminal_instance_id
-                || self.session_id.as_deref().is_some_and(|id| Some(id) == session_id))
+                || self
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| Some(id) == session_id))
     }
 }
 
@@ -1877,7 +1864,10 @@ pub fn is_terminal_compatible_with_target_phase(
         // 拒绝同槽不同变更/不同仓库复用 ExistingSession。
         let scoped_isolation = target_lower.starts_with(CODE_REVIEW_PHASE_PREFIX)
             || target_lower.starts_with(MERGE_PHASE_PREFIX)
-            || matches!(target_slot, Some(StageSlot::Review) | Some(StageSlot::Merge));
+            || matches!(
+                target_slot,
+                Some(StageSlot::Review) | Some(StageSlot::Merge)
+            );
         if scoped_isolation {
             return term_tag.eq_ignore_ascii_case(target);
         }
@@ -1927,25 +1917,13 @@ pub fn normalize_legacy_phase_tag(
     };
     match prefix {
         Some(
-            "需求孵化"
-            | "需求提案"
-            | "需求探索"
-            | "影响探索"
-            | "需求修订"
-            | "修订提案"
-            | "提案定稿"
-            | "需求定稿",
+            "需求孵化" | "需求提案" | "需求探索" | "影响探索" | "需求修订" | "修订提案"
+            | "提案定稿" | "需求定稿",
         ) => {
             *phase_tag = Some(REQUIREMENT_PHASE_TAG.to_string());
         }
-        Some(
-            "方案规划"
-            | "技术方案"
-            | "增量重算"
-            | "方案设计"
-            | "方案修订"
-            | "Bug 方案修订",
-        ) => {
+        Some("方案规划" | "技术方案" | "增量重算" | "方案设计" | "方案修订" | "Bug 方案修订") =>
+        {
             *phase_tag = Some(StageSlot::Planning.as_tag().to_string());
         }
         _ => {
@@ -1990,6 +1968,87 @@ pub fn is_code_review_phase_tag(tag: Option<&str>, change_key: &str) -> bool {
     }
     tag.map(str::trim)
         .is_some_and(|t| t == format!("{CODE_REVIEW_PHASE_PREFIX}{clean_key}"))
+}
+
+/// 代码审查槽位 `phase_tag` 兼容性：对应 `StageSlot::Review` 且与目标变更的
+/// `code_review:<change_key>` 相容（历史 `review:code` 系列可兼容，设计挑刺
+/// `review:design` / `critic` 不兼容）；无标签或非审查槽位一律不兼容。
+pub fn review_phase_tag_compatible(phase_tag: Option<&str>, change_key: &str) -> bool {
+    let Some(term_tag) = phase_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if StageSlot::from_tag(term_tag) != Some(StageSlot::Review) {
+        return false;
+    }
+    let term_lower = term_tag.to_ascii_lowercase();
+    let clean_key = change_key.trim();
+    if !clean_key.is_empty() && term_lower.starts_with(CODE_REVIEW_PHASE_PREFIX) {
+        return term_lower
+            == format!(
+                "{CODE_REVIEW_PHASE_PREFIX}{}",
+                clean_key.to_ascii_lowercase()
+            );
+    }
+    !matches!(term_lower.as_str(), "review:design" | "critic")
+        && !term_lower.starts_with("review:design:")
+        && !term_lower.starts_with("critic:")
+}
+
+/// 审查阶段自动复用候选终端的静态路由判定：
+/// `session_policy` 必须为 `ReusePhase`（`NewSession` 一律不得隐式复用旧终端）；
+/// 仅当路由显式配置了非空 `provider_id` 与 `model` 时才能在本层解析生效值并比对终端（终端空模型不等）；
+/// 任一项为空（跟随首选 Agent / 本机默认模型）一律返回 `false`，交由 App 阶段路由解析生效值后统一判定；
+/// 且 `phase_tag` 通过 `review_phase_tag_compatible`。
+pub fn review_route_matches_terminal(
+    route: &StageRouteSlot,
+    provider_id: &str,
+    model: Option<&str>,
+    phase_tag: Option<&str>,
+    change_key: &str,
+) -> bool {
+    if route.session_policy != StageSessionPolicy::ReusePhase {
+        return false;
+    }
+    let Some(expected_provider) = route
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(expected_model) = route
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if provider_id.trim() != expected_provider {
+        return false;
+    }
+    let Some(actual_model) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    actual_model == expected_model && review_phase_tag_compatible(phase_tag, change_key)
+}
+
+/// 审查路由能否在 Hub 侧静态解析出唯一生效目标：
+/// 仅 `ReusePhase` 且显式配置非空 `provider_id` 与 `model` 时为真；
+/// 否则（NewSession / 跟随首选 Agent / 本机默认模型）需交由 App 阶段路由解析生效值。
+pub fn review_route_statically_resolvable(route: &StageRouteSlot) -> bool {
+    route.session_policy == StageSessionPolicy::ReusePhase
+        && route
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        && route
+            .model
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
 }
 
 pub fn now_unix_ts() -> i64 {
@@ -2078,7 +2137,12 @@ pub fn merge_openspec_tasks_with_revision_ex(
     external_code_review: bool,
 ) -> MergeTasksOutcome {
     merge_openspec_tasks_with_review_reservation(
-        md_tasks, overlay, default_reviewer, current_revision, external_code_review, |_, _| true,
+        md_tasks,
+        overlay,
+        default_reviewer,
+        current_revision,
+        external_code_review,
+        |_, _| true,
     )
 }
 
@@ -2161,15 +2225,9 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 .entry((repo.clone(), local_key))
                 .or_default()
                 .push(idx);
-            old_by_repo_norm
-                .entry((repo, norm))
-                .or_default()
-                .push(idx);
+            old_by_repo_norm.entry((repo, norm)).or_default().push(idx);
         } else {
-            old_unscoped_by_norm
-                .entry(norm)
-                .or_default()
-                .push(idx);
+            old_unscoped_by_norm.entry(norm).or_default().push(idx);
         }
         old_by_key.entry(t.key.clone()).or_default().push(idx);
         old_pool.push(Some((t, was_parked)));
@@ -2200,43 +2258,41 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 })
             })
         });
-        let matched = exact_idx
-            .and_then(|idx| old_pool[idx].take())
-            .or_else(|| {
-                let norm = normalize_task_text(&md.text);
-                let candidate_idx = if let Some(repo) = md_repo {
-                    let local_key = local_key_for_repo(&md.task_key, Some(repo)).to_string();
-                    old_by_repo_local
-                        .get(&(repo.to_string(), local_key))
-                        .and_then(|indices| {
-                            indices.iter().copied().find(|&idx| {
-                                old_pool[idx]
-                                    .as_ref()
-                                    .is_some_and(|(old, _)| !is_reserved_for_exact_md(old))
-                            })
-                        })
-                        .or_else(|| {
-                            old_by_repo_norm
-                                .get(&(repo.to_string(), norm))
-                                .and_then(|indices| {
-                                    indices.iter().copied().find(|&idx| {
-                                        old_pool[idx]
-                                            .as_ref()
-                                            .is_some_and(|(old, _)| !is_reserved_for_exact_md(old))
-                                    })
-                                })
-                        })
-                } else {
-                    old_unscoped_by_norm.get(&norm).and_then(|indices| {
+        let matched = exact_idx.and_then(|idx| old_pool[idx].take()).or_else(|| {
+            let norm = normalize_task_text(&md.text);
+            let candidate_idx = if let Some(repo) = md_repo {
+                let local_key = local_key_for_repo(&md.task_key, Some(repo)).to_string();
+                old_by_repo_local
+                    .get(&(repo.to_string(), local_key))
+                    .and_then(|indices| {
                         indices.iter().copied().find(|&idx| {
                             old_pool[idx]
                                 .as_ref()
                                 .is_some_and(|(old, _)| !is_reserved_for_exact_md(old))
                         })
                     })
-                };
-                candidate_idx.and_then(|idx| old_pool[idx].take())
-            });
+                    .or_else(|| {
+                        old_by_repo_norm
+                            .get(&(repo.to_string(), norm))
+                            .and_then(|indices| {
+                                indices.iter().copied().find(|&idx| {
+                                    old_pool[idx]
+                                        .as_ref()
+                                        .is_some_and(|(old, _)| !is_reserved_for_exact_md(old))
+                                })
+                            })
+                    })
+            } else {
+                old_unscoped_by_norm.get(&norm).and_then(|indices| {
+                    indices.iter().copied().find(|&idx| {
+                        old_pool[idx]
+                            .as_ref()
+                            .is_some_and(|(old, _)| !is_reserved_for_exact_md(old))
+                    })
+                })
+            };
+            candidate_idx.and_then(|idx| old_pool[idx].take())
+        });
 
         let mut task = if let Some((mut prev, was_parked)) = matched {
             if was_parked {
@@ -2251,7 +2307,10 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
             }
             let key_or_title_changed = prev.key != md.task_key || prev.title != md.text;
             let group_changed = prev.group != md.group;
-            let is_in_flight = matches!(prev.status, SwarmTaskStatus::Doing | SwarmTaskStatus::Review);
+            let is_in_flight = matches!(
+                prev.status,
+                SwarmTaskStatus::Doing | SwarmTaskStatus::Review
+            );
             if key_or_title_changed {
                 if prev.review_dispatch_state != ReviewDispatchState::Idle
                     || prev.active_review_dispatch_id.is_some()
@@ -2326,17 +2385,24 @@ pub(crate) fn merge_openspec_tasks_with_review_reservation(
                 let effective_rev = if is_manual {
                     None
                 } else {
-                    clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict)
+                    clean_prev_reviewer
+                        .as_deref()
+                        .filter(|_| !reviewer_conflict)
                         .or(clean_default_rev)
                 };
-                let independent_rev = effective_rev.filter(|r| {
-                    clean_assignee.as_deref() != Some(*r) && !authors.contains(*r)
-                });
+                let independent_rev = effective_rev
+                    .filter(|r| clean_assignee.as_deref() != Some(*r) && !authors.contains(*r));
                 let has_review_gate =
                     !is_manual && (external_code_review || independent_rev.is_some());
-                if has_review_gate && prev.status != SwarmTaskStatus::Review
+                if has_review_gate
+                    && prev.status != SwarmTaskStatus::Review
                     && external_code_review
-                    && !reserve_review(&prev.key, clean_prev_reviewer.as_deref().filter(|_| !reviewer_conflict))
+                    && !reserve_review(
+                        &prev.key,
+                        clean_prev_reviewer
+                            .as_deref()
+                            .filter(|_| !reviewer_conflict),
+                    )
                 {
                     revert_done_keys.push(prev.key.clone());
                     next_tasks.push(prev);
@@ -3102,7 +3168,10 @@ mod tests {
         .unwrap();
         assert!(!partial_routes.is_all_default());
         assert_eq!(
-            partial_routes.slot(StageSlot::Review).provider_id.as_deref(),
+            partial_routes
+                .slot(StageSlot::Review)
+                .provider_id
+                .as_deref(),
             Some("codex")
         );
         assert_eq!(partial_routes.slot(StageSlot::Review).model, None);
@@ -3116,10 +3185,8 @@ mod tests {
         );
 
         // 3. load_global_stage_agent_routes / save_global_stage_agent_routes 读写测试
-        let temp_home = std::env::temp_dir().join(format!(
-            "arbiter-flow-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_home =
+            std::env::temp_dir().join(format!("arbiter-flow-test-{}", uuid::Uuid::new_v4()));
         assert_eq!(
             stage_agent_routes_path(&temp_home),
             temp_home.join("stage_agent_routes.json")
@@ -3451,7 +3518,13 @@ mod tests {
 
         // 1. 前置就绪的 [人工验收] 任务应被跳过，选中后续自动任务；preferred_assignee 匹配 [人工验收] 时也不应选中
         let tasks = vec![
-            mk_task("1.1", "1. Core", "1.1 [人工验收] 人工核验", Some("agy-1"), vec![]),
+            mk_task(
+                "1.1",
+                "1. Core",
+                "1.1 [人工验收] 人工核验",
+                Some("agy-1"),
+                vec![],
+            ),
             mk_task("1.2", "1. Core", "1.2 自动实现", Some("agy-2"), vec![]),
         ];
         assert_eq!(
@@ -3462,7 +3535,13 @@ mod tests {
 
         // 2. 仅剩 [人工验收] 任务时返回 None
         let only_manual = vec![
-            mk_task("2.1", "2. [人工验收]", "2.1 核对页面", Some("agy-1"), vec![]),
+            mk_task(
+                "2.1",
+                "2. [人工验收]",
+                "2.1 核对页面",
+                Some("agy-1"),
+                vec![],
+            ),
             mk_task("2.2", "1. Core", "2.2 [人工验收] 回归", None, vec![]),
         ];
         assert_eq!(unblocked_next_todo(&only_manual, Some("agy-1")), None);
@@ -3470,8 +3549,20 @@ mod tests {
 
         // 3. [人工验收] 任务未 Done 且作为前置依赖阻塞后续任务时返回 None
         let blocked_by_manual = vec![
-            mk_task("3.1", "1. Core", "3.1 [人工验收] 确认上线条件", None, vec![]),
-            mk_task("3.2", "1. Core", "3.2 自动后续任务", Some("agy-1"), vec!["3.1"]),
+            mk_task(
+                "3.1",
+                "1. Core",
+                "3.1 [人工验收] 确认上线条件",
+                None,
+                vec![],
+            ),
+            mk_task(
+                "3.2",
+                "1. Core",
+                "3.2 自动后续任务",
+                Some("agy-1"),
+                vec!["3.1"],
+            ),
         ];
         assert_eq!(unblocked_next_todo(&blocked_by_manual, Some("agy-1")), None);
         assert_eq!(unblocked_next_todo(&blocked_by_manual, None), None);
@@ -3537,7 +3628,8 @@ mod tests {
 
     #[test]
     fn validate_snapshot_deserializes_legacy_json_without_docs_sha256() {
-        let legacy_json = r#"{"ok":true,"report":"ok","fingerprint":12345,"at":1700000000,"source":"ui"}"#;
+        let legacy_json =
+            r#"{"ok":true,"report":"ok","fingerprint":12345,"at":1700000000,"source":"ui"}"#;
         let snap: ValidateSnapshot = serde_json::from_str(legacy_json).unwrap();
         assert!(snap.ok);
         assert_eq!(snap.fingerprint, 12345);
@@ -3580,8 +3672,13 @@ mod tests {
             mk_md("1.2", "1.2 自审冲突任务", true),
             mk_md("1.3", "1.3 [人工验收] 手动确认", true),
         ];
-        let outcome =
-            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        let outcome = merge_openspec_tasks_with_revision_ex(
+            &md_checked,
+            &mut overlay,
+            Some("rev-1"),
+            2,
+            false,
+        );
         assert!(outcome.changed);
         assert_eq!(outcome.newly_intercepted, vec!["1.1".to_string()]);
         assert_eq!(outcome.revert_done_keys, vec!["1.1".to_string()]);
@@ -3589,7 +3686,10 @@ mod tests {
         assert_eq!(overlay.tasks[0].reviewer, None);
         assert!(!overlay.tasks[0].review_delivered);
         assert_eq!(overlay.tasks[0].history.len(), 1);
-        assert_eq!(overlay.tasks[0].history[0].kind, "md_checked_pending_review");
+        assert_eq!(
+            overlay.tasks[0].history[0].kind,
+            "md_checked_pending_review"
+        );
         assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Done);
         assert!(!overlay.tasks[1].review_delivered);
         assert_eq!(overlay.tasks[2].status, SwarmTaskStatus::Done);
@@ -3599,8 +3699,13 @@ mod tests {
         overlay.tasks[0].reviewer = Some("rev-1".to_string());
         overlay.tasks[0].review_delivered = true;
         overlay.tasks[0].active_review_dispatch_id = Some("x".into());
-        let outcome_2 =
-            merge_openspec_tasks_with_revision_ex(&md_checked, &mut overlay, Some("rev-1"), 2, false);
+        let outcome_2 = merge_openspec_tasks_with_revision_ex(
+            &md_checked,
+            &mut overlay,
+            Some("rev-1"),
+            2,
+            false,
+        );
         assert!(!outcome_2.changed);
         assert!(outcome_2.newly_intercepted.is_empty());
         assert_eq!(outcome_2.revert_done_keys, vec!["1.1".to_string()]);
@@ -3615,8 +3720,13 @@ mod tests {
             mk_md("1.2", "1.2 自审冲突任务", false),
             mk_md("1.3", "1.3 [人工验收] 手动确认", true),
         ];
-        let outcome_3 =
-            merge_openspec_tasks_with_revision_ex(&md_unchecked, &mut overlay, Some("rev-1"), 2, false);
+        let outcome_3 = merge_openspec_tasks_with_revision_ex(
+            &md_unchecked,
+            &mut overlay,
+            Some("rev-1"),
+            2,
+            false,
+        );
         assert!(outcome_3.changed);
         assert_eq!(overlay.tasks[1].status, SwarmTaskStatus::Todo);
         assert!(!overlay.tasks[1].review_delivered);

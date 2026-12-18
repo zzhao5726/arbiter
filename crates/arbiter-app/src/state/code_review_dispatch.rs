@@ -1,9 +1,27 @@
 use super::*;
-use arbiter_swarm::flow::persisted_review_authors;
+use arbiter_swarm::flow::{persisted_review_authors, review_phase_tag_compatible};
 use arbiter_swarm::{ReviewBatchTaskSnapshot, ReviewDispatchState};
 
 const NO_AUTHOR_REVIEW_NOTE: &str =
     "缺少执行作者记录，无法自动校验防自审，请在看板人工指定审查终端或人工拍板";
+
+/// 自动复用审查终端与生效路由目标（provider_id + 期望模型）及 Review 阶段标签的匹配判定。
+fn review_terminal_matches_target(
+    target: &(String, Option<String>),
+    provider_id: &str,
+    model: Option<&str>,
+    phase_tag: Option<&str>,
+    change_key: &str,
+) -> bool {
+    if provider_id.trim() != target.0 {
+        return false;
+    }
+    let terminal_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    terminal_model == target.1 && review_phase_tag_compatible(phase_tag, change_key)
+}
 
 pub(crate) fn is_reviewable_code_review_task(task: &FlowTask) -> bool {
     task.status == SwarmTaskStatus::Review && !is_manual_acceptance_task(task) && !task.escalated
@@ -159,13 +177,64 @@ impl ArbiterApp {
         )
     }
 
+    /// 解析 Review 阶段路由的生效目标（与 state.rs resolve_stage_dispatch_pure_excluding 口径一致）：
+    /// `session_policy` 必须为 `ReusePhase`；`provider_id` 为空跟随首选 Agent（selected_provider_id，否则首个可用 AI CLI）；
+    /// `model` 显式非空且 provider 支持 model flag 时取显式值，否则取本机默认模型。
+    fn effective_review_route_target(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Option<(String, Option<String>)> {
+        let route = self
+            .hub
+            .effective_stage_agent_routes(ws_id)
+            .slot(StageSlot::Review)
+            .clone();
+        if route.session_policy != StageSessionPolicy::ReusePhase {
+            return None;
+        }
+        let ai_providers: Vec<CliProvider> = self
+            .plugin_host
+            .available_providers()
+            .into_iter()
+            .filter(|p| p.id != "shell")
+            .collect();
+        let provider = route
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| ai_providers.iter().find(|p| p.id == pid).cloned())
+            .or_else(|| {
+                let sel = self.selected_provider_id.trim();
+                ai_providers.iter().find(|p| p.id == sel).cloned()
+            })
+            .or_else(|| ai_providers.first().cloned())?;
+        let explicit_model = if provider_supports_model_flag(&provider) {
+            route
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let expected_model = explicit_model.or_else(|| detect_native_default_model(&provider.id));
+        Some((provider.id.clone(), expected_model))
+    }
+
     /// 严格互审自动选人：仅以持久化双作者集合 `{assignee, review_submitter}` 为排除集，
-    /// 从在线、带终端令牌的非 shell AI 终端中挑选最近活跃者；不得把待核验审批人放入排除集。
+    /// 从在线、带终端令牌、符合当前 Review 阶段路由（provider/model/session_policy/phase_tag）
+    /// 的非 shell AI 终端中挑选最近活跃者；不得把待核验审批人放入排除集。
     fn select_non_author_review_agent(
         &self,
         ws_id: WorkspaceId,
         authors: &HashSet<String>,
+        change_key: &str,
     ) -> Option<String> {
+        let Some(route_target) = self.effective_review_route_target(ws_id) else {
+            return None;
+        };
         let terminals = self.hub.workspace_terminals(ws_id);
         terminals
             .iter()
@@ -176,14 +245,16 @@ impl ArbiterApp {
                     && term.has_caller_token()
                     && !is_human_actor(&term.agent_name)
                     && !authors.contains(term.agent_name.trim().trim_start_matches('@'))
+                    && review_terminal_matches_target(
+                        &route_target,
+                        &term.provider_id,
+                        term.model.as_deref(),
+                        term.phase_tag().as_deref(),
+                        change_key,
+                    )
             })
             .max_by_key(|(idx, term)| (term.last_output_at(), *idx))
-            .map(|(_, term)| {
-                term.agent_name
-                    .trim()
-                    .trim_start_matches('@')
-                    .to_string()
-            })
+            .map(|(_, term)| term.agent_name.trim().trim_start_matches('@').to_string())
     }
 
     fn count_compatible_review_tasks(agent_clean: &str, tasks: &[FlowTask]) -> usize {
@@ -196,12 +267,17 @@ impl ArbiterApp {
             .count()
     }
 
-    /// 整批无作者并集不冲突的在线终端时，挑选可覆盖最多非自审任务的在线 AI 终端执行按任务拆分投递
+    /// 整批无作者并集不冲突的在线终端时，挑选可覆盖最多非自审任务、且符合当前 Review
+    /// 阶段路由（provider/model/session_policy/phase_tag）的在线 AI 终端执行按任务拆分投递
     fn select_best_partial_review_agent(
         &self,
         ws_id: WorkspaceId,
         tasks: &[FlowTask],
+        change_key: &str,
     ) -> Option<String> {
+        let Some(route_target) = self.effective_review_route_target(ws_id) else {
+            return None;
+        };
         let terminals = self.hub.workspace_terminals(ws_id);
         terminals
             .iter()
@@ -211,6 +287,13 @@ impl ArbiterApp {
                     || term.provider_id == "shell"
                     || !term.has_caller_token()
                     || is_human_actor(&term.agent_name)
+                    || !review_terminal_matches_target(
+                        &route_target,
+                        &term.provider_id,
+                        term.model.as_deref(),
+                        term.phase_tag().as_deref(),
+                        change_key,
+                    )
                 {
                     return None;
                 }
@@ -355,7 +438,8 @@ impl ArbiterApp {
                     .iter()
                     .flat_map(persisted_review_authors)
                     .collect();
-                let existing_rev = self.select_non_author_review_agent(ws_id, &authors);
+                let existing_rev =
+                    self.select_non_author_review_agent(ws_id, &authors, &change_key);
                 let mut spawn_err: Option<String> = None;
                 let mut target_opt = if let Some(agent) = existing_rev {
                     Some((agent, false))
@@ -390,7 +474,7 @@ impl ArbiterApp {
                 };
                 if needs_partial_fallback
                     && let Some(partial_agent) =
-                        self.select_best_partial_review_agent(ws_id, &eligible_tasks)
+                        self.select_best_partial_review_agent(ws_id, &eligible_tasks, &change_key)
                 {
                     target_opt = Some((partial_agent, false));
                 }
@@ -420,16 +504,18 @@ impl ArbiterApp {
                         if newly_spawned {
                             self.set_code_review_session_title(ws_id, &cfg, &change_key, &agent);
                         }
-                        match self.hub.flow_deliver_code_review_batch_with_snapshots_for_change(
-                            ws_id,
-                            &change_key,
-                            &agent,
-                            "system",
-                            &eligible_snapshots,
-                            Some(&batch.batch_id),
-                            false,
-                            true,
-                        ) {
+                        match self
+                            .hub
+                            .flow_deliver_code_review_batch_with_snapshots_for_change(
+                                ws_id,
+                                &change_key,
+                                &agent,
+                                "system",
+                                &eligible_snapshots,
+                                Some(&batch.batch_id),
+                                false,
+                                true,
+                            ) {
                             Ok(outcome) => {
                                 if !outcome.delivered_task_keys.is_empty()
                                     || !outcome.skipped_conflict_task_keys.is_empty()
@@ -534,7 +620,8 @@ impl ArbiterApp {
                     .into_iter()
                     .filter(|t| t.key == req.task_key)
                     .collect();
-                let mut review_guard = self.review_author_guard_for_tasks(req.workspace_id, &req_tasks);
+                let mut review_guard =
+                    self.review_author_guard_for_tasks(req.workspace_id, &req_tasks);
                 if review_guard.authors.is_empty() {
                     let actor_clean = req.actor.trim().trim_start_matches('@');
                     if !actor_clean.is_empty() && !is_human_actor(actor_clean) {
@@ -603,7 +690,10 @@ impl ArbiterApp {
         if task.review_dispatch_state == ReviewDispatchState::InFlight {
             self.set_notice(
                 false,
-                format!("任务 #{} 已有在途（InFlight）审查派发包，保持原派发不覆盖", task.key),
+                format!(
+                    "任务 #{} 已有在途（InFlight）审查派发包，保持原派发不覆盖",
+                    task.key
+                ),
                 cx,
             );
             return;
@@ -634,41 +724,91 @@ impl ArbiterApp {
             cx.notify();
             return;
         }
-        let (agent, newly_spawned) =
-            if let Some(existing) = self.select_non_author_review_agent(ws_id, &authors) {
-                (existing, false)
-            } else {
-                let review_guard =
-                    self.review_author_guard_for_tasks(ws_id, std::slice::from_ref(&task));
-                match self.resolve_stage_dispatch_terminal_silent_with_guard(
-                    ws_id,
-                    StageSlot::Review,
-                    code_review_phase_tag(&change_key),
-                    &review_guard,
+        let explicit_reviewer = task
+            .reviewer
+            .as_deref()
+            .map(str::trim)
+            .map(|name| name.trim_start_matches('@').trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let (agent, newly_spawned) = if let Some(reviewer_clean) = explicit_reviewer {
+            let terminal = self
+                .hub
+                .workspace_terminals(ws_id)
+                .into_iter()
+                .find(|term| {
+                    term.agent_name.trim().trim_start_matches('@') == reviewer_clean.as_str()
+                });
+            let Some(term) = terminal else {
+                self.set_notice(
+                    true,
+                    format!(
+                        "任务 #{} 指定的审查终端 @{reviewer_clean} 不在当前工作区终端中，请检查任务属性栏 reviewer 或重新打开该会话",
+                        task.key
+                    ),
                     cx,
-                ) {
-                    Ok(res) => (res.agent_name, res.newly_spawned),
-                    Err(reason) => {
-                        let fail_reason = format!("拉起专属代码审查会话失败: {reason}");
-                        self.hub
-                            .flow_mark_review_undelivered_with_snapshot_for_change(
-                                ws_id,
-                                &change_key,
-                                &task_key,
-                                task.revision,
-                                task.review_rounds,
-                                task.review_dispatch_state,
-                                task.active_review_dispatch_id.as_deref(),
-                                task.review_batch_id.as_deref(),
-                                task.active_batch_id.as_deref(),
-                                &fail_reason,
-                            );
-                        self.set_notice(true, fail_reason, cx);
-                        cx.notify();
-                        return;
-                    }
-                }
+                );
+                cx.notify();
+                return;
             };
+            let unavailable_reason = if !term.is_alive() {
+                Some("已退出或不在线")
+            } else if term.provider_id == "shell" || is_human_actor(&term.agent_name) {
+                Some("不是 AI 终端")
+            } else if !term.has_caller_token() {
+                Some("缺少终端调用令牌，无法投递审查指令")
+            } else {
+                None
+            };
+            if let Some(reason) = unavailable_reason {
+                self.set_notice(
+                    true,
+                    format!(
+                        "任务 #{} 指定的审查终端 @{reviewer_clean} 当前不可用（{reason}），请在任务属性栏改派其他在线审查终端或人工处理",
+                        task.key
+                    ),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            (term.agent_name.clone(), false)
+        } else if let Some(existing) =
+            self.select_non_author_review_agent(ws_id, &authors, &change_key)
+        {
+            (existing, false)
+        } else {
+            let review_guard =
+                self.review_author_guard_for_tasks(ws_id, std::slice::from_ref(&task));
+            match self.resolve_stage_dispatch_terminal_silent_with_guard(
+                ws_id,
+                StageSlot::Review,
+                code_review_phase_tag(&change_key),
+                &review_guard,
+                cx,
+            ) {
+                Ok(res) => (res.agent_name, res.newly_spawned),
+                Err(reason) => {
+                    let fail_reason = format!("拉起专属代码审查会话失败: {reason}");
+                    self.hub
+                        .flow_mark_review_undelivered_with_snapshot_for_change(
+                            ws_id,
+                            &change_key,
+                            &task_key,
+                            task.revision,
+                            task.review_rounds,
+                            task.review_dispatch_state,
+                            task.active_review_dispatch_id.as_deref(),
+                            task.review_batch_id.as_deref(),
+                            task.active_batch_id.as_deref(),
+                            &fail_reason,
+                        );
+                    self.set_notice(true, fail_reason, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let agent_clean = agent.trim().trim_start_matches('@').to_string();
         if config.external_code_review && authors.contains(&agent_clean) {
             let reason = format!(
@@ -859,23 +999,24 @@ impl ArbiterApp {
                 .flat_map(persisted_review_authors)
                 .collect();
             let mut spawn_err: Option<String> = None;
-            let mut resolved =
-                if let Some(existing) = self.select_non_author_review_agent(ws_id, &authors) {
-                    Some((existing, false))
-                } else {
-                    match self.spawn_fresh_code_review_terminal_silent(
-                        ws_id,
-                        &change_key,
-                        &eligible_tasks,
-                        cx,
-                    ) {
-                        Ok(res) => Some((res.agent_name, res.newly_spawned)),
-                        Err(reason) => {
-                            spawn_err = Some(reason);
-                            None
-                        }
+            let mut resolved = if let Some(existing) =
+                self.select_non_author_review_agent(ws_id, &authors, &change_key)
+            {
+                Some((existing, false))
+            } else {
+                match self.spawn_fresh_code_review_terminal_silent(
+                    ws_id,
+                    &change_key,
+                    &eligible_tasks,
+                    cx,
+                ) {
+                    Ok(res) => Some((res.agent_name, res.newly_spawned)),
+                    Err(reason) => {
+                        spawn_err = Some(reason);
+                        None
                     }
-                };
+                }
+            };
             let needs_partial_fallback = config.external_code_review
                 && match resolved.as_ref() {
                     None => true,
@@ -888,7 +1029,7 @@ impl ArbiterApp {
                 };
             if needs_partial_fallback
                 && let Some(partial_agent) =
-                    self.select_best_partial_review_agent(ws_id, &eligible_tasks)
+                    self.select_best_partial_review_agent(ws_id, &eligible_tasks, &change_key)
             {
                 resolved = Some((partial_agent, false));
             }
@@ -935,16 +1076,18 @@ impl ArbiterApp {
             if newly_spawned {
                 self.set_code_review_session_title(ws_id, &config, &change_key, &agent);
             }
-            match self.hub.flow_deliver_code_review_batch_with_snapshots_for_change(
-                ws_id,
-                &change_key,
-                &agent,
-                "user",
-                &eligible_snapshots,
-                group_batch_id.as_deref(),
-                force_flush,
-                false,
-            ) {
+            match self
+                .hub
+                .flow_deliver_code_review_batch_with_snapshots_for_change(
+                    ws_id,
+                    &change_key,
+                    &agent,
+                    "user",
+                    &eligible_snapshots,
+                    group_batch_id.as_deref(),
+                    force_flush,
+                    false,
+                ) {
                 Ok(outcome) => {
                     let batch_label = outcome
                         .review_batch_id
@@ -1155,7 +1298,9 @@ impl ArbiterApp {
                 "已合并投递"
             };
             let msg = if extra_parts.is_empty() {
-                format!("{action_label} {delivered_count} 项代码审查至 @{agent}（{batch_suffix}{delivered_desc}）")
+                format!(
+                    "{action_label} {delivered_count} 项代码审查至 @{agent}（{batch_suffix}{delivered_desc}）"
+                )
             } else {
                 format!(
                     "{action_label} {delivered_count} 项代码审查至 @{agent}（{batch_suffix}{delivered_desc}）；{}",
@@ -1179,7 +1324,11 @@ impl ArbiterApp {
                     format_task_keys_label(ineligible_keys)
                 ));
             }
-            self.set_notice(!conflict_keys.is_empty(), format!("合并审查未投递：{}", parts.join("；")), cx);
+            self.set_notice(
+                !conflict_keys.is_empty(),
+                format!("合并审查未投递：{}", parts.join("；")),
+                cx,
+            );
         } else {
             self.set_notice(false, "当前待审任务状态已变更，无需重复投递审查", cx);
         }
