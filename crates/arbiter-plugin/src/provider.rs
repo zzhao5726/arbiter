@@ -784,7 +784,7 @@ impl CliProvider {
         // 使本次保存一并写入加载时迁移的档案，避免重载退回 DrawerOnly。
         let legacy_default_side_chat = matches!(purpose, MigrationPurpose::Load)
             && declared_side_chat
-            && matches!(provider.id.as_str(), "hermes" | "kimi" | "qwen")
+            && matches!(provider.id.as_str(), "grok" | "hermes" | "kimi" | "qwen")
             && path.file_stem().and_then(|stem| stem.to_str()) == Some(provider.id.as_str())
             && builtin.is_some_and(|builtin| {
                 let mut legacy = builtin.clone();
@@ -799,6 +799,9 @@ impl CliProvider {
                     }
                     if !current.contains_key("resume") {
                         baseline.remove("resume");
+                    }
+                    if !current.contains_key("ready_patterns") {
+                        baseline.remove("ready_patterns");
                     }
                     // 旧自动落盘 TOML 不含这三项新增旁聊键；若磁盘显式声明（含 []）则视为用户配置不走旧默认整套覆盖
                     for key in [

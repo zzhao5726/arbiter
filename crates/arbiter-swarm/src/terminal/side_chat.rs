@@ -211,7 +211,10 @@ fn hermes_ellipsize_chars(text: &str, limit: usize) -> String {
 fn strip_one_outer_quote_pair(s: &str) -> &str {
     let trimmed = s.trim();
     for (open, close) in [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')] {
-        if let Some(inner) = trimmed.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)) {
+        if let Some(inner) = trimmed
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+        {
             return inner.trim();
         }
     }
@@ -365,9 +368,9 @@ fn is_box_top_border(trimmed: &str) -> bool {
         return false;
     };
     matches!(first, '╭' | '┌' | '┏')
-        && trimmed.chars().all(|c| {
-            matches!(c, '╭' | '╮' | '┌' | '┐' | '┏' | '┓' | '─' | '━' | '═' | ' ')
-        })
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '╭' | '╮' | '┌' | '┐' | '┏' | '┓' | '─' | '━' | '═' | ' '))
 }
 
 fn is_box_bottom_border(trimmed: &str) -> bool {
@@ -425,9 +428,27 @@ fn is_horizontal_panel_bottom_border(trimmed: &str, rule_char: char) -> bool {
 fn is_pure_horizontal_rule(trimmed: &str) -> bool {
     !trimmed.is_empty()
         && trimmed.chars().count() >= 3
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '─' | '━' | '═' | '╌' | '┄' | '┈' | ' ' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤'))
+        && trimmed.chars().all(|c| {
+            matches!(
+                c,
+                '─' | '━'
+                    | '═'
+                    | '╌'
+                    | '┄'
+                    | '┈'
+                    | ' '
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
+            )
+        })
 }
 
 fn strip_box_side_borders(line: &str) -> String {
@@ -462,10 +483,7 @@ fn is_bare_cli_prompt(trimmed: &str) -> bool {
         .or_else(|| trimmed.strip_prefix('›'))
         .is_some_and(|rest| {
             let r = rest.trim();
-            r.is_empty()
-                || r.starts_with("Try ")
-                || r.starts_with("Ask ")
-                || r.starts_with("Type ")
+            r.is_empty() || r.starts_with("Try ") || r.starts_with("Ask ") || r.starts_with("Type ")
         })
 }
 
@@ -505,7 +523,9 @@ fn is_waiting_line(trimmed: &str, custom_waiting: &[Regex]) -> bool {
         return false;
     }
     custom_waiting.iter().any(|re| re.is_match(trimmed))
-        || builtin_waiting_regexes().iter().any(|re| re.is_match(trimmed))
+        || builtin_waiting_regexes()
+            .iter()
+            .any(|re| re.is_match(trimmed))
 }
 
 fn is_echoed_question_line(trimmed: &str, question: &str) -> bool {
@@ -888,6 +908,65 @@ pub fn has_native_side_chat_answer_patterns(provider: &CliProvider) -> bool {
     !compile_lossy_regexes(&provider.side_chat_answer_start_patterns).is_empty()
 }
 
+/// 原生单帧旁聊的静态准入结果：通过后包含投递命令与已编译的回执规则。
+pub struct StaticNativeSideChatGate {
+    pub command: String,
+    pub confirm_patterns: Vec<Regex>,
+    pub error_patterns: Vec<Regex>,
+}
+
+/// 校验原生单帧旁聊的静态准入条件（命令、终端提供方匹配、提交模式、CLI 版本区间与回执规则）。
+/// 预检与实际投递共用同一判断，返回 `Err(reason)` 表示原生通道不可用。
+pub fn static_native_side_chat_gate(
+    term_provider_id: &str,
+    provider: &CliProvider,
+    cli_version: Option<&str>,
+) -> Result<StaticNativeSideChatGate, String> {
+    let Some(command) = provider
+        .side_chat_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    else {
+        return Err("未启用原生旁聊命令".into());
+    };
+    if term_provider_id == "shell"
+        || term_provider_id != provider.id
+        || provider.side_chat_submit_mode != SideChatSubmitMode::SingleFrameBracketedCr
+    {
+        return Err("当前会话不支持单帧原生旁聊".into());
+    }
+    if !meets_side_chat_version(
+        cli_version,
+        provider.side_chat_min_version.as_deref(),
+        provider.side_chat_max_version_exclusive.as_deref(),
+    ) {
+        return Err("CLI 版本未知或超出旁聊已核验范围".into());
+    }
+    let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
+        patterns
+            .iter()
+            .map(|pattern| {
+                let regex = Regex::new(pattern).map_err(|err| err.to_string())?;
+                if regex.is_match("") {
+                    return Err(format!("旁聊回执规则可匹配空文本: {pattern}"));
+                }
+                Ok(regex)
+            })
+            .collect()
+    };
+    let confirm_patterns = compile(&provider.side_chat_confirm_patterns)?;
+    let error_patterns = compile(&provider.side_chat_error_patterns)?;
+    if confirm_patterns.is_empty() {
+        return Err("缺少原生旁聊的专属回执规则".into());
+    }
+    Ok(StaticNativeSideChatGate {
+        command: command.to_string(),
+        confirm_patterns,
+        error_patterns,
+    })
+}
+
 fn effective_answer_patterns(provider: &CliProvider) -> (Vec<Regex>, bool) {
     let patterns = compile_lossy_regexes(&provider.side_chat_answer_start_patterns);
     let distinct = !patterns.is_empty()
@@ -1132,7 +1211,8 @@ impl ManagedTerminal {
 
     /// 投递单帧后观察专属回执。需由后台线程调用，避免阻塞 UI。
     pub fn inject_side_chat_safe(&self, provider: &CliProvider, payload: &str) -> SideChatDelivery {
-        self.inject_side_chat_with_baseline(provider, payload).delivery
+        self.inject_side_chat_with_baseline(provider, payload)
+            .delivery
     }
 
     /// 投递单帧原生 `/btw` 并返回写前原子基线与规范化提问正文。需由后台线程调用，避免阻塞 UI。
@@ -1149,47 +1229,17 @@ impl ManagedTerminal {
             submitted_body: None,
         };
 
-        let Some(command) = provider
-            .side_chat_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        else {
-            return rejected("未启用原生旁聊命令".into());
-        };
-        if self.provider_id == "shell"
-            || self.provider_id != provider.id
-            || provider.side_chat_submit_mode != SideChatSubmitMode::SingleFrameBracketedCr
-        {
-            return rejected("当前会话不支持单帧原生旁聊".into());
-        }
-        if !meets_side_chat_version(
+        let gate = match static_native_side_chat_gate(
+            &self.provider_id,
+            provider,
             self.cli_version_at_spawn(),
-            provider.side_chat_min_version.as_deref(),
-            provider.side_chat_max_version_exclusive.as_deref(),
         ) {
-            return rejected("CLI 版本未知或超出旁聊已核验范围".into());
-        }
-        let compile = |patterns: &[String]| -> Result<Vec<Regex>, String> {
-            patterns
-                .iter()
-                .map(|pattern| {
-                    let regex = Regex::new(pattern).map_err(|err| err.to_string())?;
-                    if regex.is_match("") {
-                        return Err(format!("旁聊回执规则可匹配空文本: {pattern}"));
-                    }
-                    Ok(regex)
-                })
-                .collect()
+            Ok(gate) => gate,
+            Err(reason) => return rejected(reason),
         };
-        let (confirm_patterns, error_patterns) = match (
-            compile(&provider.side_chat_confirm_patterns),
-            compile(&provider.side_chat_error_patterns),
-        ) {
-            (Ok(confirm), Ok(error)) if !confirm.is_empty() => (confirm, error),
-            (Ok(_), Ok(_)) => return rejected("缺少原生旁聊的专属回执规则".into()),
-            (Err(error), _) | (_, Err(error)) => return rejected(error),
-        };
+        let command = gate.command;
+        let confirm_patterns = gate.confirm_patterns;
+        let error_patterns = gate.error_patterns;
         let body = sanitize_side_chat_body(payload);
         if body.is_empty() {
             return rejected("旁聊正文为空".into());
@@ -1402,7 +1452,8 @@ impl ManagedTerminal {
                     block_closed,
                 } => {
                     empty_block_since = None;
-                    if last_answer.as_deref() == Some(answer.as_str()) && curr_rev == last_revision {
+                    if last_answer.as_deref() == Some(answer.as_str()) && curr_rev == last_revision
+                    {
                         let threshold = if block_closed && curr_state == AgentState::Idle {
                             ANSWER_STABLE_CLOSED_IDLE
                         } else if curr_state == AgentState::Idle {
@@ -1505,7 +1556,9 @@ impl ManagedTerminal {
             return DrawerOnly(lock_error.into());
         };
         if revision != self.revision() || io_revision != state.pty_io_revision {
-            return DrawerOnly("主会话在 180ms 静止窗口内发生变化，已拦截回流（0 字节写入）".into());
+            return DrawerOnly(
+                "主会话在 180ms 静止窗口内发生变化，已拦截回流（0 字节写入）".into(),
+            );
         }
         if let Err(reason) = gate(&state) {
             return DrawerOnly(reason.into());
@@ -1577,7 +1630,10 @@ fn snapshot_window_since_baseline(
     baseline: &SideChatBaseline,
 ) -> (String, String) {
     let Some(base_top_abs) = baseline.screen_top_abs else {
-        return (baseline.screen_text.clone(), active_screen_text(&state.term));
+        return (
+            baseline.screen_text.clone(),
+            active_screen_text(&state.term),
+        );
     };
     let grid = state.term.grid();
     let rows = grid.screen_lines();

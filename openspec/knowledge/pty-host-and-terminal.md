@@ -49,6 +49,16 @@
 ## 3. 选区旁聊（Side Chat / `/btw`）
 
 - **入口与视图**：支持在终端、源码编辑器、Diff 视图选中内容后按 `⇧⌘L`（非 macOS `Ctrl+Shift+L`）或右键打开旁聊抽屉（`crates/arbiter-app/src/side_chat_drawer.rs`、`crates/arbiter-swarm/src/terminal/side_chat.rs`）。
+- **双通道分流（原生 `/btw` 优先 + 统一准入无头只读 CLI 兜底）**：
+  - 目标终端静态支持原生单帧 `/btw` 时优先直写；原生不支持、无目标终端或写前门禁 0 字节拦截（`DrawerOnly`）且抽屉未关闭时，自动切入隔离无头只读 CLI（仅 `claude` / `codex` / `grok`，需 `enabled == true`、隔离进程 `required_env` 完备、CLI 身份与隔离条件通过）在 60 秒有界超时内作答，不向主终端写入任何字节。
+  - 原生投递状态未知标记 `DeliveryUncertain`（含关闭/按 `Esc` 后的迟到回调）：无视关闭态强制锁定并重开抽屉，严禁自动重发也无头兜底。
 - **7 重写前门禁与结果裁定**：
-  - 按 `builtin_side_chat_profiles` 检查 CLI 版本区间与 `SingleFrameBracketedCr` 能力（已实测启用 `claude >= 2.1.72`、`grok >= 1.0.106`、`qwen >= 0.29.9`、`kimi 1.52.0..<2.0.0`、`hermes >= 1.0.2`；其余保持 `DrawerOnly` 独立抽屉兜底）。
-  - 直写前校验 `is_bracketed_paste_enabled()`、非 `alt_screen`、单帧净荷 `<= 4096 B`、`Idle` 状态、无输入冷却与 180ms 静止窗口复核，突变立即零写入回落抽屉；写出后按专属确认/错误特征观察 2 秒并捕获回答块，状态不明时标记 `DeliveryUncertain` 并严禁自动重发。
+  - 按 `builtin_side_chat_profiles` 检查 CLI 版本区间与 `SingleFrameBracketedCr` 能力（已实测启用 `claude >= 2.1.72`、`grok >= 1.0.106`、`qwen >= 0.29.9`、`kimi 1.52.0..<2.0.0`、`hermes >= 1.0.2`；其余标记 `DrawerOnly`，由抽屉内无头只读旁聊兜底）。
+  - 直写前校验 `is_bracketed_paste_enabled()`、非 `alt_screen`、单帧净荷 `<= 4096 B`、`Idle` 状态、无输入冷却与 180ms 静止窗口复核，突变立即零写入按 `DrawerOnly` 处理；写出后按专属确认/错误特征观察 2 秒并捕获回答块，状态不明时标记 `DeliveryUncertain` 并严禁自动重发。
+- **关闭与 `Esc` 统一取消（代次守卫）**：
+  - 关闭按钮与 `Esc` 共用 `close_side_chat` 入口，引入单调递增 `close_generation`（`main.rs` 的 `Esc` 分支不再直接清零 `visible`）：关闭/`Esc` 递增关闭代次并取消在途原生捕获或无头进程组（Unix 强杀 `-pid`）；无头执行期间允许直接提交新问题，递增轮次并取消旧请求后丢弃迟到回调（原生投递/回流在途期间仍禁止重发，并保留未知状态锁）。
+  - 迟到 `Confirmed` / `DrawerOnly` / 无头结果仅在 `visible` 且代次未变时才能启动后续或写回，否则丢弃（`DrawerOnly` 迟到严禁启动无头兜底）；`DeliveryUncertain` 例外强制重开抽屉。
+- **前置只读预检与回流边界**：
+  - 打开抽屉先做只读预检（不写 PTY、不启子进程）并展示当前通道提示：原生预检与投递共用命令、提交模式、CLI 版本区间与回执规则的静态判断，无头候选按目标终端 -> 提交说明 AI 偏好 -> 会话标题 AI 偏好 -> `claude`/`codex`/`grok` 顺位由统一准入筛选（偏好即使自动生成开关关闭仍保留）；原生与合格无头 CLI 均不可用时前置禁用输入框与「提问」按钮。
+  - 「回流主会话」仅对存在且非 `shell` 的活跃目标终端显示，`shell` 或无目标终端仅保留「复制结论」。
+- **存量配置迁移**：`grok.toml` 旁聊默认配置纳入 `legacy_default_side_chat` 自动迁移白名单并兼容缺失 `ready_patterns` 的旧模板，仅完全匹配历史默认表才迁移，用户定制配置保持不变。

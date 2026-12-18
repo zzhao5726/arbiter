@@ -8,6 +8,7 @@ pub mod runtime;
 pub mod schema;
 pub mod session_title_ai;
 pub mod sessions;
+pub mod side_chat_ai;
 pub mod usage;
 
 pub use commit_ai::{
@@ -122,6 +123,10 @@ pub use sessions::{
     supports_native_session_delete, supports_native_title_probe, workspace_session_match_score,
 };
 pub use session_title_ai::{is_valid_refined_title, title_ai_cache_retry_open};
+pub use side_chat_ai::{
+    SideChatAiOutcome, SideChatAiRequest, SideChatHeadlessTarget, SideChatHistoryTurn,
+    resolve_side_chat_headless_target, run_side_chat_headless,
+};
 pub use usage::{
     AgentQuotaCard, QuotaWindowItem, collect_agent_quotas, detect_native_default_model,
     format_reset_unix_cst, init_unqueried_agent_cards, provider_supports_native_quota,
